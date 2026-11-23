@@ -112,16 +112,6 @@ export function SettingsAdvancedTab({ local, update, t, currentLang }: SettingsT
             onChange={(e) => { const p = parseInt(e.target.value, 10); update({ goalMaxIterations: Number.isFinite(p) ? p : local.goalMaxIterations }); }}
             title={t.goalMaxIterationsHint}
           />
-          <TextField
-            label={t.goalMaxWallClockLabel}
-            type="number"
-            min="1"
-            max="180"
-            step="1"
-            value={Math.round((local.goalMaxWallClockMs ?? 1800000) / 60000)}
-            onChange={(e) => { const p = parseInt(e.target.value, 10); update({ goalMaxWallClockMs: Number.isFinite(p) ? p * 60000 : local.goalMaxWallClockMs }); }}
-            title={t.goalMaxWallClockHint}
-          />
         </div>
         <div className="mt-4 grid gap-5 md:grid-cols-3">
           <SelectField

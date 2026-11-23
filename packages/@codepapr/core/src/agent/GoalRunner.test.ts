@@ -2,7 +2,6 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   GoalRunner,
   DEFAULT_GOAL_MAX_ITERATIONS,
-  DEFAULT_GOAL_MAX_WALL_CLOCK_MS,
   serializeGoalState,
   type WorkerTurnResult,
 } from './GoalRunner';
@@ -73,7 +72,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 5, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 5 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue({ ...makeWorkerResult('等一下'), question }),
         runVerifier: vi.fn(),
@@ -95,7 +94,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 5, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 5 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('done')),
         runVerifier: vi.fn().mockResolvedValue(makeVerdict('SATISFIED')),
@@ -117,7 +116,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 10, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 10 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('working')),
         runVerifier: vi.fn().mockImplementation(async (_transcript, conditionResult) => {
@@ -144,7 +143,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 3, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 3 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('working')),
         runVerifier: vi.fn().mockResolvedValue(makeVerdict('NOT_MET')),
@@ -166,7 +165,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 10, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 10 },
       callbacks: {
         runWorkerTurn: vi.fn().mockImplementation(async () => {
           callCount += 1;
@@ -191,7 +190,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 10, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 10 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('working')),
         runVerifier,
@@ -219,7 +218,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 11, maxWallClockMs: 120_000 },
+      limits: { maxIterations: 11 },
       callbacks: {
         runWorkerTurn,
         runVerifier: vi.fn().mockResolvedValue(makeVerdict('NOT_MET')),
@@ -247,7 +246,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 10, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 10 },
       callbacks: {
         runWorkerTurn,
         runVerifier,
@@ -270,7 +269,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 10, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 10 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('working')),
         runVerifier: vi.fn().mockRejectedValue(
@@ -293,7 +292,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 10, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 10 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('working')),
         runVerifier,
@@ -318,7 +317,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 20, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 20 },
       callbacks: {
         runWorkerTurn,
         runVerifier: vi.fn().mockRejectedValue(new Error('provider exploded')),
@@ -342,7 +341,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 5, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 5 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('working')),
         runVerifier: vi.fn().mockRejectedValue(new Error('verifier down')),
@@ -366,7 +365,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 5, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 5 },
       callbacks: {
         runWorkerTurn: vi.fn().mockRejectedValue(new Error('LLM error')),
         runVerifier: vi.fn(),
@@ -386,7 +385,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 3, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 3 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('done')),
         runVerifier: vi.fn().mockResolvedValue(makeVerdict('NOT_MET')),
@@ -405,7 +404,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 5, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 5 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('done')),
         runVerifier: vi.fn().mockRejectedValue(new Error('verifier down')),
@@ -426,7 +425,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 2, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 2 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('working')),
         runVerifier: vi.fn().mockResolvedValue(makeVerdict('NOT_MET')),
@@ -446,7 +445,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: 'test goal',
-      limits: { maxIterations: 1, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 1 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('done')),
         runVerifier: vi.fn().mockResolvedValue(makeVerdict('SATISFIED')),
@@ -466,7 +465,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '修复测试',
-      limits: { maxIterations: 5, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 5 },
       callbacks: {
         runWorkerTurn: vi.fn(),
         runVerifier: vi.fn(),
@@ -486,7 +485,6 @@ describe('GoalRunner', () => {
 
   it('DEFAULT 常量值合理', () => {
     expect(DEFAULT_GOAL_MAX_ITERATIONS).toBe(20);
-    expect(DEFAULT_GOAL_MAX_WALL_CLOCK_MS).toBe(1_800_000);
   });
 
   it('runVerifier 回调收到 Worker 的文字回复（反伪造需要自述与工具记录对照）', async () => {
@@ -496,7 +494,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '修复测试',
-      limits: { maxIterations: 2, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 2 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('已完成修复，测试通过')),
         runVerifier,
@@ -522,7 +520,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
-      limits: { maxIterations: 5, maxWallClockMs: 60_000, planFirst: true },
+      limits: { maxIterations: 5, planFirst: true },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('plan')),
         runVerifier: vi.fn().mockImplementation(async (_transcript, conditionResult) => {
@@ -551,7 +549,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '美化登录页',
-      limits: { maxIterations: 2, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 2 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('working')),
         runVerifier: vi.fn().mockResolvedValue(makeVerdictWithProgress('SATISFIED', 0.5)),
@@ -572,7 +570,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '美化登录页',
-      limits: { maxIterations: 5, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 5 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('done')),
         runVerifier: vi.fn().mockResolvedValue(makeVerdictWithProgress('SATISFIED', 0.95)),
@@ -592,7 +590,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '美化登录页',
-      limits: { maxIterations: 5, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 5 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('done')),
         runVerifier: vi.fn().mockResolvedValue(makeVerdict('SATISFIED')),
@@ -612,7 +610,7 @@ describe('GoalRunner', () => {
     const runner = new GoalRunner({
       condition,
       userGoalText: '美化登录页',
-      limits: { maxIterations: 5, maxWallClockMs: 60_000 },
+      limits: { maxIterations: 5 },
       callbacks: {
         runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('done')),
         runVerifier: vi.fn().mockResolvedValue(makeVerdictWithProgress('SATISFIED', 0.75)),

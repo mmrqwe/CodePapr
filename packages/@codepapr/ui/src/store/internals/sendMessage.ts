@@ -1996,13 +1996,13 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
               activeSessionId ?? undefined,
             );
 
+            let goalStateWrite = Promise.resolve();
             const goalRunner = new GoalRunner({
               condition: goalCondition,
               userGoalText: goalUserText,
               lang: normalizedSettings.lang,
               limits: {
                 maxIterations: normalizedSettings.goalMaxIterations,
-                maxWallClockMs: normalizedSettings.goalMaxWallClockMs,
                 planFirst: goalCondition.planFirst,
               },
               callbacks: {
@@ -2244,20 +2244,18 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
                     }
                   }
                 },
-                writeGoalState: async (state) => {
-                  try {
+                writeGoalState: (state) => {
+                  const content = serializeGoalState(state, goalCondition!, goalUserText);
+                  // 按状态更新顺序写入，避免上一轮的 running 覆盖最终状态。
+                  const write = goalStateWrite.then(async () => {
                     await invoke('write_text_file', {
                       workspacePath,
                       relativePath: '.CodePapr/goal-state.md',
-                      content: serializeGoalState(
-                        state,
-                        goalCondition!,
-                        goalUserText
-                      ),
+                      content,
                     });
-                  } catch {
-                    // silent fail
-                  }
+                  });
+                  goalStateWrite = write.catch(() => undefined);
+                  return write;
                 },
                 isAborted: () => useGoalStore.getState().isAborted(),
               },
@@ -2266,6 +2264,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             let goalResult;
             try {
               goalResult = await goalRunner.run();
+              await goalStateWrite;
             } catch (goalErr) {
               console.error('[Goal] loop threw:', goalErr);
               useGoalStore.getState().clearGoal();
@@ -2302,11 +2301,12 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
                   ? '❓ 目標暫停——代理需要你先回答上方的問題。'
                   : '❓ 目标暂停——代理需要你先回答上方的问题。';
             } else if (goalResult.status === 'limit_exceeded') {
+              const rounds = goalResult.iteration;
               goalStatusLine = isEn
-                ? `⚠ Goal limit exceeded (${goalResult.iteration} iterations)`
+                ? `⚠ Goal reached its round limit (${rounds}).`
                 : isTw
-                  ? `⚠ 超過限制（${goalResult.iteration} 輪）`
-                  : `⚠ 超过限制（${goalResult.iteration} 轮）`;
+                  ? `⚠ Goal 已達到迭代輪數上限（${rounds} 輪）`
+                  : `⚠ Goal 已达到迭代轮数上限（${rounds} 轮）`;
             } else {
               goalStatusLine = isEn
                 ? `❌ Goal error: ${goalResult.error ?? 'unknown'}`

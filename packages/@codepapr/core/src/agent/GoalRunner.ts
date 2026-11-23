@@ -68,7 +68,6 @@ export interface GoalRunnerOptions {
 }
 
 export const DEFAULT_GOAL_MAX_ITERATIONS = 20;
-export const DEFAULT_GOAL_MAX_WALL_CLOCK_MS = 1_800_000; // 30 min
 export const DEFAULT_GOAL_COMPACTION_INTERVAL = 5;
 
 export class GoalRunner {
@@ -105,32 +104,14 @@ export class GoalRunner {
 
   async run(): Promise<GoalRunnerState> {
     // eslint-disable-next-line no-console
-    console.log('[GoalRunner] run() started', { maxIterations: this.limits.maxIterations, maxWallClockMs: this.limits.maxWallClockMs });
+    console.log('[GoalRunner] run() started', { maxIterations: this.limits.maxIterations });
     for (let iteration = 0; iteration < this.limits.maxIterations; iteration++) {
       if (this.callbacks.isAborted()) {
         return this.markInterrupted();
       }
 
-      const elapsed = Date.now() - this.state.startedAt;
-      if (elapsed > this.limits.maxWallClockMs) {
-        this.state.status = 'limit_exceeded';
-        this.state.elapsedMs = elapsed;
-        this.notifyAndPersist();
-        return this.getState();
-      }
-
-      if (
-        this.limits.maxCostTokens &&
-        this.state.totalOutputTokens > this.limits.maxCostTokens
-      ) {
-        this.state.status = 'limit_exceeded';
-        this.state.elapsedMs = elapsed;
-        this.notifyAndPersist();
-        return this.getState();
-      }
-
       this.state.iteration = iteration + 1;
-      this.state.elapsedMs = elapsed;
+      this.state.elapsedMs = Date.now() - this.state.startedAt;
       this.notifyAndPersist();
 
       // ── Worker turn ──────────────────────────────────────────
@@ -293,7 +274,6 @@ export class GoalRunner {
       this.notifyAndPersist();
     }
 
-    // 迭代次数耗尽
     this.state.status = 'limit_exceeded';
     this.state.elapsedMs = Date.now() - this.state.startedAt;
     this.notifyAndPersist();

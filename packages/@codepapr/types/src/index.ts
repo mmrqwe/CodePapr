@@ -691,8 +691,6 @@ export interface GoalRunnerState {
 /** GoalRunner 的限制参数 */
 export interface GoalRunnerLimits {
   maxIterations: number;
-  maxWallClockMs: number;
-  maxCostTokens?: number;
   compactionEveryNIterations?: number;
   /** 第 1 轮是否只做规划不执行（只读探索 + 输出子计划） */
   planFirst?: boolean;

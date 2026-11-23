@@ -17,6 +17,13 @@ import type { ModelProfile, Settings } from './types';
 /** 旧版本 Settings 输入（含已废弃的 theme 字段）。 */
 type LegacySettingsInput = Partial<Settings> & { theme?: string | null };
 
+it('保留 Goal 轮数设置并清除旧执行时限', () => {
+  expect(normalizeSettings().goalMaxIterations).toBe(20);
+  const result = normalizeSettings({ goalMaxIterations: 3, goalMaxWallClockMs: 1_800_000 });
+  expect(result.goalMaxIterations).toBe(3);
+  expect(result).not.toHaveProperty('goalMaxWallClockMs');
+});
+
 describe('normalizeSettings mentor 字段防御', () => {
   // 回归 #22：mentor 三字段此前用 `?? default` + .trim()，非字符串的损坏
   // 持久化值（数字/对象/null 以外的类型）会让 .trim() 抛 TypeError，

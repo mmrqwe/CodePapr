@@ -433,7 +433,6 @@ export type {
 export {
   GoalRunner,
   DEFAULT_GOAL_MAX_ITERATIONS,
-  DEFAULT_GOAL_MAX_WALL_CLOCK_MS,
   DEFAULT_GOAL_COMPACTION_INTERVAL,
   serializeGoalState,
 } from './agent/GoalRunner';

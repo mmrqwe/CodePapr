@@ -42,10 +42,10 @@ export function GoalBanner() {
     satisfied: lang === 'en' ? 'Satisfied' : lang === 'zh-TW' ? '已達成' : '已达成',
     limit_exceeded:
       lang === 'en'
-        ? 'Limit Exceeded'
+        ? 'Round Limit Reached'
         : lang === 'zh-TW'
-          ? '超過限制'
-          : '超过限制',
+          ? '已達到輪數上限'
+          : '已达到轮数上限',
     interrupted:
       lang === 'en' ? 'Interrupted' : lang === 'zh-TW' ? '已中斷' : '已中断',
     awaiting_input:

@@ -167,7 +167,6 @@ export interface Settings {
   scoutMaxDepth: number;
   // Goal 自主循环配置
   goalMaxIterations: number;
-  goalMaxWallClockMs: number;
   goalRequireGitClean: boolean;
   // Verifier 子代理配置（默认快速模型，高级设置可切换；主观目标默认升级导师模型）
   verifierModelTier: 'fast' | 'primary' | 'mentor';

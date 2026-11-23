@@ -1724,7 +1724,6 @@ window.papr.events.<span class="hl-func">on</span>(<span class="hl-string">'card
           <thead><tr><th>限制</th><th>默认值</th><th>说明</th></tr></thead>
           <tbody>
             <tr><td>最大迭代轮数</td><td>20</td><td>外循环最大轮数，超过自动停止</td></tr>
-            <tr><td>最大运行时间</td><td>30 分钟</td><td>墙钟超时自动停止</td></tr>
             <tr><td>用户中断</td><td>随时</td><td>GoalBanner 上的"停止"按钮</td></tr>
             <tr><td>状态持久化</td><td>每轮</td><td>写入 <code>.CodePapr/goal-state.md</code>，防上下文腐烂</td></tr>
           </tbody>
@@ -1734,7 +1733,6 @@ window.papr.events.<span class="hl-func">on</span>(<span class="hl-string">'card
         <p>在设置面板的<strong>高级</strong>标签页中配置 Goal 循环参数：</p>
         <ul>
           <li><strong>最大迭代轮数</strong>：默认 20，可调 1-100</li>
-          <li><strong>最大运行时间</strong>：默认 30 分钟，按分钟配置</li>
           <li><strong>Verifier 模型</strong>：默认快速模型（更快更便宜），可切换为主模型（更准确）</li>
            <li><strong>Verifier Token 上限</strong>：默认 4000</li>
           <li><strong>Verifier 温度</strong>：默认 0.1（越低越确定）</li>

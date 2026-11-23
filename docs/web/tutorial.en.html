@@ -1723,7 +1723,6 @@ window.papr.events.<span class="hl-func">on</span>(<span class="hl-string">'card
           <thead><tr><th>Limit</th><th>Default</th><th>Description</th></tr></thead>
           <tbody>
             <tr><td>Max iterations</td><td>20</td><td>Maximum outer loop iterations, auto-stops when exceeded</td></tr>
-            <tr><td>Max wall clock</td><td>30 minutes</td><td>Wall clock timeout, auto-stops</td></tr>
             <tr><td>User interrupt</td><td>Anytime</td><td>"Stop" button on GoalBanner</td></tr>
             <tr><td>State persistence</td><td>Every iteration</td><td>Writes to <code>.CodePapr/goal-state.md</code>, prevents context rot</td></tr>
           </tbody>
@@ -1733,7 +1732,6 @@ window.papr.events.<span class="hl-func">on</span>(<span class="hl-string">'card
         <p>Configure Goal loop parameters in the <strong>Advanced</strong> tab of the settings panel:</p>
         <ul>
           <li><strong>Max iterations</strong>: default 20, adjustable 1-100</li>
-          <li><strong>Max wall clock</strong>: default 30 minutes, configured in minutes</li>
           <li><strong>Verifier model</strong>: default fast model (faster, cheaper), switchable to primary model (more accurate)</li>
            <li><strong>Verifier token limit</strong>: default 4000</li>
           <li><strong>Verifier temperature</strong>: default 0.1 (lower is more deterministic)</li>

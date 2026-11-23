@@ -404,10 +404,10 @@ function normalizeCustomThemes(input: unknown): Record<string, CustomThemeRecord
 }
 
 export function normalizeSettings(
-  input: Partial<Settings> & { theme?: string | null } = {},
+  input: Partial<Settings> & { theme?: string | null; goalMaxWallClockMs?: number } = {},
 ): Settings {
-  // 旧版单一 theme 字段不进入输出对象（避免把废弃字段持久化回去）。
-  const { theme: __legacyTheme, ...cleanInput } = input;
+  // 废弃字段不进入输出对象，避免再次持久化。
+  const { theme: __legacyTheme, goalMaxWallClockMs: __legacyGoalRuntime, ...cleanInput } = input;
   const apiMode: ApiMode =
     input.apiMode ?? (input.provider && input.provider !== 'deepseek' ? 'custom' : 'deepseek');
   const apiFormat: ApiFormat =
@@ -673,10 +673,6 @@ export function normalizeSettings(
     typeof input.goalMaxIterations === 'number' && Number.isFinite(input.goalMaxIterations)
       ? Math.max(1, Math.min(100, Math.floor(input.goalMaxIterations)))
       : DEFAULT_SETTINGS.goalMaxIterations;
-  const goalMaxWallClockMs =
-    typeof input.goalMaxWallClockMs === 'number' && Number.isFinite(input.goalMaxWallClockMs)
-      ? Math.max(60_000, Math.floor(input.goalMaxWallClockMs))
-      : DEFAULT_SETTINGS.goalMaxWallClockMs;
   const goalRequireGitClean =
     typeof input.goalRequireGitClean === 'boolean'
       ? input.goalRequireGitClean
@@ -1104,7 +1100,6 @@ export function normalizeSettings(
     scoutMaxToolRounds,
     scoutMaxDepth,
     goalMaxIterations,
-    goalMaxWallClockMs,
     goalRequireGitClean,
     verifierModelTier,
     verifierMaxTokens,

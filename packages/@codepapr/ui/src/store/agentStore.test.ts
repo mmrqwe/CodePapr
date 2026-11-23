@@ -4656,11 +4656,14 @@ describe('useAgentStore.closeWorkspace', () => {
 
 describe('sendMessage /goal', () => {
   const __t1 = Date.now();
-  it('runs the goal loop and completes when condition is met', async () => {
+  it.each([
+    { roundLimit: undefined, rounds: 4, summary: '目标达成', status: 'satisfied' },
+    { roundLimit: 3, rounds: 3, summary: '已达到迭代轮数上限（3 轮）', status: 'limit_exceeded' },
+  ])('reports and persists $status after $rounds rounds even after a long run', async ({ roundLimit, rounds, summary, status }) => {
     // Mock the worker agent to return a simple response
     const mockResponse = {
       role: 'assistant' as const,
-      content: '已修复 bug，测试通过。',
+      content: '继续修复 bug。',
       cacheStats: {
         cacheCreationTokens: 0,
         cacheReadTokens: 0,
@@ -4670,6 +4673,9 @@ describe('sendMessage /goal', () => {
       },
     };
     const chat = vi.fn(async (_prompt: string) => mockResponse);
+    const clock = vi.spyOn(Date, 'now');
+    let verificationRounds = 0;
+    let goalStateOnDisk = '';
 
     // Mock fetch for verifier LLM calls（verifier 现为只读子代理，走流式 chat）
     const verifierSseBody = [
@@ -4684,22 +4690,29 @@ describe('sendMessage /goal', () => {
       ))
     ));
 
-    // Mock run_workspace_command to return success (exit code 0)
-    invokeMock.mockImplementation(async (command: string): Promise<Record<string, unknown>> => {
+    invokeMock.mockImplementation(async (command: string, args?: { content?: string }): Promise<Record<string, unknown>> => {
       if (command === 'list_workspace_files') {
         return { root: '', entries: [], truncated: false };
       }
       if (command === 'run_workspace_command') {
+        verificationRounds += 1;
+        if (verificationRounds === 3) clock.mockReturnValue(Date.now() + 3 * 60 * 60_000);
+        const passed = verificationRounds >= 4;
         return {
           command: 'node',
           args: ['test.js'],
-          status: 0,
-          stdout: '5 passed, 0 failed',
+          status: passed ? 0 : 1,
+          stdout: passed ? '5 passed, 0 failed' : '1 failed',
           stderr: '',
           timedOut: false,
         };
       }
       if (command === 'write_text_file') {
+        const content = args?.content ?? '';
+        if (content.includes('**Status:** running')) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        goalStateOnDisk = content;
         return { path: '', bytes: 0 };
       }
       if (command === 'load_projectgraph_cache') {
@@ -4717,6 +4730,8 @@ describe('sendMessage /goal', () => {
         apiKey: 'sk-test',
         fastModelEnabled: true,
         fastModel: 'deepseek-flash',
+        lang: 'zh-CN',
+        goalMaxIterations: roundLimit,
       }),
       workspacePath: '/tmp/goal-test-workspace',
       // 生产不变式：activeSessionId 必须存在于 sessions（sendMessage 的收尾
@@ -4734,27 +4749,31 @@ describe('sendMessage /goal', () => {
       _gitReady: false,
     }));
 
-    await useAgentStore.getState().sendMessage(
-      '/goal exec:node test.js',
-      '/goal exec:node test.js',
-      'agent'
-    );
+    try {
+      await useAgentStore.getState().sendMessage(
+        '/goal exec:node test.js',
+        '/goal exec:node test.js',
+        'agent'
+      );
+    } finally {
+      clock.mockRestore();
+    }
 
     const state = useAgentStore.getState();
     const sessionMessages = state.sessionMessages['session-1'] ?? [];
 
-    // The agent should have been called at least once (Worker turn)
-    expect(chat).toHaveBeenCalled();
+    expect(chat).toHaveBeenCalledTimes(rounds);
 
     // There should be NO error messages (red bubbles)
     const errorMessages = sessionMessages.filter((m) => m.role === 'error');
     expect(errorMessages).toHaveLength(0);
 
-    // There should be an assistant message with goal completion status
     const goalSummary = sessionMessages.find((m) =>
-      m.role === 'assistant' && (m.content.includes('目标达成') || m.content.includes('目標達成') || m.content.includes('Goal satisfied'))
+      m.role === 'assistant' && m.content.includes(summary)
     );
     expect(goalSummary).toBeTruthy();
+    expect(goalStateOnDisk).toContain(`**Status:** ${status}`);
+    expect(goalStateOnDisk).toContain(`**Iteration:** ${rounds}`);
   });
 
   it('accepts subjective goal (no exec: prefix) and starts the goal loop', async () => {

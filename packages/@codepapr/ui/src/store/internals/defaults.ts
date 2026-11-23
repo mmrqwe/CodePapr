@@ -1,4 +1,4 @@
-import { DEFAULT_AGENT_MAX_TOOL_ROUNDS, DEFAULT_CODING_SYSTEM_PROMPT } from '@codepapr/core';
+import { DEFAULT_AGENT_MAX_TOOL_ROUNDS, DEFAULT_CODING_SYSTEM_PROMPT, DEFAULT_GOAL_MAX_ITERATIONS } from '@codepapr/core';
 import {
   DEFAULT_MAX_TOKENS,
   DEEPSEEK_DEFAULT_MAX_TOKENS,
@@ -222,8 +222,7 @@ export const DEFAULT_SETTINGS: Settings = {
   scoutMaxToolRounds: 200,
   scoutMaxDepth: 2,
   // Goal 自主循环
-  goalMaxIterations: 20,
-  goalMaxWallClockMs: 1_800_000,
+  goalMaxIterations: DEFAULT_GOAL_MAX_ITERATIONS,
   goalRequireGitClean: true,
   // Verifier 子代理（默认快速模型）
   verifierModelTier: 'fast',
