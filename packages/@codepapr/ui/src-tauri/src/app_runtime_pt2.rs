@@ -266,15 +266,34 @@ pub(crate) fn is_loopback_bind(host: &str) -> bool {
     host == "localhost" || host == "::1" || host == "127.0.0.1" || host.starts_with("127.")
 }
 
+const DEFAULT_PAPR_PARENT_ORIGIN_LITERAL: &str = if cfg!(windows) {
+    "'http://tauri.localhost'"
+} else {
+    "'tauri://localhost'"
+};
+
 pub fn handle_app_protocol<R: tauri::Runtime>(
-    _ctx: UriSchemeContext<'_, R>,
+    ctx: UriSchemeContext<'_, R>,
     request: Request<Vec<u8>>,
 ) -> Response<Vec<u8>> {
-    serve_app_uri(&request.uri().to_string())
+    let dev_origin_literal = if cfg!(windows) && tauri::is_dev() {
+        ctx.app_handle()
+            .config()
+            .build
+            .dev_url
+            .as_ref()
+            .map(|url| serde_json::Value::String(url.origin().ascii_serialization()).to_string())
+    } else {
+        None
+    };
+    serve_app_uri(
+        &request.uri().to_string(),
+        dev_origin_literal.as_deref().unwrap_or(DEFAULT_PAPR_PARENT_ORIGIN_LITERAL),
+    )
 }
 
 /// 协议 serve 主体（不依赖 UriSchemeContext，便于单测）：D-2 回归测试直接调它。
-fn serve_app_uri(uri: &str) -> Response<Vec<u8>> {
+fn serve_app_uri(uri: &str, parent_origin_literal: &str) -> Response<Vec<u8>> {
     let path = uri
         .strip_prefix("codepapr-app://localhost/")
         .or_else(|| uri.strip_prefix("codepapr-app://"))
@@ -307,15 +326,33 @@ fn serve_app_uri(uri: &str) -> Response<Vec<u8>> {
         }
     };
 
+    // Wry converts http://codepapr-app.<host>/ back to codepapr-app://<host>/.
+    #[cfg(windows)]
+    let legacy_id;
+    #[cfg(windows)]
+    let app_id = match app_id.strip_suffix(".papr.localhost") {
+        Some(host_id) if is_valid_app_id_strict(host_id) => host_id,
+        Some(host_id) => {
+            legacy_id = match host_id
+                .strip_prefix("legacy.")
+                .and_then(|id| hex::decode(id.replace('.', "")).ok())
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+            {
+                Some(id) => id,
+                None => return resp(StatusCode::FORBIDDEN, "invalid app id"),
+            };
+            legacy_id.as_str()
+        }
+        None => app_id,
+    };
+
     if !is_valid_app_id(app_id) {
         return resp(StatusCode::FORBIDDEN, "invalid app id".to_string());
     }
 
     let file_path = if file_path.is_empty() { "index.html" } else { file_path };
 
-    // Per-app SDK URL: codepapr-app://<appId>/__papr_sdk.js. The injected
-    // <script src="/__papr_sdk.js"> resolves against the app's own origin, so
-    // the request carries the appId as the URL host.
+    // The injected script resolves against the app's own origin.
     if file_path == "__papr_sdk.js" {
         return serve_sdk();
     }
@@ -422,8 +459,8 @@ fn serve_app_uri(uri: &str) -> Response<Vec<u8>> {
         let html = String::from_utf8_lossy(&content);
         let mut injected = papr_runtime::sdk_inject::inject_sdk_into_html(&html);
 
-        let mut pre_scripts = String::new();
-        pre_scripts.push_str("<script>window.__PAPR_PARENT_ORIGIN='tauri://localhost';</script>\n");
+        let mut pre_scripts =
+            format!("<script>window.__PAPR_PARENT_ORIGIN={parent_origin_literal};</script>\n");
 
         if let Ok(manifest) = papr_runtime::manifest::get_manifest(app_id) {
             if let Some(port) = runtime_backend_port(app_id, manifest.port) {

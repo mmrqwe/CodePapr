@@ -25,12 +25,7 @@ import { WorkerCrashError } from '../agent/WorkerBackedAgent';
 import { pushDebugLog } from '../store/debugLogStore';
 import { platformSandboxWarning } from '../utils/platformSandbox';
 import { acquireSleepPrevention, releaseSleepPrevention } from '../utils/sleepPrevention';
-
-// Each app is served from its own origin (codepapr-app://<appId>) so apps are
-// isolated from one another (separate localStorage / cookies / IndexedDB).
-function appOriginFor(appId: string): string {
-  return `codepapr-app://${appId}`;
-}
+import { appOriginFor } from './appIframe';
 
 function postToIframe(
   iframeRef: React.RefObject<HTMLIFrameElement | null>,

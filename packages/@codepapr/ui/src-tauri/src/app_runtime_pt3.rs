@@ -229,14 +229,15 @@ mod tests {
 
     #[test]
     fn d2_protocol_serves_without_wildcard_cors() {
+        let parent_origin = DEFAULT_PAPR_PARENT_ORIGIN_LITERAL;
         // 错误路径（resp() 构造）
-        let unregistered = serve_app_uri("codepapr-app://d2-app/index.html");
+        let unregistered = serve_app_uri("codepapr-app://d2-app/index.html", parent_origin);
         assert_eq!(unregistered.status(), StatusCode::NOT_FOUND);
         assert!(unregistered
             .headers()
             .get("Access-Control-Allow-Origin")
             .is_none());
-        let traversal = serve_app_uri("codepapr-app://d2-app/sub/../../x.html");
+        let traversal = serve_app_uri("codepapr-app://d2-app/sub/../../x.html", parent_origin);
         assert_eq!(traversal.status(), StatusCode::FORBIDDEN);
         assert!(traversal
             .headers()
@@ -259,15 +260,28 @@ mod tests {
             Some(r#"{"spec":"papr/0.1","name":"D2","local":"none","network":false}"#.into()),
         )
         .expect("register");
-        let ok = serve_app_uri("codepapr-app://d2-app/index.html");
-        assert_eq!(ok.status(), StatusCode::OK);
-        assert!(ok.headers().get("Access-Control-Allow-Origin").is_none());
+        let mut origins = vec!["codepapr-app://d2-app"];
+        if cfg!(windows) {
+            // Wry hands the HTTP alias to the registered handler as a custom URI.
+            origins.push("codepapr-app://d2-app.papr.localhost");
+        }
         // app 的私有 db.sqlite 依旧不可 serve（防线不变）
         fs::write(app_dir.join("db.sqlite"), b"x").unwrap();
-        assert_eq!(
-            serve_app_uri("codepapr-app://d2-app/db.sqlite").status(),
-            StatusCode::NOT_FOUND
-        );
+        for origin in origins {
+            let ok = serve_app_uri(&format!("{origin}/index.html"), parent_origin);
+            assert_eq!(ok.status(), StatusCode::OK);
+            assert!(ok.headers().get("Access-Control-Allow-Origin").is_none());
+            let html = String::from_utf8_lossy(ok.body());
+            assert!(html.contains(&format!("window.__PAPR_PARENT_ORIGIN={parent_origin};")));
+            assert_eq!(
+                serve_app_uri(&format!("{origin}/__papr_sdk.js"), parent_origin).status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                serve_app_uri(&format!("{origin}/db.sqlite"), parent_origin).status(),
+                StatusCode::NOT_FOUND
+            );
+        }
         unregister_app_workspace("d2-app".into());
         fs::remove_dir_all(&tmp).ok();
     }

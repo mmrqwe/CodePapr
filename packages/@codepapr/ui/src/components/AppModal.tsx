@@ -6,7 +6,7 @@ import { getTranslation } from '../utils/i18n';
 import type { Lang } from '../utils/i18n';
 import type { PaprManifest } from '@codepapr/types';
 import { usePaprBridge } from '../papr/usePaprBridge';
-import { APP_IFRAME_SANDBOX } from '../papr/appIframe';
+import { APP_IFRAME_SANDBOX, appOriginFor } from '../papr/appIframe';
 import { readAppManifest, resolvePaprEntryFile } from '../papr/pluginSurface';
 import { launchAppBackend } from '../tools/workspaceAppTools';
 import { usePermissionStore as usePaprPermissionStore } from '../papr/permissionStore';
@@ -170,7 +170,7 @@ export function AppModal({ lang }: AppModalProps) {
     return null;
   }
 
-  const iframeSrc = `codepapr-app://${openedApp.appId}/${entryFile}`;
+  const iframeSrc = `${appOriginFor(openedApp.appId)}/${entryFile}`;
 
   const effectiveAccess = manifest
     ? resolveEffectiveAccess(

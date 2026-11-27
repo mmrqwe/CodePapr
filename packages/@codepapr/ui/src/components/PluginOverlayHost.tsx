@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useAppRuntimeStore, type AppInstance } from '../store/appRuntimeStore';
 import { useAgentStore } from '../store/agentStore';
 import { usePaprBridge } from '../papr/usePaprBridge';
-import { APP_IFRAME_SANDBOX } from '../papr/appIframe';
+import { APP_IFRAME_SANDBOX, appOriginFor } from '../papr/appIframe';
 import {
   applyOverlayResize,
   clampOverlayOrigin,
@@ -170,7 +170,7 @@ function PluginOverlayCard({ app, lang, layout, zIndex, hidden, docked }: Plugin
   const manifest = useMemo(() => readAppManifest(app), [app]);
   const resizable = isOverlayResizable(manifest);
   const entryFile = resolvePaprEntryFile(manifest);
-  const iframeSrc = `codepapr-app://${app.appId}/${entryFile}`;
+  const iframeSrc = `${appOriginFor(app.appId)}/${entryFile}`;
   const interacting = !docked && (dragging || !!resizing);
 
   const clearTimers = useCallback(() => {

@@ -36,6 +36,7 @@ describe('AppModal', () => {
   let root: Root;
 
   beforeEach(() => {
+    vi.stubEnv('TAURI_ENV_PLATFORM', 'macos');
     invokeMock.mockReset();
     invokeMock.mockResolvedValue(null);
     useAppRuntimeStore.setState({
@@ -65,6 +66,7 @@ describe('AppModal', () => {
       overlayLayouts: {},
     });
     usePaprPermissionStore.getState().clearAll();
+    vi.unstubAllEnvs();
   });
 
   it('#15 uses manifest.entry as the iframe entry file, falling back to index.html', async () => {
@@ -140,6 +142,52 @@ describe('AppModal', () => {
     });
 
     expect(container.textContent).toContain('failed to initialize');
+  });
+
+  it('uses the per-app WebView2 origin for the iframe and bridge on Windows', async () => {
+    vi.stubEnv('TAURI_ENV_PLATFORM', 'windows');
+    useAppRuntimeStore.setState({
+      apps: [{
+        appId: 'math-mentor',
+        title: 'Math Mentor',
+        html: '',
+        filePath: '.CodePapr/apps/math-mentor/index.html',
+        createdAt: 1,
+        updatedAt: 2,
+        manifestJson: JSON.stringify({ local: 'none', network: false }),
+      }],
+      openedAppId: 'math-mentor',
+    });
+
+    await act(async () => {
+      root.render(<AppModal lang="en" />);
+    });
+
+    const origin = 'http://codepapr-app.math-mentor.papr.localhost';
+    const iframe = container.querySelector('iframe')!;
+    const appWindow = iframe.contentWindow!;
+    expect(iframe.src).toBe(`${origin}/index.html`);
+    const postMessage = vi.spyOn(appWindow, 'postMessage').mockImplementation(() => {});
+    act(() => iframe.dispatchEvent(new Event('load')));
+    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'papr://theme' }), origin);
+    postMessage.mockClear();
+
+    const request = (origin: string, source: Window) => new MessageEvent('message', {
+      data: { __papr: true, type: 'papr://db.get', reqId: 'db-1', payload: { key: 'test' } },
+      origin,
+      source,
+    });
+    await act(async () => {
+      window.dispatchEvent(request('http://codepapr-app.other.papr.localhost', appWindow));
+      window.dispatchEvent(request(origin, window));
+    });
+    expect(postMessage).not.toHaveBeenCalled();
+
+    await act(async () => {
+      window.dispatchEvent(request(origin, appWindow));
+    });
+    expect(invokeMock).toHaveBeenCalledWith('papr_storage_get', { appId: 'math-mentor', key: 'test' });
+    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ reqId: 'db-1' }), origin);
   });
 
   it('#16 clears the load detection when the SDK ready handshake arrives', async () => {

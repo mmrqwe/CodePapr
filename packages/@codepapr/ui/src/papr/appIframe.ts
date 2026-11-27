@@ -1,3 +1,20 @@
+export function appOriginFor(appId: string): string {
+  const platform = import.meta.env.TAURI_ENV_PLATFORM;
+  const isWindows = platform === 'windows' || (!platform && window.location.hostname === 'tauri.localhost');
+  if (!isWindows) {
+    return `codepapr-app://${appId}`;
+  }
+
+  // Wry routes http://codepapr-app.* to the registered protocol handler on Windows.
+  // Keep an independent origin for each app, including legacy IDs that need DNS-safe encoding.
+  let hostId = appId;
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(appId)) {
+    const hex = Array.from(new TextEncoder().encode(appId), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    hostId = `legacy.${(hex || '0').replace(/.{62}(?=.)/g, '$&.')}`;
+  }
+  return `http://codepapr-app.${hostId}.papr.localhost`;
+}
+
 /** App iframe sandbox flags.
  *  `allow-downloads` is required for `<a download>` / programmatic saves;
  *  Chromium silently drops those without this token, independent of papr permissions. */
