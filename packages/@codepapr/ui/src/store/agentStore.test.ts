@@ -2247,12 +2247,16 @@ describe('useAgentStore.sendMessage', () => {
     expect(hasMemory()).toBe(false);
   });
 
-  it.each([true, false])('rebuilds roleplay in the context Inspector without reading project memory (library loaded: %s)', async (loaded) => {
+  it.each([
+    { loaded: true, available: true },
+    { loaded: false, available: false },
+    { loaded: true, available: false },
+  ])('keeps bound roleplay out of the Inspector project memory (loaded: $loaded, available: $available)', async ({ loaded, available }) => {
     const character = { ...createEmptyCharacter(), name: 'Private Fable', interactionMode: 'roleplay' as const };
     const characterState = useCharactersStore.getState();
     const baseInvoke = invokeMock.getMockImplementation()!;
     const readMemory = vi.fn(async () => 'Shared memory fixture');
-    useCharactersStore.setState({ loaded, characters: loaded ? [character] : [] });
+    useCharactersStore.setState({ loaded, characters: available ? [character] : [] });
     useAgentStore.setState((state) => ({
       workspacePath: '/tmp/roleplay-inspector',
       settings: { ...state.settings, experimentalCharacters: true, agentToolProfile: 'default' },
@@ -2273,7 +2277,7 @@ describe('useAgentStore.sendMessage', () => {
       const report = useAgentStore.getState()._latestContextSnapshot;
       expect(report?.sessionId).toBe('session-1');
       const texts = report?.snapshot.messages.map((message) => message.content).join('\n');
-      if (loaded) expect(texts).toContain('Private Fable');
+      if (available) expect(texts).toContain('Private Fable');
       expect(texts).toContain('The fable starts here.');
       expect(texts).not.toContain('Shared memory fixture');
       expect(readMemory).not.toHaveBeenCalled();
@@ -3865,6 +3869,39 @@ describe('useAgentStore.sendMessage', () => {
           expect.objectContaining({ role: 'assistant', content: 'The tower is silver.' }),
         ]));
         expect(loadProjectMemory).not.toHaveBeenCalled();
+      } finally {
+        invokeMock.mockImplementation(invoke);
+        useCharactersStore.setState(characterState);
+      }
+    });
+
+    it('keeps a session with a missing bound character out of shared project memory', async () => {
+      const characterState = useCharactersStore.getState();
+      const sessionId = useAgentStore.getState().activeSessionId!;
+      const agent = createMockAgent({ chat: vi.fn(async () => createAgentResponse('The tower is silver.')) });
+      setCrashRecoveryState(agent);
+      createAgentMock.mockReturnValue(agent);
+      useCharactersStore.setState({ loaded: true, characters: [], activeCharacterId: 'deleted-role' });
+      useAgentStore.setState((state) => ({
+        settings: { ...state.settings, experimentalCharacters: true },
+        sessions: state.sessions.map((session) => session.id === sessionId
+          ? { ...session, activeCharacterId: 'deleted-role' }
+          : session),
+        _agent: null,
+      }));
+      const invoke = invokeMock.getMockImplementation()!;
+      const readMemory = vi.fn(async () => 'Shared memory fixture');
+      invokeMock.mockImplementation((command, args) => command === 'read_memory_file'
+        ? readMemory()
+        : invoke(command, args));
+
+      try {
+        await expect(useAgentStore.getState().sendMessage('Remember the tower', undefined, 'agent')).resolves.toBe(true);
+        expect(createAgentMock.mock.calls[0]?.[5]?.sessionBootstrapPrompt).not.toContain('Shared memory fixture');
+        expect(useAgentStore.getState().sessionMessages[sessionId]).toEqual(expect.arrayContaining([
+          expect.objectContaining({ role: 'user', content: 'Remember the tower', projectMemoryScope: 'roleplay' }),
+        ]));
+        expect(readMemory).not.toHaveBeenCalled();
       } finally {
         invokeMock.mockImplementation(invoke);
         useCharactersStore.setState(characterState);

@@ -226,7 +226,7 @@ function finishExpiredClaim(document: ActivityDocument, now: number): ActivityDo
 
 async function claimRun(
   run: LocalRun, id?: string,
-): Promise<{ claim: ActivityClaim; character: CharacterProfile } | undefined> {
+): Promise<ActivityClaim | undefined> {
   const result = await transact(async (before) => {
     if (!featureEnabled() || run.controller.signal.aborted) return null;
     const roles = await loadRoles();
@@ -243,8 +243,7 @@ async function claimRun(
       : Object.entries(document.activities).filter(([, activity]) => activity.enabled && (activity.nextRunAt ?? Infinity) <= now)
         .sort(([, a], [, b]) => a.nextRunAt! - b.nextRunAt!);
     for (const [characterId, activity] of activities) {
-      const character = roles.get(characterId);
-      if (!activity?.enabled || !character) {
+      if (!activity?.enabled || !roles.has(characterId)) {
         if (id) throw new Error('Start this character activity before running it');
         continue;
       }
@@ -264,7 +263,7 @@ async function claimRun(
           ...activity, status: 'running', nextRunAt: now + activity.intervalMinutes * MINUTE_MS,
           budget: { ...budget, usedTokens: budget.usedTokens + CHARACTER_ACTIVITY_MAX_RUN_TOKENS },
         }, log)),
-        value: { claim, character },
+        value: claim,
       };
     }
     return done();
@@ -276,6 +275,7 @@ async function claimRun(
 interface RunOutcome {
   result?: CharacterActivityResult;
   interrupted?: boolean;
+  notDispatched?: boolean;
   error?: string;
 }
 
@@ -297,10 +297,11 @@ async function finishRun(claim: ActivityClaim, outcome: RunOutcome, roleExists: 
     const trustedTotal = usage && validTokenCount(usage.totalTokens) && usage.calls > 0
       && validTokenCount(usage.inputTokens) && validTokenCount(usage.outputTokens)
       && usage.inputTokens <= usage.totalTokens - usage.outputTokens ? usage.totalTokens : null;
+    const chargedTokens = outcome.notDispatched ? 0 : trustedTotal;
     const priorUsage = Math.max(0, activity.budget.usedTokens - CHARACTER_ACTIVITY_MAX_RUN_TOKENS);
-    const budget = trustedTotal !== null && activity.budget.day === claim.day ? {
+    const budget = chargedTokens !== null && activity.budget.day === claim.day ? {
       ...activity.budget,
-      usedTokens: priorUsage + Math.min(trustedTotal, Number.MAX_SAFE_INTEGER - priorUsage),
+      usedTokens: priorUsage + Math.min(chargedTokens, Number.MAX_SAFE_INTEGER - priorUsage),
     } : activity.budget;
     const summary = limitedText(result?.summary, 700);
     const followUp = limitedText(result?.followUp, 300);
@@ -340,24 +341,36 @@ async function runWithDeadline(run: LocalRun, work: () => Promise<CharacterActiv
 
 async function performRun(run: LocalRun, id?: string): Promise<void> {
   if (!featureEnabled() || run.controller.signal.aborted) return;
-  const claimed = await claimRun(run, id);
-  if (!claimed) return;
-  const { claim, character } = claimed;
+  const claim = await claimRun(run, id);
+  if (!claim) return;
   run.claim = claim;
-  const activity = useCharacterActivityStore.getState().activities[claim.characterId];
-  run.allowWeb = activity?.allowWeb;
-  let outcome: RunOutcome;
-  if (!featureEnabled() || !activity?.enabled || run.controller.signal.aborted
-    || claim.expiresAt - Date.now() < CHARACTER_ACTIVITY_RUN_TIMEOUT_MS) {
-    outcome = { interrupted: true };
-  } else {
+  let outcome: RunOutcome = { interrupted: true, notDispatched: true };
+  let character: CharacterProfile | undefined;
+  let activity: CharacterActivity | undefined;
+  if (featureEnabled() && !run.controller.signal.aborted) {
+    try {
+      // Another window can revoke the claim or delete the role after the save
+      // commits, while its receipt is still in transit.
+      character = (await loadRoles()).get(claim.characterId);
+      const { document } = await queue(reload);
+      if (document.claim?.id === claim.id && !document.claim.revoked) {
+        activity = document.activities[claim.characterId];
+      }
+    } catch (error) {
+      outcome = { notDispatched: true, error: limitedText(errorMessage(error), 160) };
+    }
+  }
+  if (character && activity?.enabled && featureEnabled() && !run.controller.signal.aborted
+    && claim.expiresAt - Date.now() >= CHARACTER_ACTIVITY_RUN_TIMEOUT_MS) {
+    const { objective, allowWeb } = activity;
+    run.allowWeb = allowWeb;
     const history = activity.logs.flatMap((log) => (log.status === 'succeeded' || log.status === 'resting')
       && log.summary && log.finishedAt !== null
       ? [{ summary: log.summary, completedAt: log.finishedAt, followUp: log.followUp }] : []).slice(0, 3).reverse();
     try {
       const result = await runWithDeadline(run, () => runCharacterActivity({
         character, settings: useAgentStore.getState().settings, history,
-        objective: activity.objective, allowWeb: activity.allowWeb, signal: run.controller.signal,
+        objective, allowWeb, signal: run.controller.signal,
         maxInputTokens: CHARACTER_ACTIVITY_MAX_INPUT_TOKENS, maxOutputTokens: CHARACTER_ACTIVITY_MAX_OUTPUT_TOKENS,
         maxTotalTokens: CHARACTER_ACTIVITY_MAX_RUN_TOKENS, maxWallClockMs: CHARACTER_ACTIVITY_RUN_TIMEOUT_MS,
       }));

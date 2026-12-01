@@ -1175,8 +1175,6 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
         const readMemory = createSessionProjectMemoryReader(workspacePath, activeSessionId);
         const normalizedSettings = normalizeSettings(settings);
         const characterPrompt = captureSessionCharacterPrompt(normalizedSettings, sessions, activeSessionId, mode);
-        const roleUnresolved = !characterPrompt && mode === 'agent' && normalizedSettings.experimentalCharacters &&
-          !useCharactersStore.getState().loaded && sessions.some((session) => session.id === activeSessionId && session.activeCharacterId);
         // 读前排空挂起保存：surface 缓存由保存流程（maintainContextSurface）
         // 维护，未落库时水合会拿到过期节点，Inspector 与实际重建上下文不一致。
         await waitForPendingProjectStateSave(workspacePath);
@@ -1204,7 +1202,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
           // 无 ProjectGraph 缓存：跳过
         }
 
-        const memorySection = normalizedSettings.agentToolProfile === 'minimal' || characterPrompt?.roleplay || roleUnresolved
+        const memorySection = normalizedSettings.agentToolProfile === 'minimal' || characterPrompt?.roleplay
           ? undefined
           : await readMemory();
         if (!isCurrent()) return;

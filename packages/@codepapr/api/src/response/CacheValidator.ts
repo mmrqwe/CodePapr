@@ -11,6 +11,7 @@ import {
 import { Logger } from '@codepapr/common';
 import { Serializer } from '@codepapr/core';
 import { sha256 } from '@codepapr/common';
+import { readTokenCount } from './tokenCount';
 
 const log = new Logger('CacheValidator');
 
@@ -31,20 +32,22 @@ export class CacheValidator {
       output_tokens: 0,
     };
 
-    const hasOfficialPromptCacheStats =
-      typeof usage.prompt_cache_hit_tokens === 'number' ||
-      typeof usage.prompt_cache_miss_tokens === 'number';
+    const officialHit = readTokenCount(usage.prompt_cache_hit_tokens);
+    const officialMiss = readTokenCount(usage.prompt_cache_miss_tokens);
+    const reportedRead = readTokenCount(usage.cache_read_input_tokens) ?? 0;
+    const reportedInput = readTokenCount(usage.input_tokens) ?? 0;
+    const hasOfficialPromptCacheStats = officialHit !== undefined || officialMiss !== undefined;
     const promptCacheHitTokens = hasOfficialPromptCacheStats
-      ? usage.prompt_cache_hit_tokens ?? usage.cache_read_input_tokens ?? 0
+      ? officialHit ?? reportedRead
       : undefined;
     const promptCacheMissTokens = hasOfficialPromptCacheStats
-      ? usage.prompt_cache_miss_tokens ?? usage.input_tokens ?? 0
+      ? officialMiss ?? reportedInput
       : undefined;
 
-    const cacheReadTokens = promptCacheHitTokens ?? usage.cache_read_input_tokens ?? 0;
-    const cacheCreationTokens = usage.cache_creation_input_tokens ?? 0;
-    const newInputTokens = promptCacheMissTokens ?? usage.input_tokens ?? 0;
-    const outputTokens = usage.output_tokens ?? 0;
+    const cacheReadTokens = promptCacheHitTokens ?? reportedRead;
+    const cacheCreationTokens = readTokenCount(usage.cache_creation_input_tokens) ?? 0;
+    const newInputTokens = promptCacheMissTokens ?? reportedInput;
+    const outputTokens = readTokenCount(usage.output_tokens) ?? 0;
 
     if (request.metadata?.requestShapeHash) {
       const actualRequestShapeHash = sha256(

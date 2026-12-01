@@ -47,6 +47,12 @@ describe('detectTurnMemorySignals', () => {
     expect(detectTurnMemorySignals([user('u1', 'never use npm')]).cue).toBe(true);
   });
 
+  it('recognizes explicit Traditional Chinese requests to remember a lasting rule', () => {
+    expect(detectTurnMemorySignals([user('u1', '請記住部署走內網')]).cue).toBe(true);
+    expect(detectTurnMemorySignals([user('u1', '往後都先執行完整測試')]).cue).toBe(true);
+    expect(detectTurnMemorySignals([user('u1', '這次請先執行完整測試')]).cue).toBe(false);
+  });
+
   it('线索词忽略合成/隐藏消息（goal 锚点、checkpoint）', () => {
     expect(
       detectTurnMemorySignals([user('u1', '必须记住', { synthetic: true })]).cue
@@ -192,6 +198,21 @@ describe('buildTurnMaterial', () => {
     expect(material).not.toContain('goal 迭代锚点');
     expect(material).toContain('最终答复');
   });
+
+  it('keeps the user memory request and assistant proposal when either falls beyond the prefix budget', () => {
+    const request = 'Please remember that previews always use port 8301.';
+    const proposal = 'Memory candidate: the staging route needs tenant routing.';
+    const material = buildTurnMaterial([
+      user('u1', `Set up staging. ${'x'.repeat(2200)} ${request} ${'z'.repeat(1800)}`),
+      assistant('a1', `I set up staging. ${'y'.repeat(3000)}\n${proposal}`),
+    ]);
+    const [question, answer] = material.split('\n');
+    expect(question).toContain('Set up staging.');
+    expect(question).toContain(request);
+    expect(question.length).toBeLessThanOrEqual('User: '.length + 1000);
+    expect(answer).toContain(proposal);
+    expect(answer.length).toBeLessThanOrEqual('Assistant: '.length + 1500);
+  });
 });
 
 describe('buildProjectMemoryCompactionMaterial', () => {
@@ -213,5 +234,17 @@ describe('buildProjectMemoryCompactionMaterial', () => {
     );
     expect(folded).toContain(roleplay);
     expect(folded).toContain(checkpoint);
+  });
+
+  it('preserves conclusions from the end of a long folded project turn', () => {
+    const material = buildProjectMemoryCompactionMaterial([
+      user('u1', `Migration context ${'x'.repeat(1200)}. The final schema uses UTC.`, { projectMemoryScope: 'project' }),
+      assistant('a1', `Checked the migration ${'y'.repeat(1200)}\n記憶候選：歷史資料以 UTC 儲存。`),
+    ]);
+    const [question, answer] = material.split('\n');
+    expect(question).toContain('The final schema uses UTC.');
+    expect(question.length).toBeLessThanOrEqual('[轮次 1] User: '.length + 400);
+    expect(answer).toContain('記憶候選：歷史資料以 UTC 儲存。');
+    expect(answer.length).toBeLessThanOrEqual('Assistant: '.length + 600);
   });
 });

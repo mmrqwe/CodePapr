@@ -31,6 +31,7 @@ import {
   withStreamIdleRetry,
 } from './streaming';
 import { DEFAULT_MAX_TOKENS } from '../tokenLimits';
+import { readTokenCount } from '../response/tokenCount';
 import { shouldSendReasoningEffort, shouldSendThinkingType } from './thinkingPayload';
 import { getRequestOutputTokenLimit, reachedRequestOutputLimit } from './requestBodyOverrides';
 
@@ -53,11 +54,11 @@ function normalizeDeepSeekUsage(
   usage: DeepSeekResponse['usage'] | undefined
 ): DeepSeekUsageStats {
   const promptCacheHitTokens =
-    usage?.prompt_cache_hit_tokens ?? usage?.cache_hit_tokens ?? 0;
+    readTokenCount(usage?.prompt_cache_hit_tokens) ?? readTokenCount(usage?.cache_hit_tokens) ?? 0;
   const promptCacheMissTokens =
-    usage?.prompt_cache_miss_tokens ??
-    usage?.cache_miss_tokens ??
-    Math.max((usage?.prompt_tokens ?? 0) - promptCacheHitTokens, 0);
+    readTokenCount(usage?.prompt_cache_miss_tokens) ??
+    readTokenCount(usage?.cache_miss_tokens) ??
+    Math.max((readTokenCount(usage?.prompt_tokens) ?? 0) - promptCacheHitTokens, 0);
 
   return {
     promptCacheHitTokens,
@@ -65,7 +66,7 @@ function normalizeDeepSeekUsage(
     cacheReadInputTokens: promptCacheHitTokens,
     cacheCreationInputTokens: 0,
     inputTokens: promptCacheMissTokens,
-    outputTokens: usage?.completion_tokens ?? 0,
+    outputTokens: readTokenCount(usage?.completion_tokens) ?? 0,
   };
 }
 

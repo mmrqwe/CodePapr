@@ -36,6 +36,7 @@ const store = useCharacterActivityStore.getState;
 let document: ActivityDocument;
 let revision: number;
 let beforeSave: ((next: ActivityDocument) => Promise<void>) | undefined;
+let afterSave: ((next: ActivityDocument) => void) | undefined;
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -45,6 +46,7 @@ beforeEach(() => {
   document = readActivityDocument(null);
   revision = 0;
   beforeSave = undefined;
+  afterSave = undefined;
   fake.invoke.mockReset();
   fake.listCharacters.mockReset().mockImplementation(async () => ({ characters: [...fake.roles].map((id) => ({ id })) }));
   fake.runner.mockReset().mockResolvedValue({
@@ -60,7 +62,9 @@ beforeEach(() => {
     if (args.expectedRevision !== revision) throw 'RPC error [-32603]: character-activity-conflict';
     document = next;
     revision += 7;
-    return { revision };
+    const savedRevision = revision;
+    afterSave?.(next);
+    return { revision: savedRevision };
   });
 });
 
@@ -213,6 +217,42 @@ describe('character activity scheduling', () => {
     expect(fake.runner).not.toHaveBeenCalled();
     expect(document.claim).toBeNull();
     expect(document.activities.a).toMatchObject({ enabled: false, status: 'paused' });
+  });
+
+  it('does not dispatch after another window pauses a committed claim before its receipt arrives', async () => {
+    await store().start('a');
+    afterSave = (next) => {
+      if (!next.claim) return;
+      afterSave = undefined;
+      document = {
+        ...next, claim: { ...next.claim, revoked: true },
+        activities: { ...next.activities, a: { ...next.activities.a, enabled: false, status: 'paused', nextRunAt: null } },
+      };
+      revision += 1;
+    };
+
+    await store().runNow('a');
+
+    expect(fake.runner).not.toHaveBeenCalled();
+    expect(document.claim).toBeNull();
+    expect(document.activities.a).toMatchObject({ enabled: false, status: 'paused', budget: { usedTokens: 0 } });
+    expect(document.activities.a.logs[0]).toMatchObject({ status: 'interrupted' });
+  });
+
+  it('does not dispatch a committed claim for a role deleted before its receipt arrives', async () => {
+    await store().start('a');
+    afterSave = (next) => {
+      if (!next.claim) return;
+      afterSave = undefined;
+      fake.roles.delete('a');
+    };
+
+    await store().runNow('a');
+
+    expect(fake.runner).not.toHaveBeenCalled();
+    expect(document.claim).toBeNull();
+    await store().initialize();
+    expect(document.activities.a).toBeUndefined();
   });
 
   it('preserves another process’s live claim and recovers an expired one without repeating it', async () => {

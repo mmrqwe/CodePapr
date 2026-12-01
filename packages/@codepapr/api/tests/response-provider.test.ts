@@ -26,6 +26,32 @@ describe('ResponseProvider', () => {
     expect(provider.name).toBe('response');
   });
 
+  it.each([
+    { cached: 1408, written: 0, output: 24, expected: [158, 24, 1408, 0] },
+    { cached: 1408, written: 0, output: 24, relayUsage: { input_tokens: 1 }, expected: [158, 24, 1408, 0] },
+    { cached: '1408', written: -3, output: -2, expected: [1566, 0, 0, 0] },
+    { cached: 1600, written: 12.5, output: 24, expected: [0, 24, 1566, 0] },
+  ])('normalizes Azure v1 terminal Responses usage ($cached read, relay summary: $relayUsage)', async ({
+    cached, written, output, relayUsage, expected,
+  }) => {
+    const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(sseResponse({
+      type: 'response.completed',
+      usage: relayUsage,
+      response: { id: 'azure-response', status: 'completed', usage: {
+        input_tokens: 1566, output_tokens: output,
+        input_tokens_details: { cached_tokens: cached, cache_write_tokens: written },
+      } },
+    }));
+    const provider = new ResponseProvider({ apiKey: 'test-key', baseURL: 'https://fixture.openai.azure.com/openai/v1', fetchFn });
+
+    const result = await provider.streamChat({ model: 'test-deployment', messages: [] }, vi.fn());
+
+    expect(fetchFn.mock.calls[0]?.[0]).toBe('https://fixture.openai.azure.com/openai/v1/responses');
+    const [input, outputTokens, cachedTokens, writtenTokens] = expected;
+    expect(result.usage).toEqual({ input_tokens: input, output_tokens: outputTokens,
+      cache_read_input_tokens: cachedTokens, cache_creation_input_tokens: writtenTokens });
+  });
+
   it('omits sampling in streamed Luna requests that use the default reasoning effort', async () => {
     const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(
       sseResponse({ type: 'response.completed', response: { status: 'completed' } }),

@@ -99,4 +99,22 @@ describe('CacheValidator', () => {
     expect(result.promptCacheMissTokens).toBe(30);
     expect(result.cacheHitRate).toBe(0.7);
   });
+
+  it('keeps explicit zero hits and excludes malformed provider token counters from totals', () => {
+    const result = new CacheValidator().validate({ model: 'test', messages: [] }, {
+      id: 'bad-usage', choices: [], usage: {
+        prompt_cache_hit_tokens: 0,
+        prompt_cache_miss_tokens: -1,
+        cache_read_input_tokens: 40,
+        cache_creation_input_tokens: '25' as unknown as number,
+        input_tokens: 75,
+        output_tokens: Infinity,
+      },
+    }, 'prefix', 'log');
+
+    expect(result).toMatchObject({
+      promptCacheHitTokens: 0, promptCacheMissTokens: 75, cacheReadTokens: 0,
+      cacheCreationTokens: 0, newInputTokens: 75, outputTokens: 0, cacheHitRate: 0,
+    });
+  });
 });

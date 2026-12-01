@@ -51,7 +51,7 @@ export interface TurnMemorySignals {
  *  高频词组（"you must use the --force flag"），纳入即每回合误触；持久禁令
  *  由 CONSTRAINT 与 Agent「记忆候选」通道覆盖。 */
 const CUE_PATTERN =
-  /记住|请记住|记得|以后都|往后都|下次请|都统一|一律|please remember|remember (that|this|to)|from now on|never use/i;
+  /[记記]住|[记記]得|以[后後]都|往[后後]都|下次[请請]|都[统統]一|一律|please remember|remember (that|this|to)|from now on|never use/i;
 /** 持久禁令（行为约定）。普通模态词（必须/务必/不得/只能/不准/must/forbidden/
  *  always）故意不在此列：日常任务指令高频命中 = 每回合误触 curator（费 token
  *  + 前缀缓存抖动）。兜底由压缩前卡点（无条件）承担。 */
@@ -60,6 +60,8 @@ const CONSTRAINT_CUE_PATTERN =
 /** Agent 主动提议标记：与 promptSystem 的项目记忆指令同一约定。 */
 const AGENT_PROPOSAL_PATTERN =
   /(?:^|\n)\s*(?:[-*]\s*)?(?:记忆候选|記憶候選|memory candidate)\s*[:：]/i;
+const USER_MEMORY_CUES = [CUE_PATTERN, CONSTRAINT_CUE_PATTERN];
+const ASSISTANT_MEMORY_CUES = [AGENT_PROPOSAL_PATTERN];
 
 export function detectTurnMemorySignals(messages: readonly GateMessage[]): TurnMemorySignals {
   let cue = false;
@@ -130,8 +132,7 @@ export function buildTurnMaterial(messages: readonly GateMessage[]): string {
   );
   const lastUser = realUsers[realUsers.length - 1];
   if (lastUser) {
-    const text = compactLine(lastUser.content);
-    lines.push(`User: ${text.slice(0, 1000)}`);
+    lines.push(`User: ${memoryExcerpt(lastUser.content, 1000, USER_MEMORY_CUES)}`);
   }
   const finals = messages.filter(
     (m) =>
@@ -143,8 +144,7 @@ export function buildTurnMaterial(messages: readonly GateMessage[]): string {
       m.workMode !== 'ask'
   );
   for (const final of finals.slice(-2)) {
-    const text = compactLine(final.content);
-    lines.push(`Assistant: ${text.slice(0, 1500)}`);
+    lines.push(`Assistant: ${memoryExcerpt(final.content, 1500, ASSISTANT_MEMORY_CUES)}`);
   }
   return lines.join('\n');
 }
@@ -163,16 +163,40 @@ export function buildProjectMemoryCompactionMaterial(messages: readonly GateMess
       entries.length = 0;
       entry = undefined;
     } else if (isTurnBoundary(message)) {
-      entry = isProjectTurn(message) ? { q: compactLine(message.content), a: '' } : undefined;
+      entry = isProjectTurn(message)
+        ? { q: memoryExcerpt(message.content, 400, USER_MEMORY_CUES), a: '' }
+        : undefined;
       if (entry) entries.push(entry);
     } else if (entry && message.role === 'assistant' && !message.synthetic && !message.hidden &&
                message.workMode !== 'ask' && message.content.trim()) {
-      entry.a = compactLine(message.content);
+      entry.a = memoryExcerpt(message.content, 600, ASSISTANT_MEMORY_CUES);
     }
   }
   return entries.filter(({ q, a }) => q || a).map(({ q, a }, index) =>
-    `[轮次 ${index + 1}] User: ${q.slice(0, 400)}\nAssistant: ${a.slice(0, 600)}`
+    `[轮次 ${index + 1}] User: ${q}\nAssistant: ${a}`
   ).join('\n');
+}
+
+/** Hold onto some task context and the last explicit cue, or the conclusion if there is no cue. */
+function memoryExcerpt(text: string, limit: number, cues: readonly RegExp[]): string {
+  const line = compactLine(text);
+  if (line.length <= limit) return line;
+
+  let cueIndex = -1;
+  for (const cue of cues) {
+    for (const match of text.matchAll(new RegExp(cue.source, `${cue.flags}g`))) {
+      cueIndex = Math.max(cueIndex, match.index);
+    }
+  }
+
+  const head = Math.floor(limit / 3);
+  const gap = ' … ';
+  const excerptSize = limit - head - gap.length;
+  const lastStart = line.length - excerptSize;
+  const cueOffset = cueIndex === -1 ? line.length : compactLine(text.slice(0, cueIndex)).length;
+  const start = Math.min(lastStart, cueOffset - Math.floor(excerptSize / 5));
+  if (start <= head) return line.slice(0, limit);
+  return `${line.slice(0, head).trimEnd()}${gap}${line.slice(start, start + excerptSize).trim()}`;
 }
 
 function compactLine(text: string): string {

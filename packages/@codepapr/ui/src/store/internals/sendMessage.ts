@@ -1134,9 +1134,7 @@ export function createSendMessage(
           let characterPrompt = captureSessionCharacterPrompt(
             normalizedSettings, get().sessions, optimisticSid, mode,
           );
-          if (!characterPrompt && mode === 'agent' && normalizedSettings.experimentalCharacters &&
-              !useCharactersStore.getState().loaded &&
-              get().sessions.some((session) => session.id === optimisticSid && session.activeCharacterId)) {
+          if (characterPrompt?.unresolved && !useCharactersStore.getState().loaded) {
             await waitForStartupRead(useCharactersStore.getState().loadCharacters());
             if (!ownsPendingSend() || !useCharactersStore.getState().loaded) return false;
             ensureNotStopped();

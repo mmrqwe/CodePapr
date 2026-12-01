@@ -36,6 +36,32 @@ describe('OpenAIProvider', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([
+    { cached: 1408, written: 0, newInput: 158 },
+    { cached: 0, written: 1024, newInput: 542 },
+  ])('reads Azure v1 cache usage from the final usage-only stream frame ($cached read)', async ({ cached, written, newInput }) => {
+    const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(new Response([
+      { id: 'azure-chat', choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: null }], usage: null },
+      { id: 'azure-chat', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: null },
+      { id: 'azure-chat', choices: [], usage: {
+        prompt_tokens: 1566, completion_tokens: 24, total_tokens: 1590,
+        prompt_tokens_details: { cached_tokens: cached, cache_write_tokens: written },
+      } },
+    ].map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('') + 'data: [DONE]\n\n', {
+      headers: { 'Content-Type': 'text/event-stream' },
+    }));
+    const provider = new OpenAIProvider({ apiKey: 'test-key', baseURL: 'https://fixture.openai.azure.com/openai/v1', fetchFn });
+
+    const result = await provider.streamChat({ model: 'test-deployment', messages: [] }, vi.fn());
+
+    expect(fetchFn.mock.calls[0]?.[0]).toBe('https://fixture.openai.azure.com/openai/v1/chat/completions');
+    expect(JSON.parse(String(fetchFn.mock.calls[0]?.[1]?.body))).toMatchObject({
+      model: 'test-deployment', stream_options: { include_usage: true },
+    });
+    expect(result.usage).toEqual({ input_tokens: newInput, output_tokens: 24,
+      cache_read_input_tokens: cached, cache_creation_input_tokens: written });
+  });
+
   it('parses reasoning_content and extended usage fields from compatible responses', async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       jsonResponse({

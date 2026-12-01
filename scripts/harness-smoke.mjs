@@ -89,10 +89,11 @@ function sseToolCall(name, args, callId = `call-${Math.random().toString(36).sli
   });
 }
 
-function sseContent(text) {
+function sseContent(text, usage) {
   return JSON.stringify({
     id: 'gen-mock',
     choices: [{ index: 0, delta: { content: text }, finish_reason: 'stop' }],
+    usage,
   });
 }
 
@@ -184,7 +185,13 @@ function readJsonl(file) {
 
 async function scenarioCompletedRun() {
   const ws = makeWorkspace({ 'a.txt': 'hello-harness' });
-  const provider = await startMockProvider([sseToolCall('read', { relativePath: 'a.txt' }), sseContent('read it')]);
+  const provider = await startMockProvider([
+    sseToolCall('read', { relativePath: 'a.txt' }),
+    sseContent('read it', {
+      prompt_tokens: 180, prompt_tokens_details: { cached_tokens: 'invalid' },
+      cache_read_input_tokens: 80, completion_tokens: 9,
+    }),
+  ]);
   const events = path.join(ws, 'run.jsonl');
   const result = path.join(ws, 'out.json');
   const { code, stderr } = await runCli(ws, [
@@ -193,7 +200,7 @@ async function scenarioCompletedRun() {
     '--timeout-ms', '60000',
     '--events-jsonl', events, '--result-json', result,
     'read a.txt please',
-  ]);
+  ], explicitProviderFixtureEnv());
   provider.close();
   check('completed run exits 0', code === 0, `code=${code} ${stderr.slice(0, 300)}`);
   const lines = readJsonl(events);
@@ -212,7 +219,9 @@ async function scenarioCompletedRun() {
     check('result: finalText + toolCalls + exitReason',
       doc.finalText === 'read it' && doc.toolCalls?.[0]?.name === 'read' && doc.exitReason === 'completed',
       JSON.stringify({ finalText: doc.finalText, toolCalls: doc.toolCalls, exitReason: doc.exitReason }));
-    check('result: usage object present (may be zeroed)', typeof doc.usage === 'object');
+    check('result: valid cache counters reach the CLI despite malformed provider metadata',
+      doc.usage?.cacheReadTokens === 80 && doc.usage?.newInputTokens === 100 && doc.usage?.outputTokens === 9,
+      JSON.stringify(doc.usage));
   } else {
     check('result: result-json written', false);
   }
@@ -856,18 +865,19 @@ async function scenarioProjectMemory() {
   const ws = makeWorkspace({ '.CodePapr/MEMORY.md': memory });
   const memoryPath = path.join(ws, '.CodePapr', 'MEMORY.md');
   const provider = await startMockProvider([sseContent('done')]);
+  const cliEnv = explicitProviderFixtureEnv();
   const args = [
     '-p', 'openai', '-m', 'mock-model', '--api-key', 'k', '--base-url', provider.url,
     '--timeout-ms', '10000', 'noop',
   ];
-  const regular = await runCli(ws, ['run', '--tools-preset', 'default', ...args]);
-  const minimal = await runCli(ws, ['run', '--tools-preset', 'minimal', ...args]);
+  const regular = await runCli(ws, ['run', '--tools-preset', 'default', ...args], cliEnv);
+  const minimal = await runCli(ws, ['run', '--tools-preset', 'minimal', ...args], cliEnv);
   fs.writeFileSync(memoryPath, `${memory}\n${'x'.repeat(64_000)}`);
-  const oversized = await runCli(ws, ['run', '--tools-preset', 'default', ...args]);
+  const oversized = await runCli(ws, ['run', '--tools-preset', 'default', ...args], cliEnv);
   fs.unlinkSync(memoryPath);
-  const absent = await runCli(ws, ['run', '--tools-preset', 'default', ...args]);
+  const absent = await runCli(ws, ['run', '--tools-preset', 'default', ...args], cliEnv);
   fs.mkdirSync(memoryPath);
-  const malformed = await runCli(ws, ['run', '--tools-preset', 'default', ...args]);
+  const malformed = await runCli(ws, ['run', '--tools-preset', 'default', ...args], cliEnv);
   provider.close();
 
   check('project memory is included in default bootstrap',
@@ -890,11 +900,13 @@ async function scenarioProjectMemory() {
 
 async function scenarioDurableMemory() {
   const marker = 'fixture-priority-saffron';
+  const memoryRequest = `請記住我偏好的專案標記是 ${marker}。`;
   const oldMemory = '# Project memory\n- Preserve the existing fixture fact.\n';
   const newMemory = `${oldMemory}- Preferred marker is ${marker}.\n`;
   const ws = makeWorkspace({ '.CodePapr/MEMORY.md': oldMemory });
   const memoryPath = path.join(ws, '.CodePapr', 'MEMORY.md');
   const events = path.join(ws, 'memory.ndjson');
+  const cliEnv = explicitProviderFixtureEnv();
   const provider = await startMockProvider([
     sseContent('I have noted the preference.'),
     sseContent(newMemory),
@@ -906,16 +918,18 @@ async function scenarioDurableMemory() {
       '--timeout-ms', '30000', '--tools-preset', 'default',
     ];
     const first = await runCli(ws, [
-      'run', ...args, '--events-jsonl', events, `Please remember that my preferred marker is ${marker}.`,
-    ]);
+      'run', ...args, '--events-jsonl', events,
+      `${'Background information for this project. '.repeat(40)}\n${memoryRequest}`,
+    ], cliEnv);
     check('CLI persists validated memory before exiting', first.code === 0
       && fs.readFileSync(memoryPath, 'utf8') === newMemory
       && readJsonl(events).some((event) => event.type === 'memory.maintenance' && event.outcome === 'updated'),
     `code=${first.code} ${first.stderr.slice(0, 200)}`);
-    check('CLI used a separate zero-tool curator', provider.requests.length === 2
+    check('CLI passes the complete Traditional Chinese memory request to the zero-tool curator', provider.requests.length === 2
       && !(provider.requests[1].tools?.length > 0)
-      && JSON.stringify(provider.requests[1]).includes('<current_memory>'));
-    const restarted = await runCli(ws, ['run', ...args, '--mode', 'ask', 'Which marker is preferred?']);
+      && JSON.stringify(provider.requests[1]).includes('<current_memory>')
+      && JSON.stringify(provider.requests[1]).includes(memoryRequest));
+    const restarted = await runCli(ws, ['run', ...args, '--mode', 'ask', 'Which marker is preferred?'], cliEnv);
     check('fresh CLI and sidecar load the durable note', restarted.code === 0
       && provider.requests.length === 3
       && JSON.stringify(provider.requests[2]).includes(marker),

@@ -175,6 +175,7 @@ export interface CharacterPromptSnapshot {
   readonly prompt: string;
   readonly roleplay: boolean;
   readonly postHistory: string;
+  readonly unresolved?: true;
 }
 
 function renderCharacterPrompt(character: CharacterProfile | null, mode: WorkMode): CharacterPromptSnapshot | null {
@@ -196,7 +197,12 @@ export function captureSessionCharacterPrompt(
 ): CharacterPromptSnapshot | null {
   if (!settings.experimentalCharacters) return null;
   const characterId = sessions.find((session) => session.id === sessionId)?.activeCharacterId;
-  return renderCharacterPrompt(getCharacterById(characterId), mode);
+  const snapshot = renderCharacterPrompt(getCharacterById(characterId), mode);
+  if (!snapshot && characterId && mode === 'agent') {
+    // A saved binding can outlive a deleted card. Keep its turns out of project memory until resolved.
+    return { prompt: '', roleplay: true, postHistory: '', unresolved: true };
+  }
+  return snapshot;
 }
 
 function resolveCharacterPrompt(

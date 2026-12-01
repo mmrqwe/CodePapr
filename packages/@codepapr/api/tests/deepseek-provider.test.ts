@@ -277,7 +277,8 @@ describe('DeepSeekProvider', () => {
     });
   });
 
-  it('旧字段缺少 miss 时会用 prompt_tokens 扣除 hit 计算未命中输入', async () => {
+  it.each([{}, { prompt_cache_hit_tokens: '12', prompt_cache_miss_tokens: -1 }])(
+    'falls back to legacy hits and total-derived misses when official counts are absent or invalid (%j)', async (officialUsage) => {
     const fetchMock = vi.fn().mockResolvedValue(
       jsonResponse({
         id: 'resp-cache-legacy',
@@ -291,6 +292,7 @@ describe('DeepSeekProvider', () => {
           prompt_tokens: 20,
           completion_tokens: 5,
           cache_hit_tokens: 12,
+          ...officialUsage,
         },
       })
     );

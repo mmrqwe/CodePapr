@@ -22,6 +22,7 @@ import {
 } from './streaming';
 import { buildClaudeImageContent, ClaudeContentPart } from './imageContent';
 import { DEFAULT_MAX_TOKENS } from '../tokenLimits';
+import { readTokenCount } from '../response/tokenCount';
 import { isOfficialApiHost } from './officialApi';
 import { getRequestOutputTokenLimit } from './requestBodyOverrides';
 import {
@@ -69,6 +70,15 @@ interface ClaudeResponse {
     output_tokens: number;
     cache_creation_input_tokens?: number;
     cache_read_input_tokens?: number;
+  };
+}
+
+function normalizeClaudeUsage(usage?: ClaudeResponse['usage'], prior?: ClaudeResponse['usage']) {
+  return {
+    input_tokens: readTokenCount(usage?.input_tokens) ?? prior?.input_tokens ?? 0,
+    output_tokens: readTokenCount(usage?.output_tokens) ?? prior?.output_tokens ?? 0,
+    cache_creation_input_tokens: readTokenCount(usage?.cache_creation_input_tokens) ?? prior?.cache_creation_input_tokens ?? 0,
+    cache_read_input_tokens: readTokenCount(usage?.cache_read_input_tokens) ?? prior?.cache_read_input_tokens ?? 0,
   };
 }
 
@@ -345,7 +355,7 @@ export class ClaudeProvider extends BaseLLMProvider {
             // output_tokens：整体替换会丢掉 input/cache 统计，必须按字段合并。
             const chunkUsage = chunk.usage ?? chunk.message?.usage;
             if (chunkUsage) {
-              usage = { ...usage, ...chunkUsage };
+              usage = normalizeClaudeUsage(chunkUsage, usage);
             }
 
             // error 事件 = 确定性 API 错误（鉴权/配置/上下文超限），不是网络
@@ -487,12 +497,7 @@ export class ClaudeProvider extends BaseLLMProvider {
               } : {}),
             },
           ],
-          usage: {
-            cache_creation_input_tokens: usage?.cache_creation_input_tokens ?? 0,
-            cache_read_input_tokens: usage?.cache_read_input_tokens ?? 0,
-            input_tokens: usage?.input_tokens ?? 0,
-            output_tokens: usage?.output_tokens ?? 0,
-          },
+          usage: normalizeClaudeUsage(usage),
         };
       },
       {
@@ -667,13 +672,7 @@ export class ClaudeProvider extends BaseLLMProvider {
           finishReason: normalizeStopReason(data.stop_reason),
         },
       ],
-      usage: {
-        cache_creation_input_tokens:
-          data.usage?.cache_creation_input_tokens ?? 0,
-        cache_read_input_tokens: data.usage?.cache_read_input_tokens ?? 0,
-        input_tokens: data.usage?.input_tokens ?? 0,
-        output_tokens: data.usage?.output_tokens ?? 0,
-      },
+      usage: normalizeClaudeUsage(data.usage),
     };
   }
 }

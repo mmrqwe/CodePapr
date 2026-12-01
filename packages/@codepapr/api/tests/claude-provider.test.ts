@@ -234,14 +234,17 @@ describe('ClaudeProvider', () => {
     expect(response?.usage?.output_tokens).toBe(5);
   });
 
-  it('P1-15: message_delta usage merges instead of clobbering message_start input/cache tokens', async () => {
+  it.each([{}, { input_tokens: -1, cache_creation_input_tokens: '30', cache_read_input_tokens: null }])(
+    'P1-15: message_delta usage preserves message_start input/cache tokens if it has partial or invalid counters (%j)', async (deltaUsage) => {
     // message_start 携带 input_tokens + cache_creation；message_delta 只带
     // output_tokens。旧实现整体替换 → input/cache 统计归零。必须按字段合并。
     const chunks = [
       'event: message_start\ndata: {"type":"message_start","message":{"id":"claude-usage","usage":{"input_tokens":120,"output_tokens":0,"cache_creation_input_tokens":30,"cache_read_input_tokens":40}}}\n\n',
       'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
       'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n',
-      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}\n\n',
+      `event: message_delta\ndata: ${JSON.stringify({
+        type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { ...deltaUsage, output_tokens: 9 },
+      })}\n\n`,
       'event: message_stop\ndata: {"type":"message_stop"}\n\n',
     ].join('');
     const fetchMock = vi.fn().mockResolvedValue(

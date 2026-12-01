@@ -583,11 +583,6 @@ export class ResponseProvider extends BaseLLMProvider {
               responseStatus = chunk.response?.status ?? eventStatus;
               this.checkResponseStatus(chunk.response, responseStatus);
               incompleteReason = chunk.response?.incomplete_details?.reason ?? incompleteReason;
-              if (chunk.response?.usage) {
-                usage = chunk.response.usage;
-              } else if (chunk.usage) {
-                usage = chunk.usage;
-              }
               if (Array.isArray(chunk.response?.output)) {
                 for (const item of chunk.response.output) {
                   if (item.type === 'reasoning' || item.type === 'reasoning_summary') {
@@ -649,8 +644,9 @@ export class ResponseProvider extends BaseLLMProvider {
               }
             }
 
-            if (chunk.usage) {
-              usage = chunk.usage;
+            const chunkUsage = chunk.response?.usage ?? chunk.usage;
+            if (chunkUsage) {
+              usage = chunkUsage;
             }
 
             return progress;
