@@ -642,10 +642,9 @@ is deprecated and emits only the `{response, user}` subset). Harness flows use `
 - `--question-auto` / `--question-answers answers.json`: plan-mode question policy.
   Default `skip`: the question tool fails fast and a `question.skipped` event is
   recorded — answers are never silently fabricated.
-- `--session-id <id>`: multi-turn. Each run persists the canonical conversation to the
-  project DB (`<workspace>/.CodePapr`); the next `run` with the same id loads that history
-  and seeds the sidecar, so separate CLI invocations continue one conversation (compaction
-  included). Omitting the flag keeps runs cold-start and writes nothing to the DB.
+- `--session-id <id>` saves the full conversation to the project DB (`<workspace>/.CodePapr`).
+  Reuse the ID to continue across processes. After compaction, the model resumes from the
+  checkpoint and retained messages. Omit the flag for a temporary session.
 - `--events-jsonl` / `--result-json`: machine-readable outputs below.
 
 ### Event line protocol (`--events-jsonl`, v1)

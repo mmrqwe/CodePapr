@@ -26,6 +26,11 @@ import { Logger } from '@codepapr/common';
 
 const log = new Logger('AppendOnlyLog');
 
+interface AppendCapture {
+  messages: IMessage[];
+  replaced: boolean;
+}
+
 export class AppendOnlyLog implements IAppendOnlyLog {
   private messages: IMessage[] = [];
   private readonly hashes: Map<number, string> = new Map();
@@ -41,9 +46,21 @@ export class AppendOnlyLog implements IAppendOnlyLog {
   private prefixChainHash = '';
   private prefixChainLen = 0;
   private readonly sessionId: string;
+  private appendCapture?: AppendCapture;
 
   constructor(sessionId: string) {
     this.sessionId = sessionId;
+  }
+
+  /** Capture one caller-owned turn across active-log replacements. */
+  startAppendCapture(): AppendCapture {
+    const capture = { messages: [], replaced: false };
+    this.appendCapture = capture;
+    return capture;
+  }
+
+  stopAppendCapture(): void {
+    this.appendCapture = undefined;
   }
 
   /**
@@ -70,6 +87,7 @@ export class AppendOnlyLog implements IAppendOnlyLog {
     // 4. Store in immutable array
     const index = this.messages.length;
     this.messages.push(frozen);
+    this.appendCapture?.messages.push(frozen);
     this.hashes.set(index, msgHash);
 
     // 5. Update total bytes + wire 计量（复用同一次序列化）
@@ -156,6 +174,8 @@ export class AppendOnlyLog implements IAppendOnlyLog {
     }
     const index = this.messages.length - 1;
     const msg = this.messages.pop()!;
+    const captured = this.appendCapture?.messages;
+    if (captured && captured.at(-1)?.id === msg.id) captured.pop();
     this.hashes.delete(index);
     const meta = this.wireMetas.pop();
     this.totalBytes -= meta ? meta.bytes : Serializer.getByteLength(msg);
@@ -416,6 +436,7 @@ export class AppendOnlyLog implements IAppendOnlyLog {
    * the RequestBuilder's append-only tracking after this.
    */
   reset(): void {
+    if (this.appendCapture) this.appendCapture.replaced = true;
     this.messages = [];
     this.hashes.clear();
     this.totalBytes = 0;

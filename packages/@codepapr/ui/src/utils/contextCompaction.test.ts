@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { IMessage } from '@codepapr/types';
 import { AppendOnlyLog, Serializer, planSkeletonCompaction, roundsFromCoreMessages } from '@codepapr/core';
+import { computeSurfaceNodes } from './contextSurface';
 import {
   buildContextCompactionTranscript,
   buildEffectiveContextMessages,
@@ -34,6 +35,25 @@ function createAssistant(id: string, content: string): ContextMessageLike {
     timestamp: Number(id.replace(/\D/g, '')) || 1,
   };
 }
+
+it('projects a named CLI tool call and its stored result when desktop resumes', () => {
+  const call = { id: 'read-1', name: 'read', arguments: { path: 'README.md' } };
+  const result = { toolCallId: call.id, success: true, result: 'example' };
+  const archive: ContextMessageLike[] = [
+    createUser('u1', 'read the file'),
+    { ...createAssistant('a1', ''), toolCalls: [call] },
+    { id: 't1', role: 'tool', content: 'example', timestamp: 2, toolResult: result },
+    createAssistant('a2', 'the file says example'),
+  ];
+
+  expect(computeSurfaceNodes(archive).map((node) => node.messageId)).toEqual(['u1', 'a1', 't1', 'a2']);
+  expect(buildEffectiveContextMessages(archive)).toMatchObject([
+    { id: 'u1', role: 'user' },
+    { id: 'a1', role: 'assistant', toolCalls: [call] },
+    { id: 't1', role: 'tool', toolResult: result, content: 'example' },
+    { id: 'a2', role: 'assistant' },
+  ]);
+});
 
 function createAssistantWithTools(
   id: string,

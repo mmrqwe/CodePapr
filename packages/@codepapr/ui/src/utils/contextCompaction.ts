@@ -79,11 +79,14 @@ export interface ContextCheckpointPayload {
 
 export interface ContextMessageLike {
   id: string;
-  role: 'user' | 'assistant' | 'error';
+  role: 'user' | 'assistant' | 'tool' | 'error';
   content: string;
   promptContent?: string;
   reasoningContent?: string;
   toolInvocations?: UIToolInvocation[];
+  toolCalls?: IMessage['toolCalls'];
+  toolResult?: IMessage['toolResult'];
+  metadata?: IMessage['metadata'];
   images?: IImageContent[];
   timestamp: number;
   durationMs?: number;
@@ -211,10 +214,16 @@ export function toCoreTailMessages(messages: readonly ContextMessageLike[]): IMe
   return messages
     .filter(
       (message) =>
-        (message.role === 'user' || message.role === 'assistant') &&
+        (message.role === 'user' || message.role === 'assistant'
+          || (message.role === 'tool' && !!message.toolResult && !message.hidden)) &&
         (!message.synthetic || (message.role === 'assistant' && message.carryForwardInContext === true))
     )
     .flatMap((message): IMessage[] => {
+      if (message.role === 'tool') {
+        // Named CLI sessions persist model-native tool results as separate rows.
+        const { id, content, timestamp, toolResult, metadata, durationMs } = message;
+        return [{ id, role: 'tool', content, timestamp, toolResult, metadata, durationMs }];
+      }
       if (message.role === 'assistant' && message.toolInvocations && message.toolInvocations.length > 0) {
         const assistantMsg: IMessage = {
           id: message.id,
@@ -289,6 +298,9 @@ export function toCoreTailMessages(messages: readonly ContextMessageLike[]): IMe
               ? message.images
               : undefined,
           timestamp: message.timestamp,
+          ...(message.role === 'assistant' && message.toolCalls?.length
+            ? { toolCalls: message.toolCalls }
+            : {}),
           ...(message.role === 'assistant' && typeof message.durationMs === 'number'
             ? { durationMs: message.durationMs }
             : {}),
@@ -297,7 +309,7 @@ export function toCoreTailMessages(messages: readonly ContextMessageLike[]): IMe
           // 经过此路径（由 buildEffectiveContextMessages 以 user role 重建）。
           ...(message.role === 'assistant' && message.synthetic
             ? { metadata: { uiInjected: true } }
-            : {}),
+            : message.metadata ? { metadata: message.metadata } : {}),
         },
       ];
     });

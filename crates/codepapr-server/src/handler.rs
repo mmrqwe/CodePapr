@@ -454,12 +454,27 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
         }
         "db/saveSessionSnapshot" => {
             let expected_revision = parse_session_revision(&params, "expectedRevision", false)?;
+            let expected_context_revision = parse_session_revision(&params, "expectedContextRevision", true)?;
+            let context_message_ids = pget(&params, "contextMessageIds")
+                .filter(|value| !value.is_null())
+                .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
+                .transpose().map_err(|_| "contextMessageIds must be an array of strings or null")?;
+            if context_message_ids.is_some() && expected_context_revision.is_none() {
+                return Err("expectedContextRevision is required when saving session context".into());
+            }
             let workspace = require_workspace(ctx, &params)?;
             let session_id = require_string(&params, "sessionId")?;
             let session_json = require_string(&params, "sessionJson")?;
             let messages_json = require_string(&params, "messagesJson")?;
             codepapr_core::shared::run_blocking_workspace_task(move || {
-                codepapr_core::db::save_session_snapshot(workspace, session_id, session_json, messages_json, expected_revision)
+                if let Some(expected_context_revision) = expected_context_revision {
+                    codepapr_core::db::save_cli_session_snapshot(
+                        workspace, session_id, session_json, messages_json, expected_revision,
+                        expected_context_revision, context_message_ids,
+                    )
+                } else {
+                    codepapr_core::db::save_session_snapshot(workspace, session_id, session_json, messages_json, expected_revision)
+                }
             }).await?;
             Ok(json!({ "ok": true }))
         }

@@ -47,12 +47,15 @@ export interface SurfaceNodeInput {
 
 /**
  * toCoreTailMessages 的 UI 层过滤规则镜像：
- * 只保留 user/assistant；synthetic 仅当 assistant 且 carryForwardInContext。
+ * 保留 user/assistant 和 CLI 的独立工具结果；synthetic 仅当 assistant 且 carryForwardInContext。
  * session-bootstrap 不是 archive 消息，不进入 surface / 溯源 ID。
  */
 export function isModelVisibleUiMessage(message: ContextMessageLike): boolean {
   if (isSessionBootstrapMessage(message)) {
     return false;
+  }
+  if (message.role === 'tool') {
+    return !!message.toolResult && !message.synthetic && !message.hidden;
   }
   if (message.role !== 'user' && message.role !== 'assistant') {
     return false;

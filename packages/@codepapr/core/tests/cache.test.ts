@@ -153,6 +153,30 @@ describe('AppendOnlyLog - 追加式日志', () => {
     expect(log.length()).toBe(1);
   });
 
+  it('captures committed raw appends across epoch swaps and omits rolled-back messages', async () => {
+    const log = new AppendOnlyLog('history-capture');
+    await log.append(MessageFactory.user('existing history'));
+    const capture = log.startAppendCapture();
+    await log.append(MessageFactory.assistant('folded raw answer'));
+    await log.append(MessageFactory.user('temporary message'));
+    log.popLastMessage();
+
+    const epoch = new AppendOnlyLog('replacement-epoch');
+    await epoch.append(MessageFactory.user('materialized checkpoint'));
+    log.reset();
+    log.loadFromSnapshot(epoch.createSnapshot());
+    await log.append(MessageFactory.assistant('new raw answer'));
+    log.stopAppendCapture();
+    await log.append(MessageFactory.user('outside captured turn'));
+
+    expect(capture.replaced).toBe(true);
+    expect(capture.messages.map((message) => message.content)).toEqual(['folded raw answer', 'new raw answer']);
+    expect(log.getAllMessages().map((message) => message.content)).toEqual([
+      'materialized checkpoint', 'new raw answer', 'outside captured turn',
+    ]);
+    expect(log.validate()).toBe(true);
+  });
+
   it('hash 在追加后改变', async () => {
     const log = new AppendOnlyLog('s1');
     await log.append(MessageFactory.user('a'));

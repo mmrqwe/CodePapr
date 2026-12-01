@@ -74,6 +74,18 @@ const BASE_INIT = {
   settingsOverride: { provider: 'openai', model: 'gpt-test', apiKey: 'k', baseURL: 'https://x', apiMode: 'custom', apiFormat: 'openai' },
 };
 
+function checkpointRow(id: string, retainedTailStartMessageId: string) {
+  return {
+    id, role: 'assistant' as const, content: 'Older conversation summary', timestamp: 10,
+    synthetic: true, hidden: true,
+    contextCheckpoint: {
+      version: 4, summary: 'Older conversation summary', renderedContent: 'Checkpoint rendered as a user message',
+      sourceMessageCount: 2, sourceChars: 48, generatedAt: 10, modelName: 'fixture',
+      modelTier: 'local' as const, retainedTailStartMessageId,
+    },
+  };
+}
+
 describe('harness mediator handshake', () => {
   it('pings back with the protocol version', () => {
     const harness = createHarness();
@@ -253,6 +265,7 @@ describe('harness run frame assembly', () => {
         requestId: 'r1', sessionId: 's1', prompt: 'current turn',
         history: [
           { id: 'u1', role: 'user', content: 'Question', timestamp: 2, projectMemoryScope: 'project' },
+          { id: 'tool-img', role: 'user', content: '[Image from tool read]', timestamp: 3, metadata: { toolImage: true } },
           { id: 'a1', role: 'assistant', content: 'Older verified decision', timestamp: 3 },
           { id: 'u2', role: 'user', content: 'Remember ROLEPLAY_MARKER', timestamp: 4, projectMemoryScope: 'roleplay' },
           { id: 'a2', role: 'assistant', content: 'ROLEPLAY_MARKER response', timestamp: 5 },
@@ -497,6 +510,115 @@ describe('harness run frame assembly', () => {
     if (chat?.type !== 'chat') throw new Error('no chat frame');
     // stale bootstrap from the DB is dropped; the fresh one is prepended
     expect(chat.payload.messages.map((m) => m.id)).toEqual([SESSION_BOOTSTRAP_MESSAGE_ID, 'u0', 'a0']);
+  });
+
+  it('projects a stored checkpoint and only the committed model row IDs', () => {
+    const checkpoint = checkpointRow('checkpoint', 'tail-user');
+    const raw = [
+      { id: 'folded-user', role: 'user', content: 'Earlier request', timestamp: 2 },
+      { id: 'folded-answer', role: 'assistant', content: 'Earlier answer', timestamp: 3 },
+      checkpoint,
+      { id: 'unmounted', role: 'assistant', content: 'Archive-only assistant message', timestamp: 11 },
+      { id: 'tail-user', role: 'user', content: 'Retained question', timestamp: 12 },
+    ];
+    const run = (ids?: string[]) => {
+      const harness = createHarness();
+      harness.init({ ...BASE_INIT, mode: 'agent' });
+      harness.run({
+        requestId: 'r1', sessionId: 'named', prompt: 'follow up', captureTranscript: true,
+        history: raw, contextMessageIds: ids,
+      });
+      const chat = harness.toLoop.find((frame) => frame.type === 'chat');
+      if (chat?.type !== 'chat') throw new Error('missing chat');
+      return chat.payload;
+    };
+    const projected = run(['checkpoint', 'tail-user']);
+    expect(projected.captureTranscript).toBe(true);
+    expect(projected.messages.map((message) => message.id)).toEqual([SESSION_BOOTSTRAP_MESSAGE_ID, 'checkpoint', 'tail-user']);
+    expect(projected.messages[1]).toMatchObject({
+      role: 'user', content: checkpoint.contextCheckpoint.renderedContent, metadata: { contextCheckpoint: true },
+    });
+    expect(run().messages.map((message) => message.id)).toEqual([SESSION_BOOTSTRAP_MESSAGE_ID, 'checkpoint', 'tail-user']);
+    expect(raw[2]).toBe(checkpoint);
+  });
+
+  it('archives raw roleplay and tool appends even if the active epoch folds them away', () => {
+    const harness = createHarness();
+    const init = { ...BASE_INIT, mode: 'agent', memorySection: 'PROJECT_MEMORY' };
+    harness.init(init);
+    const prior = { id: 'older', role: 'user' as const, content: 'Private roleplay', timestamp: 2, projectMemoryScope: 'roleplay' };
+    harness.run({
+      requestId: 'r1', sessionId: 'named', prompt: 'new question', userMessageId: 'cli-user',
+      captureTranscript: true, history: [prior],
+    });
+    const foldedAssistant = {
+      id: 'early-assistant', role: 'assistant' as const, content: '', timestamp: 4,
+      toolCalls: [{ id: 'call-1', name: 'read', arguments: {} }],
+    };
+    const foldedTool = {
+      id: 'early-raw-tool', role: 'tool' as const, content: 'Folded tool output', timestamp: 5,
+      toolResult: { toolCallId: 'call-1', result: 'Folded tool output', success: true },
+    };
+    const retainedAssistant = { ...foldedAssistant, id: 'late-assistant', timestamp: 6 };
+    const retainedTool = {
+      ...foldedTool, id: 'late-raw-tool', timestamp: 7, content: 'Retained tool output',
+      toolResult: { ...foldedTool.toolResult, result: 'Retained tool output' },
+    };
+    const checkpoint = checkpointRow('checkpoint', retainedAssistant.id);
+    const toolImage = {
+      id: 'late-image', role: 'user' as const, content: '[Image from tool read]', timestamp: 8,
+      images: [{ mediaType: 'image/png', data: 'synthetic' }], metadata: { toolImage: true },
+    };
+    const answer = { id: 'cli-answer', role: 'assistant' as const, content: 'The answer', timestamp: 11 };
+    const archiveMessages = [
+      { id: 'cli-user', role: 'user' as const, content: 'new question', timestamp: 3 },
+      foldedAssistant, foldedTool, retainedAssistant, retainedTool, toolImage, answer, checkpoint,
+    ];
+    const [result] = harness.mediator.handleOutgoing({
+      type: 'result', requestId: 'r1', response: { role: 'assistant', content: answer.content },
+      deltaMessages: [], compacted: true, logLength: 5, archiveMessages,
+      fullMessages: [
+        { id: 'checkpoint', role: 'user', content: checkpoint.contextCheckpoint.renderedContent, timestamp: 10 },
+        retainedAssistant, { ...retainedTool, id: 'late-assistant-tool-call-1' }, toolImage, answer,
+      ],
+    } as Extract<AgentWorkerToMainMessage, { type: 'result' }>);
+    if (result?.type !== 'result' || !result.archiveMessages) throw new Error('missing archive');
+    expect(result.archiveMessages).toEqual([
+      { ...archiveMessages[0], projectMemoryScope: 'roleplay' }, ...archiveMessages.slice(1),
+    ]);
+    expect(result.contextMessageIds).toEqual(['checkpoint', retainedAssistant.id, retainedTool.id, toolImage.id, answer.id]);
+
+    const reopened = createHarness();
+    reopened.init(init);
+    reopened.run({
+      requestId: 'r2', sessionId: 'named', prompt: 'follow up', captureTranscript: true,
+      history: [prior, ...result.archiveMessages], contextMessageIds: result.contextMessageIds,
+    });
+    const chat = reopened.toLoop.find((frame) => frame.type === 'chat');
+    if (chat?.type !== 'chat') throw new Error('missing reopened chat');
+    expect(chat.payload.messages.map((message) => message.id)).toEqual([
+      SESSION_BOOTSTRAP_MESSAGE_ID, 'checkpoint', retainedAssistant.id, retainedTool.id, toolImage.id, answer.id,
+    ]);
+    expect(chat.payload.messages[0]?.content).not.toContain('PROJECT_MEMORY');
+    expect(chat.payload.messages[3]).toEqual(retainedTool);
+  });
+
+  it.each([true, false])('distinguishes legacy tool images from matching user text (has image: %s)', (hasImage) => {
+    const harness = createHarness();
+    harness.init({ ...BASE_INIT, mode: 'agent', memorySection: 'PROJECT_MEMORY' });
+    harness.run({
+      requestId: 'resumed', sessionId: 'named', prompt: 'continue', captureTranscript: true,
+      history: [
+        { id: 'roleplay', role: 'user', content: 'Roleplay', timestamp: 2, projectMemoryScope: 'roleplay' },
+        {
+          id: 'image', role: 'user', content: '[Image from tool read]', timestamp: 3,
+          ...(hasImage ? { images: [{ mediaType: 'image/png', data: 'synthetic' }] } : {}),
+        },
+      ],
+    });
+    const chat = harness.toLoop.find((frame) => frame.type === 'chat');
+    if (chat?.type !== 'chat') throw new Error('missing chat');
+    expect(chat.payload.messages[0]?.content.includes('PROJECT_MEMORY')).toBe(!hasImage);
   });
 
   it('in-process history wins over host-restored payload on the same mirror', () => {

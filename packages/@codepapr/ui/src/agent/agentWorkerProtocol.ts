@@ -135,6 +135,8 @@ export interface AgentWorkerChatPayload {
   sessionId: string;
   workspacePath: string;
   messages: IMessage[];
+  /** Named headless sessions retain raw appends even when the active log is rewritten. */
+  captureTranscript?: boolean;
   /** When set, the worker reuses its cached log for `sessionId` instead of
    *  rebuilding from `messages` — avoiding a full-log structured clone each
    *  turn. `messages` is then empty. Absent => full sync from `messages`.
@@ -235,6 +237,9 @@ export interface HarnessRunPayload {
    *  sidecar process can continue a multi-run session; seeds the session
    *  mirror only when it is still empty. */
   history?: IMessage[];
+  /** Ordered model-visible IDs projected from the raw history by the committed surface. */
+  contextMessageIds?: string[];
+  captureTranscript?: boolean;
 }
 
 export type HarnessMemoryOperation =
@@ -576,6 +581,10 @@ export type AgentWorkerToMainMessage =
          *  would resurrect unpruned tool results from the main-thread mirror. */
         compacted?: boolean;
         fullMessages?: IMessage[];
+        /** New raw rows for named sessions, including accepted checkpoint descriptors. */
+        archiveMessages?: IMessage[];
+        /** Ordered active raw IDs, including any checkpoint and subsequent messages. */
+        contextMessageIds?: string[];
       }
   | {
       type: 'error';

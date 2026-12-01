@@ -1425,12 +1425,10 @@ export class Agent {
         if (result && typeof result === 'object' && '__images' in result) {
           const images = (result as Record<string, unknown>).__images as IImageContent[] | undefined;
           if (images && images.length > 0) {
-            deferredToolImageMessages.push(
-              MessageFactory.user(
-                `[Image from tool ${call.name}]`,
-                images
-              )
-            );
+            deferredToolImageMessages.push({
+              ...MessageFactory.user(`[Image from tool ${call.name}]`, images),
+              metadata: { toolImage: true },
+            });
           }
         }
       }

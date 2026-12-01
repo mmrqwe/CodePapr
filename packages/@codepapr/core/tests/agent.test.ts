@@ -1401,6 +1401,7 @@ describe('Agent 图片工具输出转录投影（base64 不进转录）', () => 
     const imageMsg = logged.find((m) => (m.content ?? '').startsWith('[Image from tool'));
     expect(imageMsg, '日志应含 [Image from tool] 消息').toBeDefined();
     expect(imageMsg!.images?.[0]?.data).toBe(bigData);
+    expect(imageMsg!.metadata?.toolImage).toBe(true);
     // 工具消息本体（stringifyToolResult）此前已不含 __images——保持不变
     const toolMsg = logged.find((m) => m.role === 'tool');
     expect(toolMsg!.content).not.toContain('__images');

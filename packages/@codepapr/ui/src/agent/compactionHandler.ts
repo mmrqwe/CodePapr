@@ -28,7 +28,9 @@ import type { MidLoopCompactionCommit } from './agentWorkerProtocol';
  * skipped so the round-trip back through toCoreTailMessages is wire-faithful
  * (the tool message `content` is preserved verbatim).
  */
-export function coreMessagesToContextMessages(coreMessages: IMessage[]): ContextMessageLike[] {
+type CompactionMessage = ContextMessageLike & { role: 'user' | 'assistant' | 'error' };
+
+export function coreMessagesToContextMessages(coreMessages: IMessage[]): CompactionMessage[] {
   const toolByCallId = new Map<string, IMessage>();
   for (const msg of coreMessages) {
     if (msg.role === 'tool' && msg.toolResult) {
@@ -36,7 +38,7 @@ export function coreMessagesToContextMessages(coreMessages: IMessage[]): Context
     }
   }
 
-  const result: ContextMessageLike[] = [];
+  const result: CompactionMessage[] = [];
   for (const msg of coreMessages) {
     if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
       const toolInvocations: UIToolInvocation[] = msg.toolCalls.map((tc) => {

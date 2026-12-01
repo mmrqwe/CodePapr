@@ -71,7 +71,7 @@ const check = (label, ok, detail = '') => {
 };
 
 /** One scripted provider turn. */
-function sseToolCall(name, args) {
+function sseToolCall(name, args, callId = `call-${Math.random().toString(36).slice(2, 8)}`) {
   return JSON.stringify({
     id: 'gen-mock',
     choices: [{
@@ -80,7 +80,7 @@ function sseToolCall(name, args) {
         role: 'assistant',
         tool_calls: [{
           index: 0,
-          id: `call-${Math.random().toString(36).slice(2, 8)}`,
+          id: callId,
           function: { name, arguments: JSON.stringify(args) },
         }],
       },
@@ -112,6 +112,11 @@ function startMockProvider(turns, delayMs = 0, responseGate) {
         const script = turns[Math.min(turn, turns.length - 1)] ?? sseContent('done');
         turn += 1;
         const send = () => {
+          if (typeof script !== 'string') {
+            res.writeHead(script.status, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(script.body));
+            return;
+          }
           res.writeHead(200, { 'Content-Type': 'text/event-stream' });
           res.write(`data: ${script}\n\n`);
           res.write('data: [DONE]\n\n');
@@ -347,6 +352,7 @@ async function scenarioSessionIdMultiTurn() {
 
 function makeNamedSession() {
   const workspace = makeWorkspace({});
+  const sessionId = 'named-session';
   const home = fs.mkdtempSync(path.join(fixtureRoot, 'named-session-home-'));
   // The model is configured entirely by flags. Skip vault initialization so
   // the smoke measures project history, including in an unoptimized build.
@@ -357,12 +363,187 @@ function makeNamedSession() {
     const result = await runCli(workspace, [
       'run', '--mode', 'ask', '--tools-preset', 'minimal',
       '-p', 'openai', '-m', 'mock-model', '--api-key', 'k', '--base-url', provider.url,
-      '--timeout-ms', '30000', '--session-id', 'named-session', '--result-json', output,
+      '--timeout-ms', '30000', '--session-id', sessionId, '--result-json', output,
       prompt,
     ], { HOME: home, CODEPAPR_SETTINGS_VAULT_DIR: unusedVault });
     return { ...result, doc: fs.existsSync(output) ? JSON.parse(fs.readFileSync(output, 'utf8')) : null };
   };
-  return { workspace, run };
+  return { workspace, sessionId, run };
+}
+
+function fixtureRpc(workspace, method, params) {
+  const host = spawnSync(serverPath, ['-C', workspace], {
+    input: `${JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })}\n`,
+    encoding: 'utf8', timeout: 15_000,
+    env: {
+      ...process.env, HOME: fixtureRoot, USERPROFILE: fixtureRoot,
+      CODEPAPR_SETTINGS_VAULT_DIR: path.join(fixtureRoot, 'fixture-vault'),
+    },
+  });
+  if (host.error || host.status !== 0) throw new Error(`Fixture host failed: ${host.error ?? host.stderr}`);
+  const reply = host.stdout.trim().split('\n').map(JSON.parse).find((message) => message.id === 1);
+  if (!reply || reply.error) throw new Error(`Fixture RPC failed: ${JSON.stringify(reply)}`);
+  return reply.result;
+}
+
+async function scenarioNamedSessionDesktopCheckpoint() {
+  for (const surface of ['embedded checkpoint', 'active surface']) {
+    const { workspace, sessionId, run } = makeNamedSession();
+    const archive = [
+      { id: 'old-user', role: 'user', content: 'desktop-folded-user-mark', timestamp: 1 },
+      { id: 'old-assistant', role: 'assistant', content: 'desktop-folded-assistant-mark', timestamp: 2 },
+    ];
+    const summary = 'desktop-compacted-summary-mark';
+    const checkpoint = {
+      id: 'desktop-checkpoint', role: 'assistant', content: '', timestamp: 3, synthetic: true, hidden: true,
+      contextCheckpoint: {
+        version: 4, summary, renderedContent: summary, sourceMessageCount: 2, sourceChars: 60,
+        generatedAt: 3, modelName: 'local-checkpoint', modelTier: 'local', compactionId: 'desktop-compaction',
+        generation: 1, parentGeneration: 0, trigger: 'token-limit', sourceStartMessageId: 'old-user',
+        sourceEndMessageId: 'old-assistant', retainedTailStartMessageId: 'tail-user', retainedMessageCount: 2,
+      },
+    };
+    const unmounted = surface === 'active surface' ? [
+      { id: 'unmounted', role: 'assistant', content: 'desktop-unmounted-mark', timestamp: 4 },
+    ] : [];
+    const tail = [
+      { id: 'tail-user', role: 'user', content: 'desktop-retained-user-mark', timestamp: 5 },
+      { id: 'tail-assistant', role: 'assistant', content: 'desktop-retained-assistant-mark', timestamp: 6 },
+    ];
+    const original = [...archive, checkpoint, ...unmounted, ...tail];
+    const saved = fixtureRpc(workspace, 'db/saveDesktopSession', {
+      sessionId, expectedRevision: null,
+      sessionJson: JSON.stringify({ id: sessionId, name: 'Desktop projection fixture', provider: 'openai', model: 'mock-model', createdAt: 1 }),
+      messagesJson: JSON.stringify(original),
+    });
+    if (surface === 'active surface') {
+      fixtureRpc(workspace, 'db/commitContextCompaction', {
+        requestJson: JSON.stringify({
+          id: 'desktop-compaction', sessionId, expectedHistoryRevision: saved.revision,
+          ...checkpoint.contextCheckpoint, sourceGeneration: 0, targetGeneration: 1, checkpointMessageId: checkpoint.id,
+          summaryMode: 'local-fallback', createdAt: 3,
+          nodes: [checkpoint, ...tail].map((row, position) => ({
+            position, messageId: row.id, nodeKind: position === 0 ? 'checkpoint' : 'conversation',
+          })),
+          renderParamsJson: JSON.stringify({ pruneParams: { enabled: false }, renderVersion: 1 }),
+        }),
+      });
+    }
+    const provider = await startMockProvider([sseContent('desktop-reopen-response-mark')]);
+    try {
+      const resumed = await run(provider, 'desktop-reopen-user-mark', 'desktop-reopen');
+      const content = provider.requests[0]?.messages?.map((message) => message.content) ?? [];
+      check(`named session: ${surface} reopens with only the checkpoint and visible tail`, resumed.code === 0
+        && resumed.doc?.sessionPersistence?.status === 'saved' && provider.requests.length === 1
+        && content.filter((text) => text === summary).length === 1
+        && tail.every((row) => content.filter((text) => text === row.content).length === 1)
+        && [...archive, ...unmounted].every((row) => !content.includes(row.content)),
+      `code=${resumed.code} requests=${provider.requests.length}, summary=${content.includes(summary)}, archive=${archive.filter((row) => content.includes(row.content)).length}, unmounted=${unmounted.some((row) => content.includes(row.content))}`);
+      const restored = JSON.parse(fixtureRpc(workspace, 'db/loadSessionSnapshot', { sessionId }).messagesJson);
+      const byId = new Map(restored.map((row) => [row.id, row]));
+      check(`named session: ${surface} keeps original rows and appends the CLI turn`, original.every((row) => byId.get(row.id)?.content === row.content)
+        && byId.get(checkpoint.id)?.contextCheckpoint?.renderedContent === summary
+        && restored.filter((row) => row.content === 'desktop-reopen-user-mark').length === 1
+        && restored.filter((row) => row.content === 'desktop-reopen-response-mark').length === 1);
+    } finally {
+      provider.close();
+    }
+  }
+}
+
+async function scenarioNamedSessionCompaction() {
+  const { workspace, sessionId, run } = makeNamedSession();
+  const oldCallId = 'folded-read-call';
+  const oldToolText = 'folded-tool-result-mark';
+  const liveCallId = 'retained-read-call';
+  const liveToolText = 'retained-tool-result-mark';
+  const liveFile = 'retained-tool-fixture.txt';
+  fs.writeFileSync(path.join(workspace, liveFile), liveToolText);
+  const original = Array.from({ length: 8 }, (_, index) => {
+    const number = index + 1;
+    return [
+      { id: `archive-user-${number}`, role: 'user', content: `question-marker-${number} ${'original question text. '.repeat(55)}`, timestamp: number * 4, projectMemoryScope: 'project' },
+      ...(number === 1 ? [
+        { id: 'archive-tool-call', role: 'assistant', content: '', timestamp: number * 4 + 1,
+          toolCalls: [{ id: oldCallId, name: 'read', arguments: { relativePath: 'past-read.txt' } }] },
+        { id: 'archive-tool-result', role: 'tool', content: oldToolText, timestamp: number * 4 + 2,
+          toolResult: { toolCallId: oldCallId, success: true, result: oldToolText } },
+      ] : []),
+      { id: `archive-assistant-${number}`, role: 'assistant', content: `answer-marker-${number} ${'original answer text. '.repeat(55)}`, timestamp: number * 4 + 3 },
+    ];
+  }).flat();
+  fixtureRpc(workspace, 'db/saveDesktopSession', {
+    sessionId, expectedRevision: null,
+    sessionJson: JSON.stringify({ id: sessionId, name: 'Compaction fixture', provider: 'openai', model: 'mock-model', createdAt: 1 }),
+    messagesJson: JSON.stringify(original),
+  });
+  const overflow = { status: 400, body: { error: { code: 'context_length_exceeded', message: 'maximum context length exceeded' } } };
+  const first = await startMockProvider([
+    sseToolCall('read', { relativePath: liveFile }, liveCallId), overflow, sseContent('compacted-assistant-marker'),
+  ]);
+  const reopened = await startMockProvider([sseContent('reopened-assistant-marker')]);
+  const messageContents = (request) => request?.messages?.map(({ content }) => content) ?? [];
+  const rawOld = original[0].content;
+  const hasCompactedPair = (text) => typeof text === 'string' && text.includes('question-marker-1') && text.includes('answer-marker-1');
+  const hasWireToolPair = (request, callId, text) => {
+    const messages = request?.messages ?? [];
+    const calls = messages.flatMap((message) => message.tool_calls ?? []);
+    const results = messages.filter((message) => message.role === 'tool' && message.tool_call_id === callId);
+    return calls.filter((call) => call.id === callId && call.function?.name === 'read').length === 1
+      && results.length === 1 && JSON.stringify(results[0].content).includes(text);
+  };
+  const hasSavedToolPair = (messages, callId, text) => messages.filter((row) =>
+    row.toolCalls?.some((call) => call.id === callId && call.name === 'read')).length === 1
+    && messages.filter((row) => row.role === 'tool' && row.toolResult?.toolCallId === callId
+      && row.toolResult.success === true && row.content.includes(text)).length === 1;
+  try {
+    const compacted = await run(first, 'compaction-turn-user-marker', 'compacted');
+    const before = messageContents(first.requests[0]);
+    const after = messageContents(first.requests[2]);
+    check('named session: provider overflow forces a compacted retry', compacted.code === 0
+      && compacted.doc?.sessionPersistence?.status === 'saved' && first.requests.length === 3
+      && before.some((content) => content === rawOld) && after.filter(hasCompactedPair).length === 1
+      && !after.some((content) => content === rawOld), `code=${compacted.code} requests=${first.requests.length} ${compacted.stderr.slice(0, 220)}`);
+    check('named session: compacted retry retains the live read pair and drops the folded one',
+      hasWireToolPair(first.requests[1], oldCallId, oldToolText) && hasWireToolPair(first.requests[1], liveCallId, liveToolText)
+      && hasWireToolPair(first.requests[2], liveCallId, liveToolText) && !JSON.stringify(first.requests[2]).includes(oldCallId));
+
+    const saved = JSON.parse(fixtureRpc(workspace, 'db/loadSessionSnapshot', { sessionId }).messagesJson);
+    const originalById = new Map(saved.map((row) => [row.id, row]));
+    const retained = original.filter((row) => originalById.get(row.id)?.content === row.content
+      && originalById.get(row.id)?.projectMemoryScope === row.projectMemoryScope);
+    check('named session: compaction keeps every original transcript row', retained.length === original.length
+      && saved.filter((row) => row.content === 'compaction-turn-user-marker').length === 1
+      && saved.filter((row) => row.content === 'compacted-assistant-marker').length === 1,
+    `original rows kept=${retained.length}/${original.length}, stored rows=${saved.length}`);
+    check('named session: compaction persists one structured desktop-compatible checkpoint', saved.filter((row) =>
+      row.synthetic === true && row.hidden === true && hasCompactedPair(row.contextCheckpoint?.renderedContent)).length === 1);
+    check('named session: SQLite stores both folded and retained tool pairs with original IDs',
+      hasSavedToolPair(saved, oldCallId, oldToolText) && hasSavedToolPair(saved, liveCallId, liveToolText));
+
+    const resumed = await run(reopened, 'reopen-turn-user-marker', 'reopened');
+    const restored = messageContents(reopened.requests[0]);
+    check('named session: first reopened request restores the checkpoint and tail once', resumed.code === 0
+      && resumed.doc?.sessionPersistence?.status === 'saved' && reopened.requests.length === 1
+      && restored.filter(hasCompactedPair).length === 1
+      && !restored.some((content) => content === rawOld)
+      && restored.filter((content) => content === 'compacted-assistant-marker').length === 1
+      && restored.filter((content) => content === 'reopen-turn-user-marker').length === 1,
+    `code=${resumed.code} requests=${reopened.requests.length} checkpoints=${restored.filter(hasCompactedPair).length} ${resumed.stderr.slice(0, 180)}`);
+    check('named session: reopened provider receives the retained read once and no folded tool result',
+      hasWireToolPair(reopened.requests[0], liveCallId, liveToolText)
+      && !JSON.stringify(reopened.requests[0] ?? {}).includes(oldCallId));
+
+    const afterReopen = JSON.parse(fixtureRpc(workspace, 'db/loadSessionSnapshot', { sessionId }).messagesJson);
+    const reopenedIds = new Set(afterReopen.map((row) => row.id));
+    check('named session: reopening leaves the folded archive durable', original.every((row) => reopenedIds.has(row.id))
+      && reopenedIds.size === afterReopen.length && afterReopen.some((row) => row.content === 'reopened-assistant-marker')
+      && hasSavedToolPair(afterReopen, oldCallId, oldToolText) && hasSavedToolPair(afterReopen, liveCallId, liveToolText),
+    `original rows kept=${original.filter((row) => reopenedIds.has(row.id)).length}/${original.length}, stored rows=${afterReopen.length}`);
+  } finally {
+    first.close();
+    reopened.close();
+  }
 }
 
 async function scenarioConcurrentNamedSession() {
@@ -795,6 +976,8 @@ const scenarios = [
   ['session-id multi turn', scenarioSessionIdMultiTurn],
   ['named session: concurrent commits', scenarioConcurrentNamedSession],
   ['named session: unreadable history', scenarioUnreadableNamedSession],
+  ['named session: archive compaction', scenarioNamedSessionCompaction],
+  ['named session: archive desktop checkpoint', scenarioNamedSessionDesktopCheckpoint],
   ['yolo external write', scenarioYoloExternalWrite],
   ['provider 4xx', scenarioProvider4xx],
   ['timeout', scenarioTimeout],

@@ -34,6 +34,10 @@ import type { IToolDefinition, IMessage, TodoListContext } from '@codepapr/types
 import { parseMcpToolName } from '../utils/mcpTypes';
 import { shouldExposeReadImage } from '../utils/visionRouting';
 import { SESSION_BOOTSTRAP_MESSAGE_ID } from '../utils/contextSurface';
+import {
+  buildEffectiveContextMessages, repairOrphanedToolCalls, toCoreTailMessages,
+  type ContextCheckpointPayload, type ContextMessageLike,
+} from '../utils/contextCompaction';
 import { createId } from '../utils/createId';
 import {
   DEFAULT_SETTINGS,
@@ -89,8 +93,9 @@ interface AssembledHarness {
 }
 
 interface SessionMirror {
-  /** canonical 历史（不含 bootstrap；由 result.deltaMessages 累积）。 */
+  /** The raw archive and the independently committed model-visible order. */
   messages: HistoryMessage[];
+  contextMessageIds?: string[];
   memorySection?: string;
   todo: TodoListContext | null;
   /** 本 run（= 一次用户回合）的 tasks 创建窗口是否尚未被消耗。 */
@@ -104,7 +109,95 @@ type ActiveRun = HarnessRunPayload & {
   startedAt: number;
 };
 type HistoryMessage = IMessage & Pick<GateMessage, 'projectMemoryScope' | 'promptContent' |
-  'synthetic' | 'hidden' | 'workMode' | 'contextCheckpoint'>;
+  'synthetic' | 'hidden' | 'workMode'> & Pick<ContextMessageLike,
+  'contextCheckpoint' | 'carryForwardInContext' | 'toolInvocations'>;
+
+function isToolImageMessage(message: HistoryMessage): boolean {
+  if (message.role !== 'user') return false;
+  if (message.metadata?.toolImage === true) return true;
+  const prefix = '[Image from tool ';
+  if (!Array.isArray(message.images) || message.images.length === 0
+      || !message.content.startsWith(prefix) || !message.content.endsWith(']')) return false;
+  const toolName = message.content.slice(prefix.length, -1);
+  return toolName.length > 0 && !/[\]\r\n]/.test(toolName);
+}
+
+function checkpointPayload(message: HistoryMessage): ContextCheckpointPayload | undefined {
+  const payload = message.contextCheckpoint;
+  if (message.role === 'assistant' && message.hidden === true && message.synthetic === true
+      && Number.isInteger(payload?.version) && typeof payload?.renderedContent === 'string'
+      && payload.renderedContent.trim() && typeof payload.generatedAt === 'number'
+      && typeof payload.modelName === 'string') {
+    return payload;
+  }
+  return undefined;
+}
+
+function modelRow(message: HistoryMessage): IMessage[] {
+  const checkpoint = checkpointPayload(message);
+  if (checkpoint) return buildEffectiveContextMessages([{ ...message, role: 'assistant', contextCheckpoint: checkpoint }]);
+  if (message.role === 'user' && message.metadata?.contextCheckpoint === true) return [message];
+  if (message.contextCheckpoint || message.hidden || (message.synthetic && !message.carryForwardInContext)) return [];
+  if (message.role === 'assistant' && message.toolInvocations?.length) {
+    return toCoreTailMessages([{ ...message, role: 'assistant' }]);
+  }
+  if (message.role === 'user' && typeof message.promptContent === 'string') {
+    return [{ ...message, content: message.promptContent }];
+  }
+  return ['user', 'assistant', 'tool'].includes(message.role) ? [message] : [];
+}
+
+function materializeHistory(mirror: SessionMirror): IMessage[] {
+  // Older archives may already contain a structured checkpoint at the retention
+  // boundary, even when they have no explicit surface yet.
+  if (mirror.contextMessageIds === undefined) {
+    let index = mirror.messages.length - 1;
+    while (index >= 0 && !checkpointPayload(mirror.messages[index]!)) index -= 1;
+    const marker = mirror.messages[index];
+    if (!marker) return repairOrphanedToolCalls(mirror.messages.flatMap(modelRow));
+    const anchor = marker.contextCheckpoint?.retainedTailStartMessageId;
+    const anchorIndex = anchor ? mirror.messages.findIndex((message, offset) => offset > index && message.id === anchor) : -1;
+    const tail = [marker, ...mirror.messages.slice(anchorIndex >= 0 ? anchorIndex : index + 1)];
+    const rows = tail.map((message) => ({ id: message.id, modelMessages: modelRow(message) }));
+    mirror.contextMessageIds = rows.filter((row) => row.modelMessages.length > 0).map((row) => row.id);
+    return repairOrphanedToolCalls(rows.flatMap((row) => row.modelMessages));
+  }
+  const byId = new Map(mirror.messages.map((message) => [message.id, message]));
+  return repairOrphanedToolCalls(mirror.contextMessageIds.flatMap((id) => {
+    const message = byId.get(id);
+    if (!message) throw new Error('Session context refers to a missing archive message');
+    return modelRow(message);
+  }));
+}
+
+function projectedArchiveIds(modelMessages: readonly IMessage[], archive: readonly HistoryMessage[]): string[] {
+  const byId = new Set(archive.map((message) => message.id));
+  const toolsByAssistant = new Map<string, Map<string, string>>();
+  let assistant: IMessage | undefined;
+  for (const message of archive) {
+    if (message.role === 'assistant') assistant = message;
+    else if (message.role !== 'tool') assistant = undefined;
+    else if (assistant && message.toolResult && assistant.toolCalls?.some((call) => call.id === message.toolResult?.toolCallId)) {
+      const tools = toolsByAssistant.get(assistant.id) ?? new Map<string, string>();
+      tools.set(message.toolResult.toolCallId, message.id);
+      toolsByAssistant.set(assistant.id, tools);
+    }
+  }
+  const ids = new Set<string>();
+  assistant = undefined;
+  for (const message of modelMessages) {
+    if (message.role === 'assistant') assistant = message;
+    else if (message.role !== 'tool') assistant = undefined;
+    if (byId.has(message.id) && message.id !== SESSION_BOOTSTRAP_MESSAGE_ID) {
+      ids.add(message.id);
+    } else if (message.role === 'tool' && message.toolResult && assistant) {
+      // Epoch rebuilds can derive tool IDs from their assistant row and call.
+      const id = toolsByAssistant.get(assistant.id)?.get(message.toolResult.toolCallId);
+      if (id) ids.add(id);
+    }
+  }
+  return [...ids];
+}
 
 export interface HarnessMediator {
   /** 入站帧：harness/* 消费并返回 true，其余透传给循环。 */
@@ -247,9 +340,12 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
       mirror.messages = payload.history.filter(
         (item) => item.id !== SESSION_BOOTSTRAP_MESSAGE_ID
       );
+      mirror.contextMessageIds = payload.contextMessageIds ?? undefined;
     }
+    const history = payload.captureTranscript || mirror.contextMessageIds !== undefined
+      ? materializeHistory(mirror) : mirror.messages;
     const lastUser = [...mirror.messages].reverse().find((item) => item.role === 'user' &&
-      !item.synthetic && !item.hidden && !item.contextCheckpoint && !item.metadata?.contextCheckpoint);
+      !item.synthetic && !item.hidden && !item.contextCheckpoint && !item.metadata?.contextCheckpoint && !isToolImageMessage(item));
     const projectMemoryScope = lastUser?.projectMemoryScope === 'roleplay' ? 'roleplay' : 'project';
     const userMessageId = payload.userMessageId ?? createId();
     requestSessions.set(payload.requestId, { ...payload, userMessageId, projectMemoryScope, startedAt: Date.now() });
@@ -273,7 +369,8 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
         requestId: payload.requestId,
         sessionId: payload.sessionId,
         workspacePath: harness.workspacePath,
-        messages: [bootstrapMessage, ...mirror.messages],
+        messages: [bootstrapMessage, ...history],
+        ...(payload.captureTranscript ? { captureTranscript: true } : {}),
         userInput: payload.prompt,
         userMessageId,
         todoSnapshot: mirror.todo ?? null,
@@ -457,6 +554,21 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
     };
     const deltaMessages = message.deltaMessages.map(keepScope);
     const fullMessages = message.fullMessages?.map(keepScope);
+    if (turn.captureTranscript) {
+      if (!message.archiveMessages) return { ...message, deltaMessages };
+      const archiveMessages = message.archiveMessages.filter((item) => item.id !== SESSION_BOOTSTRAP_MESSAGE_ID).map(keepScope);
+      mirror.messages = [...mirror.messages, ...archiveMessages];
+      if (message.compacted && fullMessages) {
+        mirror.contextMessageIds = projectedArchiveIds(fullMessages, mirror.messages);
+      } else if (mirror.contextMessageIds !== undefined) {
+        const newIds = projectedArchiveIds(deltaMessages, mirror.messages);
+        mirror.contextMessageIds = [...new Set([...mirror.contextMessageIds, ...newIds])];
+      }
+      return {
+        ...message, deltaMessages, archiveMessages,
+        ...(mirror.contextMessageIds !== undefined ? { contextMessageIds: mirror.contextMessageIds } : {}),
+      };
+    }
     if (message.compacted && fullMessages) {
       if (turn.projectMemoryScope === 'roleplay' && !fullMessages.some((item) => item.id === turn.userMessageId)) {
         const user: HistoryMessage = {
@@ -494,6 +606,7 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
     const messages: GateMessage[] = [];
     let includesUser = false;
     for (const message of mirror.messages) {
+      if (isToolImageMessage(message)) continue;
       if (message.role === 'user') includesUser = foldedIds.has(message.id);
       if (!includesUser || !foldedIds.has(message.id)) continue;
       if (message.role === 'user' || message.role === 'assistant') {
@@ -570,7 +683,7 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
               requestId,
               workspacePath: harness.workspacePath,
               settings: harness.settings,
-              ...getHeadlessTurnMemory(turn.prompt, message.response, message.deltaMessages),
+              ...getHeadlessTurnMemory(turn.prompt, message.response, result.archiveMessages ?? message.deltaMessages),
               refresh: (content) => remember(harness, mirror, content),
             });
             deps.emit({ type: 'harness-memory-finished', requestId, outcome });

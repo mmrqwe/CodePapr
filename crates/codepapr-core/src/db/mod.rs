@@ -27,6 +27,7 @@ use crate::shared::{canonical_workspace, home_dir, unix_millis};
 
 mod character_voices;
 mod session_characters;
+mod session_context;
 pub use character_voices::{load_character_voice_roster, with_character_voice_roster, CharacterVoiceRoster};
 pub use session_characters::{clear_session_character_bindings, set_session_character};
 
@@ -2237,9 +2238,20 @@ fn replace_session_messages(
     .map_err(|err| format!("清理旧消息失败: {err}"))?;
 
     for (idx, msg) in messages.iter().enumerate() {
+        insert_session_message(conn, session_id, idx, msg)?;
+    }
+    Ok(())
+}
+
+fn insert_session_message(
+    conn: &Connection,
+    session_id: &str,
+    index: usize,
+    msg: &serde_json::Value,
+) -> Result<(), String> {
         let msg_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
         if msg_id.is_empty() {
-            continue;
+            return Ok(());
         }
         let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
         let work_mode = msg.get("workMode").and_then(|v| v.as_str());
@@ -2269,6 +2281,9 @@ fn replace_session_messages(
             "relatedFilePaths",
             "attachedFiles",
             "images",
+            "toolCalls",
+            "toolResult",
+            "metadata",
         ] {
             if let Some(val) = msg.get(key) {
                 if !val.is_null() {
@@ -2285,7 +2300,7 @@ fn replace_session_messages(
             serde_json::to_string(&serde_json::Value::Object(extras_map)).ok()
         };
         let timestamp = msg.get("timestamp").and_then(|v| v.as_i64()).unwrap_or(0);
-        let message_index = idx as i64;
+        let message_index = index as i64;
 
         // INSERT OR IGNORE：DELETE 已清空当前 session 的消息；
         // 若 id 冲突（来自其他 session），必须失败而非静默跳过，否则本批
@@ -2307,8 +2322,6 @@ fn replace_session_messages(
                 "保存消息 {msg_id} 失败: 主键冲突（INSERT OR IGNORE 跳过），已中止本批写入"
             ));
         }
-    }
-
     Ok(())
 }
 
@@ -2323,6 +2336,8 @@ pub struct MessageListResult {
 pub struct SessionSnapshot {
     messages_json: String,
     revision: Option<String>,
+    context_revision: String,
+    context_message_ids: Option<Vec<String>>,
 }
 
 struct SessionHistoryVersion {
@@ -2469,9 +2484,15 @@ pub fn load_session_snapshot(workspace_path: String, session_id: String) -> Resu
         return Err("Restore the archived session before resuming it".into());
     }
     let messages = read_session_history_messages(&tx, &session_id, version.is_some())?;
+    let context = session_context::read_session_context(&tx, &session_id, &messages)?;
     let messages_json = serde_json::to_string(&messages)
         .map_err(|err| format!("Could not encode session history: {err}"))?;
-    Ok(SessionSnapshot { messages_json, revision: version.map(|version| version.revision) })
+    Ok(SessionSnapshot {
+        messages_json,
+        revision: version.map(|version| version.revision),
+        context_revision: context.revision,
+        context_message_ids: context.message_ids,
+    })
 }
 
 pub fn save_session_snapshot(
@@ -2481,8 +2502,21 @@ pub fn save_session_snapshot(
     messages_json: String,
     expected_revision: Option<String>,
 ) -> Result<(), String> {
-    write_session_snapshot(workspace_path, session_id, session_json, messages_json, expected_revision, false)
+    write_session_snapshot(workspace_path, session_id, session_json, messages_json, expected_revision, false, None)
         .map(|_| ())
+}
+
+pub fn save_cli_session_snapshot(
+    workspace_path: String,
+    session_id: String,
+    session_json: String,
+    messages_json: String,
+    expected_revision: Option<String>,
+    expected_context_revision: String,
+    context_message_ids: Option<Vec<String>>,
+) -> Result<(), String> {
+    write_session_snapshot(workspace_path, session_id, session_json, messages_json, expected_revision, false,
+        Some((expected_context_revision, context_message_ids))).map(|_| ())
 }
 
 pub fn save_desktop_session(
@@ -2492,7 +2526,7 @@ pub fn save_desktop_session(
     messages_json: String,
     expected_revision: Option<String>,
 ) -> Result<String, String> {
-    write_session_snapshot(workspace_path, session_id, session_json, messages_json, expected_revision, true)?
+    write_session_snapshot(workspace_path, session_id, session_json, messages_json, expected_revision, true, None)?
         .ok_or_else(|| "Saved session has no revision".into())
 }
 
@@ -2503,6 +2537,7 @@ fn write_session_snapshot(
     messages_json: String,
     expected_revision: Option<String>,
     desktop: bool,
+    context_save: Option<(String, Option<Vec<String>>)>,
 ) -> Result<Option<String>, String> {
     let metadata: serde_json::Value = serde_json::from_str(&session_json)
         .map_err(|err| format!("Invalid session metadata: {err}"))?;
@@ -2532,7 +2567,19 @@ fn write_session_snapshot(
         return Err(SESSION_HISTORY_CONFLICT.into());
     }
     // Do not replace unreadable legacy history even when the caller has the current token.
-    read_session_history_messages(&tx, &session_id, current.is_some())?;
+    let existing_messages = read_session_history_messages(&tx, &session_id, current.is_some())?;
+    let context = if let Some((expected_context_revision, _)) = &context_save {
+        let context = session_context::read_session_context(&tx, &session_id, &existing_messages)?;
+        if context.revision != *expected_context_revision {
+            return Err(SESSION_HISTORY_CONFLICT.into());
+        }
+        Some(context)
+    } else {
+        None
+    };
+    if !desktop {
+        session_context::require_preserved_archive(&existing_messages, &messages)?;
+    }
     if current.is_none() {
         write_session_metadata(&tx, &session_id, &metadata)?;
     } else if desktop {
@@ -2544,7 +2591,14 @@ fn write_session_snapshot(
             params![unix_millis()?, session_id],
         ).map_err(|err| format!("Could not update session timestamp: {err}"))?;
     }
-    replace_session_messages(&tx, &session_id, &messages)?;
+    if desktop {
+        replace_session_messages(&tx, &session_id, &messages)?;
+    } else {
+        session_context::extend_session_archive(&tx, &session_id, &messages)?;
+    }
+    if let (Some(context), Some((_, Some(context_message_ids)))) = (context, context_save) {
+        session_context::write_session_context(&tx, &session_id, &context, &messages, &context_message_ids)?;
+    }
     let revision = if desktop {
         Some(read_session_history_version(&tx, &session_id)?.ok_or("Saved session has no revision")?.revision)
     } else {
@@ -3241,8 +3295,19 @@ fn read_context_surface(
     let tx = conn
         .unchecked_transaction()
         .map_err(|err| format!("开启 surface 读事务失败: {err}"))?;
+    let result = read_context_surface_in_snapshot(&tx, session_id, generation)?;
+    tx.commit()
+        .map_err(|err| format!("提交 surface 读事务失败: {err}"))?;
+    Ok(result)
+}
+
+fn read_context_surface_in_snapshot(
+    conn: &Connection,
+    session_id: &str,
+    generation: Option<i64>,
+) -> Result<Option<ContextSurfaceResult>, String> {
     let surface = if let Some(target) = generation {
-        tx.query_row(
+        conn.query_row(
             "SELECT generation, parent_generation, compaction_id, render_params, created_at
              FROM context_surfaces
              WHERE session_id = ?1 AND generation = ?2",
@@ -3260,7 +3325,7 @@ fn read_context_surface(
         .optional()
         .map_err(|err| format!("读取 context surface 失败: {err}"))?
     } else {
-        tx.query_row(
+        conn.query_row(
             "SELECT generation, parent_generation, compaction_id, render_params, created_at
              FROM context_surfaces
              WHERE session_id = ?1
@@ -3285,7 +3350,7 @@ fn read_context_surface(
         return Ok(None);
     };
 
-    let mut stmt = tx
+    let mut stmt = conn
         .prepare(
             "SELECT position, message_id, node_kind
              FROM context_surface_nodes
@@ -3304,10 +3369,6 @@ fn read_context_surface(
         .map_err(|err| format!("读取 surface 节点失败: {err}"))?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|err| format!("收集 surface 节点失败: {err}"))?;
-    drop(stmt);
-    tx.commit()
-        .map_err(|err| format!("提交 surface 读事务失败: {err}"))?;
-
     Ok(Some(ContextSurfaceResult {
         session_id: session_id.to_string(),
         generation,
@@ -3475,8 +3536,18 @@ pub fn commit_context_compaction(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| format!("开启事务失败: {err}"))?;
+    let result = commit_context_compaction_in_transaction(&tx, input)?;
+    tx.commit()
+        .map_err(|err| format!("提交压缩事务失败: {err}"))?;
+    Ok(result)
+}
+
+fn commit_context_compaction_in_transaction(
+    tx: &Connection,
+    input: CompactionCommitInput,
+) -> Result<serde_json::Value, String> {
     if let Some(expected) = input.expected_history_revision.as_deref() {
-        require_session_history_revision(&tx, &input.session_id, expected)?;
+        require_session_history_revision(tx, &input.session_id, expected)?;
         let checkpoint_id = input.checkpoint_message_id.as_deref().ok_or(SESSION_HISTORY_CONFLICT)?;
         let has_checkpoint: bool = tx
             .query_row(
@@ -3620,9 +3691,6 @@ pub fn commit_context_compaction(
         params![unix_millis()?, input.id],
     )
     .map_err(|err| format!("标记压缩完成失败: {err}"))?;
-
-    tx.commit()
-        .map_err(|err| format!("提交压缩事务失败: {err}"))?;
 
     Ok(serde_json::json!({
         "compactionId": input.id,
@@ -5144,6 +5212,135 @@ mod tests {
         assert_eq!(sessions[0]["name"], "Desktop rename");
         assert_eq!(sessions[0]["provider"], "p");
         assert_eq!(sessions[0]["createdAt"], 17);
+    }
+
+    #[test]
+    fn cli_session_context_keeps_archive_and_compares_projection_changes() {
+        use serde_json::{json, Value};
+
+        let workspace = TestWorkspace::new("cli-session-context-archive");
+        let ws = workspace.workspace_arg();
+        let id = "shared".to_owned();
+        let metadata = json!({"id": id, "name": "Desktop", "createdAt": 17}).to_string();
+        let archive = json!([
+            {"id":"old", "role":"user", "content":"archived", "timestamp":17},
+            {"id":"cp-1", "role":"assistant", "content":"summary", "hidden":true, "synthetic":true,
+             "contextCheckpoint":{"renderedContent":"summary"}, "timestamp":18},
+            {"id":"recent", "role":"user", "content":"tail", "timestamp":19, "projectMemoryScope":"roleplay"},
+            {"id":"hidden", "role":"user", "content":"hidden", "hidden":true, "timestamp":20},
+            {"id":"late", "role":"assistant", "content":"after last projected row", "timestamp":21},
+        ]);
+        let history_revision = save_desktop_session(ws.clone(), id.clone(), metadata.clone(), archive.to_string(), None).unwrap();
+        set_session_character(ws.clone(), id.clone(), 17, Some("fixture-role".into())).unwrap();
+        let baseline = load_session_snapshot(ws.clone(), id.clone()).unwrap();
+        assert!(baseline.context_message_ids.is_none());
+        assert_eq!(baseline.context_revision.len(), 64);
+        assert!(save_session_snapshot(ws.clone(), id.clone(), metadata.clone(), json!([archive[2]]).to_string(),
+            baseline.revision.clone()).unwrap_err().contains("preserve existing"));
+
+        let mut request: Value = serde_json::from_str(&compaction_commit_json("desktop-fold", &id, 0, 1)).unwrap();
+        request["expectedHistoryRevision"] = json!(history_revision);
+        request["nodes"] = json!([
+            { "position":0, "messageId":"cp-1", "nodeKind":"checkpoint" },
+            { "position":1, "messageId":"recent", "nodeKind":"conversation" },
+        ]);
+        commit_context_compaction(ws.clone(), request.to_string()).unwrap();
+        let restored = load_session_snapshot(ws.clone(), id.clone()).unwrap();
+        assert_eq!(restored.revision, baseline.revision);
+        assert_ne!(restored.context_revision, baseline.context_revision);
+        assert_eq!(restored.context_message_ids, Some(vec!["cp-1".into(), "recent".into(), "late".into()]));
+        assert_eq!(serde_json::from_str::<Value>(&restored.messages_json).unwrap(), archive);
+        assert_eq!(save_cli_session_snapshot(ws.clone(), id.clone(), metadata.clone(), archive.to_string(), baseline.revision,
+            baseline.context_revision, None).unwrap_err(), SESSION_HISTORY_CONFLICT);
+        assert!(save_cli_session_snapshot(ws.clone(), id.clone(), metadata.clone(), json!([archive[2]]).to_string(), restored.revision.clone(),
+            restored.context_revision.clone(), None).unwrap_err().contains("preserve existing"));
+
+        let mut next = archive.as_array().unwrap().clone();
+        next.insert(2, json!({"id":"cp-cli", "role":"assistant", "content":"second summary", "hidden":true, "synthetic":true,
+            "contextCheckpoint":{"renderedContent":"second summary", "compactionId":"cli-fold"}, "timestamp":22}));
+        next.extend([
+            json!({"id":"invoke", "role":"assistant", "content":"", "timestamp":23,
+                "toolCalls":[{"id":"t1", "name":"fixture", "arguments":{}}], "metadata":{"fixture":true}}),
+            json!({"id":"result", "role":"tool", "content":"done", "timestamp":24,
+                "toolResult":{"toolCallId":"t1","success":true,"result":"done"}}),
+        ]);
+        let next_json = json!(next);
+        let ids = ["cp-cli", "recent", "late", "invoke", "result"].map(str::to_owned).to_vec();
+        assert!(save_cli_session_snapshot(ws.clone(), id.clone(), metadata.clone(), next_json.to_string(), restored.revision.clone(),
+            restored.context_revision.clone(), Some(vec!["wrong-session-message".into()])).is_err());
+        assert_eq!(load_session_snapshot(ws.clone(), id.clone()).unwrap().revision, restored.revision);
+        save_cli_session_snapshot(ws.clone(), id.clone(), metadata, next_json.to_string(), restored.revision,
+            restored.context_revision, Some(ids.clone())).unwrap();
+
+        let reopened = load_session_snapshot(ws.clone(), id.clone()).unwrap();
+        assert_eq!(reopened.context_message_ids, Some(ids));
+        assert_eq!(serde_json::from_str::<Value>(&reopened.messages_json).unwrap(), next_json);
+        let surface = load_context_surface(ws.clone(), id, None).unwrap().unwrap();
+        assert_eq!(surface.generation, 2);
+        assert_eq!(surface.compaction_id.as_deref(), Some("cli-fold"));
+        let sessions: Value = serde_json::from_str(&load_sessions(ws).unwrap().sessions_json).unwrap();
+        assert_eq!(sessions[0]["activeCharacterId"], "fixture-role");
+    }
+
+    #[test]
+    fn cli_session_context_keeps_order_and_parent_when_latest_surface_is_incomplete() {
+        use serde_json::json;
+
+        let workspace = TestWorkspace::new("cli-session-context-parent");
+        let ws = workspace.workspace_arg();
+        let id = "ordered".to_owned();
+        let archive = json!([
+            {"id":"omitted", "role":"user", "content":"excluded", "timestamp":1},
+            {"id":"a", "role":"user", "content":"a", "timestamp":2},
+            {"id":"b", "role":"assistant", "content":"b", "timestamp":3},
+            {"id":"uncommitted", "role":"assistant", "content":"orphan", "timestamp":4,
+             "contextCheckpoint":{"renderedContent":"uncommitted"}},
+            {"id":"late", "role":"user", "content":"late", "timestamp":5},
+            {"id":"synthetic", "role":"user", "content":"synthetic", "synthetic":true, "timestamp":6},
+        ]);
+        let revision = save_desktop_session(ws.clone(), id.clone(), json!({"id":id}).to_string(), archive.to_string(), None).unwrap();
+        let nodes = json!([
+            {"position":0,"nodeKind":"conversation","messageId":"b"},
+            {"position":1,"nodeKind":"conversation","messageId":"a"},
+        ]);
+        save_context_surface(ws.clone(), id.clone(), 0, None, None, "{}".into(), nodes.to_string(), Some(revision.clone())).unwrap();
+        let first = load_session_snapshot(ws.clone(), id.clone()).unwrap();
+        assert_eq!(first.context_message_ids, Some(["b", "a", "late"].map(str::to_owned).to_vec()));
+        let missing = json!([{"position":0,"nodeKind":"checkpoint","messageId":"missing"}]);
+        save_context_surface(ws.clone(), id.clone(), 1, Some(0), None, "{}".into(), missing.to_string(), Some(revision)).unwrap();
+        let next = load_session_snapshot(ws, id).unwrap();
+        assert_eq!(next.context_message_ids, first.context_message_ids);
+        assert_ne!(next.context_revision, first.context_revision);
+    }
+
+    #[test]
+    fn cli_archive_reindexes_both_directions_without_rewriting_prior_extras() {
+        use serde_json::{json, Value};
+
+        let workspace = TestWorkspace::new("cli-archive-reindex");
+        let ws = workspace.workspace_arg();
+        let id = "ordered".to_owned();
+        let metadata = json!({"id": id}).to_string();
+        let archive = json!([
+            {"id":"session-bootstrap", "role":"assistant", "content":"obsolete prefix", "timestamp":1},
+            {"id":"a", "role":"user", "content":"a", "timestamp":2},
+            {"id":"b", "role":"assistant", "content":"b", "timestamp":3},
+            {"id":"c", "role":"user", "content":"c", "timestamp":4},
+        ]);
+        save_desktop_session(ws.clone(), id.clone(), metadata.clone(), archive.to_string(), None).unwrap();
+        let (conn, ..) = open_project_db(&ws).unwrap();
+        conn.execute("UPDATE messages SET extras = ?1 WHERE id = 'a'", [r#"{"futureStorageField":42}"#]).unwrap();
+        drop(conn);
+        let before = load_session_snapshot(ws.clone(), id.clone()).unwrap();
+        let mut next: Vec<Value> = serde_json::from_str(&before.messages_json).unwrap();
+        next.remove(0);
+        next.splice(1..1, [
+            json!({"id":"c1", "role":"assistant", "content":"c1", "timestamp":5, "contextCheckpoint":{"renderedContent":"c1"}}),
+            json!({"id":"c2", "role":"assistant", "content":"c2", "timestamp":6, "contextCheckpoint":{"renderedContent":"c2"}}),
+        ]);
+        save_session_snapshot(ws.clone(), id.clone(), metadata, json!(next).to_string(), before.revision).unwrap();
+        let after = load_session_snapshot(ws, id).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<Value>>(&after.messages_json).unwrap(), next);
     }
 
     #[test]

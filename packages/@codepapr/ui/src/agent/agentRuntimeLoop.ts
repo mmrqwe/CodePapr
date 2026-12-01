@@ -1589,6 +1589,7 @@ async function handleChat(payload: AgentWorkerChatPayload): Promise<void> {
   appAgentPrefixCache.clear();
   const abortController = new AbortController();
   sessionAbortControllers.set(payload.requestId, abortController);
+  let capturedLog: AppendOnlyLog | undefined;
 
   try {
     // 工具执行（含子代理/长 bash）期间暂停聊天空闲兜底：工具自身的 IPC 超时
@@ -1632,6 +1633,9 @@ async function handleChat(payload: AgentWorkerChatPayload): Promise<void> {
     setSessionLog(payload.sessionId, sessionLog);
   }
   const startIndex = sessionLog.length();
+  const capture = payload.captureTranscript ? sessionLog.startAppendCapture() : undefined;
+  if (capture) capturedLog = sessionLog;
+  const checkpoints: MidLoopCompactionCommit['checkpointMessage'][] = [];
 
   const prefix = new ImmutablePrefix({
     systemPrompt: payload.systemPrompt,
@@ -1694,8 +1698,19 @@ async function handleChat(payload: AgentWorkerChatPayload): Promise<void> {
       payload.sessionId,
       () => _refreshBootstrapRequest(payload.requestId),
       () => sessionAbortControllers.get(payload.requestId)?.signal,
-      (commit) =>
-        _commitContextCompactionRequest(payload.requestId, payload.sessionId, commit),
+      async (commit) => {
+        await _commitContextCompactionRequest(payload.requestId, payload.sessionId, commit);
+        if (capture && commit.checkpointMessage.contextCheckpoint) {
+          const retainedTailStartMessageId = commit.retainedMessageIds[0];
+          checkpoints.push({
+            ...commit.checkpointMessage,
+            contextCheckpoint: {
+              ...commit.checkpointMessage.contextCheckpoint,
+              ...(retainedTailStartMessageId ? { retainedTailStartMessageId } : {}),
+            },
+          });
+        }
+      },
       payload.userMessageId
     ),
   });
@@ -1806,11 +1821,13 @@ async function handleChat(payload: AgentWorkerChatPayload): Promise<void> {
     // ship the whole epoch so the main thread can replace its authoritative
     // log and stay in sync (otherwise the next full sync resurrects unpruned
     // tool results from the main-thread mirror).
-    ...(compacted
+    ...(compacted || capture?.replaced
       ? { compacted: true, fullMessages: session.logStore.getAllMessages().slice() }
       : {}),
+    ...(capture ? { archiveMessages: [...capture.messages, ...checkpoints] } : {}),
   });
   } finally {
+    capturedLog?.stopAppendCapture();
     sessionAbortControllers.delete(payload.requestId);
     // 成功路径在读取后已 delete（幂等）；错误/取消路径在此兜底，避免
     // subagentCacheStatsMap 按 requestId 无限累积。

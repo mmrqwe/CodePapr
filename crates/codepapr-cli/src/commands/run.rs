@@ -12,7 +12,7 @@ use crate::harness::allowlist::Allowlist;
 use crate::harness::events::{frame_to_lines, EventWriter, ToolEventDeduper, PROTOCOL_VERSION};
 use crate::rpc_client::{JsonRpcError, JsonRpcNotification, RpcClient};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -99,6 +99,7 @@ struct RunState {
     /// DB when `--session-id` resumes a run, extended from each result
     /// frame, written back so the next invocation can continue the turn.
     session_mirror: Vec<Value>,
+    context_message_ids: Option<Vec<String>>,
     has_history_update: bool,
     session_persistence: Option<&'static str>,
 }
@@ -119,6 +120,52 @@ fn strip_bootstrap(messages: &mut Vec<Value>) {
     messages.retain(|item| item["id"].as_str() != Some(BOOTSTRAP_MESSAGE_ID));
 }
 
+fn read_context_message_ids(value: Option<&Value>) -> Result<Option<Vec<String>>, &'static str> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(ids)) => ids
+            .iter()
+            .map(|id| id.as_str().map(str::to_owned).ok_or("Invalid context message id"))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some),
+        _ => Err("Invalid session context projection"),
+    }
+}
+
+fn valid_context_projection(ids: &[String], archive_ids: &HashSet<&str>) -> bool {
+    let mut seen = HashSet::with_capacity(ids.len());
+    ids.iter()
+        .all(|id| archive_ids.contains(id.as_str()) && seen.insert(id.as_str()))
+}
+
+fn place_session_checkpoints(archive: &mut Vec<Value>, ids: &[String], addition_start: usize) {
+    let checkpoints: Vec<_> = archive[addition_start..]
+        .iter()
+        .filter(|row| row["role"] == "assistant" && row["hidden"] == true && row["synthetic"] == true)
+        .filter_map(|row| {
+            let id = row["id"].as_str()?;
+            let checkpoint = row["contextCheckpoint"].as_object()?;
+            let next = ids
+                .iter()
+                .position(|active| active == id)
+                .and_then(|index| ids.get(index + 1))
+                .map(String::as_str)
+                .or_else(|| checkpoint.get("retainedTailStartMessageId").and_then(Value::as_str))?;
+            Some((id.to_owned(), next.to_owned()))
+        })
+        .collect();
+    for (id, next) in checkpoints {
+        let from = archive.iter().position(|row| row["id"] == id);
+        let to = archive.iter().position(|row| row["id"] == next);
+        if let (Some(from), Some(to)) = (from, to) {
+            if to < from {
+                let row = archive.remove(from);
+                archive.insert(to, row);
+            }
+        }
+    }
+}
+
 impl RunState {
     fn new() -> Self {
         Self {
@@ -127,18 +174,28 @@ impl RunState {
             final_text: String::new(),
             usage: None,
             session_mirror: Vec::new(),
+            context_message_ids: None,
             has_history_update: false,
             session_persistence: None,
         }
     }
 
-    /// Mirror the sidecar session update: a compacted turn replaces the whole
-    /// log, otherwise the per-turn delta appends (same rules as
-    /// headlessHarness.handleOutgoing).
+    /// The runtime log can drop folded messages. Only raw additions can
+    /// extend the saved transcript, while the projection selects model input.
     fn absorb_result_messages(&mut self, message: &Value) {
-        let replace = message["compacted"].as_bool() == Some(true);
-        let key = if replace { "fullMessages" } else { "deltaMessages" };
-        let Some(messages) = message[key].as_array() else { return };
+        let compacted = message["compacted"].as_bool() == Some(true);
+        let Ok(context_ids) = read_context_message_ids(message.get("contextMessageIds")) else {
+            return;
+        };
+        if (compacted || self.context_message_ids.is_some()) && context_ids.is_none() {
+            return;
+        }
+        let archive_delta = match message.get("archiveMessages") {
+            Some(delta) => delta.as_array(),
+            None if !compacted && context_ids.is_none() => message["deltaMessages"].as_array(),
+            None => None,
+        };
+        let Some(messages) = archive_delta else { return };
         if !messages.iter().all(valid_session_message) {
             return;
         }
@@ -147,11 +204,22 @@ impl RunState {
         if messages.is_empty() {
             return;
         }
-        if replace {
-            self.session_mirror = messages;
-        } else {
-            self.session_mirror.extend(messages);
+        let mut archive_ids: HashSet<_> = self.session_mirror
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        if !messages.iter().all(|row| row["id"].as_str().is_some_and(|id| archive_ids.insert(id))) {
+            return;
         }
+        if context_ids.as_ref().is_some_and(|ids| !valid_context_projection(ids, &archive_ids)) {
+            return;
+        }
+        let addition_start = self.session_mirror.len();
+        self.session_mirror.extend(messages);
+        if let Some(ids) = &context_ids {
+            place_session_checkpoints(&mut self.session_mirror, ids, addition_start);
+        }
+        self.context_message_ids = context_ids;
         self.has_history_update = true;
     }
 
@@ -277,11 +345,12 @@ async fn drive(
     let mut state = RunState::new();
     // An absent session is a checked snapshot too. Any unavailable or malformed
     // snapshot must stop here before the sidecar can run the model.
-    let expected_revision = if args.session_id.is_some() {
+    let (expected_revision, expected_context_revision) = if args.session_id.is_some() {
         match load_session_history(client, workspace, &session_id).await {
             Ok(snapshot) => {
                 state.session_mirror = snapshot.messages;
-                snapshot.revision
+                state.context_message_ids = snapshot.context_message_ids;
+                (snapshot.revision, snapshot.context_revision)
             }
             Err(error) => {
                 let reason = "session-history-restore-failed";
@@ -297,7 +366,7 @@ async fn drive(
             }
         }
     } else {
-        None
+        (None, None)
     };
 
     let start_res = client.call("agent/start", json!({})).await?;
@@ -398,9 +467,13 @@ async fn drive(
         "requestId": run_request_id,
         "sessionId": session_id,
         "prompt": prompt,
+        "captureTranscript": args.session_id.is_some(),
     });
-    if !state.session_mirror.is_empty() {
+    if args.session_id.is_some() {
         run_payload["history"] = Value::Array(state.session_mirror.clone());
+    }
+    if let Some(ids) = &state.context_message_ids {
+        run_payload["contextMessageIds"] = json!(ids);
     }
     send_frame(
         client,
@@ -562,7 +635,9 @@ async fn drive(
                     state.final_text = content.to_string();
                 }
                 state.usage = message.pointer("/response/cacheStats").cloned();
-                state.absorb_result_messages(message);
+                if args.session_id.is_some() {
+                    state.absorb_result_messages(message);
+                }
                 exit_reason = "completed";
                 exit_code = EXIT_OK;
                 if memory_maintenance {
@@ -653,9 +728,6 @@ async fn drive(
                     }
                     // Cancelled is the expected ACK; result/error mean the
                     // turn finished anyway — stop waiting either way.
-                    if frame_type == "result" {
-                        state.absorb_result_messages(message);
-                    }
                     if matches!(frame_type, "cancelled" | "result" | "error") {
                         break;
                     }
@@ -687,8 +759,9 @@ async fn drive(
         } else {
             let persist = if state.has_history_update {
                 persist_session_history(
-                    client, workspace, &config, &session_id, &state.session_mirror,
+                    client, workspace, &config, &session_id, &state,
                     expected_revision.as_deref(),
+                    expected_context_revision.as_deref(),
                 ).await
             } else {
                 Err(SessionWriteError::Failed("The agent did not return a usable history update".into()))
@@ -811,7 +884,19 @@ fn latest_user_turn_is_roleplay(messages: &[Value]) -> bool {
             && message["hidden"].as_bool() != Some(true)
             && message["contextCheckpoint"].is_null()
             && message["metadata"]["contextCheckpoint"].is_null()
+            && !is_tool_image_history_row(message)
     }).is_some_and(|message| message["projectMemoryScope"].as_str() == Some("roleplay"))
+}
+
+fn is_tool_image_history_row(message: &Value) -> bool {
+    if message["metadata"]["toolImage"] == true {
+        return true;
+    }
+    message["images"].as_array().is_some_and(|images| !images.is_empty())
+        && message["content"].as_str()
+            .and_then(|text| text.strip_prefix("[Image from tool "))
+            .and_then(|text| text.strip_suffix(']'))
+            .is_some_and(|name| !name.is_empty() && !name.contains([']', '\r', '\n']))
 }
 
 async fn answer_memory_request(
@@ -875,6 +960,8 @@ async fn answer_memory_request(
 struct SessionHistorySnapshot {
     messages: Vec<Value>,
     revision: Option<String>,
+    context_message_ids: Option<Vec<String>>,
+    context_revision: Option<String>,
 }
 
 async fn load_session_history(
@@ -894,15 +981,20 @@ async fn load_session_history(
     Ok(parse_session_history(&response)?)
 }
 
+fn valid_session_revision(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn parse_session_history(response: &Value) -> Result<SessionHistorySnapshot, &'static str> {
     let revision = match response.get("revision") {
         Some(Value::Null) => None,
-        Some(Value::String(value))
-            if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
-        {
-            Some(value.clone())
-        }
+        Some(Value::String(value)) if valid_session_revision(value) => Some(value.clone()),
         _ => return Err("Host returned a missing or invalid session revision"),
+    };
+    let context_revision = match response.get("contextRevision") {
+        None => None,
+        Some(Value::String(value)) if valid_session_revision(value) => Some(value.clone()),
+        _ => return Err("Host returned an invalid session context revision"),
     };
     let raw = response["messagesJson"]
         .as_str()
@@ -913,7 +1005,14 @@ fn parse_session_history(response: &Value) -> Result<SessionHistorySnapshot, &'s
         return Err("Host returned an inconsistent or malformed session history snapshot");
     }
     strip_bootstrap(&mut messages);
-    Ok(SessionHistorySnapshot { messages, revision })
+    let archive_ids: HashSet<_> = messages.iter().filter_map(|row| row["id"].as_str()).collect();
+    let context_message_ids = read_context_message_ids(response.get("contextMessageIds"))?;
+    if archive_ids.len() != messages.len() || context_message_ids.as_ref().is_some_and(|ids| {
+        revision.is_none() || context_revision.is_none() || !valid_context_projection(ids, &archive_ids)
+    }) {
+        return Err("Host returned an inconsistent session context snapshot");
+    }
+    Ok(SessionHistorySnapshot { messages, revision, context_message_ids, context_revision })
 }
 
 enum SessionWriteError {
@@ -926,8 +1025,9 @@ async fn persist_session_history(
     workspace: &str,
     config: &ResolvedLlmConfig,
     session_id: &str,
-    mirror: &[Value],
+    state: &RunState,
     expected_revision: Option<&str>,
+    expected_context_revision: Option<&str>,
 ) -> Result<(), SessionWriteError> {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -941,19 +1041,25 @@ async fn persist_session_history(
         "createdAt": now_ms,
         "updatedAt": now_ms,
     });
-    let messages_json = serde_json::to_string(mirror)
+    let messages_json = serde_json::to_string(&state.session_mirror)
         .map_err(|error| SessionWriteError::Failed(error.to_string()))?;
+    let mut params = json!({
+        "workspacePath": workspace,
+        "sessionId": session_id,
+        "sessionJson": session.to_string(),
+        "messagesJson": messages_json,
+        "expectedRevision": expected_revision,
+    });
+    if let Some(revision) = expected_context_revision {
+        params["expectedContextRevision"] = json!(revision);
+    } else if state.context_message_ids.is_some() {
+        return Err(SessionWriteError::Failed("The host cannot save a session context projection".into()));
+    }
+    if let Some(ids) = &state.context_message_ids {
+        params["contextMessageIds"] = json!(ids);
+    }
     match client
-        .call(
-            "db/saveSessionSnapshot",
-            json!({
-                "workspacePath": workspace,
-                "sessionId": session_id,
-                "sessionJson": session.to_string(),
-                "messagesJson": messages_json,
-                "expectedRevision": expected_revision,
-            }),
-        )
+        .call("db/saveSessionSnapshot", params)
         .await
     {
         Ok(response) if response["ok"].as_bool() == Some(true) => Ok(()),
@@ -1306,10 +1412,14 @@ mod tests {
         ]);
         let existing = parse_session_history(&json!({
             "messagesJson": messages.to_string(),
-            "revision": revision
+            "revision": revision,
+            "contextRevision": "cd".repeat(32),
+            "contextMessageIds": ["saved"]
         })).unwrap();
         assert_eq!(existing.messages, vec![messages[1].clone()]);
         assert_eq!(existing.revision.as_deref(), Some(revision.as_str()));
+        assert_eq!(existing.context_message_ids, Some(vec!["saved".into()]));
+        assert_eq!(existing.context_revision, Some("cd".repeat(32)));
     }
 
     #[test]
@@ -1319,6 +1429,9 @@ mod tests {
             json!({ "messagesJson": "[]" }),
             json!({ "messagesJson": "[]", "revision": 1 }),
             json!({ "messagesJson": "[]", "revision": "z".repeat(64) }),
+            json!({ "messagesJson": "[]", "revision": revision, "contextRevision": 3 }),
+            json!({ "messagesJson": "[]", "revision": revision, "contextMessageIds": [] }),
+            json!({ "messagesJson": "[]", "revision": revision, "contextRevision": revision, "contextMessageIds": ["foreign"] }),
             json!({ "messagesJson": null, "revision": revision }),
             json!({ "messagesJson": "not JSON", "revision": revision }),
             json!({ "messagesJson": "{}", "revision": revision }),
@@ -1334,7 +1447,7 @@ mod tests {
     }
 
     #[test]
-    fn session_mirror_tracks_delta_and_compaction() {
+    fn session_mirror_keeps_raw_history_across_compaction_and_continuation() {
         let mut state = RunState::new();
         state.absorb_result_messages(&json!({
             "type": "result",
@@ -1351,17 +1464,34 @@ mod tests {
             "deltaMessages": [{ "id": "u2", "role": "user", "content": "again", "timestamp": 4 }]
         }));
         assert_eq!(state.session_mirror.len(), 3);
-        // compacted turn replaces the whole log (bootstrap stripped too)
         state.absorb_result_messages(&json!({
             "type": "result",
             "compacted": true,
             "fullMessages": [
                 { "id": BOOTSTRAP_MESSAGE_ID, "role": "assistant", "content": "bootstrap", "timestamp": 1 },
-                { "id": "c1", "role": "user", "content": "summary checkpoint", "timestamp": 5 }
+                { "id": "c1", "role": "user", "content": "summary checkpoint", "timestamp": 5 },
+                { "id": "u2", "role": "user", "content": "again", "timestamp": 4 }
+            ],
+            "contextMessageIds": ["c1", "u2", "a2"],
+            "archiveMessages": [
+                { "id": "a2", "role": "assistant", "content": "again answered", "timestamp": 6 },
+                {
+                    "id": "c1", "role": "assistant", "content": "", "timestamp": 5,
+                    "hidden": true, "synthetic": true,
+                    "contextCheckpoint": { "renderedContent": "summary checkpoint" }
+                }
             ]
         }));
-        assert_eq!(state.session_mirror.len(), 1);
-        assert_eq!(state.session_mirror[0]["id"], "c1");
+        let archive_ids: Vec<_> = state.session_mirror.iter().map(|row| row["id"].as_str().unwrap()).collect();
+        assert_eq!(archive_ids, ["u1", "a1", "c1", "u2", "a2"]);
+        assert_eq!(state.context_message_ids, Some(vec!["c1".into(), "u2".into(), "a2".into()]));
+
+        state.absorb_result_messages(&json!({
+            "archiveMessages": [{ "id": "u3", "role": "user", "content": "next", "timestamp": 7 }],
+            "contextMessageIds": ["c1", "u2", "a2", "u3"],
+        }));
+        assert_eq!(state.session_mirror.last().unwrap()["id"], "u3");
+        assert_eq!(state.context_message_ids.as_ref().unwrap().last().unwrap(), "u3");
     }
 
     #[test]
@@ -1373,6 +1503,16 @@ mod tests {
             json!({ "compacted": true, "fullMessages": [] }),
             json!({ "compacted": true, "fullMessages": [false] }),
             json!({ "deltaMessages": [ { "id": "partial" } ] }),
+            json!({ "compacted": true, "archiveMessages": [{"id":"new","role":"assistant","content":"x","timestamp":2}] }),
+            json!({ "archiveMessages": [{"id":"existing","role":"user","content":"overwrite","timestamp":2}] }),
+            json!({
+                "archiveMessages": [{"id":"new","role":"assistant","content":"x","timestamp":2}],
+                "contextMessageIds": ["missing"]
+            }),
+            json!({
+                "archiveMessages": [{"id":"new","role":"assistant","content":"x","timestamp":2}],
+                "contextMessageIds": ["existing", "existing"]
+            }),
         ] {
             state.absorb_result_messages(&response);
             assert!(!state.has_history_update);
@@ -1394,6 +1534,8 @@ mod tests {
             json!({"role":"user", "projectMemoryScope":"project", "synthetic":true}),
             json!({"role":"user", "projectMemoryScope":"project", "hidden":true}),
             json!({"role":"user", "metadata":{"contextCheckpoint":{}}}),
+            json!({"role":"user", "metadata":{"toolImage":true}}),
+            json!({"role":"user", "content":"[Image from tool read_image]", "images":[{"path":"tool.png"}]}),
             json!({"role":"assistant"}),
         ];
         assert!(latest_user_turn_is_roleplay(&messages));
