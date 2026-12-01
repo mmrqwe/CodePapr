@@ -237,6 +237,7 @@ describe('harness run frame assembly', () => {
     const newMemory = '# Memory\n- Existing fact\n- New fact';
     const curate = vi.spyOn(memoryCurator, 'runMemoryCurator').mockImplementation(async (params) => {
       expect(params.material).toContain('Older verified decision');
+      expect(params.material).not.toMatch(/ROLEPLAY_MARKER|LEGACY_MARKER|RETAINED_MARKER/);
       const result = await params.writeMemory!(params.workspacePath, newMemory, {
         expectedContent: params.currentMd,
         origin: 'memory-curator',
@@ -248,7 +249,21 @@ describe('harness run frame assembly', () => {
     try {
       const harness = createHarness();
       harness.init({ ...BASE_INIT, mode: 'agent', memoryMaintenance: true, memorySection: oldMemory });
-      harness.run({ requestId: 'r1', sessionId: 's1', prompt: 'current turn' });
+      harness.run({
+        requestId: 'r1', sessionId: 's1', prompt: 'current turn',
+        history: [
+          { id: 'u1', role: 'user', content: 'Question', timestamp: 2, projectMemoryScope: 'project' },
+          { id: 'a1', role: 'assistant', content: 'Older verified decision', timestamp: 3 },
+          { id: 'u2', role: 'user', content: 'Remember ROLEPLAY_MARKER', timestamp: 4, projectMemoryScope: 'roleplay' },
+          { id: 'a2', role: 'assistant', content: 'ROLEPLAY_MARKER response', timestamp: 5 },
+          { id: 'u3', role: 'user', content: 'LEGACY_MARKER', timestamp: 6 },
+          { id: 'a3', role: 'assistant', content: 'LEGACY_MARKER response', timestamp: 7 },
+          { id: 'u4', role: 'user', content: 'RETAINED_MARKER', timestamp: 8, projectMemoryScope: 'project' },
+        ],
+      });
+      const chat = harness.toLoop.find((frame) => frame.type === 'chat');
+      if (chat?.type !== 'chat') throw new Error('missing chat');
+      expect(chat.payload.messages.map((entry) => entry.content)).toContain('Remember ROLEPLAY_MARKER');
       const beforeMaintenance = Date.now();
       const forwarded = harness.mediator.handleOutgoing({
         type: 'commit-context-compaction',
@@ -257,9 +272,13 @@ describe('harness run frame assembly', () => {
           requestId: 'compact-1',
           intent: { sessionId: 's1' },
           commit: {
+            sourceMessageIds: ['u1', 'a1', 'u2', 'a2', 'u3', 'a3'],
+            retainedMessageIds: ['u4'],
             checkpointMessage: {
               contextCheckpoint: {
                 skeleton: [{ userId: 'u1', q: 'Question', a: 'Older verified decision' }],
+                summaryBlock: 'ROLEPLAY_MARKER summary',
+                activityText: 'ROLEPLAY_MARKER activity',
               },
             },
           },
@@ -348,7 +367,7 @@ describe('harness run frame assembly', () => {
   it('run feeds the loop a chat frame with bootstrap + accumulated history', () => {
     const harness = createHarness();
     harness.init({ ...BASE_INIT, mode: 'agent' });
-    harness.run({ requestId: 'r1', sessionId: 's1', prompt: 'first' });
+    harness.run({ requestId: 'r1', sessionId: 's1', userMessageId: 'u1', prompt: 'first' });
     const chat = harness.toLoop.find((m) => m.type === 'chat');
     if (chat?.type !== 'chat') throw new Error('no chat frame');
     expect(chat.payload.userInput).toBe('first');
@@ -358,7 +377,7 @@ describe('harness run frame assembly', () => {
     expect(chat.payload.settings.model).toBe('gpt-test');
 
     // result 回写镜像后，第二个回合携带历史（含上一条 user 消息）
-    harness.mediator.handleOutgoing({
+    const [published] = harness.mediator.handleOutgoing({
       type: 'result',
       requestId: 'r1',
       response: { role: 'assistant', content: 'ok' },
@@ -368,11 +387,97 @@ describe('harness run frame assembly', () => {
       ],
       logLength: 3,
     } as Extract<AgentWorkerToMainMessage, { type: 'result' }>);
+    expect(published).toMatchObject({ deltaMessages: [expect.objectContaining({ projectMemoryScope: 'project' }), {}] });
     harness.run({ requestId: 'r2', sessionId: 's1', prompt: 'second' });
     const chat2 = harness.toLoop.filter((m) => m.type === 'chat')[1];
     if (chat2?.type !== 'chat') throw new Error();
     expect(chat2.payload.messages.map((m) => m.id)).toEqual([SESSION_BOOTSTRAP_MESSAGE_ID, 'u1', 'a1']);
     expect(chat2.payload.userInput).toBe('second');
+  });
+
+  it('preserves the loaded roleplay marker when the Worker returns a reassembled retained turn', () => {
+    const harness = createHarness();
+    harness.init({ ...BASE_INIT, mode: 'agent' });
+    const prior = { id: 'u0', role: 'user', content: 'Private roleplay fixture', timestamp: 2 } as const;
+    harness.run({
+      requestId: 'r1', sessionId: 'shared', userMessageId: 'u1', prompt: 'current CLI',
+      history: [{ ...prior, projectMemoryScope: 'roleplay' }],
+    });
+    const [published] = harness.mediator.handleOutgoing({
+      type: 'result', requestId: 'r1', response: { role: 'assistant', content: 'ok' },
+      deltaMessages: [], logLength: 2, compacted: true,
+      fullMessages: [prior, { id: 'u1', role: 'user', content: 'current CLI', timestamp: 3 }],
+    } as Extract<AgentWorkerToMainMessage, { type: 'result' }>);
+    expect(published).toMatchObject({
+      fullMessages: [{ ...prior, projectMemoryScope: 'roleplay' }, { id: 'u1', projectMemoryScope: 'roleplay' }],
+    });
+  });
+
+  it('continues named roleplay history without shared memory and saves its real user through compaction', async () => {
+    const harness = createHarness();
+    const init = { ...BASE_INIT, mode: 'agent', memoryMaintenance: true, memorySection: 'PROJECT_MEMORY_MARKER' };
+    harness.init(init);
+    const scope = 'roleplay';
+    const nextPrompt = 'Remember CLI_ROLEPLAY_MARKER';
+    harness.run({
+      requestId: 'r1', sessionId: 'shared', userMessageId: 'cli-user', prompt: nextPrompt,
+      history: [
+        { id: 'old-project', role: 'user', content: 'Older project question', timestamp: 2, projectMemoryScope: 'project' },
+        { id: 'prior', role: 'user', content: 'Private roleplay dialogue', timestamp: 3, projectMemoryScope: scope },
+        { id: 'prior-answer', role: 'assistant', content: 'Private roleplay response', timestamp: 4 },
+        { id: 'internal', role: 'user', content: 'Synthetic entry', timestamp: 5, synthetic: true },
+      ],
+    });
+    const chat = harness.toLoop.find((frame) => frame.type === 'chat');
+    if (chat?.type !== 'chat') throw new Error('missing chat');
+    expect(chat.payload.messages.some((item) => item.content === 'Private roleplay dialogue')).toBe(true);
+    expect(chat.payload.messages[0]?.content).not.toContain(init.memorySection);
+    expect(chat.payload.runtime?.memorySection).toBeUndefined();
+
+    harness.mediator.handleOutgoing({
+      type: 'commit-context-compaction', chatRequestId: 'r1',
+      request: {
+        requestId: 'compact', intent: { sessionId: 'shared' },
+        commit: {
+          checkpointMessage: { id: 'checkpoint', role: 'assistant', content: '', timestamp: 6 },
+          sourceMessageIds: ['old-project', 'prior', 'prior-answer', 'cli-user'],
+        },
+      },
+    } as Extract<AgentWorkerToMainMessage, { type: 'commit-context-compaction' }>);
+    expect(harness.toLoop.at(-1)).toMatchObject({ type: 'commit-context-compaction-response', success: true });
+    harness.mediator.handleOutgoing({ type: 'refresh-bootstrap-request', requestId: 'r1', bootstrapRequestId: 'refresh' });
+    expect(harness.toLoop.at(-1)).toMatchObject({ type: 'refresh-bootstrap-response', bootstrap: null });
+
+    const [result] = harness.mediator.handleOutgoing({
+      type: 'result', requestId: 'r1', response: { role: 'assistant', content: 'Memory candidate: CLI_ROLEPLAY_MARKER' },
+      deltaMessages: [], compacted: true, logLength: 2,
+      fullMessages: [
+        { id: 'checkpoint', role: 'user', content: 'Compacted dialogue', timestamp: 6, metadata: { contextCheckpoint: true } },
+        { id: 'cli-answer', role: 'assistant', content: 'CLI_ROLEPLAY_MARKER', timestamp: 7 },
+      ],
+    } as Extract<AgentWorkerToMainMessage, { type: 'result' }>);
+    if (result?.type !== 'result' || !result.fullMessages) throw new Error('missing history');
+    expect(result.fullMessages).toMatchObject([
+      { id: 'cli-user', role: 'user', content: nextPrompt, projectMemoryScope: scope },
+      { id: 'checkpoint', synthetic: true },
+      { id: 'cli-answer' },
+    ]);
+    await vi.waitFor(() => expect(harness.emitted).toContainEqual({
+      type: 'harness-memory-finished', requestId: 'r1', outcome: 'skipped',
+    }));
+    expect(harness.emitted.some((frame) => frame.type === 'harness-memory-request')).toBe(false);
+
+    const reopened = createHarness();
+    reopened.init(init);
+    reopened.run({
+      requestId: 'r2', sessionId: 'shared', prompt: 'Follow-up',
+      history: result.fullMessages.map(({ metadata: _metadata, ...persisted }) => persisted),
+    });
+    const secondChat = reopened.toLoop.find((frame) => frame.type === 'chat');
+    if (secondChat?.type !== 'chat') throw new Error('missing second chat');
+    expect(secondChat.payload.messages[0]?.content).not.toContain(init.memorySection);
+    expect(secondChat.payload.messages.some((item) => item.content === nextPrompt)).toBe(true);
+    expect(secondChat.payload.messages.some((item) => item.content === 'CLI_ROLEPLAY_MARKER')).toBe(true);
   });
 
   it('run seeds the session mirror from host-restored history (fresh process)', () => {

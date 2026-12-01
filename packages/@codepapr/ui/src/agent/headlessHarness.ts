@@ -34,6 +34,7 @@ import type { IToolDefinition, IMessage, TodoListContext } from '@codepapr/types
 import { parseMcpToolName } from '../utils/mcpTypes';
 import { shouldExposeReadImage } from '../utils/visionRouting';
 import { SESSION_BOOTSTRAP_MESSAGE_ID } from '../utils/contextSurface';
+import { createId } from '../utils/createId';
 import {
   DEFAULT_SETTINGS,
   normalizeCustomSystemPrompt,
@@ -44,7 +45,7 @@ import {
 } from '../store/internals/workerSettings';
 import type { Settings } from '../store/internals/types';
 import { buildAgentRuntimeSystemPrompt } from '../utils/runtimeSystemPrompt';
-import { buildSkeletonMaterial } from '../utils/memoryGate';
+import { buildProjectMemoryCompactionMaterial, type GateMessage, type ProjectMemoryScope } from '../utils/memoryGate';
 import { createHeadlessMemoryMaintenance, getHeadlessTurnMemory } from './headlessMemoryMaintenance';
 import {
   buildHeadlessToolDefinitions,
@@ -89,13 +90,21 @@ interface AssembledHarness {
 
 interface SessionMirror {
   /** canonical 历史（不含 bootstrap；由 result.deltaMessages 累积）。 */
-  messages: IMessage[];
+  messages: HistoryMessage[];
   memorySection?: string;
   todo: TodoListContext | null;
   /** 本 run（= 一次用户回合）的 tasks 创建窗口是否尚未被消耗。 */
   creationOpen: boolean;
   compactionGeneration: number;
 }
+
+type ActiveRun = HarnessRunPayload & {
+  userMessageId: string;
+  projectMemoryScope: ProjectMemoryScope;
+  startedAt: number;
+};
+type HistoryMessage = IMessage & Pick<GateMessage, 'projectMemoryScope' | 'promptContent' |
+  'synthetic' | 'hidden' | 'workMode' | 'contextCheckpoint'>;
 
 export interface HarnessMediator {
   /** 入站帧：harness/* 消费并返回 true，其余透传给循环。 */
@@ -108,7 +117,7 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
   let assembled: AssembledHarness | null = null;
   const sessions = new Map<string, SessionMirror>();
   /** harness/run 登记的 requestId→session，供本地应答与历史回写查找。 */
-  const requestSessions = new Map<string, HarnessRunPayload>();
+  const requestSessions = new Map<string, ActiveRun>();
   const memory = createHeadlessMemoryMaintenance(deps.emit);
 
   function requireAssembled(): AssembledHarness {
@@ -239,13 +248,18 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
         (item) => item.id !== SESSION_BOOTSTRAP_MESSAGE_ID
       );
     }
+    const lastUser = [...mirror.messages].reverse().find((item) => item.role === 'user' &&
+      !item.synthetic && !item.hidden && !item.contextCheckpoint && !item.metadata?.contextCheckpoint);
+    const projectMemoryScope = lastUser?.projectMemoryScope === 'roleplay' ? 'roleplay' : 'project';
+    const userMessageId = payload.userMessageId ?? createId();
+    requestSessions.set(payload.requestId, { ...payload, userMessageId, projectMemoryScope, startedAt: Date.now() });
     const lang = harness.settings.lang ?? 'zh-CN';
     const customPrompt = (harness.settings.systemPrompt ?? '').trim() || undefined;
-    const minimal = harness.settings.agentToolProfile === 'minimal';
-    if (!minimal && harness.memorySection !== undefined) {
+    const projectMemoryEnabled = projectMemoryScope === 'project' && harness.settings.agentToolProfile !== 'minimal';
+    if (projectMemoryEnabled && harness.memorySection !== undefined) {
       mirror.memorySection = harness.memorySection?.trim() || undefined;
     }
-    const memorySection = minimal ? undefined : mirror.memorySection;
+    const memorySection = projectMemoryEnabled ? mirror.memorySection : undefined;
     const bootstrapMessage: IMessage = {
       id: SESSION_BOOTSTRAP_MESSAGE_ID,
       role: 'assistant',
@@ -261,7 +275,7 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
         workspacePath: harness.workspacePath,
         messages: [bootstrapMessage, ...mirror.messages],
         userInput: payload.prompt,
-        userMessageId: payload.userMessageId,
+        userMessageId,
         todoSnapshot: mirror.todo ?? null,
         settings: harness.workerSettings,
         providerName: harness.workerSettings.provider,
@@ -428,21 +442,73 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
   }
 
   function updateHistoryOnResult(
-    message: Extract<AgentWorkerToMainMessage, { type: 'result' }>
-  ): void {
-    const sessionId = sessionIdForRequest(message.requestId);
-    if (!sessionId) return;
-    const mirror = getSession(sessionId);
-    if (message.compacted && message.fullMessages) {
-      mirror.messages = message.fullMessages.filter(
+    message: Extract<AgentWorkerToMainMessage, { type: 'result' }>,
+    turn: ActiveRun,
+    mode: AssembledHarness['mode'],
+  ): typeof message {
+    const mirror = getSession(turn.sessionId);
+    const scopes = new Map(mirror.messages.map((item) => [item.id, item.projectMemoryScope]));
+    if ((mode !== 'ask' || turn.projectMemoryScope === 'roleplay') && !scopes.has(turn.userMessageId)) {
+      scopes.set(turn.userMessageId, turn.projectMemoryScope);
+    }
+    const keepScope = (item: IMessage): HistoryMessage => {
+      const projectMemoryScope = scopes.get(item.id);
+      return projectMemoryScope ? { ...item, projectMemoryScope } : item;
+    };
+    const deltaMessages = message.deltaMessages.map(keepScope);
+    const fullMessages = message.fullMessages?.map(keepScope);
+    if (message.compacted && fullMessages) {
+      if (turn.projectMemoryScope === 'roleplay' && !fullMessages.some((item) => item.id === turn.userMessageId)) {
+        const user: HistoryMessage = {
+          id: turn.userMessageId,
+          role: 'user',
+          content: turn.prompt,
+          timestamp: turn.startedAt,
+          projectMemoryScope: 'roleplay',
+        };
+        let checkpointIndex = fullMessages.length - 1;
+        while (checkpointIndex >= 0 && !fullMessages[checkpointIndex]?.metadata?.contextCheckpoint) checkpointIndex -= 1;
+        if (checkpointIndex === -1) {
+          fullMessages.push(user);
+        } else {
+          // SQLite preserves `synthetic` in its transcript extras so the
+          // checkpoint cannot become the latest real user on a later CLI run.
+          const checkpoint = fullMessages[checkpointIndex]!;
+          fullMessages.splice(checkpointIndex, 1, user, { ...checkpoint, synthetic: true });
+        }
+      }
+      mirror.messages = fullMessages.filter(
         (item) => item.id !== SESSION_BOOTSTRAP_MESSAGE_ID
       );
     } else {
       mirror.messages = [
         ...mirror.messages,
-        ...message.deltaMessages.filter((item) => item.id !== SESSION_BOOTSTRAP_MESSAGE_ID),
+        ...deltaMessages.filter((item) => item.id !== SESSION_BOOTSTRAP_MESSAGE_ID),
       ];
     }
+    return { ...message, deltaMessages, ...(fullMessages ? { fullMessages } : {}) };
+  }
+
+  function getFoldedMemorySource(mirror: SessionMirror, sourceIds: readonly string[], turn: ActiveRun): GateMessage[] {
+    const foldedIds = new Set(sourceIds);
+    const messages: GateMessage[] = [];
+    let includesUser = false;
+    for (const message of mirror.messages) {
+      if (message.role === 'user') includesUser = foldedIds.has(message.id);
+      if (!includesUser || !foldedIds.has(message.id)) continue;
+      if (message.role === 'user' || message.role === 'assistant') {
+        messages.push({
+          ...message, role: message.role,
+          contextCheckpoint: message.contextCheckpoint ?? message.metadata?.contextCheckpoint,
+        });
+      }
+    }
+    if (foldedIds.has(turn.userMessageId) && !mirror.messages.some((message) => message.id === turn.userMessageId)) {
+      // The live CLI prompt has not entered the mirror yet. Its ID is supplied
+      // to the Worker when starting this run and must occur in the folded set.
+      messages.push({ id: turn.userMessageId, role: 'user', content: turn.prompt, projectMemoryScope: 'project' });
+    }
+    return messages;
   }
 
   return {
@@ -464,8 +530,7 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
         return true;
       }
       if (message.type === 'harness/run') {
-        const payload = message.payload;
-        requestSessions.set(payload.requestId, payload);
+        const { payload } = message;
         try {
           handleRun(payload);
         } catch (error) {
@@ -493,11 +558,11 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
         return routed ?? [message];
       }
       if (message.type === 'result') {
-        updateHistoryOnResult(message);
         const { requestId } = message;
         const harness = assembled;
         const turn = requestSessions.get(requestId);
-        if (harness.maintainMemory && turn) {
+        const result = turn ? updateHistoryOnResult(message, turn, harness.mode) : message;
+        if (harness.maintainMemory && turn?.projectMemoryScope === 'project') {
           // Emit the primary result before starting best-effort memory work.
           void Promise.resolve().then(async () => {
             const mirror = getSession(turn.sessionId);
@@ -514,8 +579,12 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
           }).finally(() => requestSessions.delete(requestId));
         } else {
           requestSessions.delete(requestId);
+          if (harness.maintainMemory && turn?.projectMemoryScope === 'roleplay') {
+            // The CLI starts waiting for this frame after receiving the result.
+            queueMicrotask(() => deps.emit({ type: 'harness-memory-finished', requestId, outcome: 'skipped' }));
+          }
         }
-        return [message];
+        return [result];
       }
       if (message.type === 'error' || message.type === 'cancelled') {
         memory.cancel(message.requestId);
@@ -523,13 +592,13 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
         return [message];
       }
       if (message.type === 'refresh-bootstrap-request') {
-        const sessionId = sessionIdForRequest(message.requestId);
+        const turn = requestSessions.get(message.requestId);
         deps.deliverToLoop({
           type: 'refresh-bootstrap-response',
           bootstrapRequestId: message.bootstrapRequestId,
           success: true,
-          bootstrap: assembled.maintainMemory && sessionId
-            ? buildBootstrap(assembled, getSession(sessionId).memorySection) : null,
+          bootstrap: assembled.maintainMemory && turn?.projectMemoryScope === 'project'
+            ? buildBootstrap(assembled, getSession(turn.sessionId).memorySection) : null,
         });
         return [];
       }
@@ -547,16 +616,13 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
           });
         };
         const harness = assembled;
-        if (harness.maintainMemory && requestSessions.has(message.chatRequestId)) {
-          const checkpoint = message.request.commit.checkpointMessage.contextCheckpoint;
+        const turn = requestSessions.get(message.chatRequestId);
+        if (harness.maintainMemory && turn?.sessionId === sessionId && turn.projectMemoryScope === 'project') {
           void memory.run({
             requestId: message.chatRequestId,
             workspacePath: harness.workspacePath,
             settings: harness.settings,
-            material: buildSkeletonMaterial(checkpoint?.skeleton ?? [], {
-              activityText: checkpoint?.activityText,
-              summaryBlock: checkpoint?.summaryBlock,
-            }),
+            material: buildProjectMemoryCompactionMaterial(getFoldedMemorySource(mirror, message.request.commit.sourceMessageIds, turn)),
             refresh: (content) => remember(harness, mirror, content),
           }).then(acknowledge, acknowledge);
         } else {

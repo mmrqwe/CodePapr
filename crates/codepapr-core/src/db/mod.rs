@@ -26,7 +26,9 @@ use serde::{Deserialize, Serialize};
 use crate::shared::{canonical_workspace, home_dir, unix_millis};
 
 mod character_voices;
+mod session_characters;
 pub use character_voices::{load_character_voice_roster, with_character_voice_roster, CharacterVoiceRoster};
+pub use session_characters::{clear_session_character_bindings, set_session_character};
 
 pub trait SecretStorage: Send + Sync {
     fn get_secret(&self, account: &str) -> Option<String>;
@@ -88,7 +90,7 @@ const EXTERNAL_ACCESS_POLICY_KEY: &str = "fs.externalAccessPolicy";
 const PROJECT_STORAGE_DIR: &str = ".CodePapr";
 const PROJECT_DB_FILE: &str = "project.sqlite";
 /// 当前 project.sqlite schema 版本。已达此版本的连接跳过全量 DDL 批。
-const PROJECT_SCHEMA_VERSION: i64 = 10;
+const PROJECT_SCHEMA_VERSION: i64 = session_characters::MIGRATION_VERSION;
 const MEMORY_LEDGER_MIGRATION_VERSION: i64 = 9;
 /// 每个 project.sqlite 路径在本进程只跑一次 ADR-005 启动防御清理。
 static STARTUP_DEFENSE_DONE: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
@@ -580,6 +582,9 @@ fn migrate_project_db(conn: &Connection, workspace: &Path) -> Result<(), String>
 
     if version < 10 {
         migrate_project_db_v10(conn)?;
+    }
+    if version < session_characters::MIGRATION_VERSION {
+        session_characters::migrate(conn, workspace)?;
     }
 
     Ok(())
@@ -2105,6 +2110,7 @@ fn session_row_to_json(row: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::
         "updatedAt".into(),
         serde_json::json!(updated_at.unwrap_or(created_at)),
     );
+    obj.insert("activeCharacterId".into(), serde_json::json!(row.get::<_, Option<String>>(7)?));
     if let Some(ts) = archived_at {
         obj.insert("archivedAt".into(), serde_json::json!(ts));
     }
@@ -2113,11 +2119,11 @@ fn session_row_to_json(row: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::
 
 fn query_sessions(conn: &Connection, archived: bool) -> Result<Vec<serde_json::Value>, String> {
     let sql = if archived {
-        "SELECT id, name, provider, model, created_at, updated_at, archived_at FROM sessions
+        "SELECT id, name, provider, model, created_at, updated_at, archived_at, active_character_id FROM sessions
          WHERE archived_at IS NOT NULL
          ORDER BY archived_at DESC, COALESCE(updated_at, created_at) DESC, id ASC"
     } else {
-        "SELECT id, name, provider, model, created_at, updated_at, archived_at FROM sessions
+        "SELECT id, name, provider, model, created_at, updated_at, archived_at, active_character_id FROM sessions
          WHERE archived_at IS NULL
          ORDER BY COALESCE(updated_at, created_at) DESC, created_at DESC, id ASC"
     };
@@ -2270,6 +2276,9 @@ fn replace_session_messages(
                 }
             }
         }
+        if let Some(scope) = msg.get("projectMemoryScope").filter(|scope| valid_project_memory_scope(scope)) {
+            extras_map.insert("projectMemoryScope".into(), scope.clone());
+        }
         let extras = if extras_map.is_empty() {
             None
         } else {
@@ -2353,14 +2362,20 @@ fn decode_message_row(row: &rusqlite::Row, strict: bool) -> rusqlite::Result<ser
     }
     // 还原 extras（promptContent / synthetic / hidden / carryForwardInContext /
     // contextCheckpoint / question / questionAnswered / durationMs /
-    // modelTier / modelName / relatedFilePaths / attachedFiles / images）。
+    // modelTier / modelName / relatedFilePaths / attachedFiles / images / projectMemoryScope）。
     if let Some(serde_json::Value::Object(map)) = extras {
         for (key, value) in map {
-            obj[key] = value;
+            if key != "projectMemoryScope" || valid_project_memory_scope(&value) {
+                obj[key] = value;
+            }
         }
     }
 
     Ok(obj)
+}
+
+fn valid_project_memory_scope(value: &serde_json::Value) -> bool {
+    matches!(value.as_str(), Some("project" | "roleplay"))
 }
 
 fn read_message_json(
@@ -5313,7 +5328,12 @@ mod tests {
         save_message_batch(
             ws.clone(),
             "s-meta".to_string(),
-            r#"[{"id":"a1","role":"assistant","content":"ok","timestamp":1,"modelTier":"primary","modelName":"deepseek-v4-pro"}]"#
+            r#"[
+                {"id":"a1","role":"assistant","content":"ok","timestamp":1,"modelTier":"primary","modelName":"deepseek-v4-pro","projectMemoryScope":"roleplay"},
+                {"id":"u2","role":"user","content":"project","timestamp":2,"projectMemoryScope":"project"},
+                {"id":"u3","role":"user","content":"legacy","timestamp":3},
+                {"id":"u4","role":"user","content":"malformed","timestamp":4,"projectMemoryScope":"unknown"}
+              ]"#
                 .to_string(),
         )
         .expect("save");
@@ -5322,6 +5342,10 @@ mod tests {
             serde_json::from_str(&loaded.messages_json).expect("parse");
         assert_eq!(parsed[0]["modelTier"], "primary");
         assert_eq!(parsed[0]["modelName"], "deepseek-v4-pro");
+        assert_eq!(parsed[0]["projectMemoryScope"], "roleplay");
+        assert_eq!(parsed[1]["projectMemoryScope"], "project");
+        assert!(parsed[2].get("projectMemoryScope").is_none());
+        assert!(parsed[3].get("projectMemoryScope").is_none());
     }
 
     #[test]
@@ -5638,7 +5662,7 @@ mod tests {
         assert_eq!(b.messages_json, "[]");
         assert_ne!(a.revision, b.revision);
         let conn = Connection::open(&path).unwrap();
-        assert_eq!(conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 10);
+        assert_eq!(conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), PROJECT_SCHEMA_VERSION);
         assert_eq!(load_session_snapshot(ws.clone(), "a".into()).unwrap().revision, a.revision);
 
         // An older bridge writes through the unguarded, normalized batch API.

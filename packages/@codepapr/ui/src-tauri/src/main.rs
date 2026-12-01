@@ -150,6 +150,8 @@ fn main() {
             commands::save_session,
             commands::load_sessions,
             commands::load_archived_sessions,
+            commands::set_session_character,
+            commands::clear_session_character_bindings,
             commands::archive_session,
             commands::restore_session,
             commands::delete_session,

@@ -342,13 +342,14 @@ async fn drive(
         "systemPromptOverride": args.system_prompt,
         "policy": policy,
     });
-    if init_payload["settingsOverride"]["agentToolProfile"].as_str() != Some("minimal") {
+    let allow_project_memory = !latest_user_turn_is_roleplay(&state.session_mirror);
+    if allow_project_memory && init_payload["settingsOverride"]["agentToolProfile"].as_str() != Some("minimal") {
         match load_project_memory(client, workspace).await {
             Ok(content) => init_payload["memorySection"] = json!(content),
             Err(_) => eprintln!("warning: project memory could not be read; continuing with the available context"),
         }
     }
-    init_payload["memoryMaintenance"] = json!(true);
+    init_payload["memoryMaintenance"] = json!(allow_project_memory);
     send_frame(client, &runtime_id, &json!({ "type": "harness/init", "payload": init_payload })).await?;
     // harness-ready carries the effective LLM tool surface; record it in
     // run.start so evaluation tooling can verify profile/mode filtering
@@ -362,7 +363,8 @@ async fn drive(
         if let Some(names) = message.get("toolNames").and_then(Value::as_array) {
             harness_tool_names = names.iter().filter_map(Value::as_str).map(str::to_string).collect();
         }
-        memory_maintenance = message.get("memoryMaintenance").and_then(Value::as_bool) == Some(true);
+        memory_maintenance = allow_project_memory
+            && message.get("memoryMaintenance").and_then(Value::as_bool) == Some(true);
         true
     })
     .await
@@ -800,6 +802,16 @@ async fn load_project_memory(
         Value::String(content) => Ok(Some(content)),
         _ => Err("Invalid project memory response".into()),
     }
+}
+
+fn latest_user_turn_is_roleplay(messages: &[Value]) -> bool {
+    messages.iter().rev().find(|message| {
+        message["role"].as_str() == Some("user")
+            && message["synthetic"].as_bool() != Some(true)
+            && message["hidden"].as_bool() != Some(true)
+            && message["contextCheckpoint"].is_null()
+            && message["metadata"]["contextCheckpoint"].is_null()
+    }).is_some_and(|message| message["projectMemoryScope"].as_str() == Some("roleplay"))
 }
 
 async fn answer_memory_request(
@@ -1375,3 +1387,17 @@ mod tests {
         assert_eq!(bounded(999_999_999_999), Duration::from_secs(24 * 3600));
     }
 }
+    #[test]
+    fn named_roleplay_continuation_ignores_non_chat_anchors() {
+        let mut messages = vec![
+            json!({"role":"user", "projectMemoryScope":"roleplay"}),
+            json!({"role":"user", "projectMemoryScope":"project", "synthetic":true}),
+            json!({"role":"user", "projectMemoryScope":"project", "hidden":true}),
+            json!({"role":"user", "metadata":{"contextCheckpoint":{}}}),
+            json!({"role":"assistant"}),
+        ];
+        assert!(latest_user_turn_is_roleplay(&messages));
+        messages.push(json!({"role":"user", "projectMemoryScope":"project"}));
+        assert!(!latest_user_turn_is_roleplay(&messages));
+        assert!(!latest_user_turn_is_roleplay(&[json!({"role":"user"})]));
+    }

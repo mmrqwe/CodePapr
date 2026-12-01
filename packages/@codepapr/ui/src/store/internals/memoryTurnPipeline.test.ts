@@ -30,7 +30,7 @@ import type { CompactionSettings, UIMessage } from './types';
 const settings = { lang: 'zh-CN', model: 'm' } as unknown as CompactionSettings;
 
 function userMsg(id: string, content: string): UIMessage {
-  return { id, role: 'user', content, timestamp: 1 } as UIMessage;
+  return { id, role: 'user', content, timestamp: 1, projectMemoryScope: 'project' };
 }
 
 function assistantMsg(id: string, content: string, command?: string): UIMessage {
@@ -43,6 +43,10 @@ function assistantMsg(id: string, content: string, command?: string): UIMessage 
       ? [{ id: `c${id}`, name: 'bash', arguments: { command }, status: 'success' as const }]
       : undefined,
   } as unknown as UIMessage;
+}
+
+function foldedTurn(question = 'q', answer = 'a'): UIMessage[] {
+  return [userMsg('u1', question), assistantMsg('a1', answer)];
 }
 
 beforeEach(() => {
@@ -58,6 +62,19 @@ beforeEach(() => {
 });
 
 describe('交付卡点（多信号门）', () => {
+  it('does not read or curate a roleplay turn, even at the pressure limit', async () => {
+    getMemoryMdPressureMock.mockReturnValue({ tokens: 3900, lines: 110, overPressure: true });
+    await runDeliveryCuratorForTurn({
+      workspacePath: '/roleplay', settings,
+      turnMessages: [
+        { ...userMsg('story', 'Remember that the moon is amber'), projectMemoryScope: 'roleplay' },
+        assistantMsg('reply', 'Memory candidate: the moon is amber'),
+      ],
+    });
+    expect(readMemoryMdMock).not.toHaveBeenCalled();
+    expect(runMemoryCuratorMock).not.toHaveBeenCalled();
+  });
+
   it('无信号、无验证命令 → 不调 curator', async () => {
     await runDeliveryCuratorForTurn({
       workspacePath: '/ws',
@@ -380,7 +397,7 @@ describe('预算压力整理（ADR-017：无信号也整理）', () => {
     readMemoryMdMock.mockResolvedValue(bigMd);
     await runPreCompactCurator({
       workspacePath: '/ws-compact-wall',
-      skeleton: [{ userId: 'u1', q: 'q', a: 'a' }],
+      foldedMessages: foldedTurn(),
       settings,
     });
     await runDeliveryCuratorForTurn({
@@ -395,7 +412,7 @@ describe('预算压力整理（ADR-017：无信号也整理）', () => {
     getMemoryMdPressureMock.mockReturnValue({ tokens: 3900, lines: 110, overPressure: true });
     await runPreCompactCurator({
       workspacePath: '/ws-p',
-      skeleton: [{ userId: 'u1', q: 'q', a: 'a' }],
+      foldedMessages: foldedTurn(),
       settings,
     });
     expect(
@@ -406,7 +423,7 @@ describe('预算压力整理（ADR-017：无信号也整理）', () => {
     getMemoryMdPressureMock.mockReturnValue({ tokens: 100, lines: 5, overPressure: false });
     await runPreCompactCurator({
       workspacePath: '/ws-p',
-      skeleton: [{ userId: 'u1', q: 'q', a: 'a' }],
+      foldedMessages: foldedTurn(),
       settings,
     });
     expect(
@@ -428,7 +445,7 @@ describe('pre-compact 卡点（无条件）', () => {
       await runPreCompactCurator({
         workspacePath,
         settings,
-        skeleton: [{ userId: 'u1', q: fact, a: 'Understood.' }],
+        foldedMessages: foldedTurn(fact, 'Understood.'),
       });
 
       const nextTurn = { workspacePath, settings, turnMessages: [userMsg('u2', 'Check the button color.')] };
@@ -494,7 +511,7 @@ describe('pre-compact 卡点（无条件）', () => {
       };
       const first = runDeliveryCuratorForTurn(delivery);
       await vi.advanceTimersByTimeAsync(1_000);
-      const compact = runPreCompactCurator({ workspacePath, skeleton: [{ userId: 'u1', q: 'q', a: 'a' }], settings });
+      const compact = runPreCompactCurator({ workspacePath, foldedMessages: foldedTurn(), settings });
       const queued = runDeliveryCuratorForTurn(delivery);
       await vi.advanceTimersByTimeAsync(5_000);
       finishFirst({ kind: 'nochange' });
@@ -522,7 +539,7 @@ describe('pre-compact 卡点（无条件）', () => {
       const first = runDeliveryCuratorForTurn(turn);
       const compact = runPreCompactCurator({
         workspacePath: turn.workspacePath,
-        skeleton: [{ userId: 'u1', q: 'q', a: 'a' }],
+        foldedMessages: foldedTurn(),
         settings,
       });
       const next = runDeliveryCuratorForTurn(turn);
@@ -540,16 +557,17 @@ describe('pre-compact 卡点（无条件）', () => {
     }
   });
 
-  it('空骨架 → skipped，不调模型', async () => {
-    await runPreCompactCurator({ workspacePath: '/ws', skeleton: [], settings });
+  it('空来源不读取项目记忆，也不调用模型', async () => {
+    await runPreCompactCurator({ workspacePath: '/ws', foldedMessages: [], settings });
+    expect(readMemoryMdMock).not.toHaveBeenCalled();
     expect(runMemoryCuratorMock).not.toHaveBeenCalled();
-    expect(getLastCuratorOutcome('/ws')).toMatchObject({ kind: 'skipped', trigger: 'compact' });
+    expect(getLastCuratorOutcome('/ws')).toBeUndefined();
   });
 
   it('骨架行 → 素材含轮次问答，curator 被调一次', async () => {
     await runPreCompactCurator({
       workspacePath: '/ws',
-      skeleton: [{ userId: 'u1', q: '端口是几', a: '5432', droppedToolCalls: 2 }],
+      foldedMessages: foldedTurn('端口是几', '5432'),
       settings,
     });
     expect(runMemoryCuratorMock).toHaveBeenCalledTimes(1);
@@ -569,7 +587,7 @@ describe('pre-compact 卡点（无条件）', () => {
       });
       const pending = runPreCompactCurator({
         workspacePath: '/ws-timeout',
-        skeleton: [{ userId: 'u1', q: 'q', a: 'a' }],
+        foldedMessages: foldedTurn(),
         settings,
       });
       await vi.advanceTimersByTimeAsync(20_100);

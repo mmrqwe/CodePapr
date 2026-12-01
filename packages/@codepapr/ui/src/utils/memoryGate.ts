@@ -14,6 +14,8 @@
 
 import { TEST_COMMAND_PATTERN } from './contextClassification';
 
+export type ProjectMemoryScope = 'project' | 'roleplay';
+
 export interface GateMessage {
   id: string;
   role: 'user' | 'assistant' | 'error';
@@ -22,6 +24,7 @@ export interface GateMessage {
   synthetic?: boolean;
   hidden?: boolean;
   workMode?: string;
+  projectMemoryScope?: ProjectMemoryScope;
   /** checkpoint 消息等合成内容不带素材价值。 */
   contextCheckpoint?: unknown;
   toolInvocations?: Array<{
@@ -70,7 +73,7 @@ export function detectTurnMemorySignals(messages: readonly GateMessage[]): TurnM
       !message.hidden &&
       !message.contextCheckpoint
     ) {
-      const text = message.promptContent ?? message.content ?? '';
+      const text = message.content;
       if (CUE_PATTERN.test(text)) cue = true;
       if (CONSTRAINT_CUE_PATTERN.test(text)) constraint = true;
     }
@@ -101,6 +104,21 @@ export function shouldRunDeliveryCurator(signals: TurnMemorySignals): boolean {
   );
 }
 
+function isTurnBoundary(message: GateMessage): boolean {
+  return message.role === 'user' && !message.synthetic;
+}
+
+function isProjectTurn(message: GateMessage): boolean {
+  return isTurnBoundary(message) && !message.hidden && !message.contextCheckpoint &&
+    message.projectMemoryScope === 'project';
+}
+
+export function takeProjectMemoryTurn(messages: readonly GateMessage[]): readonly GateMessage[] {
+  if (!messages[0] || !isProjectTurn(messages[0])) return [];
+  const end = messages.findIndex((message, index) => index > 0 && isTurnBoundary(message));
+  return end === -1 ? messages : messages.slice(0, end);
+}
+
 /**
  * 交付卡点素材：本轮（含 goal 多迭代）的用户原话 + 最终 assistant 文本。
  * 用户消息截 1000 字、最终文本截 1500 字——curator 只需要结论层信息。
@@ -112,7 +130,7 @@ export function buildTurnMaterial(messages: readonly GateMessage[]): string {
   );
   const lastUser = realUsers[realUsers.length - 1];
   if (lastUser) {
-    const text = (lastUser.promptContent ?? lastUser.content).replace(/\s+/g, ' ').trim();
+    const text = compactLine(lastUser.content);
     lines.push(`User: ${text.slice(0, 1000)}`);
   }
   const finals = messages.filter(
@@ -125,36 +143,38 @@ export function buildTurnMaterial(messages: readonly GateMessage[]): string {
       m.workMode !== 'ask'
   );
   for (const final of finals.slice(-2)) {
-    const text = final.content.replace(/\s+/g, ' ').trim();
+    const text = compactLine(final.content);
     lines.push(`Assistant: ${text.slice(0, 1500)}`);
   }
   return lines.join('\n');
 }
 
-/** 压缩卡点素材：v4 骨架行（[第 n 轮] Q/A）+ 轮内活动行，已是最高密度形式。 */
-export interface SkeletonLike {
-  userId: string;
+interface ProjectMemoryRound {
   q: string;
   a: string;
-  droppedToolCalls?: number;
 }
 
-export function buildSkeletonMaterial(
-  skeleton: readonly SkeletonLike[],
-  options?: { activityText?: string; summaryBlock?: string }
-): string {
-  const lines: string[] = [];
-  if (options?.summaryBlock?.trim()) {
-    lines.push('（更早历史的既有摘要，供合并参考）');
-    lines.push(options.summaryBlock.trim().slice(0, 1500));
+/** Project curation uses the folded transcript, whose user messages identify each turn's scope. */
+export function buildProjectMemoryCompactionMaterial(messages: readonly GateMessage[]): string {
+  const entries: ProjectMemoryRound[] = [];
+  let entry: ProjectMemoryRound | undefined;
+  for (const message of messages) {
+    if (message.contextCheckpoint) {
+      entries.length = 0;
+      entry = undefined;
+    } else if (isTurnBoundary(message)) {
+      entry = isProjectTurn(message) ? { q: compactLine(message.content), a: '' } : undefined;
+      if (entry) entries.push(entry);
+    } else if (entry && message.role === 'assistant' && !message.synthetic && !message.hidden &&
+               message.workMode !== 'ask' && message.content.trim()) {
+      entry.a = compactLine(message.content);
+    }
   }
-  skeleton.forEach((entry, index) => {
-    lines.push(`[轮次 ${index + 1}] User: ${entry.q.slice(0, 400)}`);
-    lines.push(`Assistant: ${entry.a.slice(0, 600)}`);
-  });
-  if (options?.activityText?.trim()) {
-    lines.push('（本轮内步骤）');
-    lines.push(options.activityText.trim().slice(0, 800));
-  }
-  return lines.join('\n');
+  return entries.filter(({ q, a }) => q || a).map(({ q, a }, index) =>
+    `[轮次 ${index + 1}] User: ${q.slice(0, 400)}\nAssistant: ${a.slice(0, 600)}`
+  ).join('\n');
+}
+
+function compactLine(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
 }

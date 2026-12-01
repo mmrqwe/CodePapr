@@ -120,7 +120,9 @@ function buildBootstrapRefresher(
   return async () => {
     let bootstrap: string;
     try {
-      const memorySection = settings.agentToolProfile === 'minimal' ? undefined : await readMemory();
+      const memorySection = settings.agentToolProfile === 'minimal' || characterPrompt?.roleplay
+        ? undefined
+        : await readMemory();
       bootstrap = buildAgentSessionBootstrapPrompt(
         settings,
         workspacePath,

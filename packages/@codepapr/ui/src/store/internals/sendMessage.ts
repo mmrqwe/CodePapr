@@ -84,7 +84,8 @@ import {
   verifyCompactionLanded,
 } from './contextSurfaceStore';
 import { runPreCompactCurator, scheduleDeliveryCuratorForTurn } from './memoryTurnPipeline';
-import { applyEpochCompaction } from './epochCompaction';
+import { applyEpochCompaction, isSafeCheckpointInsert } from './epochCompaction';
+import { useCharactersStore } from '../charactersStore';
 import { createSessionProjectMemoryReader, resetSessionProjectMemory } from './sessionProjectMemory';
 import type { MidLoopCompactionCommit } from '../../agent/agentWorkerProtocol';
 import { loadSessionMessages, rememberLoadedMessageBatch, waitForPendingProjectStateSave } from '../../utils/projectStorage';
@@ -549,6 +550,9 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             // 压缩结果不得写入其它会话，也不得污染当前查看会话的视图。
             const compactSessionId = get().activeSessionId;
             const sessionMsgs = get().sessionMessages[compactSessionId ?? ''] ?? [];
+            const compactCharacter = compactSessionId
+              ? captureSessionCharacterPrompt(normalizedSettings, get().sessions, compactSessionId, mode)
+              : null;
             // 回合在飞时拒绝 /compact：slash 处理在 isLoading 守卫之前，
             // 并发压缩会与 mid-loop/回合后 commit 竞争同一 target generation。
             if (get().isLoading || turnInFlight) {
@@ -621,6 +625,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
                   trigger: 'manual',
                   sessionId: compactSessionId,
                   strategy: 'destroy',
+                  roleplay: compactCharacter?.roleplay,
                   settings: normalizedSettings,
                   workspacePath: workspaceForSlash ?? '',
                   commit: workspaceForSlash ? commitCheckpointOrdered : async () => true,
@@ -1071,16 +1076,27 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
           if (!optimisticSid) {
             get().newSession();
             optimisticSid = get().activeSessionId!;
+            ownerSessionId = optimisticSid;
           }
           turnSessionId = optimisticSid;
-          const characterPrompt = captureSessionCharacterPrompt(
+          let characterPrompt = captureSessionCharacterPrompt(
             normalizedSettings, get().sessions, optimisticSid, mode,
           );
+          if (!characterPrompt && mode === 'agent' && normalizedSettings.experimentalCharacters &&
+              !useCharactersStore.getState().loaded &&
+              get().sessions.some((session) => session.id === optimisticSid && session.activeCharacterId)) {
+            await waitForStartupRead(useCharactersStore.getState().loadCharacters());
+            if (!ownsPendingSend() || !useCharactersStore.getState().loaded) return false;
+            ensureNotStopped();
+            characterPrompt = captureSessionCharacterPrompt(normalizedSettings, get().sessions, optimisticSid, mode);
+          }
+          const roleplay = characterPrompt?.roleplay === true;
           const _userMsgId = createId();
           userMsg = {
             id: _userMsgId,
             role: 'user',
             workMode: mode,
+            projectMemoryScope: roleplay ? 'roleplay' : 'project',
             content: effectiveDisplay ?? effectiveInput,
             timestamp: Date.now(),
             images: persistedImages && persistedImages.length ? persistedImages : undefined,
@@ -1142,7 +1158,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             if (err instanceof DOMException && err.name === 'AbortError') throw err;
             // Cache not available - proceed without
           }
-          const memorySection = workspacePath && normalizedSettings.agentToolProfile !== 'minimal'
+          const memorySection = workspacePath && !roleplay && normalizedSettings.agentToolProfile !== 'minimal'
             ? await waitForStartupRead(createSessionProjectMemoryReader(workspacePath, optimisticSid)())
             : undefined;
           ensureNotStopped();
@@ -1182,15 +1198,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
               });
               throw new Error(validated.error);
             }
-            // v5 卡点 2（mid-loop 入口）：worker 生成的 v4 骨架同样先过 curator
-            // 再提交/replaceLog（超时 20s 由 pipeline 内部兜底，不阻塞换 epoch）。
-            await runPreCompactCurator({
-              workspacePath,
-              skeleton: commitPayload?.skeleton ?? [],
-              activityText: commitPayload?.activityText,
-              summaryBlock: commitPayload?.summaryBlock,
-              settings: normalizedSettings,
-            });
+            if (get().workspacePath !== workspacePath) throw new Error('Workspace changed during compaction');
             const liveMessages = get().sessionMessages[sid] ?? [];
             const insertIndex = findCheckpointInsertIndex(
               liveMessages,
@@ -1213,6 +1221,17 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
                 error,
               });
               throw error;
+            }
+            if (!roleplay) {
+              await runPreCompactCurator({
+                workspacePath,
+                foldedMessages: liveMessages.slice(0, insertIndex),
+                settings: normalizedSettings,
+              });
+            }
+            if (get().workspacePath !== workspacePath ||
+                !isSafeCheckpointInsert(liveMessages, get().sessionMessages[sid], insertIndex)) {
+              throw new Error('Conversation changed during compaction');
             }
             const checkpointMessage = commit.checkpointMessage as UIMessage;
             let appliedMessages: UIMessage[] | null = null;
@@ -2565,19 +2584,17 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
           // v5 卡点 1（交付）：双信号门 curator，fire-and-forget。只切「本回合」
           // 消息——历史里的旧「必须…」线索不该每回合重复触发。门未命中但文件
           // 达预算压力线时，同卡点内兜底跑 consolidate 纯整理（ADR-017）。
-          if (activeSessionId && get().workspacePath === workspacePath) {
+          if (!roleplay && activeSessionId && get().workspacePath === workspacePath) {
             const turnHistory = get().sessionMessages[activeSessionId] ?? [];
-            const anchorId = userMsg?.id;
-            const turnAnchorIndex = anchorId
-              ? turnHistory.findIndex((m) => m.id === anchorId)
-              : -1;
-            scheduleDeliveryCuratorForTurn({
-              workspacePath,
-              turnMessages:
-                turnAnchorIndex >= 0 ? turnHistory.slice(turnAnchorIndex) : turnHistory.slice(-6),
-              settings: normalizedSettings,
-              workMode: mode,
-            });
+            const turnAnchorIndex = turnHistory.findIndex((message) => message.id === userMsg?.id);
+            if (turnAnchorIndex >= 0) {
+              scheduleDeliveryCuratorForTurn({
+                workspacePath,
+                turnMessages: turnHistory.slice(turnAnchorIndex),
+                settings: normalizedSettings,
+                workMode: mode,
+              });
+            }
           }
           // #15：checkpoint 计划基于该数组计算；压缩模型调用期间用户可能
           // reset/清空/追加消息，应用前必须校验（见 isSafeCheckpointInsert）。

@@ -135,7 +135,7 @@ describe('applyEpochCompaction', () => {
     expect(runPreCompactCuratorMock).toHaveBeenCalledTimes(1);
     expect(runPreCompactCuratorMock.mock.calls[0]![0]).toMatchObject({
       workspacePath: '/ws',
-      skeleton: cp.message.contextCheckpoint!.skeleton,
+      foldedMessages: [baseMessages[0]],
     });
     expect(result).toEqual({ applied: true, committed: true, rebuiltAgent: null });
     expect((state.sessionMessages as Record<string, UIMessage[]>)['s1']!.map((m) => m.id)).toEqual([
@@ -154,6 +154,22 @@ describe('applyEpochCompaction', () => {
         checkpointMessageId: 'cp',
       })
     );
+  });
+
+  it('keeps a roleplay checkpoint in the session without reading or updating workspace memory', async () => {
+    const { state, set, get, messages: baseMessages } = makeStore();
+    const cp = checkpoint();
+    const commit = vi.fn(async () => true);
+    const result = await applyEpochCompaction(get, set, {
+      checkpoint: cp, baseMessages, trigger: 'manual', sessionId: 's1', strategy: 'destroy',
+      roleplay: true, settings: {} as never, workspacePath: '/ws', commit,
+    });
+
+    expect(result).toMatchObject({ applied: true, committed: true });
+    expect(runPreCompactCuratorMock).not.toHaveBeenCalled();
+    expect(loadMemorySectionMock).not.toHaveBeenCalled();
+    expect(state.sessionMessages).toEqual({ s1: [baseMessages[0], cp.message, baseMessages[1]] });
+    expect(commit).toHaveBeenCalledWith(expect.objectContaining({ payload: cp.message.contextCheckpoint }));
   });
 
   it('destroy：基座失效（并发清空）→ 不提交、不销毁，applied=false', async () => {

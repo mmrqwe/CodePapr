@@ -11,8 +11,8 @@ import {
   stripAvatarDataUrl,
 } from '../utils/characterAvatar';
 import { toast } from './toastStore';
-import { useAgentStore } from './agentStore';
-import { saveCurrentProjectState } from './internals/projectSnapshot';
+import { getWorkspaceSelectionRevision, useAgentStore } from './agentStore';
+import { clearSessionCharacterBindings, enqueueProjectStateSave, setSessionCharacter } from '../utils/projectStorage';
 
 interface CharacterState {
   loaded: boolean;
@@ -26,7 +26,35 @@ interface CharacterActions {
   loadCharacters: () => Promise<void>;
   upsertCharacter: (character: CharacterProfile) => Promise<boolean>;
   deleteCharacter: (characterId: string) => Promise<boolean>;
-  setActiveCharacter: (characterId: string | null) => Promise<void>;
+  setActiveCharacter: (characterId: string | null, target?: CharacterBindingTarget) => Promise<boolean>;
+}
+
+interface CharacterBindingTarget {
+  workspacePath: string;
+  workspaceRevision: number;
+  sessionId: string | null;
+  createdAt?: number;
+}
+
+export function captureCharacterBindingTarget(): CharacterBindingTarget {
+  const { workspacePath, activeSessionId, sessions } = useAgentStore.getState();
+  return {
+    workspacePath,
+    workspaceRevision: getWorkspaceSelectionRevision(),
+    sessionId: activeSessionId,
+    createdAt: sessions.find((session) => session.id === activeSessionId)?.createdAt,
+  };
+}
+
+function hasCharacterBindingTarget(target: CharacterBindingTarget): boolean {
+  const { workspacePath, activeSessionId, sessions } = useAgentStore.getState();
+  if (workspacePath !== target.workspacePath || getWorkspaceSelectionRevision() !== target.workspaceRevision) return false;
+  if (!target.sessionId) return activeSessionId === null;
+  return sessions.some((session) => session.id === target.sessionId && session.createdAt === target.createdAt);
+}
+
+export function isCharacterBindingTargetSelected(target: CharacterBindingTarget): boolean {
+  return hasCharacterBindingTarget(target) && useAgentStore.getState().activeSessionId === target.sessionId;
 }
 
 function buildStateFile(state: CharacterState): CharactersStateFile {
@@ -92,7 +120,7 @@ async function persistState(state: CharacterState): Promise<number | null> {
   }
 }
 
-function cleanupDeletedCharacter(characterId: string): void {
+function cleanupDeletedCharacter(characterId: string, workspacePath: string): void {
   pendingCharacterCleanup.add(characterId);
   const voices = import('@tauri-apps/api/core')
     .then(({ invoke }) => invoke('tts_delete_character_voices', { characterId }))
@@ -100,8 +128,11 @@ function cleanupDeletedCharacter(characterId: string): void {
   const activity = import('./characterActivityStore')
     .then(({ removeCharacterActivity }) => removeCharacterActivity(characterId))
     .catch((err) => console.warn('Failed to remove character activity:', err));
+  const bindings = workspacePath && enqueueProjectStateSave(workspacePath, () =>
+    clearSessionCharacterBindings(workspacePath, characterId)
+  ).catch((err) => console.warn('Failed to clear session character after delete:', err));
   // Avatar revisions can be referenced by a pending save or another role.
-  void Promise.allSettled([voices, activity]).then(() => {
+  void Promise.allSettled([voices, activity, bindings]).then(() => {
     pendingCharacterCleanup.delete(characterId);
   });
 }
@@ -170,53 +201,63 @@ export const useCharactersStore = create<CharacterState & CharacterActions>((set
     }
     return true;
   }),
-  deleteCharacter: (characterId) => enqueueMutation(async () => {
-    if (!get().loaded) {
-      await get().loadCharacters();
-    }
-    const previous = get();
-    if (!previous.loaded || !previous.characters.some((character) => character.id === characterId)) return false;
-    const characters = previous.characters.filter((character) => character.id !== characterId);
-    const revision = await persistState({ ...previous, characters });
-    if (revision === null) return false;
+  deleteCharacter: (characterId) => {
+    const { workspacePath } = useAgentStore.getState();
+    return enqueueMutation(async () => {
+      if (!get().loaded) {
+        await get().loadCharacters();
+      }
+      const previous = get();
+      if (!previous.loaded || !previous.characters.some((character) => character.id === characterId)) return false;
+      const characters = previous.characters.filter((character) => character.id !== characterId);
+      const revision = await persistState({ ...previous, characters });
+      if (revision === null) return false;
 
-    set((state) => ({
-      characters,
-      revision,
-      activeCharacterId: state.activeCharacterId === characterId ? null : state.activeCharacterId,
-    }));
-    cleanupDeletedCharacter(characterId);
-    try {
-      useAgentStore.setState((s) => ({
-        sessions: s.sessions.map((session) =>
-          session.activeCharacterId === characterId
+      set((state) => ({
+        characters,
+        revision,
+        activeCharacterId: state.activeCharacterId === characterId ? null : state.activeCharacterId,
+      }));
+      cleanupDeletedCharacter(characterId, workspacePath);
+      if (useAgentStore.getState().workspacePath === workspacePath) {
+        useAgentStore.setState((state) => {
+          const clearBinding = (session: typeof state.sessions[number]) => session.activeCharacterId === characterId
             ? { ...session, activeCharacterId: null }
-            : session
-        ),
-      }));
-      saveCurrentProjectState(useAgentStore.getState());
-    } catch (err) {
-      console.warn('Failed to clear session character after delete:', err);
-    }
-    return true;
-  }),
-  setActiveCharacter: async (characterId) => {
-    if (!get().loaded) {
-      await get().loadCharacters();
-    }
-    if (!get().loaded) return;
-    set({ activeCharacterId: characterId });
+            : session;
+          return { sessions: state.sessions.map(clearBinding), archivedSessions: state.archivedSessions.map(clearBinding) };
+        });
+      }
+      return true;
+    });
+  },
+  setActiveCharacter: async (characterId, target = captureCharacterBindingTarget()) => {
+    const { workspacePath, sessionId, createdAt } = target;
+    if (!get().loaded) await get().loadCharacters();
+    const canBind = () => get().loaded && hasCharacterBindingTarget(target)
+      && (characterId === null || get().characters.some((character) => character.id === characterId));
+    const bind = async () => {
+      if (!canBind()) return false;
+      if (workspacePath && sessionId && createdAt !== undefined) {
+        await setSessionCharacter(workspacePath, sessionId, createdAt, characterId);
+      }
+      if (!canBind()) return false;
+      if (sessionId) {
+        useAgentStore.setState((state) => ({
+          sessions: state.sessions.map((session) => session.id === sessionId
+            ? { ...session, activeCharacterId: characterId }
+            : session),
+        }));
+      }
+      if (!isCharacterBindingTargetSelected(target)) return false;
+      set({ activeCharacterId: characterId });
+      return true;
+    };
     try {
-      const sessionId = useAgentStore.getState().activeSessionId;
-      if (!sessionId) return;
-      useAgentStore.setState((s) => ({
-        sessions: s.sessions.map((session) =>
-          session.id === sessionId ? { ...session, activeCharacterId: characterId } : session
-        ),
-      }));
-      saveCurrentProjectState(useAgentStore.getState());
+      return workspacePath && sessionId ? await enqueueProjectStateSave(workspacePath, bind) : await bind();
     } catch (err) {
       console.warn('Failed to bind character to the current session:', err);
+      if (isCharacterBindingTargetSelected(target)) toast.error('角色绑定保存失败，请重试。');
+      return false;
     }
   },
 }));
@@ -247,22 +288,10 @@ export function applySessionCharacterMap<T extends { id: string; activeCharacter
   map: Record<string, string | null> | undefined
 ): T[] {
   if (!map) return sessions;
-  return sessions.map((session) => ({
+  return sessions.map((session) => session.activeCharacterId !== undefined ? session : ({
     ...session,
     activeCharacterId: Object.prototype.hasOwnProperty.call(map, session.id)
       ? map[session.id] ?? null
-      : session.activeCharacterId ?? null,
+      : null,
   }));
-}
-
-export function sessionActiveCharacterMap(
-  sessions: { id: string; activeCharacterId?: string | null }[]
-): Record<string, string> {
-  const map: Record<string, string> = {};
-  for (const session of sessions) {
-    if (session.activeCharacterId) {
-      map[session.id] = session.activeCharacterId;
-    }
-  }
-  return map;
 }

@@ -466,6 +466,7 @@ function serializeProjectState(state: ProjectStateSnapshot): string {
   return JSON.stringify(
     {
       ...state,
+      sessions: state.sessions.map(withoutSessionCharacterBinding),
       version: 1,
       updatedAt: Date.now(),
     },
@@ -507,8 +508,28 @@ export async function saveProjectStateDirect(
 export async function saveSession(workspacePath: string, session: ProjectSessionMeta): Promise<void> {
   await invoke('save_session', {
     workspacePath: workspacePath.trim(),
-    sessionJson: JSON.stringify(session),
+    sessionJson: JSON.stringify(withoutSessionCharacterBinding(session)),
   });
+}
+
+function withoutSessionCharacterBinding(session: ProjectSessionMeta): ProjectSessionMeta {
+  const { activeCharacterId: _activeCharacterId, ...metadata } = session;
+  return metadata;
+}
+
+export async function setSessionCharacter(
+  workspacePath: string,
+  sessionId: string,
+  expectedCreatedAt: number,
+  characterId: string | null,
+): Promise<void> {
+  await invoke('set_session_character', {
+    workspacePath: workspacePath.trim(), sessionId, expectedCreatedAt, characterId,
+  });
+}
+
+export async function clearSessionCharacterBindings(workspacePath: string, characterId: string): Promise<void> {
+  await invoke('clear_session_character_bindings', { workspacePath: workspacePath.trim(), characterId });
 }
 
 interface SessionListResult {
@@ -593,7 +614,7 @@ export async function saveMessageBatch(
   const { revision } = await invoke<{ revision: string }>('save_message_batch', {
     workspacePath: path,
     sessionId: session.id,
-    sessionJson: JSON.stringify(session),
+    sessionJson: JSON.stringify(withoutSessionCharacterBinding(session)),
     messagesJson,
     expectedRevision: baseline.revision ?? null,
   });

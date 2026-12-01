@@ -93,7 +93,7 @@ export interface EpochRebuildContext {
 
 export type EpochCompactionParams =
   | (EpochCompactionCommon & { strategy?: 'rebuild'; rebuild: EpochRebuildContext })
-  | (EpochCompactionCommon & { strategy: 'destroy' });
+  | (EpochCompactionCommon & { strategy: 'destroy'; roleplay?: boolean });
 
 export interface EpochCompactionResult {
   /** checkpoint 通过基座校验并已写入消息数组。 */
@@ -120,18 +120,15 @@ export async function applyEpochCompaction(
   } = params;
   const strategy = params.strategy ?? 'rebuild';
   const rebuildContext = params.strategy === 'destroy' ? null : params.rebuild;
+  const roleplay = params.strategy === 'destroy' ? params.roleplay : rebuildContext?.runtimeAgentConfig.characterPrompt?.roleplay;
   const readMemory = createSessionProjectMemoryReader(workspacePath, sid, rebuildContext?.runtimeAgentConfig.memorySection);
 
-  // 卡点 2（pre-compact）：素材=本次将折叠的骨架；写入发生在 epoch 重渲染
-  // Bootstrap 之前 → 新记忆随本 epoch 立即生效。无工作区（如未打开项目时的
-  // /compact）没有记忆文件可维护，跳过。
-  if (workspacePath.trim()) {
-    const preCompactPayload = checkpoint.message.contextCheckpoint;
+  // The checkpoint is still used for chat. For project memory, use the raw folded turns.
+  if (workspacePath.trim() && !roleplay && get().workspacePath === workspacePath &&
+      isSafeCheckpointInsert(baseMessages, get().sessionMessages[sid], checkpoint.insertIndex)) {
     await runPreCompactCurator({
       workspacePath,
-      skeleton: preCompactPayload?.skeleton ?? [],
-      activityText: preCompactPayload?.activityText,
-      summaryBlock: preCompactPayload?.summaryBlock,
+      foldedMessages: baseMessages.slice(0, checkpoint.insertIndex),
       settings,
     });
   }
@@ -154,7 +151,7 @@ export async function applyEpochCompaction(
     // 旧快照。刷新失败非致命：沿用旧 Bootstrap。
     let epochBootstrap = fallbackBootstrapPrompt;
     try {
-      const epochMemorySection = settings.agentToolProfile === 'minimal' ? undefined : await readMemory();
+      const epochMemorySection = settings.agentToolProfile === 'minimal' || roleplay ? undefined : await readMemory();
       epochBootstrap = buildAgentSessionBootstrapPrompt(
         settings,
         workspacePath,

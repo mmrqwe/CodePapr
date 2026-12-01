@@ -13,7 +13,7 @@
  * Prereqs: cargo build -p codepapr-cli -p codepapr-server && npm run build:sidecar -w @codepapr/ui
  * Run: node scripts/harness-smoke.mjs [scenario label substring]   (from the repo root)
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -737,6 +737,51 @@ async function scenarioDurableMemory() {
   }
 }
 
+async function scenarioNamedRoleplayMemory() {
+  const memory = '# Shared workspace memory\n- workspace-memory-only-fixture\n';
+  const ws = makeWorkspace({ '.CodePapr/MEMORY.md': memory });
+  const sessionId = 'roleplay-memory-fixture';
+  const rpc = (method, params) => {
+    const host = spawnSync(serverPath, ['-C', ws], {
+      input: `${JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })}\n`,
+      encoding: 'utf8', timeout: 15_000,
+    });
+    if (host.error || host.status !== 0) throw new Error(`Fixture host failed: ${host.error ?? host.stderr}`);
+    const reply = host.stdout.trim().split('\n').map(JSON.parse).find((message) => message.id === 1);
+    if (!reply || reply.error) throw new Error(`Fixture RPC failed: ${JSON.stringify(reply)}`);
+    return reply.result;
+  };
+  rpc('db/saveDesktopSession', {
+    sessionId, expectedRevision: null,
+    sessionJson: JSON.stringify({ id: sessionId, name: 'Private scene', provider: 'openai', model: 'mock-model', createdAt: 1 }),
+    messagesJson: JSON.stringify([
+      { id: 'story-user', role: 'user', content: 'fable-history-only-fixture', timestamp: 1, projectMemoryScope: 'roleplay' },
+      { id: 'story-reply', role: 'assistant', content: 'The story continues.', timestamp: 2 },
+    ]),
+  });
+  const provider = await startMockProvider([sseContent('The scene remains in this story.')]);
+  try {
+    const args = [
+      'run', '--session-id', sessionId, '-p', 'openai', '-m', 'mock-model', '--api-key', 'k',
+      '--base-url', provider.url, '--timeout-ms', '30000', '--tools-preset', 'default',
+    ];
+    const first = await runCli(ws, [...args, 'Please remember the fable ending.']);
+    const request = JSON.stringify(provider.requests[0] ?? {});
+    check('CLI continues the story without shared memory or a curator call', first.code === 0
+      && provider.requests.length === 1 && request.includes('fable-history-only-fixture')
+      && !request.includes('workspace-memory-only-fixture')
+      && fs.readFileSync(path.join(ws, '.CodePapr', 'MEMORY.md'), 'utf8') === memory, `code=${first.code}`);
+    fs.writeFileSync(path.join(ws, '.CodePapr', 'MEMORY.md'), memory + 'x'.repeat(64_000));
+    const next = await runCli(ws, [...args, 'Continue the fable.']);
+    const rows = JSON.parse(rpc('db/loadSessionSnapshot', { sessionId }).messagesJson);
+    check('fresh CLI retains the private scope and skips the oversized memory read', next.code === 0
+      && !next.stderr.includes('project memory could not be read') && provider.requests.length === 2
+      && rows.filter((row) => row.role === 'user').at(-1)?.projectMemoryScope === 'roleplay', `code=${next.code}`);
+  } finally {
+    provider.close();
+  }
+}
+
 const scenarios = [
   ['completed run', scenarioCompletedRun],
   ['ask cannot write', scenarioAskCannotWrite],
@@ -758,6 +803,7 @@ const scenarios = [
   ['unexpected sidecar exit', scenarioSidecarExit],
   ['project memory', scenarioProjectMemory],
   ['durable CLI memory', scenarioDurableMemory],
+  ['named roleplay memory', scenarioNamedRoleplayMemory],
 ];
 
 const filter = process.argv[2];

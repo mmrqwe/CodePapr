@@ -3742,6 +3742,50 @@ describe('useAgentStore.sendMessage', () => {
       }
     });
 
+    it('keeps roleplay in chat without loading shared project memory', async () => {
+      const character = { ...createEmptyCharacter(), name: 'Fable Voice', interactionMode: 'roleplay' as const };
+      const characterState = useCharactersStore.getState();
+      const chat = vi.fn(async (_input: string) => createAgentResponse('The tower is silver.'));
+      const agent = createMockAgent({ chat });
+      setCrashRecoveryState(agent);
+      createAgentMock.mockReturnValue(agent);
+      const loadCharacters = vi.fn(async () => {
+        useCharactersStore.setState({ characters: [character], loaded: true });
+      });
+      useCharactersStore.setState({ characters: [], activeCharacterId: character.id, loaded: false, loadCharacters });
+      const sessionId = useAgentStore.getState().activeSessionId!;
+      useAgentStore.setState((state) => ({
+        settings: { ...state.settings, experimentalCharacters: true },
+        sessions: state.sessions.map((session) => session.id === sessionId
+          ? { ...session, activeCharacterId: character.id }
+          : session),
+        _agent: null,
+      }));
+      const invoke = invokeMock.getMockImplementation()!;
+      const loadProjectMemory = vi.fn(async () => '# Workspace secrets fixture');
+      invokeMock.mockImplementation((command, args) => command === 'read_memory_file'
+        ? loadProjectMemory()
+        : invoke(command, args));
+
+      try {
+        await expect(useAgentStore.getState().sendMessage('Remember the tower', undefined, 'agent')).resolves.toBe(true);
+        expect(loadCharacters).toHaveBeenCalledOnce();
+        const bootstrap = createAgentMock.mock.calls[0]?.[5]?.sessionBootstrapPrompt;
+        expect(bootstrap).toContain('Fable Voice');
+        expect(bootstrap).not.toContain('Workspace secrets fixture');
+        expect(chat.mock.calls[0]?.[0]).toContain('Remember the tower');
+        const messages = useAgentStore.getState().sessionMessages[sessionId];
+        expect(messages).toEqual(expect.arrayContaining([
+          expect.objectContaining({ role: 'user', content: 'Remember the tower', projectMemoryScope: 'roleplay' }),
+          expect.objectContaining({ role: 'assistant', content: 'The tower is silver.' }),
+        ]));
+        expect(loadProjectMemory).not.toHaveBeenCalled();
+      } finally {
+        invokeMock.mockImplementation(invoke);
+        useCharactersStore.setState(characterState);
+      }
+    });
+
     it('starts a pending turn with its own character after another session is selected', async () => {
       const first = { ...createEmptyCharacter(), name: 'Original Persona', postHistoryInstructions: 'Original note.' };
       const second = { ...createEmptyCharacter(), name: 'Other Persona', postHistoryInstructions: 'Other note.' };
@@ -5498,7 +5542,7 @@ describe('session lazy loading and LRU cache', () => {
     useAgentStore.setState((state) => ({
       ...state,
       workspacePath: '/tmp/codepapr-test',
-      sessions: [createSessionMeta('s-1', 2), createSessionMeta('s-2', 1)],
+      sessions: [createSessionMeta('s-1', 2), { ...createSessionMeta('s-2', 1), activeCharacterId: 'archived-role' }],
       archivedSessions: [],
       activeSessionId: 's-1',
       sessionMessages: { 's-1': [], 's-2': [] },
@@ -5517,6 +5561,7 @@ describe('session lazy loading and LRU cache', () => {
     const state = useAgentStore.getState();
     expect(state.sessions.map((session) => session.id)).toEqual(['s-1']);
     expect(state.archivedSessions.map((session) => session.id)).toEqual(['s-2']);
+    expect(state.archivedSessions[0]?.activeCharacterId).toBe('archived-role');
     expect(state._sessionLru).toEqual(['s-1']);
     expect(state.sessionMessages['s-2']).toBeUndefined();
     expect(archiveSessionByIdMock).toHaveBeenCalledWith('/tmp/codepapr-test', 's-2');
@@ -5530,17 +5575,24 @@ describe('session lazy loading and LRU cache', () => {
     );
   });
 
-  it('restoreArchivedSession 把会话放回侧栏', async () => {
+  it('restores the native role after an archived list reload and leaves unrelated sessions intact', async () => {
     useAgentStore.setState((state) => ({
       ...state,
       workspacePath: '/tmp/codepapr-test',
-      sessions: [createSessionMeta('s-1', 2)],
-      archivedSessions: [{ ...createSessionMeta('s-2', 1), archivedAt: 9 }],
+      sessions: [{ ...createSessionMeta('s-1', 2), activeCharacterId: 'local-current' }],
+      archivedSessions: [],
       activeSessionId: 's-1',
       sessionMessages: { 's-1': [] },
     }));
     restoreSessionByIdMock.mockClear();
+    loadArchivedSessionsMock.mockResolvedValueOnce([{ ...createSessionMeta('s-2', 1), archivedAt: 9, activeCharacterId: 'old-archived' }]);
+    loadSessionsMock.mockResolvedValueOnce([
+      { ...createSessionMeta('s-1', 2), activeCharacterId: 'stale-other' },
+      { ...createSessionMeta('s-2', 1), updatedAt: 10, archivedAt: null, activeCharacterId: 'restored-role' },
+    ]);
 
+    await useAgentStore.getState().loadArchivedSessions();
+    expect(useAgentStore.getState().archivedSessions[0]?.activeCharacterId).toBe('old-archived');
     await useAgentStore.getState().restoreArchivedSession('s-2');
 
     const state = useAgentStore.getState();
@@ -5548,6 +5600,57 @@ describe('session lazy loading and LRU cache', () => {
     expect(state.sessions.map((session) => session.id)).toEqual(['s-2', 's-1']);
     expect(state.archivedSessions).toEqual([]);
     expect(state.sessions.find((session) => session.id === 's-2')?.archivedAt ?? null).toBeNull();
+    expect(state.sessions.map((session) => session.activeCharacterId)).toEqual(['restored-role', 'local-current']);
+    expect(saveProjectStateDirectMock).not.toHaveBeenCalled();
+  });
+
+  it('honors explicit null in normalized role lists and uses legacy metadata only for omitted fields', async () => {
+    loadSessionsMock.mockResolvedValueOnce([
+      { ...createSessionMeta('s-1', 1), activeCharacterId: null },
+      createSessionMeta('s-2', 2),
+    ]);
+    loadAllProjectMetaMock.mockResolvedValue({
+      active_session_id: 's-1',
+      session_active_characters: { 's-1': 'stale-active', 's-2': 'legacy-active', 's-3': 'stale-archive', 's-4': 'legacy-archive' },
+    });
+    await useAgentStore.getState().openWorkspace('/tmp/role-metadata');
+    expect(useAgentStore.getState().sessions.map((session) => session.activeCharacterId)).toEqual([null, 'legacy-active']);
+    expect(saveProjectMetaMock.mock.calls.map(([, key]) => key)).not.toContain('session_active_characters');
+
+    loadArchivedSessionsMock.mockResolvedValueOnce([
+      { ...createSessionMeta('s-3', 4), activeCharacterId: null, archivedAt: 9 },
+      { ...createSessionMeta('s-4', 3), archivedAt: 8 },
+    ]);
+    await useAgentStore.getState().loadArchivedSessions();
+    expect(useAgentStore.getState().archivedSessions.map((session) => session.activeCharacterId)).toEqual([null, 'legacy-archive']);
+  });
+
+  it('does not publish archived results or restored rows after a workspace change', async () => {
+    useAgentStore.setState({ workspacePath: '/tmp/original-archive', archivedSessions: [] });
+    let settleList!: (value: ProjectSessionMeta[]) => void;
+    let settleRestore!: () => void;
+    loadArchivedSessionsMock.mockClear();
+    restoreSessionByIdMock.mockClear();
+    loadArchivedSessionsMock.mockImplementationOnce(() => new Promise((resolve) => { settleList = resolve; }));
+    restoreSessionByIdMock.mockImplementationOnce(() => new Promise((resolve) => { settleRestore = () => resolve(undefined); }));
+
+    const archived = useAgentStore.getState().loadArchivedSessions();
+    const restored = useAgentStore.getState().restoreArchivedSession('shared-id');
+    await vi.waitFor(() => {
+      expect(loadArchivedSessionsMock).toHaveBeenCalledOnce();
+      expect(restoreSessionByIdMock).toHaveBeenCalledOnce();
+    });
+    useAgentStore.getState().setWorkspacePath('/tmp/current-archive');
+    useAgentStore.setState({
+      sessions: [{ ...createSessionMeta('shared-id', 4), activeCharacterId: 'current-active' }],
+      archivedSessions: [{ ...createSessionMeta('other', 5), activeCharacterId: 'current-archive' }],
+    });
+    settleList([{ ...createSessionMeta('shared-id', 1), activeCharacterId: 'other-workspace' }]);
+    settleRestore();
+    await Promise.all([archived, restored]);
+    expect(useAgentStore.getState().sessions[0]?.activeCharacterId).toBe('current-active');
+    expect(useAgentStore.getState().archivedSessions[0]?.activeCharacterId).toBe('current-archive');
+    expect(loadSessionsMock).not.toHaveBeenCalled();
   });
 
   it('deleteArchivedSession 直接 purge 归档会话', () => {

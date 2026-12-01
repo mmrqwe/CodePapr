@@ -35,6 +35,7 @@ import {
   restoreSessionById,
   deleteSessionById,
   loadArchivedSessions as loadArchivedSessionsFromDb,
+  type ProjectSessionMeta,
 } from '../utils/projectStorage';
 import { getContextSurfaceCached, forgetContextSurface, hydrateSessionContext } from './internals/contextSurfaceStore';
 import { runProjectDiagnostics } from '../utils/projectDiagnostics';
@@ -219,6 +220,17 @@ let appAgentEnsureInFlight: Promise<AgentRuntimeHandle> | null = null;
 // openWorkspace 的工作区身份令牌：每次打开递增；异步加载完成后凭令牌判断
 // 是否仍是当前工作区，防止旧加载结果覆盖新工作区（读旧覆新）。
 let openWorkspaceSeq = 0;
+let archivedSessionsLoadSeq = 0;
+
+export function getWorkspaceSelectionRevision(): number {
+  return openWorkspaceSeq;
+}
+
+async function loadLegacySessionBindings(path: string, sessions: ProjectSessionMeta[]): Promise<ProjectSessionMeta[]> {
+  if (sessions.every((session) => session.activeCharacterId !== undefined)) return sessions;
+  const meta = await loadAllProjectMeta(path).catch(() => ({}) as Record<string, unknown>);
+  return applySessionCharacterMap(sessions, meta.session_active_characters as Record<string, string | null> | undefined);
+}
 
 /** 销毁当前 agent 句柄（回收 Worker 进程 / 心跳定时器 / 事件监听器）。
  *  所有把 _agent 置 null 或替换掉的路径都必须先调用它，否则每个被丢弃的
@@ -622,6 +634,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
         disposeWorkspaceAgents(get);
         const previousPath = get().workspacePath;
         if (previousPath !== path) {
+          openWorkspaceSeq += 1;
           resetWorkspaceEphemeralState(previousPath);
           resetSendMessageWorkspaceGuards();
         }
@@ -631,6 +644,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
           }
           return createWorkspaceResetPatch(path);
         });
+        if (previousPath !== path) syncActiveCharacterFromSession(null);
         if (path) {
           void grantWorkspaceAssetScope(path);
           void get()._loadProjectConfig(path);
@@ -771,11 +785,18 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
           loadedHistoryRevision = undefined;
           console.warn('[CodePapr] 从新表加载失败，回退到旧格式:', metaErr);
           const snapshot = normalizeProjectSnapshot(await loadProjectState(normalizedWorkspacePath));
-          sessions = snapshot.sessions.map((meta) => ({
-            ...meta,
-            provider: normalizeSessionProvider(meta.provider),
-            updatedAt: meta.updatedAt ?? meta.createdAt,
-          }));
+          const normalizedById = new Map(sessions.map((session) => [session.id, session]));
+          sessions = snapshot.sessions.map((meta) => {
+            const normalized = normalizedById.get(meta.id);
+            return {
+              ...meta,
+              provider: normalizeSessionProvider(meta.provider),
+              updatedAt: meta.updatedAt ?? meta.createdAt,
+              activeCharacterId: normalized?.createdAt === meta.createdAt && normalized.activeCharacterId !== undefined
+                ? normalized.activeCharacterId
+                : meta.activeCharacterId,
+            };
+          });
           activeSessionId = snapshot.activeSessionId;
           // Keep only the active session's messages resident; the rest are
           // loaded on demand (see selectSession).
@@ -1472,14 +1493,17 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
         const running = get();
         const session = running.sessions.find((item) => item.id === id);
         if (!session) return;
+        const workspaceSeq = openWorkspaceSeq;
         if (running.workspacePath) {
-          void archiveSessionById(running.workspacePath, id).catch((err) => {
+          void enqueueProjectStateSave(running.workspacePath, () => archiveSessionById(running.workspacePath, id)).catch((err) => {
+            if (workspaceSeq !== openWorkspaceSeq || get().workspacePath !== running.workspacePath) return;
             const message = `${getTranslation(get().settings.lang).archiveFailed}：${
               err instanceof Error ? err.message : String(err)
             }`;
             toast.error(message);
           });
         }
+        archivedSessionsLoadSeq += 1;
         detachSessionFromUi(get, set, id);
         set((s) => ({
           archivedSessions: [
@@ -1492,14 +1516,22 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
 
       loadArchivedSessions: async () => {
         const path = get().workspacePath;
+        const workspaceSeq = openWorkspaceSeq;
+        const loadSeq = ++archivedSessionsLoadSeq;
+        const isCurrent = () => loadSeq === archivedSessionsLoadSeq
+          && workspaceSeq === openWorkspaceSeq && get().workspacePath === path;
         if (!path) {
           set({ archivedSessions: [] });
           return;
         }
         try {
-          const list = await loadArchivedSessionsFromDb(path);
+          await waitForPendingProjectStateSave(path);
+          if (!isCurrent()) return;
+          const list = await loadLegacySessionBindings(path, await loadArchivedSessionsFromDb(path));
+          if (!isCurrent()) return;
           set({ archivedSessions: normalizeSessionMetaList(list) });
         } catch (err) {
+          if (!isCurrent()) return;
           console.warn(
             '[CodePapr] 加载归档会话失败:',
             err instanceof Error ? err.message : err
@@ -1510,45 +1542,39 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
 
       restoreArchivedSession: async (id) => {
         const path = get().workspacePath;
+        const workspaceSeq = openWorkspaceSeq;
+        const isCurrent = () => workspaceSeq === openWorkspaceSeq && get().workspacePath === path;
+        let restored: ProjectSessionMeta | undefined;
         if (path) {
           try {
-            await restoreSessionById(path, id);
+            restored = await enqueueProjectStateSave(path, async () => {
+              await restoreSessionById(path, id);
+              if (!isCurrent()) return undefined;
+              const list = await loadSessions(path);
+              return (await loadLegacySessionBindings(path, list.filter((session) => session.id === id)))[0];
+            });
           } catch (err) {
+            if (!isCurrent()) return;
             const message = `${getTranslation(get().settings.lang).restoreFailed}：${
               err instanceof Error ? err.message : String(err)
             }`;
             toast.error(message);
             return;
           }
+        } else {
+          const archived = get().archivedSessions.find((item) => item.id === id);
+          if (archived) restored = { ...archived, archivedAt: null, updatedAt: Date.now() };
         }
-        const archived = get().archivedSessions.find((item) => item.id === id);
-        const now = Date.now();
-        if (archived) {
-          const restored: SessionMeta = {
-            ...archived,
-            archivedAt: null,
-            updatedAt: now,
-          };
-          set((s) => ({
-            sessions: normalizeSessionMetaList([
-              restored,
-              ...s.sessions.filter((item) => item.id !== id),
-            ]),
-            archivedSessions: s.archivedSessions.filter((item) => item.id !== id),
-          }));
-        } else if (path) {
-          try {
-            const list = await loadSessions(path);
-            set({ sessions: normalizeSessionMetaList(list) });
-            await get().loadArchivedSessions();
-          } catch (err) {
-            console.warn(
-              '[CodePapr] 恢复后刷新会话列表失败:',
-              err instanceof Error ? err.message : err
-            );
-          }
+        if (!isCurrent() || !restored) return;
+        const session = restored;
+        archivedSessionsLoadSeq += 1;
+        set((s) => ({
+          sessions: normalizeSessionMetaList([session, ...s.sessions.filter((item) => item.id !== id)]),
+          archivedSessions: s.archivedSessions.filter((item) => item.id !== id),
+        }));
+        if (get().activeSessionId === id) {
+          syncActiveCharacterFromSession(session.activeCharacterId);
         }
-        saveCurrentProjectState(get());
       },
 
       deleteArchivedSession: (id) => {

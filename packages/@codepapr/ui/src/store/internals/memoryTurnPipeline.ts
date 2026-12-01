@@ -8,7 +8,7 @@
  *   （绝不含工具输出）。
  * - 卡点 2（pre-compact）：epoch 提交前，无条件、带超时 await curator；文件达
  *   压力线时同样切 consolidate 模式。素材 = 本次压缩将折叠的 v4 骨架
- *   （[轮次 n] Q/A + 轮内步骤行）。压缩本来就重置前缀缓存，这一刀的缓存成本
+ *   中来源明确的项目问答。压缩本来就重置前缀缓存，这一刀的缓存成本
  *   为零；且写入发生在 epoch 重渲染 Bootstrap 之前，新记忆立刻随 epoch 生效。
  *
  * 两个卡点都绝不抛错、绝不阻塞主流程（AbortError 除外语义在这里不适用：curator
@@ -22,11 +22,11 @@
 import type { CompactionSettings, UIMessage } from './types';
 import type { WorkMode } from '../../utils/agentPrompts';
 import {
-  buildSkeletonMaterial,
+  buildProjectMemoryCompactionMaterial,
   buildTurnMaterial,
   detectTurnMemorySignals,
   shouldRunDeliveryCurator,
-  type SkeletonLike,
+  takeProjectMemoryTurn,
 } from '../../utils/memoryGate';
 import { getMemoryMdPressure, readMemoryMd } from '../../utils/memoryFile';
 import {
@@ -336,12 +336,14 @@ export async function runDeliveryCuratorForTurn(params: {
   if (params.workMode === 'ask') {
     return;
   }
+  const turnMessages = takeProjectMemoryTurn(params.turnMessages);
+  if (turnMessages.length === 0) return;
   await runCuratorSafe({
     workspacePath: params.workspacePath,
-    material: buildTurnMaterial(params.turnMessages as never),
+    material: buildTurnMaterial(turnMessages),
     settings: params.settings,
     trigger: 'turn',
-    signals: detectTurnMemorySignals(params.turnMessages as never),
+    signals: detectTurnMemorySignals(turnMessages),
   });
 }
 
@@ -356,21 +358,17 @@ export function scheduleDeliveryCuratorForTurn(params: {
 }
 
 /**
- * 卡点 2：pre-compact 触发（无条件 + 超时）。在 epoch 重渲染 Bootstrap **之前**
+ * 卡点 2：pre-compact 只整理可确认属于项目的折叠问答。在 epoch 重渲染 Bootstrap **之前**
  * await，让 curator 写入的新记忆随本 epoch 立即生效；超时则 abort 在飞会话，
  * 本轮记忆保持压缩前状态（落后一个 epoch，面板状态行显示 timeout）。
  */
 export async function runPreCompactCurator(params: {
   workspacePath: string;
-  skeleton: readonly SkeletonLike[];
-  activityText?: string;
-  summaryBlock?: string;
+  foldedMessages: readonly UIMessage[];
   settings: CompactionSettings;
 }): Promise<void> {
-  const material = buildSkeletonMaterial(params.skeleton, {
-    activityText: params.activityText,
-    summaryBlock: params.summaryBlock,
-  });
+  const material = buildProjectMemoryCompactionMaterial(params.foldedMessages);
+  if (!material) return;
   await runCuratorSafe({
     workspacePath: params.workspacePath,
     material,

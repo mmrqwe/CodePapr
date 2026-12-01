@@ -3,6 +3,7 @@ import type { WorkMode } from '../../utils/agentPrompts';
 import type { TaskModelRoute } from '../../utils/modelRouting';
 import type { ContextCheckpointPayload } from '../../utils/contextCompaction';
 import type { ContextCheckpointPayloadV3 } from '../../utils/contextCheckpointState';
+import type { ProjectMemoryScope } from '../../utils/memoryGate';
 import type { McpSettings } from '../../utils/mcpTypes';
 import type { AgentDefinition, AgentToolProfile, EditHistory, SkillDefinition } from '@codepapr/core';
 import type { CacheValidator, RequestBuilder } from '@codepapr/api';
@@ -305,6 +306,8 @@ export interface UIMessage {
   id: string;
   role: 'user' | 'assistant' | 'error';
   workMode?: WorkMode;
+  /** Captured on the user message when a turn is submitted. */
+  projectMemoryScope?: ProjectMemoryScope;
   content: string;
   promptContent?: string;
   reasoningContent?: string;

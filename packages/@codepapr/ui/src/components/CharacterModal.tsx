@@ -5,7 +5,7 @@ import { save } from '@tauri-apps/plugin-dialog';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from '../store/toastStore';
 import { useAgentStore } from '../store/agentStore';
-import { getCharacterById, useCharactersStore } from '../store/charactersStore';
+import { captureCharacterBindingTarget, getCharacterById, isCharacterBindingTargetSelected, useCharactersStore } from '../store/charactersStore';
 import { runCachedModelRequest } from '../utils/cachedModelRequest';
 import { buildProviderInstance } from '../store/internals/providerFactory';
 import { resolveProviderName } from '../store/internals/settingsNormalizer';
@@ -287,6 +287,7 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
 
   const handleEnable = async (id: string) => {
     if (saving || avatarLoading || voiceUploading) return;
+    const target = captureCharacterBindingTarget();
     const enabling = activeCharacterId !== id;
     if (enabling && editing && editing.id === id && isDirty(editing)) {
       // Persist the draft first: prompts and TTS read the stored card, so
@@ -294,8 +295,8 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
       const saved = await handleSave();
       if (!saved) return;
     }
-    await setActiveCharacter(enabling ? id : null);
-    if (enabling) {
+    const bound = await setActiveCharacter(enabling ? id : null, target);
+    if (bound && enabling && isCharacterBindingTargetSelected(target)) {
       maybeInsertActiveCharacterGreeting();
     }
   };

@@ -107,6 +107,30 @@ pub async fn load_archived_sessions(app: AppHandle, workspace_path: String) -> R
 }
 
 #[tauri::command]
+pub async fn set_session_character(
+    app: AppHandle,
+    workspace_path: String,
+    session_id: String,
+    expected_created_at: i64,
+    character_id: Value,
+) -> Result<(), String> {
+    rpc_ok(&app, "db/setSessionCharacter", json!({
+        "workspacePath": workspace_path,
+        "sessionId": session_id,
+        "expectedCreatedAt": expected_created_at,
+        "characterId": character_id,
+    })).await
+}
+
+#[tauri::command]
+pub async fn clear_session_character_bindings(app: AppHandle, workspace_path: String, character_id: String) -> Result<(), String> {
+    rpc_ok(&app, "db/clearSessionCharacterBindings", json!({
+        "workspacePath": workspace_path,
+        "characterId": character_id,
+    })).await
+}
+
+#[tauri::command]
 pub async fn archive_session(app: AppHandle, workspace_path: String, session_id: String) -> Result<(), String> {
     rpc_ok(&app, "db/archiveSession", json!({ "workspacePath": workspace_path, "sessionId": session_id })).await
 }

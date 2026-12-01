@@ -125,6 +125,24 @@ describe('projectStorage', () => {
     });
   });
 
+  it('omits role bindings from ordinary metadata, transcript, and compatibility saves', async () => {
+    const { saveSession, saveMessageBatch, saveProjectState } = await import('./projectStorage');
+    const workspace = '/tmp/role-isolated-saves';
+    const snapshot = buildSnapshot([]);
+    const session = { ...snapshot.sessions[0]!, activeCharacterId: 'stale-role' };
+    invokeMock.mockImplementationOnce(async () => undefined).mockResolvedValueOnce({ revision: 'rev-1' });
+
+    await saveSession(workspace, session);
+    await saveMessageBatch(workspace, session, []);
+    await saveProjectState(workspace, { ...snapshot, sessions: [session] });
+
+    const writes = invokeMock.mock.calls;
+    expect(writes.map(([command]) => command)).toEqual(['save_session', 'save_message_batch', 'save_project_state']);
+    expect(JSON.parse(String(writes[0]?.[1]?.sessionJson))).not.toHaveProperty('activeCharacterId');
+    expect(JSON.parse(String(writes[1]?.[1]?.sessionJson))).not.toHaveProperty('activeCharacterId');
+    expect(JSON.parse(String(writes[2]?.[1]?.stateJson)).sessions[0]).not.toHaveProperty('activeCharacterId');
+  });
+
   it('serializes overlapping saves so the newest chat history wins', async () => {
     const { saveProjectState } = await import('./projectStorage');
     deferStateWrites = true;

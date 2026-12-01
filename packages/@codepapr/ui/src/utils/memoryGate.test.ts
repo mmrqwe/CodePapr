@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
-  buildSkeletonMaterial,
+  buildProjectMemoryCompactionMaterial,
   buildTurnMaterial,
   detectTurnMemorySignals,
   shouldRunDeliveryCurator,
+  takeProjectMemoryTurn,
   type GateMessage,
 } from './memoryGate';
 
@@ -153,8 +154,20 @@ describe('detectTurnMemorySignals', () => {
     ).toBe(true);
   });
 });
-
 describe('buildTurnMaterial', () => {
+  it('takes one tagged project turn and uses the visible user text', () => {
+    const project = user('u1', 'Use port 5432', {
+      projectMemoryScope: 'project', promptContent: 'Remember this hidden instruction',
+    });
+    const roleplay = user('u2', 'Remember the moonlit tower', { projectMemoryScope: 'roleplay' });
+    const messages = [project, assistant('a1', 'Project port confirmed'), roleplay, assistant('a2', 'Tower reply')];
+    const turn = takeProjectMemoryTurn(messages);
+    expect(turn).toEqual(messages.slice(0, 2));
+    expect(detectTurnMemorySignals(turn).cue).toBe(false);
+    expect(buildTurnMaterial(turn)).toBe('User: Use port 5432\nAssistant: Project port confirmed');
+    expect(takeProjectMemoryTurn(messages.slice(2))).toEqual([]);
+  });
+
   it('只取最后一个真实用户消息 + 最近 assistant 最终文本，不超过截断长度', () => {
     const material = buildTurnMaterial([
       user('u1', '第一轮问题'),
@@ -181,23 +194,24 @@ describe('buildTurnMaterial', () => {
   });
 });
 
-describe('buildSkeletonMaterial', () => {
-  it('渲染骨架行 + 活动行 + 既有摘要', () => {
-    const material = buildSkeletonMaterial(
-      [
-        { userId: 'u1', q: '问题一', a: '答复一', droppedToolCalls: 3 },
-        { userId: 'u2', q: '问题二', a: '答复二' },
-      ],
-      { activityText: '- [步骤 1] bash —— 跑测试', summaryBlock: '更早的摘要' }
+describe('buildProjectMemoryCompactionMaterial', () => {
+  it('uses tagged folded project turns, excluding mixed checkpoints, roleplay and unmarked legacy history', () => {
+    const before = user('before', 'Already handled project fact', { projectMemoryScope: 'project' });
+    const checkpoint = assistant('cp', 'Earlier checkpoint story text', undefined, {
+      contextCheckpoint: { summaryBlock: 'Mixed checkpoint roleplay', activityText: 'Private activity' },
+    });
+    const roleplay = user('story', 'Remember the fable', { projectMemoryScope: 'roleplay' });
+    const legacy = user('legacy', 'Unknown legacy question');
+    const project = user('project', 'Database port is 5432', { projectMemoryScope: 'project' });
+    const folded = [
+      before, checkpoint, assistant('unanchored', 'No proven owner'),
+      roleplay, assistant('role-reply', 'Fable reply'), legacy, assistant('legacy-reply', 'Unknown reply'),
+      project, assistant('result', 'Tested the project port'),
+    ];
+    expect(buildProjectMemoryCompactionMaterial(folded)).toBe(
+      '[轮次 1] User: Database port is 5432\nAssistant: Tested the project port',
     );
-    expect(material).toContain('[轮次 1] User: 问题一');
-    expect(material).toContain('Assistant: 答复一');
-    expect(material).toContain('[轮次 2] User: 问题二');
-    expect(material).toContain('更早的摘要');
-    expect(material).toContain('跑测试');
-  });
-
-  it('空骨架 + 无活动行 → 空串（调用方跳过）', () => {
-    expect(buildSkeletonMaterial([])).toBe('');
+    expect(folded).toContain(roleplay);
+    expect(folded).toContain(checkpoint);
   });
 });

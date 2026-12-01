@@ -416,6 +416,29 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
         }
         "db/loadSessions" => json_ok(codepapr_core::db::load_sessions(require_workspace(ctx, &params)?)?),
         "db/loadArchivedSessions" => json_ok(codepapr_core::db::load_archived_sessions(require_workspace(ctx, &params)?)?),
+        "db/setSessionCharacter" => {
+            let workspace = require_workspace(ctx, &params)?;
+            let session_id = require_string(&params, "sessionId")?;
+            let expected_created_at = pget(&params, "expectedCreatedAt").and_then(Value::as_i64)
+                .ok_or("expectedCreatedAt must be an integer")?;
+            let character_id = match pget(&params, "characterId") {
+                Some(Value::String(id)) => Some(id.clone()),
+                Some(Value::Null) => None,
+                _ => return Err("characterId must be a string or null".into()),
+            };
+            codepapr_core::shared::run_blocking_workspace_task(move || {
+                codepapr_core::db::set_session_character(workspace, session_id, expected_created_at, character_id)
+            }).await?;
+            Ok(json!({ "ok": true }))
+        }
+        "db/clearSessionCharacterBindings" => {
+            let workspace = require_workspace(ctx, &params)?;
+            let character_id = require_string(&params, "characterId")?;
+            codepapr_core::shared::run_blocking_workspace_task(move || {
+                codepapr_core::db::clear_session_character_bindings(workspace, character_id)
+            }).await?;
+            Ok(json!({ "ok": true }))
+        }
         "db/archiveSession" => { codepapr_core::db::archive_session(require_workspace(ctx, &params)?, require_string(&params, "sessionId")?)?; Ok(json!({ "ok": true })) }
         "db/restoreSession" => { codepapr_core::db::restore_session(require_workspace(ctx, &params)?, require_string(&params, "sessionId")?)?; Ok(json!({ "ok": true })) }
         "db/deleteSession" => { codepapr_core::db::delete_session(require_workspace(ctx, &params)?, require_string(&params, "sessionId")?)?; Ok(json!({ "ok": true })) }

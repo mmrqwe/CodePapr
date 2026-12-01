@@ -1,14 +1,24 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ProjectSessionMeta } from '../utils/projectStorage';
+
+interface BindingState {
+  workspacePath: string;
+  activeSessionId: string | null;
+  sessions: ProjectSessionMeta[];
+  archivedSessions: ProjectSessionMeta[];
+}
 
 const {
   loadCharactersSnapshotMock, saveCharactersStateMock, toastErrorMock,
-  invokeMock, setAgentStateMock, removeActivityMock,
+  invokeMock, setAgentStateMock, getAgentStateMock, workspaceRevisionMock, removeActivityMock,
 } = vi.hoisted(() => ({
   loadCharactersSnapshotMock: vi.fn(),
   saveCharactersStateMock: vi.fn(),
   toastErrorMock: vi.fn(),
   invokeMock: vi.fn(),
   setAgentStateMock: vi.fn(),
+  getAgentStateMock: vi.fn<() => BindingState>(),
+  workspaceRevisionMock: vi.fn(() => 0),
   removeActivityMock: vi.fn(),
 }));
 
@@ -27,18 +37,15 @@ vi.mock('./toastStore', () => ({
 }));
 
 vi.mock('./agentStore', () => ({
-  useAgentStore: { setState: setAgentStateMock, getState: vi.fn(() => ({ activeSessionId: null })) },
+  useAgentStore: { setState: setAgentStateMock, getState: getAgentStateMock },
+  getWorkspaceSelectionRevision: workspaceRevisionMock,
 }));
 
 vi.mock('./characterActivityStore', () => ({
   removeCharacterActivity: removeActivityMock,
 }));
 
-vi.mock('./internals/projectSnapshot', () => ({
-  saveCurrentProjectState: vi.fn(),
-}));
-
-import { useCharactersStore, applySessionCharacterMap, sessionActiveCharacterMap } from './charactersStore';
+import { useCharactersStore, applySessionCharacterMap } from './charactersStore';
 import type { CharacterProfile } from '../utils/characterTypes';
 
 function character(id: string, name: string): CharacterProfile {
@@ -66,6 +73,19 @@ function mockLibrary(characters: CharacterProfile[] = [], revision = 0): void {
   loadCharactersSnapshotMock.mockResolvedValueOnce({ state: { version: 1, activeCharacterId: null, characters }, revision });
 }
 
+function mockBindingState(patch: Partial<BindingState> = {}): BindingState {
+  const state: BindingState = { workspacePath: '', activeSessionId: null, sessions: [], archivedSessions: [], ...patch };
+  getAgentStateMock.mockReturnValue(state);
+  setAgentStateMock.mockImplementation((update: (state: BindingState) => Partial<BindingState>) => {
+    Object.assign(state, update(state));
+  });
+  return state;
+}
+
+function session(id: string, activeCharacterId: string | null = null): ProjectSessionMeta {
+  return { id, name: id, provider: 'deepseek', model: 'test-model', createdAt: 100, activeCharacterId };
+}
+
 describe('useCharactersStore persist guard', () => {
   beforeEach(() => {
     loadCharactersSnapshotMock.mockReset();
@@ -73,6 +93,8 @@ describe('useCharactersStore persist guard', () => {
     toastErrorMock.mockReset();
     invokeMock.mockReset().mockResolvedValue(undefined);
     setAgentStateMock.mockReset();
+    mockBindingState();
+    workspaceRevisionMock.mockReset().mockReturnValue(0);
     removeActivityMock.mockReset().mockResolvedValue(undefined);
     saveCharactersStateMock.mockImplementation(async (_, expectedRevision: number) => expectedRevision + 10);
     useCharactersStore.setState({
@@ -265,6 +287,12 @@ describe('useCharactersStore persist guard', () => {
   it('keeps a failed deletion retryable and serializes unrelated edits before confirmed cleanup', async () => {
     const original = { ...character('char_original', 'Original'), avatarPath: '/fixture/avatars/char_original.png' };
     const other = character('char_other', 'Other');
+    const bindings = mockBindingState({
+      workspacePath: '/workspace/a',
+      activeSessionId: 'active',
+      sessions: [session('active', original.id), session('other', other.id)],
+      archivedSessions: [session('archived', original.id)],
+    });
     useCharactersStore.setState({ loaded: true, revision: 7, characters: [original, other], activeCharacterId: original.id });
     let rejectDelete!: (error: Error) => void;
     saveCharactersStateMock.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectDelete = reject; }));
@@ -288,10 +316,66 @@ describe('useCharactersStore persist guard', () => {
     expect(useCharactersStore.getState().characters).toMatchObject([{ id: other.id, name: 'Edited' }]);
     expect(useCharactersStore.getState().activeCharacterId).toBeNull();
     expect(setAgentStateMock).toHaveBeenCalledOnce();
+    expect(bindings.sessions.map((entry) => entry.activeCharacterId)).toEqual([null, other.id]);
+    expect(bindings.archivedSessions[0]?.activeCharacterId).toBeNull();
     await vi.waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledExactlyOnceWith('tts_delete_character_voices', { characterId: original.id });
+      expect(invokeMock).toHaveBeenCalledWith('clear_session_character_bindings', { workspacePath: '/workspace/a', characterId: original.id });
+      expect(invokeMock).toHaveBeenCalledWith('tts_delete_character_voices', { characterId: original.id });
+      expect(invokeMock).toHaveBeenCalledTimes(2);
       expect(removeActivityMock).toHaveBeenCalledExactlyOnceWith(original.id);
     });
+  });
+
+  it('persists only the clicked session and keeps the current role after a session switch', async () => {
+    const role = character('role-a', 'Role A');
+    const state = mockBindingState({
+      workspacePath: '/workspace/a', activeSessionId: 'a', sessions: [session('a'), session('b', 'role-b')],
+    });
+    useCharactersStore.setState({ loaded: true, characters: [role] });
+    let acknowledge!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise<void>((resolve) => { acknowledge = resolve; }));
+    const binding = useCharactersStore.getState().setActiveCharacter(role.id);
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledExactlyOnceWith('set_session_character', {
+      workspacePath: '/workspace/a', sessionId: 'a', expectedCreatedAt: 100, characterId: role.id,
+    }));
+    expect(state.sessions[0]?.activeCharacterId).toBeNull();
+    state.activeSessionId = 'b';
+    useCharactersStore.setState({ activeCharacterId: 'role-b' });
+    acknowledge();
+    expect(await binding).toBe(false);
+    expect(state.sessions.map((entry) => entry.activeCharacterId)).toEqual([role.id, 'role-b']);
+    expect(useCharactersStore.getState().activeCharacterId).toBe('role-b');
+  });
+
+  it('discards a pending selection after the workspace is reopened', async () => {
+    const role = character('role-a', 'Role A');
+    const state = mockBindingState({ workspacePath: '/workspace/a', activeSessionId: 'a', sessions: [session('a')] });
+    let completeLoad!: (value: unknown) => void;
+    loadCharactersSnapshotMock.mockImplementationOnce(() => new Promise((resolve) => { completeLoad = resolve; }));
+    const binding = useCharactersStore.getState().setActiveCharacter(role.id);
+    workspaceRevisionMock.mockReturnValue(2);
+    completeLoad({ state: { version: 1, characters: [role] }, revision: 1 });
+    expect(await binding).toBe(false);
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(state.sessions[0]?.activeCharacterId).toBeNull();
+  });
+
+  it('keeps the applied role on failure and sends an explicit null when disabling', async () => {
+    const role = character('role-a', 'Role A');
+    const state = mockBindingState({ workspacePath: '/workspace/a', activeSessionId: 'a', sessions: [session('a', role.id)] });
+    useCharactersStore.setState({ loaded: true, characters: [role], activeCharacterId: role.id });
+    invokeMock.mockRejectedValueOnce('RPC error [-32603]: session-character-conflict');
+    expect(await useCharactersStore.getState().setActiveCharacter(null)).toBe(false);
+    expect(state.sessions[0]?.activeCharacterId).toBe(role.id);
+    expect(useCharactersStore.getState().activeCharacterId).toBe(role.id);
+    expect(toastErrorMock).toHaveBeenCalledOnce();
+
+    expect(await useCharactersStore.getState().setActiveCharacter(null)).toBe(true);
+    expect(invokeMock).toHaveBeenLastCalledWith('set_session_character', {
+      workspacePath: '/workspace/a', sessionId: 'a', expectedCreatedAt: 100, characterId: null,
+    });
+    expect(state.sessions[0]?.activeCharacterId).toBeNull();
+    expect(useCharactersStore.getState().activeCharacterId).toBeNull();
   });
 
   it('keeps the local role and assets after a deletion save times out', async () => {
@@ -422,29 +506,23 @@ describe('useCharactersStore persist guard', () => {
   });
 });
 
-describe('sessionActiveCharacterMap', () => {
-  it('keeps only sessions that have a character enabled', () => {
-    expect(
-      sessionActiveCharacterMap([
-        { id: 's1', activeCharacterId: 'c1' },
-        { id: 's2', activeCharacterId: null },
-        { id: 's3' },
-      ])
-    ).toEqual({ s1: 'c1' });
-  });
-
-  it('applies a persisted map without inventing characters for unknown sessions', () => {
+describe('applySessionCharacterMap', () => {
+  it('reads legacy entries only for sessions without a normalized role value', () => {
     expect(
       applySessionCharacterMap(
         [
           { id: 's1', activeCharacterId: null },
-          { id: 's2', activeCharacterId: 'old' },
+          { id: 's2', activeCharacterId: 'normalized' },
+          { id: 's3' },
+          { id: 's4' },
         ],
-        { s1: 'c1' }
+        { s1: 'stale', s2: 'stale', s3: 'legacy', unknown: 'another' }
       )
     ).toEqual([
-      { id: 's1', activeCharacterId: 'c1' },
-      { id: 's2', activeCharacterId: 'old' },
+      { id: 's1', activeCharacterId: null },
+      { id: 's2', activeCharacterId: 'normalized' },
+      { id: 's3', activeCharacterId: 'legacy' },
+      { id: 's4', activeCharacterId: null },
     ]);
   });
 });

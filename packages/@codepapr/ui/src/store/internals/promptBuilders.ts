@@ -222,6 +222,7 @@ export function buildAgentSessionBootstrapPrompt(
   // 极简工具面：memory/skill/MCP/Git/LSP 等工具已被裁掉，Bootstrap 不再枚举
   // 「已启用插件 / 技能 / 记忆」大段，换成一句工具面说明，避免模型幻觉调用。
   const minimalSurface = settings.agentToolProfile === 'minimal';
+  const character = resolveCharacterPrompt(settings, workMode, characterPrompt);
   const resolvedPluginsSection = minimalSurface
     ? undefined
     : pluginsSection !== undefined
@@ -235,11 +236,10 @@ export function buildAgentSessionBootstrapPrompt(
     lang,
     skillsSection: minimalSurface ? '' : buildSkillsSection(skillDefinitions, lang),
     pluginsSection: resolvedPluginsSection || undefined,
-    memorySection: minimalSurface ? undefined : memorySection,
+    memorySection: minimalSurface || character?.roleplay ? undefined : memorySection,
     customPromptSection: customPromptSection || undefined,
     toolSurfaceSection: minimalSurface ? buildMinimalToolSurfaceSection(lang) : undefined,
   });
-  const character = resolveCharacterPrompt(settings, workMode, characterPrompt);
   if (!character?.prompt) return bootstrap;
 
   const heading = lang === 'en' ? '## Character' : lang === 'zh-TW' ? '## 角色人設' : '## 角色人设';

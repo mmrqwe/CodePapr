@@ -33,7 +33,24 @@ vi.mock('../../utils/memoryFile', async (importOriginal) => ({
 }));
 
 describe('createAgent character context', () => {
+  it('refreshes a roleplay Worker without reading shared project memory', async () => {
+    createWorker.mockClear();
+    loadMemory.mockClear();
+    const settings = { ...DEFAULT_SETTINGS, experimentalCharacters: true };
+    createAgent(settings, 'story-session', '/workspace', [], {}, {
+      characterPrompt: { roleplay: true, prompt: 'Fable Voice', postHistory: '' },
+      memorySection: 'shared workspace fixture',
+    });
+    const config = createWorker.mock.calls[0]![0];
+    const refreshed = await config.onRefreshBootstrap();
+    expect(refreshed).toContain('Fable Voice');
+    expect(refreshed).not.toContain('shared workspace fixture');
+    expect(loadMemory).not.toHaveBeenCalled();
+  });
+
   it('keeps the owner character while refreshing project memory after switching sessions', async () => {
+    createWorker.mockClear();
+    loadMemory.mockClear();
     const original = { ...createEmptyCharacter(), name: 'Original Persona' };
     const other = { ...createEmptyCharacter(), name: 'Other Persona' };
     const characterState = useCharactersStore.getState();
