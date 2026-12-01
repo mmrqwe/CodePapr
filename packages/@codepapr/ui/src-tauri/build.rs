@@ -1034,96 +1034,14 @@ fn prune_deep_nested_bundle_paths(root: &Path) -> Result<(), String> {
         }
     }
 
-    // Remove unnecessary files from node packages to reduce bundle size and
-    // avoid NSIS path-length limits on Windows. LSP servers only need .js files.
+    // Prune non-runtime files while keeping npm's nested dependency versions.
+    // The Windows MSI embeds this tree in one offline ZIP.
     let node_modules = root.join("node-packages").join("node_modules");
     if node_modules.is_dir() {
-        prune_node_module_extras(&node_modules)?;
+        build_lsp_packs::prune_node_module_extras(&node_modules);
     }
 
     Ok(())
-}
-
-fn prune_node_module_extras(root: &Path) -> Result<(), String> {
-    let extensions_to_remove = [".d.ts", ".d.ts.map", ".js.map", ".tsbuildinfo"];
-    let files_to_remove = ["CHANGELOG.md", "CHANGES.md", "HISTORY.md"];
-    let dirs_to_remove = ["test", "tests", "__tests__", "docs", "examples"];
-
-    let mut stack = vec![root.to_path_buf()];
-    let mut dirs_to_prune = Vec::new();
-    let mut nested_node_modules = Vec::new();
-
-    while let Some(dir) = stack.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-
-        for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            let metadata = match fs::metadata(&path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-
-            if metadata.is_dir() {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if dirs_to_remove.contains(&name) {
-                    dirs_to_prune.push(path.clone());
-                } else if name == "node_modules" && path != *root {
-                    // Collect nested node_modules dirs to flatten
-                    nested_node_modules.push(path.clone());
-                } else {
-                    stack.push(path);
-                }
-            } else if metadata.is_file() {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let should_remove = extensions_to_remove.iter().any(|ext| name.ends_with(ext))
-                    || files_to_remove.contains(&name);
-                if should_remove {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-        }
-    }
-
-    for dir in dirs_to_prune {
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    // Flatten nested node_modules: move packages from nested node_modules
-    // into the top-level node_modules to reduce path depth
-    for nested in &nested_node_modules {
-        flatten_nested_node_modules(root, nested);
-    }
-
-    Ok(())
-}
-
-fn flatten_nested_node_modules(top_level: &Path, nested: &Path) {
-    let Ok(entries) = fs::read_dir(nested) else {
-        return;
-    };
-
-    for entry in entries.filter_map(Result::ok) {
-        let name = entry.file_name();
-        let source = entry.path();
-        let destination = top_level.join(&name);
-
-        if destination.exists() {
-            // Already exists at top level, skip
-            continue;
-        }
-
-        // Try to move; if it fails (cross-device or other), try copy
-        if fs::rename(&source, &destination).is_err() {
-            let _ = copy_path_recursive(&source, &destination);
-            let _ = fs::remove_dir_all(&source);
-        }
-    }
-
-    // Remove the now-empty nested node_modules
-    let _ = fs::remove_dir_all(nested);
 }
 
 fn normalize_tree_permissions(_root: &Path) -> Result<(), String> {

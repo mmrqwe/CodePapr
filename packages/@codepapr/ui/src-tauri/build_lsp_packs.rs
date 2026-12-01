@@ -28,6 +28,43 @@ pub const PACKS: &[(&str, &[&str])] = &[
     ("sqls", &["bin/sqls.exe"]),
 ];
 
+pub fn prune_node_module_extras(root: &Path) {
+    let extensions_to_remove = [".d.ts", ".d.ts.map", ".js.map", ".tsbuildinfo"];
+    let files_to_remove = ["CHANGELOG.md", "CHANGES.md", "HISTORY.md"];
+    let dirs_to_remove = ["test", "tests", "__tests__", "docs", "examples"];
+    let mut stack = vec![root.to_path_buf()];
+    let mut dirs_to_prune = Vec::new();
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if file_type.is_dir() {
+                if dirs_to_remove.contains(&name.as_ref()) {
+                    dirs_to_prune.push(entry.path());
+                } else {
+                    stack.push(entry.path());
+                }
+            } else if file_type.is_file()
+                && (extensions_to_remove.iter().any(|ext| name.ends_with(ext))
+                    || files_to_remove.contains(&name.as_ref()))
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    for dir in dirs_to_prune {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
 pub fn prepare(source: &Path, destination: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(destination)?;
     let manifest_path = destination.join("packs.json");
@@ -164,4 +201,42 @@ fn file_hash(path: &Path) -> io::Result<String> {
     let mut hash = Sha256::new();
     update_hash(path, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_pack_preserves_nested_node_dependency_versions() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("tools");
+        let destination = fixture.path().join("packs");
+        let node_modules = source.join("node-packages/node_modules");
+        let root_package = "vscode-json-languageservice/package.json";
+        let nested_package = "yaml-language-server/node_modules/vscode-json-languageservice/package.json";
+        let nested_types = "yaml-language-server/node_modules/vscode-json-languageservice/index.d.ts";
+
+        for (relative, payload) in [
+            (root_package, r#"{"version":"5.7.2"}"#),
+            (nested_package, r#"{"version":"4.1.8"}"#),
+            (nested_types, "export {};"),
+        ] {
+            let path = node_modules.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, payload).unwrap();
+        }
+
+        prune_node_module_extras(&node_modules);
+        prepare(&source, &destination).unwrap();
+
+        let file = File::open(destination.join("node-packages.zip")).unwrap();
+        let mut pack = zip::ZipArchive::new(file).unwrap();
+        for (relative, version) in [(root_package, "5.7.2"), (nested_package, "4.1.8")] {
+            let name = format!("node-packages/node_modules/{relative}");
+            let manifest: Value = serde_json::from_reader(pack.by_name(&name).unwrap()).unwrap();
+            assert_eq!(manifest["version"], version);
+        }
+        assert!(pack.by_name(&format!("node-packages/node_modules/{nested_types}")).is_err());
+    }
 }
