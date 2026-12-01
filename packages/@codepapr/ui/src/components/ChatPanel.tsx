@@ -1076,6 +1076,19 @@ export const ChatPanel = memo(function ChatPanel({ onOpenWorkspacePath, onOpenPr
   ]);
 
   const handleSend = async () => {
+    const origin = useAgentStore.getState();
+    if (origin.workspacePath !== workspacePath || origin.activeSessionId !== activeSessionId) return;
+    const updateOriginDraft = (update: (state: SessionInputState) => SessionInputState) => {
+      const state = useAgentStore.getState();
+      if (state.workspacePath !== workspacePath) return;
+      if (!activeSessionId) {
+        if (!state.activeSessionId) setFallbackInput(update);
+        return;
+      }
+      if (state.sessions.some((session) => session.id === activeSessionId)) {
+        state.setSessionInputState(activeSessionId, update(state._sessionInputState[activeSessionId] ?? DEFAULT_SESSION_INPUT));
+      }
+    };
     const userText = input.trim();
     const images = pendingImages.map(({ mediaType, data }) => ({ mediaType, data }));
     const slash = parseSlashInput(userText);
@@ -1111,6 +1124,12 @@ export const ChatPanel = memo(function ChatPanel({ onOpenWorkspacePath, onOpenPr
       return;
     }
     ttsStop();
+    const clearSubmittedDraft = () => updateOriginDraft((state) => ({
+      ...state,
+      draft: state.draft === input ? '' : state.draft,
+      images: state.images === pendingImages ? [] : state.images,
+      files: state.files === pendingFiles ? [] : state.files,
+    }));
 
     // #26：slash 命令先发送、成功后才清空草稿——模板展开/条件解析失败时
     // sendMessage 返回 false（消息未进入会话），此时保留草稿供用户修改重试。
@@ -1119,11 +1138,7 @@ export const ChatPanel = memo(function ChatPanel({ onOpenWorkspacePath, onOpenPr
       const consumed = sendFiles
         ? await sendMessage(promptText, displayText, mode, sendImages, sendFiles)
         : await sendMessage(promptText, displayText, mode, sendImages);
-      if (consumed) {
-        setInput('');
-        setPendingImages([]);
-        setPendingFiles([]);
-      }
+      if (consumed) clearSubmittedDraft();
       return;
     }
 
@@ -1131,16 +1146,16 @@ export const ChatPanel = memo(function ChatPanel({ onOpenWorkspacePath, onOpenPr
     // sendMessage 返回 false（单执行守卫拒绝、默认项目创建失败等）表示
     // 消息未进入会话，旧实现先清空再发送，失败后用户打好的内容永久丢失。
     // sendMessage 会 await 整个回合，不能等它返回再清空（输入框会残留数分钟）。
-    const draftImages = pendingImages;
-    setInput('');
-    setPendingImages([]);
-    setPendingFiles([]);
+    clearSubmittedDraft();
     const consumed = await submitMessage(promptText, displayText, mode, sendImages, sendFiles);
     if (!consumed) {
       // 仅当输入框仍为空时恢复：等待期间用户可能已重新输入，不得覆盖。
-      setInput((current) => (current.trim() ? current : userText));
-      setPendingImages((current) => (current.length ? current : draftImages));
-      setPendingFiles((current) => (current.length ? current : files));
+      updateOriginDraft((state) => ({
+        ...state,
+        draft: state.draft.trim() ? state.draft : input,
+        images: state.images.length ? state.images : pendingImages,
+        files: state.files.length ? state.files : files,
+      }));
     }
   };
 

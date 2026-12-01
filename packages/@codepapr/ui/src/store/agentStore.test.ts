@@ -1104,6 +1104,41 @@ describe('useAgentStore.sendMessage', () => {
     );
   });
 
+  it('does not open the default workspace over an explicit selection that is still loading', async () => {
+    useAgentStore.getState().closeWorkspace();
+    const invoke = invokeMock.getMockImplementation()!;
+    let resolveDefault!: (value: { path: string }) => void;
+    let resolveSelection!: (value: ProjectSessionMeta[]) => void;
+    const defaultResult = new Promise<{ path: string }>((resolve) => { resolveDefault = resolve; });
+    const selectedSessions = new Promise<ProjectSessionMeta[]>((resolve) => { resolveSelection = resolve; });
+    invokeMock.mockImplementation((command, args) => (
+      command === 'ensure_default_project' ? defaultResult : invoke(command, args)
+    ));
+    let selectionLoading = false;
+    loadSessionsMock.mockImplementationOnce(() => {
+      selectionLoading = true;
+      return selectedSessions;
+    });
+    const automatic = useAgentStore.getState().ensureDefaultWorkspace();
+    const explicit = useAgentStore.getState().openWorkspace('/tmp/selected-workspace');
+    try {
+      await waitForCondition(() => selectionLoading);
+      expect(selectionLoading).toBe(true);
+      expect(useAgentStore.getState().workspacePath).toBe('');
+      resolveDefault({ path: '/tmp/default-workspace' });
+      await expect(automatic).resolves.toBeNull();
+      expect(loadSessionsMock).not.toHaveBeenCalledWith('/tmp/default-workspace');
+      resolveSelection([]);
+      await explicit;
+      expect(useAgentStore.getState().workspacePath).toBe('/tmp/selected-workspace');
+    } finally {
+      resolveDefault({ path: '/tmp/default-workspace' });
+      resolveSelection([]);
+      await Promise.all([automatic, explicit]);
+      invokeMock.mockImplementation(invoke);
+    }
+  });
+
   it('applies sqlite-backed skill enablement when loading project config', async () => {
     loadAllProjectMetaMock.mockResolvedValueOnce({
       active_session_id: null,
@@ -3648,6 +3683,61 @@ describe('useAgentStore.sendMessage', () => {
       } finally {
         resolveRead(null);
         vi.useRealTimers();
+        invokeMock.mockImplementation(invoke);
+      }
+    });
+
+    it.each(['session', 'workspace'] as const)('rejects a draft if its %s changes before image staging finishes', async (scope) => {
+      const chat = vi.fn(async () => createAgentResponse('Unexpected reply'));
+      const agent = createMockAgent({ chat });
+      setCrashRecoveryState(agent);
+      createAgentMock.mockReturnValue(agent);
+      const start = useAgentStore.getState();
+      const originalSessionId = start.activeSessionId!;
+      const other = { ...start.sessions[0]!, id: 'other-session' };
+      useAgentStore.setState((state) => ({
+        sessions: [...state.sessions, other],
+        sessionMessages: { ...state.sessionMessages, [other.id]: [] },
+      }));
+
+      let resolveImage!: (value: { path: string }) => void;
+      const image = new Promise<{ path: string }>((resolve) => { resolveImage = resolve; });
+      const invoke = invokeMock.getMockImplementation()!;
+      let staging = false;
+      invokeMock.mockImplementation((command, args) => {
+        if (command !== 'save_chat_image') return invoke(command, args);
+        staging = true;
+        return image;
+      });
+      const sending = useAgentStore.getState().sendMessage('Original draft', 'Original draft', 'agent', [
+        { mediaType: 'image/png', data: 'aW1hZ2U=' },
+      ]);
+      const completeImage = () => resolveImage({ path: '.CodePapr/chat-images/fixture.png' });
+      try {
+        await waitForCondition(() => staging);
+        expect(staging).toBe(true);
+        if (scope === 'workspace') {
+          loadSessionsMock.mockResolvedValueOnce([other]);
+          loadAllProjectMetaMock.mockResolvedValueOnce({ active_session_id: other.id });
+          await useAgentStore.getState().openWorkspace('/tmp/other-workspace');
+        } else {
+          useAgentStore.getState().selectSession(other.id);
+        }
+        const beforeImage = useAgentStore.getState();
+        expect(beforeImage.activeSessionId).toBe(other.id);
+        completeImage();
+        await expect(sending).resolves.toBe(false);
+        const after = useAgentStore.getState();
+        expect(after.activeSessionId).toBe(other.id);
+        expect(after.messages).toEqual(beforeImage.messages);
+        expect(after.sessionMessages[other.id]).toEqual(beforeImage.sessionMessages[other.id]);
+        expect(after.sessionMessages[originalSessionId]).toEqual(beforeImage.sessionMessages[originalSessionId]);
+        expect(after.isLoading).toBe(false);
+        expect(createAgentMock).not.toHaveBeenCalled();
+        expect(chat).not.toHaveBeenCalled();
+      } finally {
+        completeImage();
+        await sending;
         invokeMock.mockImplementation(invoke);
       }
     });

@@ -938,12 +938,14 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
       },
 
       ensureDefaultWorkspace: async () => {
+        const previousWorkspace = get().workspacePath;
+        const requestSequence = openWorkspaceSeq;
         try {
           const result = await invoke<{ path: string }>('ensure_default_project');
           const path = result?.path?.trim();
-          if (!path) return null;
+          if (!path || openWorkspaceSeq !== requestSequence || get().workspacePath !== previousWorkspace) return null;
           await get().openWorkspace(path);
-          return path;
+          return get().workspacePath === path ? path : null;
         } catch (err) {
           console.warn('[CodePapr] 创建默认项目失败:', err);
           return null;

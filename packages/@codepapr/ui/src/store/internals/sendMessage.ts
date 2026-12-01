@@ -311,7 +311,13 @@ export function invalidateAgentHandle(get: StoreGet, set: StoreSet): void {
 
 export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['sendMessage'] {
   return async (input, displayContent, mode = 'agent', images, attachedFiles) => {
-        const { settings } = get();
+        const { settings, workspacePath: initialWorkspacePath, activeSessionId: initialSessionId } = get();
+        let ownerWorkspacePath = initialWorkspacePath;
+        let ownerSessionId = initialSessionId;
+        const ownsPendingSend = () => {
+          const current = get();
+          return current.workspacePath === ownerWorkspacePath && current.activeSessionId === ownerSessionId;
+        };
         const normalizedSettings = normalizeSettings(settings);
         let assistantMessageId: string | null = null;
         let assistantStep = 1;
@@ -476,6 +482,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
           // 新建都会让它无声消失，重启后亦无记录。先确保有会话可承载。
           if (!get().activeSessionId) {
             get().newSession();
+            ownerSessionId = get().activeSessionId;
           }
           const workspaceForSlash = get().workspacePath;
           const lower = slash.name.toLowerCase();
@@ -483,6 +490,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             const customCommands = workspaceForSlash
               ? await listCommandDefinitions(invoke, workspaceForSlash).catch(() => [] as CommandDefinition[])
               : [];
+            if (!ownsPendingSend()) return false;
             appendInfoMessage(set, buildCommandHelpMessage(customCommands, normalizedSettings.lang));
             return true;
           }
@@ -688,6 +696,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             const def = workspaceForSlash
               ? await loadCommandDefinition(invoke, workspaceForSlash, slash.name).catch(() => null)
               : null;
+            if (!ownsPendingSend()) return false;
             const promptCommand = def ?? getBuiltinPromptCommand(lower);
             if (!promptCommand) {
               appendInfoMessage(set, slashT.unknownSlashCommand.replace('{{name}}', slash.name));
@@ -749,6 +758,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
                 commandArgs,
                 expandCtx
               );
+              if (!ownsPendingSend()) return false;
               if ((mode === 'ask' || mode === 'plan') && promptCommand.mutating) {
                 expanded = wrapAskModeCommandTemplate(expanded, slashLang);
               }
@@ -763,6 +773,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
               effectiveInput = slashAttachments ? `${expanded}\n\n${slashAttachments}` : expanded;
               effectiveDisplay = slashCommandLine;
             } catch (err) {
+              if (!ownsPendingSend()) return false;
               appendErrorMessage(set, formatAgentError(err, normalizedSettings.lang ?? 'zh-CN'));
               return false;
             }
@@ -952,12 +963,19 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
         };
 
         try {
+          if (!ownsPendingSend()) return false;
           // 兜底：若当前没有打开任何项目（如用户中途关闭了工作区），自动创建并打开
           // 默认项目，保证本次对话的文件工具有可用工作目录。失败时保持空工作区，
           // 退化到原有的 requireWorkspace 报错行为。
           // 注意：此段含 await，必须位于 try 块内——见上方「不变量」注释。
-          if (!get().workspacePath.trim()) {
-            await get().ensureDefaultWorkspace();
+          if (!ownerWorkspacePath.trim()) {
+            const defaultPath = await get().ensureDefaultWorkspace();
+            if (defaultPath && get().workspacePath === defaultPath) {
+              ownerWorkspacePath = defaultPath;
+              ownerSessionId = get().activeSessionId;
+            } else if (!ownsPendingSend()) {
+              return false;
+            }
             // #28：创建默认项目失败时给出明确提示并拒绝发送——旧实现静默继续，
             // 后续文件工具只会报"没有可用的工作区"，用户无从下手。
             if (!get().workspacePath.trim()) {
@@ -998,14 +1016,16 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
           // 该会话的消息此前从 DB 读取失败（内存中是空视图）。若直接在空视图上
           // 追加并保存，全量替换语义会把 DB 里该会话的历史消息全部抹掉。
           // 先尝试重载：成功则恢复视图，仍失败则拒绝发送并提示用户。
-          const guardSid = get().activeSessionId;
+          const guardSid = ownerSessionId;
           if (guardSid && workspacePath && get()._messageLoadFailedSessions?.[guardSid]) {
             try {
               // 读前排空挂起保存队列，避免重载读到旧数据（与 openWorkspace 对齐）。
               await waitForPendingProjectStateSave(workspacePath);
+              if (!ownsPendingSend()) return false;
               ensureNotStopped();
               const snapshot = await loadSessionMessages(workspacePath, guardSid);
               const reloaded = await hydrateImageMessages(workspacePath, snapshot.messages);
+              if (!ownsPendingSend()) return false;
               ensureNotStopped();
               rememberLoadedMessageBatch(workspacePath, guardSid, reloaded.map(sanitizeMessageForPersistence), snapshot.revision);
               set((s) => ({
@@ -1017,6 +1037,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
                 },
               }));
             } catch (reloadErr) {
+              if (!ownsPendingSend()) return false;
               // N11：停止请求（前置 await 阶段）必须原样向上传播，不得被当作
               // 重载失败吞掉（否则停止无效且弹错误提示）。
               if (reloadErr instanceof DOMException && reloadErr.name === 'AbortError') {
@@ -1040,11 +1061,13 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             persistedImages = await Promise.all(
               persistedImages.map((image) => persistChatImage(workspacePath, image))
             );
+            if (!ownsPendingSend()) return false;
             ensureNotStopped();
           }
 
-          // ── optimistic UI: show user message immediately, before any awaits ──
-          let optimisticSid = get().activeSessionId;
+          // The selected session must still own the input when it enters the archive.
+          if (!ownsPendingSend()) return false;
+          let optimisticSid = ownerSessionId;
           if (!optimisticSid) {
             get().newSession();
             optimisticSid = get().activeSessionId!;
@@ -2704,7 +2727,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
               // 立刻重发）。此时 close_browser_page 会关掉新回合刚打开的同
               // 工作区浏览器页。仅当本回合仍是当前回合时才关闭；否则交给
               // 新回合自己的 finally 清理（每回合 finally 都会执行关闭）。
-              if (get()._turnSeq !== turnSeq) {
+              if (!messageConsumed || get()._turnSeq !== turnSeq) {
                 return;
               }
               // 用回合开始时的捕获路径而非实时路径：回合中途切换工作区时，
