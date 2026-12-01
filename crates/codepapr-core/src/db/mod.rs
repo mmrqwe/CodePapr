@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::shared::{canonical_workspace, home_dir, unix_millis};
 
@@ -1897,11 +1898,15 @@ pub fn save_project_state(
 pub fn save_session(workspace_path: String, session_json: String) -> Result<(), String> {
     let parsed: serde_json::Value =
         serde_json::from_str(&session_json).map_err(|err| format!("会话 JSON 不合法: {err}"))?;
-
     let id = parsed.get("id").and_then(|v| v.as_str()).unwrap_or("");
     if id.is_empty() {
         return Err("会话 ID 不能为空".to_string());
     }
+    let (conn, ..) = open_project_db(&workspace_path)?;
+    write_session_metadata(&conn, id, &parsed)
+}
+
+fn write_session_metadata(conn: &Connection, id: &str, parsed: &serde_json::Value) -> Result<(), String> {
     let name = parsed.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let provider = parsed
         .get("provider")
@@ -1917,7 +1922,6 @@ pub fn save_session(workspace_path: String, session_json: String) -> Result<(), 
         .and_then(|v| v.as_i64())
         .unwrap_or(created_at);
 
-    let (conn, ..) = open_project_db(&workspace_path)?;
     conn.execute(
         "INSERT INTO sessions (id, name, provider, model, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -2060,9 +2064,20 @@ pub fn save_message_batch(
         .unchecked_transaction()
         .map_err(|err| format!("开启事务失败: {err}"))?;
 
+    replace_session_messages(&tx, &session_id, &messages)?;
+    tx.commit()
+        .map_err(|err| format!("提交消息事务失败: {err}"))?;
+    Ok(())
+}
+
+fn replace_session_messages(
+    conn: &Connection,
+    session_id: &str,
+    messages: &[serde_json::Value],
+) -> Result<(), String> {
     // 全量替换语义：先删除该 session 的所有旧消息，再插入新消息。
     // 这样 clearMessages(空数组) 和 resetToMessage(截断数组) 才能正确清理旧数据。
-    tx.execute(
+    conn.execute(
         "DELETE FROM messages WHERE session_id = ?1",
         params![session_id],
     )
@@ -2119,12 +2134,12 @@ pub fn save_message_batch(
         // INSERT OR IGNORE：DELETE 已清空当前 session 的消息；
         // 若 id 冲突（来自其他 session），必须失败而非静默跳过，否则本批
         // 少一行、调用方以为全量替换成功。
-        let inserted = tx
+        let inserted = conn
             .execute(
             "INSERT OR IGNORE INTO messages (id, session_id, message_index, role, work_mode, content, reasoning_content, tool_invocations, extras, timestamp)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
-                msg_id, session_id.as_str(), message_index,
+                msg_id, session_id, message_index,
                 role, work_mode, content,
                 reasoning_content, tool_invocations, extras,
                 timestamp,
@@ -2138,9 +2153,6 @@ pub fn save_message_batch(
         }
     }
 
-    tx.commit()
-        .map_err(|err| format!("提交消息事务失败: {err}"))?;
-
     Ok(())
 }
 
@@ -2150,18 +2162,26 @@ pub struct MessageListResult {
     pub(crate) messages_json: String,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSnapshot {
+    messages_json: String,
+    revision: Option<String>,
+    #[serde(skip)]
+    archived: bool,
+}
+
 /// Map a `messages` row (columns: id, role, work_mode, content, reasoning_content,
 /// tool_invocations, extras, timestamp at indices 0..=7) into its JSON form,
 /// restoring the extras fields. Shared by single-session and batch loads so both
 /// stay byte-identical.
 fn row_to_message_json(row: &rusqlite::Row) -> rusqlite::Result<serde_json::Value> {
-    let tool_raw: Option<String> = row.get(5)?;
-    let tool_invocations: serde_json::Value = match tool_raw {
-        Some(s) => serde_json::from_str(&s).unwrap_or(serde_json::Value::Null),
-        None => serde_json::Value::Null,
-    };
+    decode_message_row(row, false)
+}
 
-    let extras_raw: Option<String> = row.get(6)?;
+fn decode_message_row(row: &rusqlite::Row, strict: bool) -> rusqlite::Result<serde_json::Value> {
+    let tool_invocations = read_message_json(row, 5, strict, serde_json::Value::is_array)?;
+    let extras = read_message_json(row, 6, strict, serde_json::Value::is_object)?;
     let work_mode: Option<String> = row.get(2)?;
     let reasoning: Option<String> = row.get(4)?;
 
@@ -2178,21 +2198,43 @@ fn row_to_message_json(row: &rusqlite::Row) -> rusqlite::Result<serde_json::Valu
     if let Some(rc) = reasoning {
         obj["reasoningContent"] = serde_json::Value::String(rc);
     }
-    if !tool_invocations.is_null() {
+    if let Some(tool_invocations) = tool_invocations {
         obj["toolInvocations"] = tool_invocations;
     }
     // 还原 extras（promptContent / synthetic / hidden / carryForwardInContext /
     // contextCheckpoint / question / questionAnswered / durationMs /
     // modelTier / modelName / relatedFilePaths / attachedFiles / images）。
-    if let Some(s) = extras_raw {
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&s) {
-            for (key, value) in map {
-                obj[key] = value;
-            }
+    if let Some(serde_json::Value::Object(map)) = extras {
+        for (key, value) in map {
+            obj[key] = value;
         }
     }
 
     Ok(obj)
+}
+
+fn read_message_json(
+    row: &rusqlite::Row,
+    column: usize,
+    strict: bool,
+    valid_shape: fn(&serde_json::Value) -> bool,
+) -> rusqlite::Result<Option<serde_json::Value>> {
+    let Some(raw) = row.get::<_, Option<String>>(column)? else {
+        return Ok(None);
+    };
+    match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(serde_json::Value::Null) => Ok(None),
+        Ok(value) if !strict || valid_shape(&value) => Ok(Some(value)),
+        Err(_) | Ok(_) if !strict => Ok(None),
+        Err(err) => Err(rusqlite::Error::FromSqlConversionFailure(
+            column, rusqlite::types::Type::Text, Box::new(err),
+        )),
+        Ok(_) => Err(rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::other("Unexpected session message metadata")),
+        )),
+    }
 }
 
 pub fn load_session_messages(
@@ -2217,6 +2259,92 @@ pub fn load_session_messages(
         messages_json: serde_json::to_string(&messages)
             .map_err(|err| format!("序列化消息列表失败: {err}"))?,
     })
+}
+
+const SESSION_HISTORY_CONFLICT: &str = "session-history-conflict";
+
+fn read_session_snapshot(conn: &Connection, session_id: &str) -> Result<SessionSnapshot, String> {
+    let metadata = conn.query_row(
+        "SELECT created_at, archived_at FROM sessions WHERE id = ?1",
+        [session_id],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+    ).optional().map_err(|err| format!("Could not read session metadata: {err}"))?;
+    let mut stmt = conn.prepare(
+        "SELECT id, role, work_mode, content, reasoning_content, tool_invocations, extras, timestamp
+         FROM messages WHERE session_id = ?1 ORDER BY message_index ASC",
+    ).map_err(|err| format!("Could not read session history: {err}"))?;
+    let messages = stmt.query_map([session_id], |row| decode_message_row(row, true))
+        .map_err(|err| format!("Could not read session history: {err}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("Could not decode session history: {err}"))?;
+    if metadata.is_none() && !messages.is_empty() {
+        return Err("Session messages exist without session metadata".into());
+    }
+    let messages_json = serde_json::to_string(&messages)
+        .map_err(|err| format!("Could not encode session history: {err}"))?;
+    let revision = metadata.map(|(created_at, _)| {
+        let mut hash = Sha256::new();
+        hash.update(created_at.to_le_bytes());
+        hash.update(messages_json.as_bytes());
+        format!("{:x}", hash.finalize())
+    });
+    Ok(SessionSnapshot {
+        messages_json,
+        revision,
+        archived: metadata.is_some_and(|(_, archived_at)| archived_at.is_some()),
+    })
+}
+
+pub fn load_session_snapshot(workspace_path: String, session_id: String) -> Result<SessionSnapshot, String> {
+    let (conn, ..) = open_project_db(&workspace_path)?;
+    let tx = conn.unchecked_transaction().map_err(|err| format!("Could not begin session read: {err}"))?;
+    let snapshot = read_session_snapshot(&tx, &session_id)?;
+    if snapshot.archived {
+        return Err("Restore the archived session before resuming it".into());
+    }
+    Ok(snapshot)
+}
+
+pub fn save_session_snapshot(
+    workspace_path: String,
+    session_id: String,
+    session_json: String,
+    messages_json: String,
+    expected_revision: Option<String>,
+) -> Result<(), String> {
+    let metadata: serde_json::Value = serde_json::from_str(&session_json)
+        .map_err(|err| format!("Invalid session metadata: {err}"))?;
+    if session_id.is_empty() || metadata.get("id").and_then(serde_json::Value::as_str) != Some(session_id.as_str()) {
+        return Err("Session metadata does not match the requested session".into());
+    }
+    let messages: Vec<serde_json::Value> = serde_json::from_str(&messages_json)
+        .map_err(|err| format!("Invalid session history: {err}"))?;
+    if messages.is_empty() || messages.iter().any(|message| {
+        message.get("id").and_then(serde_json::Value::as_str).is_none_or(str::is_empty)
+    }) {
+        return Err("Session history must contain identified messages".into());
+    }
+
+    let (mut conn, ..) = open_project_db(&workspace_path)?;
+    // Keep the comparison and replacement under the same cross-process writer lock.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| format!("Could not begin session save: {err}"))?;
+    let current = read_session_snapshot(&tx, &session_id)?;
+    if current.archived || current.revision != expected_revision {
+        return Err(SESSION_HISTORY_CONFLICT.into());
+    }
+    if current.revision.is_none() {
+        write_session_metadata(&tx, &session_id, &metadata)?;
+    } else {
+        // The desktop can rename a session while the CLI is running.
+        tx.execute(
+            "UPDATE sessions SET updated_at = MAX(COALESCE(updated_at, created_at), ?1) WHERE id = ?2",
+            params![unix_millis()?, session_id],
+        ).map_err(|err| format!("Could not update session timestamp: {err}"))?;
+    }
+    replace_session_messages(&tx, &session_id, &messages)?;
+    tx.commit().map_err(|err| format!("Could not commit session history: {err}"))?;
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -4745,6 +4873,81 @@ mod tests {
         let gone_parsed: Vec<serde_json::Value> =
             serde_json::from_str(&gone.messages_json).expect("parse gone");
         assert!(gone_parsed.is_empty());
+    }
+
+    #[test]
+    fn session_snapshot_rejects_stale_replacements_and_preserves_metadata() {
+        let workspace = TestWorkspace::new("session-snapshot-conflict");
+        let ws = workspace.workspace_arg();
+        let id = "shared".to_owned();
+        let original = serde_json::json!({"id": id, "name": "Original", "provider": "p", "model": "m", "createdAt": 17});
+        let candidate = serde_json::json!({"id": id, "name": "CLI name", "provider": "new", "model": "new", "createdAt": 25});
+        let base = serde_json::json!([{"id":"base","role":"user","content":"base","timestamp":17}]);
+        let absent = load_session_snapshot(ws.clone(), id.clone()).unwrap();
+        assert!(absent.revision.is_none());
+        assert_eq!(absent.messages_json, "[]");
+        save_session_snapshot(ws.clone(), id.clone(), original.to_string(), base.to_string(), None).unwrap();
+
+        let saved = load_session_snapshot(ws.clone(), id.clone()).unwrap();
+        let mut renamed = original;
+        renamed["name"] = serde_json::json!("Desktop rename");
+        save_session(ws.clone(), renamed.to_string()).unwrap();
+        let winner = serde_json::json!([base[0], {"id":"winner","role":"assistant","content":"winner","timestamp":20}]);
+        save_session_snapshot(ws.clone(), id.clone(), candidate.to_string(), winner.to_string(), saved.revision.clone()).unwrap();
+        assert_eq!(
+            save_session_snapshot(ws.clone(), id.clone(), candidate.to_string(), base.to_string(), saved.revision).unwrap_err(),
+            SESSION_HISTORY_CONFLICT,
+        );
+        assert_eq!(
+            save_session_snapshot(ws.clone(), id.clone(), candidate.to_string(), base.to_string(), None).unwrap_err(),
+            SESSION_HISTORY_CONFLICT,
+        );
+
+        let current = load_session_snapshot(ws.clone(), id).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&current.messages_json).unwrap(), winner);
+        let sessions = serde_json::from_str::<serde_json::Value>(&load_sessions(ws).unwrap().sessions_json).unwrap();
+        assert_eq!(sessions[0]["name"], "Desktop rename");
+        assert_eq!(sessions[0]["provider"], "p");
+        assert_eq!(sessions[0]["createdAt"], 17);
+    }
+
+    #[test]
+    fn session_snapshot_fails_closed_on_corruption_archive_and_deletion() {
+        let workspace = TestWorkspace::new("session-snapshot-fail-closed");
+        let ws = workspace.workspace_arg();
+        let id = "guarded".to_owned();
+        let metadata = serde_json::json!({"id": id, "createdAt": 15}).to_string();
+        let messages = serde_json::json!([{"id":"existing","role":"user","content":"saved","timestamp":15}]).to_string();
+        save_session_snapshot(ws.clone(), id.clone(), metadata.clone(), messages.clone(), None).unwrap();
+        let baseline = load_session_snapshot(ws.clone(), id.clone()).unwrap();
+
+        let (conn, ..) = open_project_db(&ws).unwrap();
+        conn.execute("UPDATE messages SET extras = '{' WHERE id = 'existing'", []).unwrap();
+        assert!(load_session_snapshot(ws.clone(), id.clone()).unwrap_err().contains("decode session history"));
+        assert!(save_session_snapshot(ws.clone(), id.clone(), metadata.clone(), messages.clone(), baseline.revision.clone()).is_err());
+        let extras: String = conn.query_row("SELECT extras FROM messages WHERE id = 'existing'", [], |row| row.get(0)).unwrap();
+        assert_eq!(extras, "{");
+        conn.execute("UPDATE messages SET extras = NULL WHERE id = 'existing'", []).unwrap();
+
+        archive_session(ws.clone(), id.clone()).unwrap();
+        assert!(load_session_snapshot(ws.clone(), id.clone()).unwrap_err().contains("archived"));
+        assert_eq!(save_session_snapshot(ws.clone(), id.clone(), metadata.clone(), messages.clone(), baseline.revision.clone()).unwrap_err(), SESSION_HISTORY_CONFLICT);
+        delete_session(ws.clone(), id.clone()).unwrap();
+        assert_eq!(save_session_snapshot(ws.clone(), id.clone(), metadata, messages, baseline.revision).unwrap_err(), SESSION_HISTORY_CONFLICT);
+        assert!(load_session_snapshot(ws, id).unwrap().revision.is_none());
+    }
+
+    #[test]
+    fn session_snapshot_does_not_create_metadata_when_a_message_cannot_be_saved() {
+        let workspace = TestWorkspace::new("session-snapshot-rollback");
+        let ws = workspace.workspace_arg();
+        let messages = serde_json::json!([{"id":"collision","role":"user","content":"already saved","timestamp":10}]).to_string();
+        let original = serde_json::json!({"id":"original"}).to_string();
+        save_session_snapshot(ws.clone(), "original".into(), original, messages.clone(), None).unwrap();
+
+        let new = serde_json::json!({"id":"new"}).to_string();
+        assert!(save_session_snapshot(ws.clone(), "new".into(), new, messages, None).is_err());
+        assert!(load_session_snapshot(ws, "new".into()).unwrap().revision.is_none());
     }
 
     #[test]

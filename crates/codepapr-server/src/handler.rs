@@ -402,6 +402,31 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
         "db/deleteSession" => { codepapr_core::db::delete_session(require_workspace(ctx, &params)?, require_string(&params, "sessionId")?)?; Ok(json!({ "ok": true })) }
         "db/saveMessageBatch" => { codepapr_core::db::save_message_batch(require_workspace(ctx, &params)?, require_string(&params, "sessionId")?, require_string(&params, "messagesJson")?)?; Ok(json!({ "ok": true })) }
         "db/loadSessionMessages" => json_ok(codepapr_core::db::load_session_messages(require_workspace(ctx, &params)?, require_string(&params, "sessionId")?)?),
+        "db/loadSessionSnapshot" => {
+            let workspace = require_workspace(ctx, &params)?;
+            let session_id = require_string(&params, "sessionId")?;
+            let snapshot = codepapr_core::shared::run_blocking_workspace_task(move || {
+                codepapr_core::db::load_session_snapshot(workspace, session_id)
+            }).await?;
+            json_ok(snapshot)
+        }
+        "db/saveSessionSnapshot" => {
+            let expected_revision = match params.get("expectedRevision") {
+                Some(Value::Null) => None,
+                Some(Value::String(value)) if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+                    Some(value.clone())
+                }
+                _ => return Err("expectedRevision must be a session revision or null".into()),
+            };
+            let workspace = require_workspace(ctx, &params)?;
+            let session_id = require_string(&params, "sessionId")?;
+            let session_json = require_string(&params, "sessionJson")?;
+            let messages_json = require_string(&params, "messagesJson")?;
+            codepapr_core::shared::run_blocking_workspace_task(move || {
+                codepapr_core::db::save_session_snapshot(workspace, session_id, session_json, messages_json, expected_revision)
+            }).await?;
+            Ok(json!({ "ok": true }))
+        }
         "db/loadAllSessionMessages" => json_ok(codepapr_core::db::load_all_session_messages(require_workspace(ctx, &params)?)?),
         "db/aggregateToolUsage" => json_ok(codepapr_core::db::aggregate_tool_usage(require_workspace(ctx, &params)?)?),
         "db/aggregateSessionRuntime" => json_ok(codepapr_core::db::aggregate_session_runtime(require_workspace(ctx, &params)?)?),

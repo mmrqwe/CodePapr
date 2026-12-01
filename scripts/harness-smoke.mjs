@@ -11,7 +11,7 @@
  *   4. timeout: --timeout-ms kills with exit 2 and emits run.end(timeout).
  *
  * Prereqs: cargo build -p codepapr-cli -p codepapr-server && npm run build:sidecar -w @codepapr/ui
- * Run: node scripts/harness-smoke.mjs   (from the repo root)
+ * Run: node scripts/harness-smoke.mjs [scenario label substring]   (from the repo root)
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -96,15 +96,19 @@ function sseContent(text) {
   });
 }
 
-function startMockProvider(turns, delayMs = 0) {
+function startMockProvider(turns, delayMs = 0, responseGate) {
   return new Promise((resolve) => {
     let turn = 0;
     const requests = [];
+    let recordFirstRequest;
+    const firstRequest = new Promise((record) => { recordFirstRequest = record; });
     const server = http.createServer((req, res) => {
       let body = '';
       req.on('data', (chunk) => { body += chunk; });
-      req.on('end', () => {
-        requests.push(JSON.parse(body || '{}'));
+      req.on('end', async () => {
+        const request = JSON.parse(body || '{}');
+        requests.push(request);
+        recordFirstRequest(request);
         const script = turns[Math.min(turn, turns.length - 1)] ?? sseContent('done');
         turn += 1;
         const send = () => {
@@ -113,8 +117,8 @@ function startMockProvider(turns, delayMs = 0) {
           res.write('data: [DONE]\n\n');
           res.end();
         };
-        if (delayMs > 0 && turn > 1) setTimeout(send, delayMs);
-        else if (delayMs > 0 && turn === 1) setTimeout(send, delayMs);
+        if (responseGate) await responseGate;
+        if (delayMs > 0) setTimeout(send, delayMs);
         else send();
       });
     });
@@ -122,6 +126,7 @@ function startMockProvider(turns, delayMs = 0) {
       resolve({
         url: `http://127.0.0.1:${server.address().port}/v1`,
         requests,
+        firstRequest,
         close: () => server.close(),
       });
     });
@@ -140,7 +145,7 @@ function makeWorkspace(files) {
 
 function runCli(workspace, extraArgs, envOverrides = {}) {
   return new Promise((resolve) => {
-    const fixtureHome = process.env.HOME_FAKE ?? fs.mkdtempSync(path.join(fixtureRoot, 'home-'));
+    const fixtureHome = envOverrides.HOME ?? process.env.HOME_FAKE ?? fs.mkdtempSync(path.join(fixtureRoot, 'home-'));
     const child = spawn(cliPath, ['-C', workspace, ...extraArgs], {
       cwd: repoRoot,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -151,6 +156,7 @@ function runCli(workspace, extraArgs, envOverrides = {}) {
         HOME: fixtureHome,
         USERPROFILE: fixtureHome,
         CODEPAPR_SETTINGS_VAULT_DIR: path.join(fixtureHome, 'vault'),
+        CODEPAPR_SERVER_URL: undefined,
         CODEPAPR_SERVER_BIN: process.env.CODEPAPR_SERVER_BIN
           ?? path.join(repoRoot, 'target', 'debug', process.platform === 'win32' ? 'codepapr-server.exe' : 'codepapr-server'),
         ...envOverrides,
@@ -337,6 +343,94 @@ async function scenarioSessionIdMultiTurn() {
     `body=${sentBody.slice(0, 160)}...`);
   check('multi-turn: second run answer reflects history',
     r2.stdout.includes('purple banana'), r2.stdout.slice(0, 120));
+}
+
+function makeNamedSession() {
+  const workspace = makeWorkspace({});
+  const home = fs.mkdtempSync(path.join(fixtureRoot, 'named-session-home-'));
+  const run = async (provider, prompt, name) => {
+    const output = path.join(workspace, `${name}.json`);
+    const result = await runCli(workspace, [
+      'run', '--mode', 'ask', '--tools-preset', 'minimal',
+      '-p', 'openai', '-m', 'mock-model', '--api-key', 'k', '--base-url', provider.url,
+      '--timeout-ms', '30000', '--session-id', 'named-session', '--result-json', output,
+      prompt,
+    ], { HOME: home });
+    return { ...result, doc: fs.existsSync(output) ? JSON.parse(fs.readFileSync(output, 'utf8')) : null };
+  };
+  return { workspace, run };
+}
+
+async function scenarioConcurrentNamedSession() {
+  const { run } = makeNamedSession();
+  const baseline = 'baseline-assistant-marker';
+  const winner = 'winning-assistant-marker';
+  const loser = 'stale-assistant-marker';
+  const original = await startMockProvider([sseContent(baseline), sseContent('history inspected')]);
+  let releaseWinner;
+  let releaseLoser;
+  const first = await startMockProvider([sseContent(winner)], 0, new Promise((release) => { releaseWinner = release; }));
+  const second = await startMockProvider([sseContent(loser)], 0, new Promise((release) => { releaseLoser = release; }));
+  try {
+    const seed = await run(original, 'baseline-user-marker', 'seed');
+    check('named session: seed saved', seed.code === 0 && seed.doc?.sessionPersistence?.status === 'saved', seed.stderr);
+
+    const firstRun = run(first, 'winning-user-marker', 'winner');
+    const secondRun = run(second, 'stale-user-marker', 'loser');
+    // Both processes must have restored before the first one can commit.
+    const overlap = await Promise.race([
+      Promise.all([first.firstRequest, second.firstRequest]),
+      firstRun.then(() => null),
+      secondRun.then(() => null),
+    ]);
+    const baselineHistory = (request) => request?.messages?.filter(({ content }) =>
+      typeof content === 'string' && (content.includes('baseline-user-marker') || content.includes(baseline)));
+    const firstHistory = baselineHistory(overlap?.[0]);
+    const secondHistory = baselineHistory(overlap?.[1]);
+    check('named session: both processes restored the same two baseline messages before either committed',
+      firstHistory?.length === 2 && JSON.stringify(firstHistory) === JSON.stringify(secondHistory),
+      `baseline messages=${firstHistory?.length ?? 0}/${secondHistory?.length ?? 0}`);
+
+    releaseWinner();
+    const committed = await firstRun;
+    releaseLoser();
+    const stale = await secondRun;
+    check('named session: first commit saved', committed.code === 0 && committed.doc?.exitReason === 'completed'
+      && committed.doc?.sessionPersistence?.status === 'saved', committed.stderr);
+    check('named session: stale commit failed and preserved its generated output', stale.code === 1
+      && stale.doc?.exitReason === 'session-history-conflict' && stale.doc?.sessionPersistence?.status === 'conflict'
+      && stale.doc?.finalText?.includes(loser), `code=${stale.code} ${stale.stderr}`);
+
+    const witness = await run(original, 'inspect stored history', 'witness');
+    const stored = JSON.stringify(original.requests.at(-1)?.messages ?? []);
+    check('named session: a new process restores the winner and no stale turn', witness.code === 0
+      && original.requests.length === 2 && stored.includes('baseline-user-marker') && stored.includes(baseline)
+      && stored.includes('winning-user-marker') && stored.includes(winner)
+      && !stored.includes('stale-user-marker') && !stored.includes(loser), witness.stderr);
+  } finally {
+    releaseWinner();
+    releaseLoser();
+    for (const provider of [original, first, second]) provider.close();
+  }
+}
+
+async function scenarioUnreadableNamedSession() {
+  const { workspace, run } = makeNamedSession();
+  const provider = await startMockProvider([sseContent('history seed')]);
+  try {
+    const seed = await run(provider, 'seed a valid session before simulating an unreadable database', 'seed');
+    check('unreadable history: seed saved', seed.code === 0 && seed.doc?.sessionPersistence?.status === 'saved', seed.stderr);
+    const dbPath = path.join(workspace, '.CodePapr', 'project.sqlite');
+    fs.writeFileSync(dbPath, 'invalid SQLite contents', { flag: 'r+' });
+
+    const runAfterFailure = await run(provider, 'this must never reach the model', 'restore-failed');
+    check('unreadable history: restore failed before making a model request', runAfterFailure.code === 1
+      && runAfterFailure.doc?.exitReason === 'session-history-restore-failed'
+      && runAfterFailure.doc?.sessionPersistence?.status === 'restore-failed' && provider.requests.length === 1,
+    `code=${runAfterFailure.code} requests=${provider.requests.length} ${runAfterFailure.stderr}`);
+  } finally {
+    provider.close();
+  }
 }
 
 async function scenarioProvider4xx() {
@@ -650,6 +744,8 @@ const scenarios = [
   ['default prompt unchanged', scenarioDefaultPromptUnchanged],
   ['allowlist grant', scenarioAllowlistGrant],
   ['session-id multi turn', scenarioSessionIdMultiTurn],
+  ['session-id concurrent commits', scenarioConcurrentNamedSession],
+  ['session-id unreadable history', scenarioUnreadableNamedSession],
   ['yolo external write', scenarioYoloExternalWrite],
   ['provider 4xx', scenarioProvider4xx],
   ['timeout', scenarioTimeout],
@@ -660,7 +756,13 @@ const scenarios = [
   ['durable CLI memory', scenarioDurableMemory],
 ];
 
-for (const [label, scenario] of scenarios) {
+const filter = process.argv[2];
+const selectedScenarios = filter ? scenarios.filter(([label]) => label.includes(filter)) : scenarios;
+if (selectedScenarios.length === 0) {
+  console.error(`No harness scenario matches: ${filter}`);
+  process.exit(1);
+}
+for (const [label, scenario] of selectedScenarios) {
   console.log(`\n── ${label} ──`);
   try {
     await scenario();

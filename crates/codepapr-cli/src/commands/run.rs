@@ -99,21 +99,24 @@ struct RunState {
     /// DB when `--session-id` resumes a run, extended from each result
     /// frame, written back so the next invocation can continue the turn.
     session_mirror: Vec<Value>,
+    has_history_update: bool,
+    session_persistence: Option<&'static str>,
 }
 
 const BOOTSTRAP_MESSAGE_ID: &str = "session-bootstrap";
 
-fn strip_bootstrap(messages: Option<&Value>) -> Vec<Value> {
-    messages
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter(|m| m.get("id").and_then(Value::as_str) != Some(BOOTSTRAP_MESSAGE_ID))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
+fn valid_session_message(message: &Value) -> bool {
+    message["id"].as_str().is_some_and(|id| !id.trim().is_empty())
+        && matches!(
+            message["role"].as_str(),
+            Some("system" | "user" | "assistant" | "tool" | "error")
+        )
+        && message["content"].is_string()
+        && message["timestamp"].is_i64()
+}
+
+fn strip_bootstrap(messages: &mut Vec<Value>) {
+    messages.retain(|item| item["id"].as_str() != Some(BOOTSTRAP_MESSAGE_ID));
 }
 
 impl RunState {
@@ -124,6 +127,8 @@ impl RunState {
             final_text: String::new(),
             usage: None,
             session_mirror: Vec::new(),
+            has_history_update: false,
+            session_persistence: None,
         }
     }
 
@@ -131,15 +136,28 @@ impl RunState {
     /// log, otherwise the per-turn delta appends (same rules as
     /// headlessHarness.handleOutgoing).
     fn absorb_result_messages(&mut self, message: &Value) {
-        if message.get("compacted").and_then(Value::as_bool) == Some(true) {
-            if message.get("fullMessages").is_some() {
-                self.session_mirror = strip_bootstrap(message.get("fullMessages"));
-            }
+        let replace = message["compacted"].as_bool() == Some(true);
+        let key = if replace { "fullMessages" } else { "deltaMessages" };
+        let Some(messages) = message[key].as_array() else { return };
+        if !messages.iter().all(valid_session_message) {
             return;
         }
-        self.session_mirror.extend(strip_bootstrap(
-            message.get("deltaMessages"),
-        ));
+        let mut messages = messages.clone();
+        strip_bootstrap(&mut messages);
+        if messages.is_empty() {
+            return;
+        }
+        if replace {
+            self.session_mirror = messages;
+        } else {
+            self.session_mirror.extend(messages);
+        }
+        self.has_history_update = true;
+    }
+
+    fn record_session_persistence(&mut self, events: &mut EventWriter, status: &'static str) {
+        self.session_persistence = Some(status);
+        events.line(json!({ "type": "session.persistence", "status": status }));
     }
 
     fn track_stream_event(&mut self, event: &Value) {
@@ -256,6 +274,32 @@ async fn drive(
         }
     };
 
+    let mut state = RunState::new();
+    // An absent session is a checked snapshot too. Any unavailable or malformed
+    // snapshot must stop here before the sidecar can run the model.
+    let expected_revision = if args.session_id.is_some() {
+        match load_session_history(client, workspace, &session_id).await {
+            Ok(snapshot) => {
+                state.session_mirror = snapshot.messages;
+                snapshot.revision
+            }
+            Err(error) => {
+                let reason = "session-history-restore-failed";
+                let detail = format!("Could not restore named session history. {error}");
+                eprintln!("{detail}");
+                events.run_start(&args.mode, &config.model, &config.provider, workspace, &[]);
+                events.line(json!({ "type": "error", "error": detail }));
+                state.record_session_persistence(events, "restore-failed");
+                let result = build_result_json(
+                    &session_id, args, &config, workspace, question_answers.as_ref(), &state, reason,
+                );
+                return emit_run_result(args, events, json_mode, &result, reason, EXIT_RUNTIME_ERROR);
+            }
+        }
+    } else {
+        None
+    };
+
     let start_res = client.call("agent/start", json!({})).await?;
     let runtime_id = start_res
         .get("runtimeId")
@@ -348,20 +392,13 @@ async fn drive(
 
     events.run_start(&args.mode, &config.model, &config.provider, workspace, &harness_tool_names);
 
-    // Explicit --session-id = multi-turn contract: restore the canonical
-    // history persisted by an earlier run (if any) and seed the sidecar with
-    // it, so separate CLI invocations accumulate one conversation.
-    let restored_history: Vec<Value> = match args.session_id.as_deref() {
-        Some(id) => load_session_history(client, workspace, id).await,
-        None => Vec::new(),
-    };
     let mut run_payload = json!({
         "requestId": run_request_id,
         "sessionId": session_id,
         "prompt": prompt,
     });
-    if !restored_history.is_empty() {
-        run_payload["history"] = Value::Array(restored_history.clone());
+    if !state.session_mirror.is_empty() {
+        run_payload["history"] = Value::Array(state.session_mirror.clone());
     }
     send_frame(
         client,
@@ -370,8 +407,6 @@ async fn drive(
     )
     .await?;
 
-    let mut state = RunState::new();
-    state.session_mirror = restored_history;
     let mut dedup = ToolEventDeduper::default();
     let mut exit_reason: &'static str = "error";
     let mut exit_code = EXIT_RUNTIME_ERROR;
@@ -517,7 +552,7 @@ async fn drive(
         }
 
         match frame_type {
-            "result" => {
+            "result" if message["requestId"].as_str() == Some(run_request_id.as_str()) => {
                 if let Some(content) = message
                     .pointer("/response/content")
                     .and_then(Value::as_str)
@@ -644,8 +679,42 @@ async fn drive(
     }
     let _ = client.call("agent/stop", json!({ "runtimeId": runtime_id })).await;
 
-    if args.session_id.is_some() && !state.session_mirror.is_empty() {
-        persist_session_history(client, workspace, &config, &session_id, &state.session_mirror).await;
+    if args.session_id.is_some() {
+        let status = if exit_code != EXIT_OK {
+            "not-attempted"
+        } else {
+            let persist = if state.has_history_update {
+                persist_session_history(
+                    client, workspace, &config, &session_id, &state.session_mirror,
+                    expected_revision.as_deref(),
+                ).await
+            } else {
+                Err(SessionWriteError::Failed("The agent did not return a usable history update".into()))
+            };
+            match persist {
+                Ok(()) => "saved",
+                Err(error) => {
+                    let (reason, status, detail) = match error {
+                        SessionWriteError::Conflict => (
+                            "session-history-conflict",
+                            "conflict",
+                            "Another process saved this session first. The saved history keeps that run’s changes.".to_string(),
+                        ),
+                        SessionWriteError::Failed(error) => (
+                            "session-history-save-failed",
+                            "write-failed",
+                            format!("Could not confirm the session save. {error}"),
+                        ),
+                    };
+                    eprintln!("{detail}");
+                    events.line(json!({ "type": "error", "error": detail }));
+                    exit_reason = reason;
+                    exit_code = EXIT_RUNTIME_ERROR;
+                    status
+                }
+            }
+        };
+        state.record_session_persistence(events, status);
     }
 
     let result = build_result_json(
@@ -657,15 +726,26 @@ async fn drive(
         &state,
         exit_reason,
     );
+    emit_run_result(args, events, json_mode, &result, exit_reason, exit_code)
+}
+
+fn emit_run_result(
+    args: &RunArgs,
+    events: &mut EventWriter,
+    json_mode: bool,
+    result: &Value,
+    exit_reason: &str,
+    exit_code: i32,
+) -> Result<i32, Box<dyn std::error::Error>> {
     if let Some(path) = args.result_json.as_deref() {
-        if let Err(err) = std::fs::write(path, serde_json::to_vec_pretty(&result)?) {
+        if let Err(err) = std::fs::write(path, serde_json::to_vec_pretty(result)?) {
             eprintln!("failed to write result json: {err}");
         }
     }
     if json_mode {
-        println!("{}", serde_json::to_string(&result)?);
-    } else if !state.final_text.is_empty() {
-        println!("{}", state.final_text);
+        println!("{}", serde_json::to_string(result)?);
+    } else if let Some(text) = result["finalText"].as_str().filter(|text| !text.is_empty()) {
+        println!("{text}");
     }
     events.run_end(exit_reason, Some(json!({ "exitCode": exit_code })));
     Ok(exit_code)
@@ -765,23 +845,53 @@ async fn answer_memory_request(
     })).await
 }
 
-/// Canonical history persisted by an earlier `run --session-id` invocation
-/// (project DB under `.CodePapr`). Any host/DB error degrades to "no
-/// history" so resuming never hard-fails a fresh conversation.
-async fn load_session_history(client: &RpcClient, workspace: &str, session_id: &str) -> Vec<Value> {
-    let Ok(res) = client
+struct SessionHistorySnapshot {
+    messages: Vec<Value>,
+    revision: Option<String>,
+}
+
+async fn load_session_history(
+    client: &RpcClient,
+    workspace: &str,
+    session_id: &str,
+) -> Result<SessionHistorySnapshot, Box<dyn std::error::Error>> {
+    if session_id.trim().is_empty() {
+        return Err("Session id cannot be blank".into());
+    }
+    let response = client
         .call(
-            "db/loadSessionMessages",
+            "db/loadSessionSnapshot",
             json!({ "workspacePath": workspace, "sessionId": session_id }),
         )
-        .await
-    else {
-        return Vec::new();
+        .await?;
+    Ok(parse_session_history(&response)?)
+}
+
+fn parse_session_history(response: &Value) -> Result<SessionHistorySnapshot, &'static str> {
+    let revision = match response.get("revision") {
+        Some(Value::Null) => None,
+        Some(Value::String(value))
+            if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            Some(value.clone())
+        }
+        _ => return Err("Host returned a missing or invalid session revision"),
     };
-    let Some(raw) = res.get("messagesJson").and_then(Value::as_str) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Vec<Value>>(raw).unwrap_or_default()
+    let raw = response["messagesJson"]
+        .as_str()
+        .ok_or("Host returned no session history document")?;
+    let mut messages: Vec<Value> = serde_json::from_str(raw)
+        .map_err(|_| "Host returned a malformed session history document")?;
+    if (revision.is_none() && !messages.is_empty()) || !messages.iter().all(valid_session_message) {
+        return Err("Host returned an inconsistent or malformed session history snapshot");
+    }
+    strip_bootstrap(&mut messages);
+    Ok(SessionHistorySnapshot { messages, revision })
+}
+
+enum SessionWriteError {
+    Conflict,
+    Failed(String),
 }
 
 async fn persist_session_history(
@@ -790,7 +900,8 @@ async fn persist_session_history(
     config: &ResolvedLlmConfig,
     session_id: &str,
     mirror: &[Value],
-) {
+    expected_revision: Option<&str>,
+) -> Result<(), SessionWriteError> {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -803,33 +914,28 @@ async fn persist_session_history(
         "createdAt": now_ms,
         "updatedAt": now_ms,
     });
-    if let Err(err) = client
+    let messages_json = serde_json::to_string(mirror)
+        .map_err(|error| SessionWriteError::Failed(error.to_string()))?;
+    match client
         .call(
-            "db/saveSession",
-            json!({ "workspacePath": workspace, "sessionJson": session.to_string() }),
+            "db/saveSessionSnapshot",
+            json!({
+                "workspacePath": workspace,
+                "sessionId": session_id,
+                "sessionJson": session.to_string(),
+                "messagesJson": messages_json,
+                "expectedRevision": expected_revision,
+            }),
         )
         .await
     {
-        eprintln!("warning: session not persisted ({err}); --session-id history will not resume");
-        return;
-    }
-    match serde_json::to_string(mirror) {
-        Ok(messages_json) => {
-            if let Err(err) = client
-                .call(
-                    "db/saveMessageBatch",
-                    json!({
-                        "workspacePath": workspace,
-                        "sessionId": session_id,
-                        "messagesJson": messages_json,
-                    }),
-                )
-                .await
-            {
-                eprintln!("warning: session messages not persisted ({err}); --session-id history will not resume");
-            }
+        Ok(response) if response["ok"].as_bool() == Some(true) => Ok(()),
+        Ok(_) => Err(SessionWriteError::Failed("Host did not confirm session save".into())),
+        Err(error) if error.downcast_ref::<JsonRpcError>()
+            .is_some_and(|rpc| rpc.message == "session-history-conflict") => {
+            Err(SessionWriteError::Conflict)
         }
-        Err(err) => eprintln!("warning: session mirror not serializable ({err})"),
+        Err(error) => Err(SessionWriteError::Failed(error.to_string())),
     }
 }
 
@@ -945,7 +1051,7 @@ fn build_result_json(
         .iter()
         .map(|(name, ok, ms)| json!({ "name": name, "ok": ok, "ms": ms }))
         .collect();
-    json!({
+    let mut result = json!({
         "v": PROTOCOL_VERSION,
         "sessionId": session_id,
         "mode": args.mode,
@@ -956,7 +1062,11 @@ fn build_result_json(
         "toolCalls": tool_calls,
         "usage": state.usage,
         "exitReason": exit_reason,
-    })
+    });
+    if let Some(status) = state.session_persistence {
+        result["sessionPersistence"] = json!({ "status": status });
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1088,6 +1198,15 @@ mod tests {
         assert_eq!(doc["exitReason"], "completed");
         assert_eq!(doc["toolCalls"][0]["name"], "bash");
         assert_eq!(doc["finalText"], "done");
+        assert!(doc.get("sessionPersistence").is_none());
+
+        state.session_persistence = Some("conflict");
+        let doc = build_result_json(
+            "s1", &args, &config, "/ws", None, &state, "session-history-conflict",
+        );
+        assert_eq!(doc["sessionPersistence"]["status"], "conflict");
+        assert_eq!(doc["exitReason"], "session-history-conflict");
+        assert_eq!(doc["finalText"], "done");
     }
 
     #[test]
@@ -1113,20 +1232,67 @@ mod tests {
     }
 
     #[test]
+    fn named_session_snapshot_distinguishes_absent_and_existing_empty() {
+        let absent = parse_session_history(&json!({ "messagesJson": "[]", "revision": null }))
+            .unwrap();
+        assert!(absent.messages.is_empty());
+        assert!(absent.revision.is_none());
+
+        let revision = "ab".repeat(32);
+        let empty =
+            parse_session_history(&json!({ "messagesJson": "[]", "revision": revision })).unwrap();
+        assert!(empty.messages.is_empty());
+        assert_eq!(empty.revision.as_deref(), Some(revision.as_str()));
+
+        let messages = json!([
+            {"id": BOOTSTRAP_MESSAGE_ID, "role": "assistant", "content": "old prompt", "timestamp": 1},
+            {"id": "saved", "role": "error", "content": "legacy error row", "timestamp": 2}
+        ]);
+        let existing = parse_session_history(&json!({
+            "messagesJson": messages.to_string(),
+            "revision": revision
+        })).unwrap();
+        assert_eq!(existing.messages, vec![messages[1].clone()]);
+        assert_eq!(existing.revision.as_deref(), Some(revision.as_str()));
+    }
+
+    #[test]
+    fn named_session_snapshot_rejects_malformed_or_orphan_history() {
+        let revision = "a".repeat(64);
+        for response in [
+            json!({ "messagesJson": "[]" }),
+            json!({ "messagesJson": "[]", "revision": 1 }),
+            json!({ "messagesJson": "[]", "revision": "z".repeat(64) }),
+            json!({ "messagesJson": null, "revision": revision }),
+            json!({ "messagesJson": "not JSON", "revision": revision }),
+            json!({ "messagesJson": "{}", "revision": revision }),
+            json!({ "messagesJson": "[null]", "revision": revision }),
+            json!({ "messagesJson": "[{\"id\":\"u1\",\"role\":\"user\",\"content\":\"x\"}]", "revision": revision }),
+            json!({
+                "messagesJson": json!([{"id":"u1","role":"user","content":"x","timestamp":2}]).to_string(),
+                "revision": null
+            }),
+        ] {
+            assert!(parse_session_history(&response).is_err(), "{response}");
+        }
+    }
+
+    #[test]
     fn session_mirror_tracks_delta_and_compaction() {
         let mut state = RunState::new();
         state.absorb_result_messages(&json!({
             "type": "result",
             "deltaMessages": [
-                { "id": BOOTSTRAP_MESSAGE_ID, "role": "assistant", "content": "bootstrap" },
-                { "id": "u1", "role": "user", "content": "hi" },
-                { "id": "a1", "role": "assistant", "content": "hello" }
+                { "id": BOOTSTRAP_MESSAGE_ID, "role": "assistant", "content": "bootstrap", "timestamp": 1 },
+                { "id": "u1", "role": "user", "content": "hi", "timestamp": 2 },
+                { "id": "a1", "role": "assistant", "content": "hello", "timestamp": 3 }
             ]
         }));
+        assert!(state.has_history_update);
         assert_eq!(state.session_mirror.len(), 2);
         state.absorb_result_messages(&json!({
             "type": "result",
-            "deltaMessages": [{ "id": "u2", "role": "user", "content": "again" }]
+            "deltaMessages": [{ "id": "u2", "role": "user", "content": "again", "timestamp": 4 }]
         }));
         assert_eq!(state.session_mirror.len(), 3);
         // compacted turn replaces the whole log (bootstrap stripped too)
@@ -1134,12 +1300,29 @@ mod tests {
             "type": "result",
             "compacted": true,
             "fullMessages": [
-                { "id": BOOTSTRAP_MESSAGE_ID, "role": "assistant", "content": "bootstrap" },
-                { "id": "c1", "role": "user", "content": "summary checkpoint" }
+                { "id": BOOTSTRAP_MESSAGE_ID, "role": "assistant", "content": "bootstrap", "timestamp": 1 },
+                { "id": "c1", "role": "user", "content": "summary checkpoint", "timestamp": 5 }
             ]
         }));
         assert_eq!(state.session_mirror.len(), 1);
         assert_eq!(state.session_mirror[0]["id"], "c1");
+    }
+
+    #[test]
+    fn missing_or_invalid_sidecar_snapshot_cannot_replace_restored_history() {
+        let mut state = RunState::new();
+        state.session_mirror.push(json!({"id":"existing","role":"user","content":"keep","timestamp":1}));
+        for response in [
+            json!({ "compacted": true }),
+            json!({ "compacted": true, "fullMessages": [] }),
+            json!({ "compacted": true, "fullMessages": [false] }),
+            json!({ "deltaMessages": [ { "id": "partial" } ] }),
+        ] {
+            state.absorb_result_messages(&response);
+            assert!(!state.has_history_update);
+            assert_eq!(state.session_mirror.len(), 1);
+            assert_eq!(state.session_mirror[0]["content"], "keep");
+        }
     }
 
     #[test]
