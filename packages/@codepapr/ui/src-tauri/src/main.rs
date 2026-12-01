@@ -317,7 +317,6 @@ fn main() {
             character_card::export_character_card,
             character_card::save_character_avatar,
             character_card::read_character_avatar,
-            character_card::delete_character_avatar,
             file_export::export_text_file,
             file_export::export_media_file,
             desktop_use::desktop_list,

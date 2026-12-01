@@ -14,13 +14,9 @@ export async function persistCharacterAvatar(
   character: CharacterProfile
 ): Promise<CharacterProfile> {
   const dataUrl = character.avatarDataUrl;
-  if (!dataUrl || !dataUrl.startsWith('data:image/')) {
-    if (!dataUrl && character.avatarPath) {
-      await deleteCharacterAvatar(character.id);
-      return { ...character, avatarPath: undefined, avatarDataUrl: null };
-    }
-    return character;
-  }
+  // An existing path is authoritative even when loading its preview failed.
+  // The editor removes that path explicitly when replacing or clearing it.
+  if (character.avatarPath || !dataUrl?.startsWith('data:image/')) return character;
   try {
     const { invoke } = await import('@tauri-apps/api/core');
     const path = await invoke<string>('save_character_avatar', {
@@ -59,13 +55,4 @@ export async function hydrateCharacterAvatars(
   characters: CharacterProfile[]
 ): Promise<CharacterProfile[]> {
   return Promise.all(characters.map((character) => hydrateCharacterAvatar(character)));
-}
-
-export async function deleteCharacterAvatar(characterId: string): Promise<void> {
-  try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('delete_character_avatar', { characterId });
-  } catch (err) {
-    console.warn('Failed to delete character avatar:', err);
-  }
 }

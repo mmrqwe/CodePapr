@@ -13,7 +13,7 @@
 use std::fs;
 
 use super::{
-    decode_pcm_chunk, delete_character_voices_in, first_line, normalize_lang_code, parse_wav_header,
+    decode_pcm_chunk, first_line, normalize_lang_code, parse_wav_header,
     refer_key, sanitize_character_id, validate_voice_path_in,
 };
 
@@ -307,7 +307,13 @@ fn delete_character_voices_removes_ref_and_train_dir() {
     fs::write(&other, b"c").unwrap();
     fs::write(train.join("clip.wav"), b"d").unwrap();
 
-    delete_character_voices_in(root.path(), "char1").unwrap();
+    let roster = codepapr_core::db::CharacterVoiceRoster {
+        revision: 1,
+        active_ids: ["char2".to_string()].into_iter().collect(),
+        retired_at: [("char1".to_string(), i64::MAX)].into_iter().collect(),
+        reference_paths: Vec::new(),
+    };
+    super::voice_storage::prune(root.path(), &roster, &[], Some("char1")).unwrap();
 
     assert!(!ref_wav.exists());
     assert!(!ref_mp3.exists());

@@ -6,7 +6,6 @@ import {
 } from '../utils/characterTypes';
 import { CHARACTER_LIBRARY_CONFLICT, loadCharactersSnapshot, saveCharactersState } from '../utils/characterStorage';
 import {
-  deleteCharacterAvatar,
   hydrateCharacterAvatars,
   persistCharacterAvatar,
   stripAvatarDataUrl,
@@ -101,7 +100,8 @@ function cleanupDeletedCharacter(characterId: string): void {
   const activity = import('./characterActivityStore')
     .then(({ removeCharacterActivity }) => removeCharacterActivity(characterId))
     .catch((err) => console.warn('Failed to remove character activity:', err));
-  void Promise.allSettled([deleteCharacterAvatar(characterId), voices, activity]).then(() => {
+  // Avatar revisions can be referenced by a pending save or another role.
+  void Promise.allSettled([voices, activity]).then(() => {
     pendingCharacterCleanup.delete(characterId);
   });
 }
@@ -157,20 +157,17 @@ export const useCharactersStore = create<CharacterState & CharacterActions>((set
     }
     if (!get().loaded) return false;
     const next = await persistCharacterAvatar(character);
+    const previous = get();
+    const exists = previous.characters.some((entry) => entry.id === next.id);
+    const characters = exists
+      ? previous.characters.map((entry) => entry.id === next.id ? next : entry)
+      : [...previous.characters, next];
+    const revision = await persistState({ ...previous, characters });
+    if (revision === null) return false;
+    set({ characters, revision });
     if (character.avatarDataUrl && !next.avatarPath) {
       toast.warning('角色头像未能写入磁盘，已随角色数据暂存，下次启动会自动重试。');
     }
-    set((state) => {
-      const idx = state.characters.findIndex((c) => c.id === next.id);
-      const characters =
-        idx === -1
-          ? [...state.characters, next]
-          : state.characters.map((c) => (c.id === next.id ? next : c));
-      return { characters };
-    });
-    const revision = await persistState(get());
-    if (revision === null) return false;
-    set({ revision });
     return true;
   }),
   deleteCharacter: (characterId) => enqueueMutation(async () => {

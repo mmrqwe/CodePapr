@@ -25,6 +25,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::shared::{canonical_workspace, home_dir, unix_millis};
 
+mod character_voices;
+pub use character_voices::{load_character_voice_roster, with_character_voice_roster, CharacterVoiceRoster};
+
 pub trait SecretStorage: Send + Sync {
     fn get_secret(&self, account: &str) -> Option<String>;
     fn set_secret(&self, account: &str, value: &str) -> Result<(), String>;
@@ -229,6 +232,10 @@ fn open_app_db_at(db_path: &Path) -> Result<Connection, String> {
            value TEXT NOT NULL,
            expires_at INTEGER,
            created_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS character_voice_tombstones (
+           character_id TEXT PRIMARY KEY,
+           retired_at INTEGER NOT NULL
          );",
     )
     .map_err(|err| format!("初始化配置表失败: {err}"))?;
@@ -1854,15 +1861,12 @@ fn validate_app_characters(characters_json: &str) -> Result<(), String> {
 fn write_app_characters(conn: &mut Connection, characters_json: &str, expected_revision: i64) -> Result<i64, String> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| format!("开启角色卡写入事务失败: {err}"))?;
-    let revision = tx.query_row(
-        "SELECT updated_at FROM settings WHERE key = ?1",
-        [APP_CHARACTERS_KEY],
-        |row| row.get::<_, i64>(0),
-    ).optional().map_err(|err| format!("读取角色卡版本失败: {err}"))?.unwrap_or(0);
+    let (previous, revision) = read_app_characters(&tx)?;
     if revision != expected_revision {
         return Err("character-library-conflict".into());
     }
-    let next_revision = unix_millis()?.max(revision.checked_add(1).ok_or("角色库版本已达上限")?);
+    let now = unix_millis()?;
+    let next_revision = now.max(revision.checked_add(1).ok_or("角色库版本已达上限")?);
     tx.execute(
         "INSERT INTO settings (key, value, data_type, updated_at)
          VALUES (?1, ?2, 'json', ?3)
@@ -1873,6 +1877,7 @@ fn write_app_characters(conn: &mut Connection, characters_json: &str, expected_r
         params![APP_CHARACTERS_KEY, characters_json, next_revision],
     )
     .map_err(|err| format!("保存角色卡失败: {err}"))?;
+    character_voices::record_removed_characters(&tx, previous.as_deref(), characters_json, now)?;
     tx.commit().map_err(|err| format!("提交角色卡写入失败: {err}"))?;
     Ok(next_revision)
 }

@@ -167,6 +167,48 @@ describe('useCharactersStore persist guard', () => {
     const recovered = await useCharactersStore.getState().upsertCharacter(character('char_b', 'Grace'));
     expect(recovered).toBe(true);
     expect(saveCharactersStateMock).toHaveBeenCalledTimes(2);
+    expect(saveCharactersStateMock.mock.calls[1]?.[0].characters).toEqual([character('char_b', 'Grace')]);
+  });
+
+  it('keeps rejected avatar and voice changes out of the roster and the next unrelated save', async () => {
+    const original = {
+      ...character('char_original', 'Original'),
+      avatarPath: '/fixture/avatars/old.png',
+      voice: { enabled: true, engine: 'gpt-sovits' as const, speed: 1, referenceSamplePath: '/fixture/voices/old.wav' },
+    };
+    const other = character('char_other', 'Other');
+    useCharactersStore.setState({ loaded: true, revision: 7, characters: [original, other] });
+    const draft = {
+      ...original,
+      avatarPath: undefined,
+      avatarDataUrl: 'data:image/png;base64,AAAA',
+      voice: { ...original.voice, referenceSamplePath: '/fixture/voices/new.wav' },
+    };
+    const avatarPath = '/fixture/avatars/by-content/new.png';
+    invokeMock.mockResolvedValue(avatarPath);
+    let rejectSave!: (error: Error) => void;
+    saveCharactersStateMock.mockImplementationOnce(() => new Promise<number>((_, reject) => { rejectSave = reject; }));
+    const first = useCharactersStore.getState().upsertCharacter(draft);
+    await vi.waitFor(() => expect(saveCharactersStateMock).toHaveBeenCalledTimes(1));
+    expect(saveCharactersStateMock.mock.calls[0]?.[0].characters[0]).toMatchObject({
+      avatarPath,
+      voice: draft.voice,
+    });
+    expect(useCharactersStore.getState()).toMatchObject({ characters: [original, other], revision: 7 });
+
+    const updated = { ...other, name: 'Edited' };
+    const second = useCharactersStore.getState().upsertCharacter(updated);
+    rejectSave(new Error('db locked'));
+    expect(await first).toBe(false);
+    expect(await second).toBe(true);
+    expect(saveCharactersStateMock).toHaveBeenLastCalledWith(expect.objectContaining({ characters: [original, updated] }), 7);
+    expect(useCharactersStore.getState()).toMatchObject({ characters: [original, updated], revision: 17 });
+
+    expect(await useCharactersStore.getState().upsertCharacter(draft)).toBe(true);
+    expect(useCharactersStore.getState()).toMatchObject({
+      characters: [{ ...draft, avatarPath }, updated],
+      revision: 27,
+    });
   });
 
   it('times out a hung save and lets later saves proceed', async () => {
@@ -247,9 +289,7 @@ describe('useCharactersStore persist guard', () => {
     expect(useCharactersStore.getState().activeCharacterId).toBeNull();
     expect(setAgentStateMock).toHaveBeenCalledOnce();
     await vi.waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledTimes(2);
-      expect(invokeMock).toHaveBeenCalledWith('delete_character_avatar', { characterId: original.id });
-      expect(invokeMock).toHaveBeenCalledWith('tts_delete_character_voices', { characterId: original.id });
+      expect(invokeMock).toHaveBeenCalledExactlyOnceWith('tts_delete_character_voices', { characterId: original.id });
       expect(removeActivityMock).toHaveBeenCalledExactlyOnceWith(original.id);
     });
   });

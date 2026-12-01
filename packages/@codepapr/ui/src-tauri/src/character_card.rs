@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use sha2::{Digest, Sha256};
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const CHARA_KEYWORDS: &[&str] = &["chara", "ccv3", "character", "character_card"];
+const MAX_AVATAR_BYTES: usize = 8 * 1024 * 1024;
 
 fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
@@ -304,7 +306,27 @@ fn sanitize_avatar_character_id(id: &str) -> Result<&str, String> {
 }
 
 fn parse_avatar_data_url(data_url: &str) -> Result<Vec<u8>, String> {
+    // The normal 512-pixel raster is well below this limit. Bound decoding too.
+    if data_url.len() > MAX_AVATAR_BYTES.div_ceil(3) * 4 + 128 {
+        return Err("Character avatar is too large".into());
+    }
     parse_data_url(data_url)
+}
+
+fn existing_avatar_matches(path: &Path, bytes: &[u8]) -> Result<bool, String> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("Cannot inspect character avatar: {error}")),
+    };
+    if !metadata.is_file() || metadata.len() != bytes.len() as u64 {
+        return Err("Stored character avatar does not match its revision".into());
+    }
+    let existing = std::fs::read(path).map_err(|error| format!("Cannot verify character avatar: {error}"))?;
+    if existing != bytes {
+        return Err("Stored character avatar does not match its revision".into());
+    }
+    Ok(true)
 }
 
 pub(crate) fn write_character_avatar_in(
@@ -312,20 +334,37 @@ pub(crate) fn write_character_avatar_in(
     character_id: &str,
     bytes: &[u8],
 ) -> Result<PathBuf, String> {
-    let id = sanitize_avatar_character_id(character_id)?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create avatars dir: {e}"))?;
-    let path = dir.join(format!("{id}.png"));
-    std::fs::write(&path, bytes).map_err(|e| format!("Failed to write avatar: {e}"))?;
-    Ok(path)
-}
-
-pub(crate) fn delete_character_avatar_in(dir: &Path, character_id: &str) -> Result<(), String> {
-    let id = sanitize_avatar_character_id(character_id)?;
-    let path = dir.join(format!("{id}.png"));
-    if path.exists() {
-        std::fs::remove_file(&path).map_err(|e| format!("Failed to delete avatar: {e}"))?;
+    sanitize_avatar_character_id(character_id)?;
+    if bytes.len() > MAX_AVATAR_BYTES {
+        return Err("Character avatar is too large".into());
     }
-    Ok(())
+    std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create avatars dir: {e}"))?;
+    let root = dir.canonicalize().map_err(|error| format!("Cannot resolve avatars dir: {error}"))?;
+    let revisions = root.join("by-content");
+    std::fs::create_dir_all(&revisions).map_err(|error| format!("Cannot create avatar revision directory: {error}"))?;
+    if revisions.canonicalize().map_err(|error| format!("Cannot resolve avatar revision directory: {error}"))? != revisions {
+        return Err("Avatar revision directory is outside the expected location".into());
+    }
+    let path = revisions.join(format!("{:x}.png", Sha256::digest(bytes)));
+    if existing_avatar_matches(&path, bytes)? {
+        return Ok(path);
+    }
+
+    // The role library may still refer to a previous revision when CAS fails.
+    // Publish a new immutable file before any caller can save its reference.
+    let mut staged = tempfile::NamedTempFile::new_in(&revisions)
+        .map_err(|error| format!("Cannot stage character avatar: {error}"))?;
+    staged.write_all(bytes).and_then(|_| staged.as_file().sync_all())
+        .map_err(|error| format!("Cannot write character avatar: {error}"))?;
+    if let Err(error) = staged.persist_noclobber(&path) {
+        if error.error.kind() != io::ErrorKind::AlreadyExists || !existing_avatar_matches(&path, bytes)? {
+            return Err(format!("Cannot publish character avatar: {}", error.error));
+        }
+    }
+    #[cfg(unix)]
+    std::fs::File::open(&revisions).and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("Cannot sync avatar revision directory: {error}"))?;
+    Ok(path)
 }
 
 #[tauri::command]
@@ -337,25 +376,21 @@ pub fn save_character_avatar(character_id: String, data_url: String) -> Result<S
 
 #[tauri::command]
 pub fn read_character_avatar(file_path: String) -> Result<String, String> {
-    let root = avatars_dir()
-        .canonicalize()
-        .unwrap_or_else(|_| avatars_dir());
-    let path = Path::new(&file_path);
+    let bytes = read_character_avatar_in(&avatars_dir(), Path::new(&file_path))?;
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(format!("data:image/png;base64,{b64}"))
+}
+
+fn read_character_avatar_in(dir: &Path, path: &Path) -> Result<Vec<u8>, String> {
+    let root = dir.canonicalize().map_err(|err| format!("Cannot resolve avatars dir: {err}"))?;
     let canonical = path
         .canonicalize()
         .map_err(|e| format!("Cannot read avatar: {e}"))?;
     if !canonical.starts_with(&root) {
         return Err("Avatar path is outside the avatars directory".to_string());
     }
-    let bytes = std::fs::read(&canonical).map_err(|e| format!("Cannot read avatar: {e}"))?;
-    use base64::Engine;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Ok(format!("data:image/png;base64,{b64}"))
-}
-
-#[tauri::command]
-pub fn delete_character_avatar(character_id: String) -> Result<(), String> {
-    delete_character_avatar_in(&avatars_dir(), &character_id)
+    std::fs::read(&canonical).map_err(|e| format!("Cannot read avatar: {e}"))
 }
 
 #[cfg(test)]
@@ -521,22 +556,49 @@ mod tests {
     }
 
     #[test]
-    fn test_write_and_delete_character_avatar() {
-        let dir = std::env::temp_dir().join(format!(
-            "codepapr-avatar-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = write_character_avatar_in(&dir, "char_1", b"png-bytes").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"png-bytes");
-        delete_character_avatar_in(&dir, "char_1").unwrap();
-        assert!(!path.exists());
+    fn test_staging_avatar_keeps_legacy_and_existing_references_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("char_1.png");
+        std::fs::write(&legacy, b"legacy").unwrap();
+        let original = write_character_avatar_in(dir.path(), "char_1", b"original").unwrap();
+        let replacement = write_character_avatar_in(dir.path(), "char_1", b"replacement").unwrap();
+
+        assert_ne!(original, replacement);
+        assert_eq!(read_character_avatar_in(dir.path(), &legacy).unwrap(), b"legacy");
+        assert_eq!(read_character_avatar_in(dir.path(), &original).unwrap(), b"original");
+        assert_eq!(read_character_avatar_in(dir.path(), &replacement).unwrap(), b"replacement");
+        assert_eq!(write_character_avatar_in(dir.path(), "char_2", b"replacement").unwrap(), replacement);
         assert!(sanitize_avatar_character_id("../x").is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_concurrent_avatar_staging_publishes_one_complete_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let stage = || {
+                barrier.wait();
+                write_character_avatar_in(dir.path(), "char_1", b"identical avatar").unwrap()
+            };
+            let first = scope.spawn(stage);
+            let second = scope.spawn(stage);
+            let path = first.join().unwrap();
+            assert_eq!(second.join().unwrap(), path);
+            assert_eq!(read_character_avatar_in(dir.path(), &path).unwrap(), b"identical avatar");
+            assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        });
+    }
+
+    #[test]
+    fn test_avatar_staging_rejects_oversized_or_mismatched_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let oversized = vec![0; MAX_AVATAR_BYTES + 1];
+        assert!(write_character_avatar_in(dir.path(), "char_1", &oversized).is_err());
+        assert!(!dir.path().join("by-content").exists());
+        let path = write_character_avatar_in(dir.path(), "char_1", b"correct").unwrap();
+        std::fs::write(&path, b"damaged").unwrap();
+        assert!(write_character_avatar_in(dir.path(), "char_1", b"correct").is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"damaged");
     }
 
     #[test]

@@ -5,7 +5,7 @@ import { save } from '@tauri-apps/plugin-dialog';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from '../store/toastStore';
 import { useAgentStore } from '../store/agentStore';
-import { useCharactersStore } from '../store/charactersStore';
+import { getCharacterById, useCharactersStore } from '../store/charactersStore';
 import { runCachedModelRequest } from '../utils/cachedModelRequest';
 import { buildProviderInstance } from '../store/internals/providerFactory';
 import { resolveProviderName } from '../store/internals/settingsNormalizer';
@@ -31,6 +31,7 @@ interface CharacterModalProps {
 
 type LangCode = 'all_zh' | 'all_yue' | 'en' | 'all_ja' | 'all_ko' | 'zh' | 'ja' | 'auto';
 type CharacterTab = 'basic' | 'voice' | 'activity';
+type VoiceStorageSummary = { totalBytes: number; orphanBytes: number; revision: number };
 const DEFAULT_REFERENCE_LANG = 'all_zh';
 const VOICE_LANGUAGE_SELECT_CLASS = 'cursor-pointer rounded border border-line bg-base px-1.5 py-0.5 text-[10px] text-fg focus:border-accent focus:outline-none';
 const LANG_CONFIG: Record<LangCode, { name: string; instruction: string }> = {
@@ -51,6 +52,7 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
   const {
     characters,
     activeCharacterId,
+    revision,
     loaded,
     loadCharacters,
     upsertCharacter,
@@ -58,6 +60,9 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
     setActiveCharacter,
   } = useCharactersStore();
   const [editing, setEditing] = useState<CharacterProfile | null>(null);
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
+  const editingId = editing?.id;
   const [importError, setImportError] = useState<string>('');
   const [activeTab, setActiveTab] = useState<CharacterTab>('basic');
   const [voicePreviewUrl, setVoicePreviewUrl] = useState<string | null>(null);
@@ -85,13 +90,17 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
   const [scriptGenerating, setScriptGenerating] = useState(false);
   const [trainingDataExists, setTrainingDataExists] = useState(false);
   const [generateError, setGenerateError] = useState('');
-  const [voiceStorage, setVoiceStorage] = useState<{ totalBytes: number; orphanBytes: number } | null>(null);
+  const [voiceStorage, setVoiceStorage] = useState<VoiceStorageSummary | null>(null);
   const [voiceStorageBusy, setVoiceStorageBusy] = useState(false);
+  const [avatarLoading, setAvatarLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedFlash, setSavedFlash] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const avatarSelection = useRef(0);
+  const draftVersion = useRef(0);
+  const voiceStorageRequest = useRef(0);
   const voiceSampleInputRef = useRef<HTMLInputElement | null>(null);
   const savedSnapshotRef = useRef('');
   const savedFlashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -116,6 +125,8 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
 
   useEffect(
     () => () => {
+      avatarSelection.current += 1;
+      draftVersion.current += 1;
       if (savedFlashTimerRef.current) clearTimeout(savedFlashTimerRef.current);
     },
     []
@@ -149,12 +160,22 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
     return characters.slice().sort((a, b) => a.name.localeCompare(b.name));
   }, [characters]);
 
+  const cancelAvatarSelection = () => {
+    avatarSelection.current += 1;
+    setAvatarLoading(false);
+  };
+
+  const selectDraft = (character: CharacterProfile) => {
+    draftVersion.current += 1;
+    cancelAvatarSelection();
+    setEditing(character);
+    savedSnapshotRef.current = snapshotCharacter(character);
+  };
+
   const handleNew = () => {
     if (!confirmDiscard()) return;
-    const fresh = createEmptyCharacter();
     setActiveTab('basic');
-    setEditing(fresh);
-    savedSnapshotRef.current = snapshotCharacter(fresh);
+    selectDraft(createEmptyCharacter());
   };
 
   const handlePickFile = () => {
@@ -173,8 +194,7 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
         setImportError(t.characterSaveFailed);
         return;
       }
-      setEditing(character);
-      savedSnapshotRef.current = snapshotCharacter(character);
+      selectDraft(getCharacterById(character.id) ?? character);
     } catch (err) {
       setImportError(`${t.characterImportFailed}: ${errorMessage(err)}`);
     }
@@ -184,13 +204,27 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file || !editing) return;
+    const roleId = editing.id;
+    const selection = ++avatarSelection.current;
+    setAvatarLoading(true);
     void rasterImageFileToPngDataUrl(file)
       .then((dataUrl) => {
-        setEditing((current) => (current ? { ...current, avatarDataUrl: dataUrl } : current));
+        setEditing((current) => current?.id === roleId && avatarSelection.current === selection
+          ? { ...current, avatarDataUrl: dataUrl, avatarPath: undefined }
+          : current);
       })
       .catch((err) => {
+        if (editingRef.current?.id !== roleId || avatarSelection.current !== selection) return;
         toast.error(`${t.characterImportFailed}: ${err instanceof Error ? err.message : String(err)}`);
+      })
+      .finally(() => {
+        if (avatarSelection.current === selection) setAvatarLoading(false);
       });
+  };
+
+  const handleRemoveAvatar = () => {
+    cancelAvatarSelection();
+    updateField({ avatarDataUrl: null, avatarPath: undefined });
   };
 
   const showSavedFlash = () => {
@@ -203,7 +237,7 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
   };
 
   const handleSave = async (): Promise<boolean> => {
-    if (!editing) return false;
+    if (!editing || saving || avatarLoading || voiceUploading) return false;
     if (!editing.name.trim()) {
       toast.error(t.characterNameRequired);
       return false;
@@ -216,6 +250,7 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
         .filter((tag, idx, arr) => tag && arr.indexOf(tag) === idx),
       updatedAt: new Date().toISOString(),
     };
+    const version = draftVersion.current;
     setSaving(true);
     try {
       const persisted = await upsertCharacter(next);
@@ -224,8 +259,11 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
         // failed); avoid stacking a second, vaguer toast on top of it.
         return false;
       }
-      setEditing(next);
-      savedSnapshotRef.current = snapshotCharacter(next);
+      if (draftVersion.current === version) {
+        const saved = getCharacterById(next.id) ?? next;
+        setEditing((current) => current === editing ? saved : current);
+        savedSnapshotRef.current = snapshotCharacter(saved);
+      }
       toast.success(t.characterSaved);
       showSavedFlash();
       return true;
@@ -240,10 +278,15 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
   const handleDelete = async (id: string) => {
     if (typeof window !== 'undefined' && !window.confirm(t.characterDeleteConfirm)) return;
     if (!await deleteCharacter(id)) return;
+    if (editingRef.current?.id === id) {
+      draftVersion.current += 1;
+      cancelAvatarSelection();
+    }
     setEditing((current) => current?.id === id ? null : current);
   };
 
   const handleEnable = async (id: string) => {
+    if (saving || avatarLoading || voiceUploading) return;
     const enabling = activeCharacterId !== id;
     if (enabling && editing && editing.id === id && isDirty(editing)) {
       // Persist the draft first: prompts and TTS read the stored card, so
@@ -260,8 +303,7 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
   const handleSelectCharacter = (character: CharacterProfile) => {
     if (editing?.id === character.id) return;
     if (!confirmDiscard()) return;
-    setEditing(character);
-    savedSnapshotRef.current = snapshotCharacter(character);
+    selectDraft(character);
   };
 
   const formatVoiceBytes = (bytes: number) =>
@@ -270,54 +312,62 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
       : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 
   const refreshVoiceStorage = useCallback(async () => {
+    const request = ++voiceStorageRequest.current;
+    const id = editingRef.current?.id;
     try {
-      const keep = useCharactersStore.getState().characters.map((c) => c.id);
-      const res = await invoke<{ totalBytes: number; orphanBytes: number }>(
+      const res = await invoke<VoiceStorageSummary>(
         'tts_voice_storage_summary',
-        { keepCharacterIds: keep },
+        { protectedCharacterIds: id ? [id] : [] },
       );
-      setVoiceStorage(res);
+      if (voiceStorageRequest.current === request) setVoiceStorage(res);
     } catch {
-      setVoiceStorage(null);
+      if (voiceStorageRequest.current === request) setVoiceStorage(null);
     }
   }, []);
 
   useEffect(() => {
     if (voiceFeatureEnabled && activeTab === 'voice') {
+      setVoiceStorage(null);
       void refreshVoiceStorage();
     }
-  }, [voiceFeatureEnabled, activeTab, refreshVoiceStorage]);
+    return () => { voiceStorageRequest.current += 1; };
+  }, [voiceFeatureEnabled, activeTab, editingId, revision, refreshVoiceStorage]);
 
   const handlePruneVoiceStorage = async () => {
+    if (!voiceStorage || voiceStorageBusy) return;
     if (typeof window !== 'undefined' && !window.confirm(t.voiceStorageCleanConfirm)) return;
     setVoiceStorageBusy(true);
     try {
-      const keep = characters.map((c) => c.id);
       const res = await invoke<{ deletedFiles: number; freedBytes: number }>(
         'tts_prune_voice_storage',
-        { keepCharacterIds: keep },
+        { expectedRevision: voiceStorage.revision, protectedCharacterIds: editingId ? [editingId] : [] },
       );
       toast.success(
         t.voiceStorageCleaned
           .replace('{{count}}', String(res.deletedFiles))
           .replace('{{size}}', formatVoiceBytes(res.freedBytes)),
       );
-      await refreshVoiceStorage();
     } catch (err) {
       toast.error(`Voice storage cleanup failed: ${errorMessage(err)}`);
     } finally {
+      await refreshVoiceStorage();
       setVoiceStorageBusy(false);
     }
   };
 
   const handleRequestClose = () => {
     if (!confirmDiscard()) return;
+    draftVersion.current += 1;
+    cancelAvatarSelection();
     onClose();
   };
 
   const handleExport = async () => {
-    if (!editing) return;
+    if (!editing || avatarLoading) return;
     try {
+      const avatarDataUrl = editing.avatarPath && !editing.avatarDataUrl
+        ? await invoke<string>('read_character_avatar', { filePath: editing.avatarPath })
+        : editing.avatarDataUrl;
       const safeName = editing.name.replace(/[^A-Za-z0-9_-]/g, '_') || 'character';
       const filePath = await save({
         title: t.characterExport,
@@ -329,7 +379,7 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
       const json = JSON.stringify(spec);
       await invoke('export_character_card', {
         jsonSpec: json,
-        avatarDataUrl: editing.avatarDataUrl,
+        avatarDataUrl,
         savePath: filePath,
       });
       toast.success(t.characterExportSuccess);
@@ -350,8 +400,6 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
     );
   }, []);
 
-  const editingRef = useRef(editing);
-  editingRef.current = editing;
   const isPersisted = Boolean(editing && characters.some((c) => c.id === editing.id));
 
   useEffect(() => {
@@ -389,7 +437,8 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
         setFinetuneProgress(100);
         setFinetuneLog('Done');
         const current = editingRef.current;
-        if (!current) return;
+        if (current?.id !== charId) return;
+        const version = draftVersion.current;
         const next: CharacterProfile = {
           ...current,
           voice: {
@@ -400,8 +449,12 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
           updatedAt: new Date().toISOString(),
         };
         setEditing(next);
-        savedSnapshotRef.current = JSON.stringify(next);
-        void upsertCharacter(next);
+        void upsertCharacter(next).then((persisted) => {
+          if (!persisted || draftVersion.current !== version) return;
+          const saved = getCharacterById(charId) ?? next;
+          setEditing((draft) => draft === next ? saved : draft);
+          savedSnapshotRef.current = JSON.stringify(saved);
+        });
       },
     );
     bind<{ character_id: string; error: string }>(
@@ -548,6 +601,7 @@ Requirements:
       return;
     }
     const characterId = editing.id;
+    const version = draftVersion.current;
     setVoiceUploading(true);
     setVoiceUploadError(null);
     try {
@@ -563,13 +617,15 @@ Requirements:
         extension: file.name.split('.').pop() ?? '',
       });
       const preview = await invoke<string>('tts_read_voice_file', { filePath: path }).catch(() => dataUrl);
-      if (editingRef.current?.id === characterId) {
+      if (draftVersion.current === version && editingRef.current?.id === characterId) {
         setVoicePreviewUrl(preview);
         setTestVoiceError(null);
         updateVoiceField({ referenceSamplePath: path }, characterId);
       }
     } catch (error) {
-      setVoiceUploadError({ characterId, message: errorMessage(error) });
+      if (draftVersion.current === version) {
+        setVoiceUploadError({ characterId, message: errorMessage(error) });
+      }
     } finally {
       setVoiceUploading(false);
     }
@@ -789,10 +845,10 @@ Requirements:
                       onChange={handleAvatarChange}
                       className="hidden"
                     />
-                    {editing.avatarDataUrl && (
+                    {(editing.avatarDataUrl || editing.avatarPath) && (
                       <button
                         type="button"
-                        onClick={() => updateField({ avatarDataUrl: null, avatarPath: undefined })}
+                        onClick={handleRemoveAvatar}
                         className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-fg-soft transition-colors hover:border-danger hover:text-danger"
                       >
                         {t.characterAvatarRemove}
@@ -804,8 +860,9 @@ Requirements:
                           <button
                             type="button"
                             title={t.characterEnableSessionHint}
+                            disabled={saving || avatarLoading || voiceUploading}
                             onClick={() => handleEnable(editing.id)}
-                            className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                            className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
                               activeCharacterId === editing.id
                                 ? 'border-ok-bg bg-ok-bg text-ok hover:bg-ok-bg'
                                 : 'border-line text-fg-soft hover:border-accent hover:text-fg'
@@ -815,8 +872,9 @@ Requirements:
                           </button>
                           <button
                             type="button"
+                            disabled={avatarLoading}
                             onClick={handleExport}
-                            className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-fg-soft transition-colors hover:border-accent hover:text-fg"
+                            className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-fg-soft transition-colors hover:border-accent hover:text-fg disabled:opacity-50"
                           >
                             {t.characterExport}
                           </button>
@@ -1655,7 +1713,7 @@ Requirements:
             <button
               type="button"
               onClick={handleSave}
-              disabled={!editing || !editing.name.trim() || saving || voiceUploading}
+              disabled={!editing || !editing.name.trim() || saving || avatarLoading || voiceUploading}
               className="rounded-xl border border-accent-soft bg-accent-soft px-4 py-2 text-sm font-medium text-accent-text transition-colors hover:bg-accent-soft disabled:cursor-not-allowed disabled:opacity-50"
             >
               {saving ? t.characterSaving : savedFlash ? t.characterSavedState : t.characterSave}
