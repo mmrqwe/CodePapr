@@ -324,6 +324,18 @@ describe('exec tools check command paths including the executable token', () => 
     invokeMock.mockResolvedValue({});
   });
 
+  it.each([
+    ['workspace_run_command', 'run_workspace_command'],
+    ['workspace_run_shell_command', 'run_workspace_shell_command'],
+  ])('%s leaves memory rollback and its result to the host', async (tool, command) => {
+    const { registry } = execRegistry();
+    const result = { status: 0, stdout: 'done', stderr: '[memory-guard] restored project memory' };
+    invokeMock.mockResolvedValue(result);
+
+    await expect(registry.execute(tool, { command: 'node fixture.js' })).resolves.toEqual(result);
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith(command, expect.objectContaining({ workspacePath: '/tmp/ws' }));
+  });
+
   it('checks the first token (executable body) of workspace_run_command', async () => {
     // 回归：首 token 是可执行文件本体，绝不能跳过授权检查
     const { registry, ensureExternalPathAllowed } = execRegistry();

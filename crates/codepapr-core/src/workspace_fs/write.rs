@@ -70,7 +70,7 @@ fn open_tmp_file_exclusive(tmp: &Path) -> Result<fs::File, String> {
         .map_err(|err| format!("写入临时文件 {} 失败: {err}", tmp.display()))
 }
 
-fn lock_memory_directory(workspace: &Path, directory: &Path) -> Result<fs::File, String> {
+pub(crate) fn lock_memory_directory(workspace: &Path, directory: &Path) -> Result<fs::File, String> {
     match fs::create_dir(directory) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -117,6 +117,65 @@ fn lock_memory_directory(workspace: &Path, directory: &Path) -> Result<fs::File,
     }
     lock.lock().map_err(|err| format!("Could not lock project memory: {err}"))?;
     Ok(lock)
+}
+
+fn stage_file(target: &Path, bytes: &[u8], sync: bool) -> Result<PathBuf, String> {
+    let sequence = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_extension(format!(
+        "{}.{}.{}.{}.tmp",
+        target
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or(""),
+        std::process::id(),
+        sequence,
+        random_tmp_suffix()
+    ));
+    let mut staged = open_tmp_file_exclusive(&tmp)?;
+    let written = staged.write_all(bytes).and_then(|()| {
+        if sync {
+            staged.sync_all()
+        } else {
+            Ok(())
+        }
+    });
+    drop(staged);
+    if let Err(err) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入临时文件 {} 失败: {err}", tmp.display()));
+    }
+    Ok(tmp)
+}
+
+fn replace_staged_file(
+    tmp: &Path,
+    target: &Path,
+    memory_lock: Option<&mut fs::File>,
+) -> Result<(), String> {
+    let replace = || -> Result<(), String> {
+        if let Some(lock) = memory_lock {
+            // Publish before the rename. A guard must leave a trusted commit in
+            // place even if this host exits immediately after the rename.
+            crate::memory_write_seq::note_trusted_memory_write(lock)
+                .map_err(|err| format!("Could not record project memory generation: {err}"))?;
+        }
+        fs::rename(tmp, target)
+            .map_err(|err| format!("写入文件 {} 失败: {err}", target.display()))
+    };
+    let result = replace();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+pub(crate) fn restore_project_memory_bytes(
+    target: &Path,
+    bytes: &[u8],
+    memory_lock: &mut fs::File,
+) -> Result<(), String> {
+    let tmp = stage_file(target, bytes, true)?;
+    replace_staged_file(&tmp, target, Some(memory_lock))
 }
 
 pub async fn write_text_file(
@@ -188,7 +247,7 @@ fn write_text_file_checked(
     let parent = target
         .parent()
         .ok_or_else(|| "无法确定目标文件目录".to_string())?;
-    let _memory_lock = if is_memory {
+    let mut memory_lock = if is_memory {
         let lock = lock_memory_directory(&workspace, parent)?;
         match fs::symlink_metadata(&target) {
             Ok(meta) if !meta.is_file() => {
@@ -259,34 +318,7 @@ fn write_text_file_checked(
         None => (content.as_bytes().to_vec(), None),
     };
 
-    let sequence = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = target.with_extension(format!(
-        "{}.{}.{}.{}.tmp",
-        target
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or(""),
-        std::process::id(),
-        sequence,
-        random_tmp_suffix()
-    ));
-    // 旧实现：fs::write(&tmp, ...) 跟随符号链接 + 临时文件名可预测（仅
-    // pid+自增计数）——工作区内的其它进程可预置 symlink 让写入写穿到任意
-    // 文件。改 O_EXCL + O_NOFOLLOW + 随机后缀（与 download/截图/papr_fs_write
-    // 的 write_file_rejecting_symlink 同思路）。
-    let mut staged = open_tmp_file_exclusive(&tmp)?;
-    let written = staged.write_all(&bytes_to_write).and_then(|()| {
-        if is_memory {
-            staged.sync_all()
-        } else {
-            Ok(())
-        }
-    });
-    drop(staged);
-    if let Err(err) = written {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("写入临时文件 {} 失败: {err}", tmp.display()));
-    }
+    let tmp = stage_file(&target, &bytes_to_write, is_memory)?;
     if expected_memory.is_some() {
         let result = match (expected_bytes, fs::read(&target)) {
             (Some(before), Ok(after)) if before == after => Ok(()),
@@ -301,14 +333,7 @@ fn write_text_file_checked(
             return Err(err);
         }
     }
-    fs::rename(&tmp, &target).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
-        format!("写入文件 {} 失败: {err}", target.display())
-    })?;
-
-    if is_memory {
-        crate::memory_write_seq::note_trusted_memory_write(&workspace);
-    }
+    replace_staged_file(&tmp, &target, memory_lock.as_mut())?;
 
     Ok(WriteFileResult {
         path: rel,

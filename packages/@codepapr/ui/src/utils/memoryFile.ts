@@ -138,7 +138,7 @@ function memoryUnitLines(md: string): string[] {
   return items;
 }
 
-export type MemoryMdWriteOrigin = 'memory-curator' | 'panel' | 'migration' | 'guard';
+export type MemoryMdWriteOrigin = 'memory-curator' | 'panel' | 'migration';
 
 export interface MemoryMdGateOptions {
   /**
@@ -213,9 +213,8 @@ export function validateMemoryMdContent(
   if (redactSecrets(trimmed) !== trimmed) {
     reasons.push('secrets');
   }
-  // 2) 注入式内容风险（复用账本时代的 envelope 风险门）。guard 回滚的是
-  // 磁盘上已存在的可信内容（面板/用户手写），按 trusted 处理。
-  const trusted = origin === 'panel' || origin === 'guard';
+  // 2) 注入式内容风险（复用账本时代的 envelope 风险门）。
+  const trusted = origin === 'panel';
   const envelope = envelopeContent({
     source: trusted ? 'user' : 'memory-candidate',
     trust: trusted ? 'trusted' : 'derived',
@@ -261,15 +260,9 @@ export function validateMemoryMdContent(
 }
 
 // ── 单飞写队列 ────────────────────────────────────────────────────────
-// 所有对 MEMORY.md 的写（curator 落盘 / 面板保存 / 迁移种子 / 越权写回滚）
+// 所有从桌面发起的 MEMORY.md 写入（curator 落盘 / 面板保存）
 // 同一工作区内串行校验。宿主落盘前也以读取到的完整内容校验。
 const writeChains = new Map<string, Promise<unknown>>();
-/** 受信写入序号：memoryShellGuard 用它区分「合法写入赢得竞态」与越权写。 */
-const writeSequences = new Map<string, number>();
-
-export function getMemoryMdWriteSeq(workspacePath: string): number {
-  return writeSequences.get(workspacePath.trim()) ?? 0;
-}
 
 export interface MemoryMdWriteResult extends MemoryMdGateVerdict {
   /** 因外部并发修改被守卫拒绝。 */
@@ -331,7 +324,6 @@ export async function requestMemoryMdWrite(
       }
       return { ok: false, reasons: [`write-failed:${message}`] };
     }
-    writeSequences.set(workspace, getMemoryMdWriteSeq(workspace) + 1);
     return { ok: true, reasons: [], writtenContent: content };
   };
   const queued = (writeChains.get(workspace) ?? Promise.resolve()).then(run);

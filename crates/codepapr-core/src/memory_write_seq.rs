@@ -1,22 +1,37 @@
-//! Per-workspace counter for trusted `.CodePapr/MEMORY.md` writes.
+//! Trusted project memory generations shared by desktop and CLI hosts.
 //!
-//! Shell commands can change the file without going through the file API.
-//! The shell guard compares this counter before and after a command: a move
-//! in the same workspace means a trusted writer (panel, curator, migration)
-//! won the race. Other workspaces do not affect the comparison.
+//! Read and update the generation while holding the project's memory lock.
+//! Existing empty lock files have no previous generation.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::fs::File;
+use std::io::{self, Read, Seek, Write};
 
-static SEQS: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+use rand::RngCore;
 
-pub fn note_trusted_memory_write(workspace: &Path) {
-    let mut map = SEQS.lock().unwrap_or_else(|err| err.into_inner());
-    *map.entry(workspace.to_path_buf()).or_insert(0) += 1;
+pub(crate) type MemoryGeneration = [u8; 16];
+
+pub(crate) fn current(lock: &mut File) -> io::Result<MemoryGeneration> {
+    let mut generation = MemoryGeneration::default();
+    match lock.metadata()?.len() {
+        0 => Ok(generation),
+        len if len == generation.len() as u64 => {
+            lock.rewind()?;
+            lock.read_exact(&mut generation)?;
+            Ok(generation)
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid project memory generation",
+        )),
+    }
 }
 
-pub fn current(workspace: &Path) -> u64 {
-    let map = SEQS.lock().unwrap_or_else(|err| err.into_inner());
-    map.get(workspace).copied().unwrap_or(0)
+pub(crate) fn note_trusted_memory_write(lock: &mut File) -> io::Result<()> {
+    let mut generation = MemoryGeneration::default();
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut generation)
+        .map_err(io::Error::other)?;
+    lock.rewind()?;
+    lock.write_all(&generation)?;
+    lock.set_len(generation.len() as u64)
 }
