@@ -348,6 +348,10 @@ async function scenarioSessionIdMultiTurn() {
 function makeNamedSession() {
   const workspace = makeWorkspace({});
   const home = fs.mkdtempSync(path.join(fixtureRoot, 'named-session-home-'));
+  // The model is configured entirely by flags. Skip vault initialization so
+  // the smoke measures project history, including in an unoptimized build.
+  const unusedVault = path.join(home, 'unused-vault');
+  fs.writeFileSync(unusedVault, '');
   const run = async (provider, prompt, name) => {
     const output = path.join(workspace, `${name}.json`);
     const result = await runCli(workspace, [
@@ -355,7 +359,7 @@ function makeNamedSession() {
       '-p', 'openai', '-m', 'mock-model', '--api-key', 'k', '--base-url', provider.url,
       '--timeout-ms', '30000', '--session-id', 'named-session', '--result-json', output,
       prompt,
-    ], { HOME: home });
+    ], { HOME: home, CODEPAPR_SETTINGS_VAULT_DIR: unusedVault });
     return { ...result, doc: fs.existsSync(output) ? JSON.parse(fs.readFileSync(output, 'utf8')) : null };
   };
   return { workspace, run };
@@ -744,8 +748,8 @@ const scenarios = [
   ['default prompt unchanged', scenarioDefaultPromptUnchanged],
   ['allowlist grant', scenarioAllowlistGrant],
   ['session-id multi turn', scenarioSessionIdMultiTurn],
-  ['session-id concurrent commits', scenarioConcurrentNamedSession],
-  ['session-id unreadable history', scenarioUnreadableNamedSession],
+  ['named session: concurrent commits', scenarioConcurrentNamedSession],
+  ['named session: unreadable history', scenarioUnreadableNamedSession],
   ['yolo external write', scenarioYoloExternalWrite],
   ['provider 4xx', scenarioProvider4xx],
   ['timeout', scenarioTimeout],
