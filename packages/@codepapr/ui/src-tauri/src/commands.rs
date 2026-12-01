@@ -44,8 +44,15 @@ pub async fn load_app_characters(app: AppHandle) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn save_app_characters(app: AppHandle, characters_json: String) -> Result<Value, String> {
-    rpc(&app, "db/saveCharacters", json!({ "charactersJson": characters_json })).await
+pub async fn save_app_characters(
+    app: AppHandle,
+    characters_json: String,
+    expected_revision: i64,
+) -> Result<Value, String> {
+    rpc(&app, "db/saveCharacters", json!({
+        "charactersJson": characters_json,
+        "expectedRevision": expected_revision,
+    })).await
 }
 
 #[tauri::command]

@@ -239,11 +239,8 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
 
   const handleDelete = async (id: string) => {
     if (typeof window !== 'undefined' && !window.confirm(t.characterDeleteConfirm)) return;
-    await deleteCharacter(id);
-    if (editing?.id === id) {
-      setEditing(null);
-      savedSnapshotRef.current = '';
-    }
+    if (!await deleteCharacter(id)) return;
+    setEditing((current) => current?.id === id ? null : current);
   };
 
   const handleEnable = async (id: string) => {

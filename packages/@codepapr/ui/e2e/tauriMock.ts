@@ -16,6 +16,8 @@ export const tauriMockInitScript = String.raw`
 
   // Map of registered command handlers, keyed by command name.
   const handlers = new Map();
+  let charactersJson = null;
+  let characterRevision = 0;
 
   function registerDefaults() {
     handlers.set('plugin:os|platform', () => 'web-e2e');
@@ -24,7 +26,13 @@ export const tauriMockInitScript = String.raw`
     handlers.set('plugin:http|fetch', () => ({ status: 200, body: '' }));
     // Boot-time stores expect shaped payloads; null would throw and surface an
     // error toast, breaking the "clean boot" invariant of the e2e suite.
-    handlers.set('load_app_characters', () => ({ charactersJson: null }));
+    handlers.set('load_app_characters', () => ({ charactersJson, revision: characterRevision, dbPath: '' }));
+    handlers.set('save_app_characters', ({ charactersJson: next, expectedRevision }) => {
+      if (expectedRevision !== characterRevision) throw new Error('character-library-conflict');
+      charactersJson = next;
+      characterRevision += 1;
+      return { charactersJson, revision: characterRevision, dbPath: '' };
+    });
     handlers.set('get_external_access_policy', () => ({ yolo: false, allowedDirs: [], allowedFiles: [] }));
   }
   registerDefaults();

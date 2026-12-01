@@ -18,6 +18,7 @@ import {
   MIN_CHARACTER_ACTIVITY_INTERVAL_MINUTES,
   budgetOnDate,
   canReserveRun,
+  configuredActivityCount,
   limitedText,
   newActivity,
   normalizeSources,
@@ -117,13 +118,13 @@ async function reload(): Promise<{ document: ActivityDocument; revision: number 
 }
 
 async function transact<T>(
-  plan: (before: ActivityDocument) => { document: ActivityDocument; value: T } | null,
+  plan: (before: ActivityDocument) => ActivityChange<T> | Promise<ActivityChange<T>>,
   attempts = 3,
 ): Promise<T | undefined> {
   return queue(async () => {
     for (let index = 0; index < attempts; index += 1) {
       const before = await reload();
-      const next = plan(before.document);
+      const next = await plan(before.document);
       if (!next || next.document === before.document) return next?.value;
       try {
         const { revision } = await timedIpc<{ revision: number }>('save_character_activity', {
@@ -133,7 +134,8 @@ async function transact<T>(
         publish(next.document);
         return next.value;
       } catch (error) {
-        if (errorMessage(error) !== CONFLICT) throw error;
+        const message = errorMessage(error);
+        if (message !== CONFLICT && !message.endsWith(`: ${CONFLICT}`)) throw error;
       }
     }
     await reload();
@@ -142,8 +144,39 @@ async function transact<T>(
   });
 }
 
+type ActivityChange<T> = { document: ActivityDocument; value: T } | null;
+
 function withActivity(document: ActivityDocument, id: string, activity: CharacterActivity): ActivityDocument {
   return { ...document, activities: { ...document.activities, [id]: activity } };
+}
+
+function withoutActivity(document: ActivityDocument, id: string): ActivityDocument {
+  const activities = { ...document.activities };
+  delete activities[id];
+  return { ...document, activities, claim: document.claim?.characterId === id ? null : document.claim };
+}
+
+function withdrawActivity(document: ActivityDocument, id: string, now: number): ActivityDocument {
+  const activity = document.activities[id];
+  if (!activity) return document;
+  const claim = document.claim;
+  if (claim?.characterId !== id || claim.expiresAt <= now) return withoutActivity(document, id);
+  if (claim.removed) return document;
+  // Preserve only the execution claim until the former owner settles or the
+  // lease expires. The deleted role no longer holds history or a config slot.
+  return withActivity({ ...document, claim: { ...claim, revoked: true, removed: true } }, id, {
+    ...newActivity(now), logs: activity.logs.filter((log) => log.id === claim.id),
+  });
+}
+
+function reconcileActivityRoles(
+  document: ActivityDocument, roles: ReadonlyMap<string, CharacterProfile>, now: number,
+): ActivityDocument {
+  let updated = finishExpiredClaim(document, now);
+  for (const id of Object.keys(updated.activities)) {
+    if (!roles.has(id)) updated = withdrawActivity(updated, id, now);
+  }
+  return updated;
 }
 
 function nextLocalDay(now: number): number {
@@ -160,12 +193,14 @@ function featureEnabled(): boolean {
 }
 
 async function loadRoles(): Promise<Map<string, CharacterProfile>> {
-  const { characters } = await waitForStorage(loadCharactersState());
+  const { characters } = await waitForStorage(loadCharactersState({ requireComplete: true }));
   return new Map(characters.map((character) => [character.id, character]));
 }
 
 function abortLocal(id: string, message: string): void {
-  if (localRun?.characterId === id) localRun.controller.abort(new DOMException(message, 'AbortError'));
+  if (localRun && (!localRun.characterId || localRun.characterId === id)) {
+    localRun.controller.abort(new DOMException(message, 'AbortError'));
+  }
 }
 
 function reported(work: () => Promise<void>): Promise<void> {
@@ -178,6 +213,7 @@ function reported(work: () => Promise<void>): Promise<void> {
 function finishExpiredClaim(document: ActivityDocument, now: number): ActivityDocument {
   const claim = document.claim;
   if (!claim || claim.expiresAt > now) return document;
+  if (claim.removed) return withoutActivity(document, claim.characterId);
   const activity = document.activities[claim.characterId];
   const log = activity?.logs.find((item) => item.id === claim.id);
   const cleared = { ...document, claim: null };
@@ -188,10 +224,14 @@ function finishExpiredClaim(document: ActivityDocument, now: number): ActivityDo
   }, { ...log, status: 'interrupted', finishedAt: now }));
 }
 
-async function claimRun(run: LocalRun, roles: Map<string, CharacterProfile>, id?: string): Promise<ActivityClaim | undefined> {
-  const result = await transact((before) => {
+async function claimRun(
+  run: LocalRun, id?: string,
+): Promise<{ claim: ActivityClaim; character: CharacterProfile } | undefined> {
+  const result = await transact(async (before) => {
+    if (!featureEnabled() || run.controller.signal.aborted) return null;
+    const roles = await loadRoles();
     const now = Date.now();
-    let document = finishExpiredClaim(before, now);
+    let document = reconcileActivityRoles(before, roles, now);
     const done = () => ({ document, value: null });
     if (!featureEnabled() || run.controller.signal.aborted) return done();
     if (document.claim) {
@@ -203,7 +243,8 @@ async function claimRun(run: LocalRun, roles: Map<string, CharacterProfile>, id?
       : Object.entries(document.activities).filter(([, activity]) => activity.enabled && (activity.nextRunAt ?? Infinity) <= now)
         .sort(([, a], [, b]) => a.nextRunAt! - b.nextRunAt!);
     for (const [characterId, activity] of activities) {
-      if (!activity?.enabled || !roles.has(characterId)) {
+      const character = roles.get(characterId);
+      if (!activity?.enabled || !character) {
         if (id) throw new Error('Start this character activity before running it');
         continue;
       }
@@ -223,7 +264,7 @@ async function claimRun(run: LocalRun, roles: Map<string, CharacterProfile>, id?
           ...activity, status: 'running', nextRunAt: now + activity.intervalMinutes * MINUTE_MS,
           budget: { ...budget, usedTokens: budget.usedTokens + CHARACTER_ACTIVITY_MAX_RUN_TOKENS },
         }, log)),
-        value: claim,
+        value: { claim, character },
       };
     }
     return done();
@@ -241,6 +282,7 @@ interface RunOutcome {
 async function finishRun(claim: ActivityClaim, outcome: RunOutcome, roleExists: boolean): Promise<void> {
   await transact((document) => {
     if (document.claim?.id !== claim.id) return null;
+    if (document.claim.removed) return { document: withoutActivity(document, claim.characterId), value: undefined };
     const now = Date.now();
     const activity = document.activities[claim.characterId];
     const pending = activity?.logs.find((item) => item.id === claim.id);
@@ -297,16 +339,15 @@ async function runWithDeadline(run: LocalRun, work: () => Promise<CharacterActiv
 }
 
 async function performRun(run: LocalRun, id?: string): Promise<void> {
-  const roles = await loadRoles();
   if (!featureEnabled() || run.controller.signal.aborted) return;
-  const claim = await claimRun(run, roles, id);
-  if (!claim) return;
+  const claimed = await claimRun(run, id);
+  if (!claimed) return;
+  const { claim, character } = claimed;
   run.claim = claim;
   const activity = useCharacterActivityStore.getState().activities[claim.characterId];
-  const character = roles.get(claim.characterId);
   run.allowWeb = activity?.allowWeb;
   let outcome: RunOutcome;
-  if (!featureEnabled() || !activity?.enabled || !character || run.controller.signal.aborted
+  if (!featureEnabled() || !activity?.enabled || run.controller.signal.aborted
     || claim.expiresAt - Date.now() < CHARACTER_ACTIVITY_RUN_TIMEOUT_MS) {
     outcome = { interrupted: true };
   } else {
@@ -344,12 +385,15 @@ function requestRun(id?: string): Promise<void> {
 function configureActivity(id: string, patch: Partial<CharacterActivityConfig>): Promise<void> {
   return reported(async () => {
     if (!validId(id)) throw new Error('Invalid character');
-    if (!(await loadRoles()).has(id)) throw new Error('Character is unavailable');
-    if (patch.allowWeb === false && localRun?.allowWeb) abortLocal(id, 'Web permission removed');
-    await transact((document) => {
+    if (patch.allowWeb === false && localRun?.allowWeb !== false) abortLocal(id, 'Web permission removed');
+    await transact(async (before) => {
+      const roles = await loadRoles();
+      if (!roles.has(id)) throw new Error('Character is unavailable');
       const now = Date.now();
+      const document = reconcileActivityRoles(before, roles, now);
+      if (document.claim?.removed && document.claim.characterId === id) throw new Error('Previous activity is still stopping');
       const existing = document.activities[id];
-      if (!existing && Object.keys(document.activities).length >= MAX_ACTIVITIES) throw new Error('Too many character activities');
+      if (!existing && configuredActivityCount(document) >= MAX_ACTIVITIES) throw new Error('Too many character activities');
       const current = existing ?? newActivity(now);
       const objective = patch.objective ?? current.objective;
       const interval = patch.intervalMinutes ?? current.intervalMinutes;
@@ -380,6 +424,15 @@ function configureActivity(id: string, patch: Partial<CharacterActivityConfig>):
   });
 }
 
+/** Called only after the role deletion is confirmed by storage. */
+export function removeCharacterActivity(id: string): Promise<void> {
+  return reported(async () => {
+    if (!validId(id)) throw new Error('Invalid character');
+    abortLocal(id, 'Character removed');
+    await transact((document) => ({ document: withdrawActivity(document, id, Date.now()), value: undefined }));
+  });
+}
+
 async function tick(current: () => boolean = () => true): Promise<void> {
   if (!featureEnabled() || !current() || ticking) return;
   ticking = true;
@@ -406,16 +459,24 @@ async function tick(current: () => boolean = () => true): Promise<void> {
 
 export const useCharacterActivityStore = create<ActivityStore>(() => ({
   activities: {}, loaded: false, error: null,
-  initialize: () => reported(async () => { await queue(reload); }),
+  initialize: () => reported(async () => {
+    await transact(async (document) => {
+      if (!Object.keys(document.activities).length) return null;
+      return { document: reconcileActivityRoles(document, await loadRoles(), Date.now()), value: undefined };
+    });
+  }),
   configure: configureActivity,
   start: (id) => reported(async () => {
     if (!validId(id) || !featureEnabled()) throw new Error('Character activities are disabled');
-    if (!(await loadRoles()).has(id)) throw new Error('Character is unavailable');
-    await transact((document) => {
+    await transact(async (before) => {
+      const roles = await loadRoles();
+      if (!roles.has(id)) throw new Error('Character is unavailable');
       const now = Date.now();
+      const document = reconcileActivityRoles(before, roles, now);
+      if (document.claim?.removed && document.claim.characterId === id) throw new Error('Previous activity is still stopping');
       const current = document.activities[id] ?? newActivity(now);
-      if (current.enabled) return null;
-      if (!document.activities[id] && Object.keys(document.activities).length >= MAX_ACTIVITIES) throw new Error('Too many character activities');
+      if (current.enabled) return { document, value: undefined };
+      if (!document.activities[id] && configuredActivityCount(document) >= MAX_ACTIVITIES) throw new Error('Too many character activities');
       return { document: withActivity(document, id, {
         ...current, enabled: true, status: 'scheduled', nextRunAt: now + current.intervalMinutes * MINUTE_MS,
       }), value: undefined };
@@ -454,7 +515,7 @@ export function startCharacterActivityScheduler(): () => void {
       abortLocal(localRun.characterId, 'Character removed');
     }
   });
-  runTick();
+  void useCharacterActivityStore.getState().initialize().catch(() => undefined).then(runTick);
   return () => {
     active = false;
     clearInterval(timer);

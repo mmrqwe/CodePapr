@@ -121,6 +121,7 @@ pub struct AppSettingsResult {
 pub struct AppCharactersResult {
     pub(crate) characters_json: Option<String>,
     pub(crate) db_path: String,
+    pub(crate) revision: i64,
 }
 
 #[derive(Serialize)]
@@ -1796,52 +1797,84 @@ pub fn set_recent_workspaces(workspaces_json: String) -> Result<AppSettingsResul
     set_recent_workspaces_impl(&db_path, &workspaces_json)
 }
 
-pub fn load_app_characters() -> Result<AppCharactersResult, String> {
-    let (conn, db_path) = open_app_db()?;
-    let characters_json = conn
+pub async fn load_app_characters() -> Result<AppCharactersResult, String> {
+    crate::shared::run_blocking_workspace_task(|| {
+        let (conn, db_path) = open_app_db()?;
+        let (characters_json, revision) = read_app_characters(&conn)?;
+        Ok(AppCharactersResult {
+            characters_json,
+            db_path: db_path.to_string_lossy().to_string(),
+            revision,
+        })
+    })
+    .await
+}
+
+fn read_app_characters(conn: &Connection) -> Result<(Option<String>, i64), String> {
+    let row = conn
         .query_row(
-            "SELECT value FROM settings WHERE key = ?1",
-            params![APP_CHARACTERS_KEY],
-            |row| row.get::<_, String>(0),
+            "SELECT value, updated_at FROM settings WHERE key = ?1",
+            [APP_CHARACTERS_KEY],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
         )
         .optional()
         .map_err(|err| format!("读取角色卡失败: {err}"))?;
-
-    Ok(AppCharactersResult {
-        characters_json,
-        db_path: db_path.to_string_lossy().to_string(),
-    })
+    Ok(row.map_or((None, 0), |(characters_json, revision)| (Some(characters_json), revision)))
 }
 
-pub fn save_app_characters(characters_json: String) -> Result<AppCharactersResult, String> {
+pub async fn save_app_characters(characters_json: String, expected_revision: i64) -> Result<AppCharactersResult, String> {
+    crate::shared::run_blocking_workspace_task(move || {
+        validate_app_characters(&characters_json)?;
+        let (mut conn, db_path) = open_app_db()?;
+        let revision = write_app_characters(&mut conn, &characters_json, expected_revision)?;
+        Ok(AppCharactersResult {
+            characters_json: Some(characters_json),
+            db_path: db_path.to_string_lossy().to_string(),
+            revision,
+        })
+    })
+    .await
+}
+
+fn validate_app_characters(characters_json: &str) -> Result<(), String> {
     if characters_json.len() > MAX_CHARACTERS_JSON_BYTES {
         return Err(format!(
             "角色卡内容超过上限 {MAX_CHARACTERS_JSON_BYTES} bytes"
         ));
     }
 
-    let value: serde_json::Value = serde_json::from_str(&characters_json)
+    let value: serde_json::Value = serde_json::from_str(characters_json)
         .map_err(|err| format!("角色卡不是合法 JSON: {err}"))?;
     if !value.is_object() {
         return Err("角色卡 JSON 必须是对象".to_string());
     }
+    Ok(())
+}
 
-    let (conn, db_path) = open_app_db()?;
-    conn.execute(
+fn write_app_characters(conn: &mut Connection, characters_json: &str, expected_revision: i64) -> Result<i64, String> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| format!("开启角色卡写入事务失败: {err}"))?;
+    let revision = tx.query_row(
+        "SELECT updated_at FROM settings WHERE key = ?1",
+        [APP_CHARACTERS_KEY],
+        |row| row.get::<_, i64>(0),
+    ).optional().map_err(|err| format!("读取角色卡版本失败: {err}"))?.unwrap_or(0);
+    if revision != expected_revision {
+        return Err("character-library-conflict".into());
+    }
+    let next_revision = unix_millis()?.max(revision.checked_add(1).ok_or("角色库版本已达上限")?);
+    tx.execute(
         "INSERT INTO settings (key, value, data_type, updated_at)
          VALUES (?1, ?2, 'json', ?3)
          ON CONFLICT(key) DO UPDATE SET
            value = excluded.value,
            data_type = excluded.data_type,
            updated_at = excluded.updated_at",
-        params![APP_CHARACTERS_KEY, characters_json, unix_millis()?],
+        params![APP_CHARACTERS_KEY, characters_json, next_revision],
     )
     .map_err(|err| format!("保存角色卡失败: {err}"))?;
-
-    Ok(AppCharactersResult {
-        characters_json: Some(characters_json),
-        db_path: db_path.to_string_lossy().to_string(),
-    })
+    tx.commit().map_err(|err| format!("提交角色卡写入失败: {err}"))?;
+    Ok(next_revision)
 }
 
 pub async fn load_character_activity() -> Result<CharacterActivityResult, String> {
@@ -5340,6 +5373,36 @@ mod tests {
             )
             .unwrap();
         assert!(!leftover, "v6 must drop leftover FTS probe table");
+    }
+
+    #[test]
+    fn app_character_library_rejects_stale_revisions_after_reopening() {
+        let workspace = TestWorkspace::new("character-library-cas");
+        let path = workspace.file_path("characters.sqlite");
+        let mut first = open_app_db_at(&path).unwrap();
+        let mut second = open_app_db_at(&path).unwrap();
+        assert_eq!(read_app_characters(&first).unwrap(), (None, 0));
+
+        let original = r#"{"characters":[{"id":"role-a"}]}"#;
+        let initial_revision = write_app_characters(&mut first, original, 0).unwrap();
+        assert!(initial_revision > 0);
+        assert_eq!(write_app_characters(&mut second, "{}", 0).unwrap_err(), "character-library-conflict");
+
+        // A legacy row's existing timestamp is its initial revision, even if the clock goes back.
+        let legacy_revision = unix_millis().unwrap() + 60_000;
+        first.execute("UPDATE settings SET updated_at = ?1 WHERE key = ?2",
+            params![legacy_revision, APP_CHARACTERS_KEY]).unwrap();
+        assert_eq!(read_app_characters(&second).unwrap(), (Some(original.into()), legacy_revision));
+
+        let winner = r#"{"characters":[{"id":"role-survivor"}]}"#;
+        let next_revision = write_app_characters(&mut first, winner, legacy_revision).unwrap();
+        assert_eq!(next_revision, legacy_revision + 1);
+        drop(first);
+        drop(second);
+
+        let mut reopened = open_app_db_at(&path).unwrap();
+        assert_eq!(write_app_characters(&mut reopened, "{}", legacy_revision).unwrap_err(), "character-library-conflict");
+        assert_eq!(read_app_characters(&reopened).unwrap(), (Some(winner.into()), next_revision));
     }
 
     #[test]

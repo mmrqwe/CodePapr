@@ -57,6 +57,7 @@ export interface ActivityClaim {
   day: string;
   expiresAt: number;
   revoked?: boolean;
+  removed?: boolean;
 }
 
 export interface ActivityDocument {
@@ -131,6 +132,10 @@ export function validDailyTokenLimit(value: unknown): value is number {
   return validTokenCount(value) && value >= MIN_CHARACTER_ACTIVITY_DAILY_TOKEN_LIMIT;
 }
 
+export function configuredActivityCount(document: ActivityDocument): number {
+  return Object.keys(document.activities).length - (document.claim?.removed ? 1 : 0);
+}
+
 const RUN_STATES: readonly CharacterActivityRunStatus[] = ['running', 'succeeded', 'resting', 'failed', 'interrupted'];
 const STATES: readonly CharacterActivityStatus[] = [...RUN_STATES, 'paused', 'scheduled', 'budget-exhausted'];
 
@@ -188,19 +193,28 @@ export function readActivityDocument(json: string | null): ActivityDocument {
   const parsed = asRecord(JSON.parse(json));
   if (parsed.version !== 1 && parsed.version !== 2) throw new Error('Unrecognized activity state version');
   const entries = Object.entries(asRecord(parsed.activities));
-  if (entries.length > MAX_ACTIVITIES || entries.some(([id]) => !validId(id))) throw new Error('Invalid activity keys');
+  if (entries.length > MAX_ACTIVITIES + 1 || entries.some(([id]) => !validId(id))) throw new Error('Invalid activity keys');
   const activities = Object.fromEntries(entries.map(([id, activity]) => [id, readActivity(activity, parsed.version === 1)]));
-  if (parsed.claim === null) return { version: 2, activities, claim: null };
+  if (parsed.claim === null) {
+    if (entries.length > MAX_ACTIVITIES) throw new Error('Invalid activity keys');
+    return { version: 2, activities, claim: null };
+  }
   const claim = asRecord(parsed.claim);
   const expiresAt = timeOrNull(claim.expiresAt);
+  const removed = claim.removed === true;
   if (!validId(claim.id) || !validId(claim.characterId) || expiresAt === null
     || typeof claim.day !== 'string' || !activities[claim.characterId]?.logs.some((log) =>
       log.id === claim.id && log.status === 'running' && expiresAt - log.startedAt === CHARACTER_ACTIVITY_CLAIM_MS)) {
     throw new Error('Invalid activity claim');
   }
+  if ((entries.length > MAX_ACTIVITIES && !removed)
+    || (removed && (claim.revoked !== true || activities[claim.characterId].enabled))) {
+    throw new Error('Invalid removed activity claim');
+  }
   return { version: 2, activities, claim: {
     id: claim.id, characterId: claim.characterId, day: claim.day, expiresAt,
     revoked: claim.revoked === true,
+    ...(removed ? { removed: true } : {}),
   } };
 }
 

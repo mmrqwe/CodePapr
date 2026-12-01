@@ -23,7 +23,10 @@ test('a character resumes autonomous work after reload with its own journal', as
         lang: 'en', experimentalCharacters: true, modelProfiles: [profile],
         primaryProfileId: profile.id, fastModelEnabled: false,
       }) }));
-      mock.setHandler('load_app_characters', () => ({ charactersJson: JSON.stringify({ characters: [character] }) }));
+      mock.setHandler('load_app_characters', () => ({
+        charactersJson: JSON.stringify({ characters: [character] }),
+        revision: 1, dbPath: '',
+      }));
       const read = () => JSON.parse(localStorage.getItem(snapshotKey) ?? '{"activityJson":null,"revision":0}');
       const requests = () => JSON.parse(localStorage.getItem(requestsKey) ?? '[]');
       mock.setHandler('load_character_activity', read);

@@ -1,10 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { loadCharactersStateMock, saveCharactersStateMock, toastErrorMock, invokeMock } = vi.hoisted(() => ({
-  loadCharactersStateMock: vi.fn(),
+const {
+  loadCharactersSnapshotMock, saveCharactersStateMock, toastErrorMock,
+  invokeMock, setAgentStateMock, removeActivityMock,
+} = vi.hoisted(() => ({
+  loadCharactersSnapshotMock: vi.fn(),
   saveCharactersStateMock: vi.fn(),
   toastErrorMock: vi.fn(),
   invokeMock: vi.fn(),
+  setAgentStateMock: vi.fn(),
+  removeActivityMock: vi.fn(),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -12,7 +17,8 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 vi.mock('../utils/characterStorage', () => ({
-  loadCharactersState: loadCharactersStateMock,
+  CHARACTER_LIBRARY_CONFLICT: 'character-library-conflict',
+  loadCharactersSnapshot: loadCharactersSnapshotMock,
   saveCharactersState: saveCharactersStateMock,
 }));
 
@@ -21,7 +27,11 @@ vi.mock('./toastStore', () => ({
 }));
 
 vi.mock('./agentStore', () => ({
-  useAgentStore: { setState: vi.fn(), getState: vi.fn(() => ({ activeSessionId: null })) },
+  useAgentStore: { setState: setAgentStateMock, getState: vi.fn(() => ({ activeSessionId: null })) },
+}));
+
+vi.mock('./characterActivityStore', () => ({
+  removeCharacterActivity: removeActivityMock,
 }));
 
 vi.mock('./internals/projectSnapshot', () => ({
@@ -52,15 +62,23 @@ function character(id: string, name: string): CharacterProfile {
   };
 }
 
+function mockLibrary(characters: CharacterProfile[] = [], revision = 0): void {
+  loadCharactersSnapshotMock.mockResolvedValueOnce({ state: { version: 1, activeCharacterId: null, characters }, revision });
+}
+
 describe('useCharactersStore persist guard', () => {
   beforeEach(() => {
-    loadCharactersStateMock.mockReset();
+    loadCharactersSnapshotMock.mockReset();
     saveCharactersStateMock.mockReset();
     toastErrorMock.mockReset();
-    saveCharactersStateMock.mockResolvedValue(undefined);
+    invokeMock.mockReset().mockResolvedValue(undefined);
+    setAgentStateMock.mockReset();
+    removeActivityMock.mockReset().mockResolvedValue(undefined);
+    saveCharactersStateMock.mockImplementation(async (_, expectedRevision: number) => expectedRevision + 10);
     useCharactersStore.setState({
       loaded: false,
       loading: false,
+      revision: null,
       characters: [],
       activeCharacterId: null,
     });
@@ -70,13 +88,14 @@ describe('useCharactersStore persist guard', () => {
     useCharactersStore.setState({
       loaded: false,
       loading: false,
+      revision: null,
       characters: [],
       activeCharacterId: null,
     });
   });
 
   it('does not persist when load failed', async () => {
-    loadCharactersStateMock.mockRejectedValue(new Error('disk missing'));
+    loadCharactersSnapshotMock.mockRejectedValue(new Error('disk missing'));
     await useCharactersStore.getState().loadCharacters();
     expect(useCharactersStore.getState().loaded).toBe(false);
 
@@ -105,11 +124,7 @@ describe('useCharactersStore persist guard', () => {
   });
 
   it('persists after a successful load', async () => {
-    loadCharactersStateMock.mockResolvedValueOnce({
-      version: 1,
-      activeCharacterId: null,
-      characters: [],
-    });
+    mockLibrary();
     await useCharactersStore.getState().loadCharacters();
     expect(useCharactersStore.getState().loaded).toBe(true);
 
@@ -141,11 +156,7 @@ describe('useCharactersStore persist guard', () => {
   });
 
   it('reports failure and keeps the chain usable when a save rejects', async () => {
-    loadCharactersStateMock.mockResolvedValueOnce({
-      version: 1,
-      activeCharacterId: null,
-      characters: [],
-    });
+    mockLibrary();
     await useCharactersStore.getState().loadCharacters();
 
     saveCharactersStateMock.mockRejectedValueOnce(new Error('db locked'));
@@ -153,7 +164,6 @@ describe('useCharactersStore persist guard', () => {
     expect(failed).toBe(false);
     expect(toastErrorMock).toHaveBeenCalledTimes(1);
 
-    saveCharactersStateMock.mockResolvedValueOnce(undefined);
     const recovered = await useCharactersStore.getState().upsertCharacter(character('char_b', 'Grace'));
     expect(recovered).toBe(true);
     expect(saveCharactersStateMock).toHaveBeenCalledTimes(2);
@@ -162,11 +172,7 @@ describe('useCharactersStore persist guard', () => {
   it('times out a hung save and lets later saves proceed', async () => {
     vi.useFakeTimers();
     try {
-      loadCharactersStateMock.mockResolvedValueOnce({
-        version: 1,
-        activeCharacterId: null,
-        characters: [],
-      });
+      mockLibrary();
       await useCharactersStore.getState().loadCharacters();
 
       saveCharactersStateMock.mockImplementationOnce(() => new Promise(() => {}));
@@ -175,7 +181,6 @@ describe('useCharactersStore persist guard', () => {
       expect(await hung).toBe(false);
 
       vi.useRealTimers();
-      saveCharactersStateMock.mockResolvedValueOnce(undefined);
       const next = await useCharactersStore.getState().upsertCharacter(character('char_next', 'Grace'));
       expect(next).toBe(true);
       expect(saveCharactersStateMock).toHaveBeenCalledTimes(2);
@@ -184,12 +189,145 @@ describe('useCharactersStore persist guard', () => {
     }
   });
 
-  it('strips avatar data URLs from the persisted blob', async () => {
-    loadCharactersStateMock.mockResolvedValueOnce({
-      version: 1,
-      activeCharacterId: null,
-      characters: [],
+  it('loads and migrates the avatar before an initial queued mutation persists', async () => {
+    const original = { ...character('char_legacy', 'Legacy'), avatarDataUrl: 'data:image/png;base64,aaaa' };
+    mockLibrary([original], 3);
+    invokeMock.mockResolvedValueOnce('/fixture/avatars/char_legacy.png');
+
+    expect(await useCharactersStore.getState().upsertCharacter(character('char_new', 'New'))).toBe(true);
+    expect(saveCharactersStateMock.mock.calls.map(([state]) => state.characters.map((entry: CharacterProfile) => entry.id)))
+      .toEqual([['char_legacy'], ['char_legacy', 'char_new']]);
+    expect(saveCharactersStateMock.mock.calls.map(([, revision]) => revision)).toEqual([3, 13]);
+    expect(saveCharactersStateMock.mock.calls[0]?.[0].characters[0]).toMatchObject({
+      avatarPath: '/fixture/avatars/char_legacy.png', avatarDataUrl: null,
     });
+  });
+
+  it('does not publish a writable baseline if the initial avatar migration conflicts', async () => {
+    const original = { ...character('char_legacy', 'Legacy'), avatarDataUrl: 'data:image/png;base64,aaaa' };
+    mockLibrary([original], 4);
+    invokeMock.mockResolvedValueOnce('/fixture/avatars/char_legacy.png');
+    saveCharactersStateMock.mockRejectedValueOnce('RPC error [-32603]: character-library-conflict');
+
+    const draft = character('char_new', 'Draft');
+    expect(await useCharactersStore.getState().upsertCharacter(draft)).toBe(false);
+    expect(useCharactersStore.getState()).toMatchObject({ loaded: false, loading: false, revision: null });
+    expect(saveCharactersStateMock).toHaveBeenCalledTimes(1);
+
+    const updated = character(original.id, 'Updated in another window');
+    mockLibrary([updated], 31);
+    expect(await useCharactersStore.getState().upsertCharacter(draft)).toBe(true);
+    expect(saveCharactersStateMock).toHaveBeenLastCalledWith(expect.objectContaining({ characters: [updated, draft] }), 31);
+  });
+
+  it('keeps a failed deletion retryable and serializes unrelated edits before confirmed cleanup', async () => {
+    const original = { ...character('char_original', 'Original'), avatarPath: '/fixture/avatars/char_original.png' };
+    const other = character('char_other', 'Other');
+    useCharactersStore.setState({ loaded: true, revision: 7, characters: [original, other], activeCharacterId: original.id });
+    let rejectDelete!: (error: Error) => void;
+    saveCharactersStateMock.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectDelete = reject; }));
+
+    const deleted = useCharactersStore.getState().deleteCharacter(original.id);
+    await vi.waitFor(() => expect(saveCharactersStateMock).toHaveBeenCalledTimes(1));
+    const edited = useCharactersStore.getState().upsertCharacter({ ...other, name: 'Edited' });
+    expect(useCharactersStore.getState().characters).toEqual([original, other]);
+    expect(invokeMock).not.toHaveBeenCalled();
+    rejectDelete(new Error('db locked'));
+
+    expect(await deleted).toBe(false);
+    expect(await edited).toBe(true);
+    expect(useCharactersStore.getState().activeCharacterId).toBe(original.id);
+    expect(saveCharactersStateMock.mock.calls[1]?.[0].characters).toMatchObject([original, { id: other.id, name: 'Edited' }]);
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(setAgentStateMock).not.toHaveBeenCalled();
+    expect(removeActivityMock).not.toHaveBeenCalled();
+
+    expect(await useCharactersStore.getState().deleteCharacter(original.id)).toBe(true);
+    expect(useCharactersStore.getState().characters).toMatchObject([{ id: other.id, name: 'Edited' }]);
+    expect(useCharactersStore.getState().activeCharacterId).toBeNull();
+    expect(setAgentStateMock).toHaveBeenCalledOnce();
+    await vi.waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+      expect(invokeMock).toHaveBeenCalledWith('delete_character_avatar', { characterId: original.id });
+      expect(invokeMock).toHaveBeenCalledWith('tts_delete_character_voices', { characterId: original.id });
+      expect(removeActivityMock).toHaveBeenCalledExactlyOnceWith(original.id);
+    });
+  });
+
+  it('keeps the local role and assets after a deletion save times out', async () => {
+    vi.useFakeTimers();
+    try {
+      const role = character('char_timeout', 'Timeout');
+      useCharactersStore.setState({ loaded: true, revision: 7, characters: [role], activeCharacterId: role.id });
+      let acknowledge!: (revision: number) => void;
+      saveCharactersStateMock.mockImplementationOnce(() => new Promise<number>((resolve) => { acknowledge = resolve; }));
+
+      const deletion = useCharactersStore.getState().deleteCharacter(role.id);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await deletion).toBe(false);
+      acknowledge(17);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(useCharactersStore.getState().characters).toEqual([role]);
+      expect(useCharactersStore.getState().activeCharacterId).toBe(role.id);
+      expect(invokeMock).not.toHaveBeenCalled();
+      expect(setAgentStateMock).not.toHaveBeenCalled();
+      expect(removeActivityMock).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rejects queued stale edits after a conflict and uses the fresh revision only on explicit retry', async () => {
+    const role = character('char_conflict', 'Delete Me');
+    useCharactersStore.setState({ loaded: true, revision: 7, characters: [role], activeCharacterId: role.id });
+    let rejectDelete!: (reason: unknown) => void;
+    saveCharactersStateMock.mockImplementationOnce(() => new Promise<number>((_, reject) => { rejectDelete = reject; }));
+    const deletion = useCharactersStore.getState().deleteCharacter(role.id);
+    await vi.waitFor(() => expect(saveCharactersStateMock).toHaveBeenCalledWith(expect.objectContaining({ characters: [] }), 7));
+    const staleDraft = useCharactersStore.getState().upsertCharacter(character('char_draft', 'Queued Draft'));
+    rejectDelete(new Error('RPC error [-32603]: character-library-conflict'));
+
+    expect(await deletion).toBe(false);
+    expect(await staleDraft).toBe(false);
+    expect(useCharactersStore.getState()).toMatchObject({ loaded: false, revision: null, characters: [role] });
+    expect(loadCharactersSnapshotMock).not.toHaveBeenCalled();
+    expect(saveCharactersStateMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(removeActivityMock).not.toHaveBeenCalled();
+
+    const remote = character('char_remote', 'Saved Elsewhere');
+    mockLibrary([role, remote], 50);
+    expect(await useCharactersStore.getState().deleteCharacter(role.id)).toBe(true);
+    expect(loadCharactersSnapshotMock).toHaveBeenCalledWith({ requireComplete: true });
+    expect(saveCharactersStateMock).toHaveBeenLastCalledWith(expect.objectContaining({ characters: [remote] }), 50);
+    expect(useCharactersStore.getState()).toMatchObject({ loaded: true, revision: 60, characters: [remote] });
+    await vi.waitFor(() => expect(removeActivityMock).toHaveBeenCalledExactlyOnceWith(role.id));
+  });
+
+  it('allows other roles to save while cleanup is pending without recreating the same role', async () => {
+    const role = character('char_cleanup', 'Needs Cleanup');
+    const other = character('char_else', 'Else');
+    useCharactersStore.setState({ loaded: true, revision: 7, characters: [role, other] });
+    let finishCleanup!: () => void;
+    invokeMock.mockImplementation(async (method) => {
+      if (method === 'tts_delete_character_voices') {
+        await new Promise<void>((resolve) => { finishCleanup = resolve; });
+      }
+    });
+
+    expect(await useCharactersStore.getState().deleteCharacter(role.id)).toBe(true);
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith('tts_delete_character_voices', { characterId: role.id }));
+    expect(await useCharactersStore.getState().upsertCharacter({ ...other, name: 'Edited' })).toBe(true);
+    expect(await useCharactersStore.getState().upsertCharacter(role)).toBe(false);
+    expect(useCharactersStore.getState().characters).toMatchObject([{ id: other.id, name: 'Edited' }]);
+    expect(saveCharactersStateMock).toHaveBeenCalledTimes(2);
+
+    finishCleanup();
+    await vi.waitFor(async () => expect(await useCharactersStore.getState().upsertCharacter(role)).toBe(true));
+  });
+
+  it('strips avatar data URLs from the persisted blob', async () => {
+    mockLibrary();
     invokeMock.mockResolvedValue('/home/.codepapr/avatars/char_img.png');
     await useCharactersStore.getState().loadCharacters();
     await useCharactersStore.getState().upsertCharacter({
@@ -217,11 +355,7 @@ describe('useCharactersStore persist guard', () => {
   });
 
   it('keeps the data URL in the persisted blob when the avatar file could not be written', async () => {
-    loadCharactersStateMock.mockResolvedValueOnce({
-      version: 1,
-      activeCharacterId: null,
-      characters: [],
-    });
+    mockLibrary();
     invokeMock.mockRejectedValue(new Error('disk full'));
     await useCharactersStore.getState().loadCharacters();
     await useCharactersStore.getState().upsertCharacter({

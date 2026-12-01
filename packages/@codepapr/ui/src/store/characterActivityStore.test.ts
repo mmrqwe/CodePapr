@@ -4,16 +4,18 @@ import {
   CHARACTER_ACTIVITY_CLAIM_MS,
   CHARACTER_ACTIVITY_DAILY_TOKEN_LIMIT,
   CHARACTER_ACTIVITY_MAX_RUN_TOKENS,
+  MAX_ACTIVITIES,
   dayOf,
   newActivity,
   readActivityDocument,
   type ActivityDocument,
 } from './characterActivityState';
-import { useCharacterActivityStore } from './characterActivityStore';
+import { removeCharacterActivity, useCharacterActivityStore } from './characterActivityStore';
 
 const fake = vi.hoisted(() => ({
   invoke: vi.fn<(method: string, args?: { activityJson: string; expectedRevision: number }) => Promise<unknown>>(),
   runner: vi.fn(),
+  listCharacters: vi.fn(),
   enabled: true,
   roles: new Set(['a', 'b']),
 }));
@@ -21,7 +23,7 @@ const fake = vi.hoisted(() => ({
 vi.mock('@tauri-apps/api/core', () => ({ invoke: fake.invoke }));
 vi.mock('../utils/characterActivityRunner', () => ({ runCharacterActivity: fake.runner }));
 vi.mock('../utils/characterStorage', () => ({
-  loadCharactersState: async () => ({ characters: [...fake.roles].map((id) => ({ id })) }),
+  loadCharactersState: fake.listCharacters,
 }));
 vi.mock('./agentStore', () => ({ useAgentStore: { getState: () => ({ settings: { experimentalCharacters: fake.enabled } }) } }));
 vi.mock('./charactersStore', () => ({
@@ -44,6 +46,7 @@ beforeEach(() => {
   revision = 0;
   beforeSave = undefined;
   fake.invoke.mockReset();
+  fake.listCharacters.mockReset().mockImplementation(async () => ({ characters: [...fake.roles].map((id) => ({ id })) }));
   fake.runner.mockReset().mockResolvedValue({
     status: 'completed', summary: 'Private activity note', followUp: 'Revisit the idea',
     sources: [], usage: { calls: 1, inputTokens: 40, outputTokens: 20, totalTokens: 60,
@@ -54,7 +57,7 @@ beforeEach(() => {
     if (method !== 'save_character_activity' || !args) throw new Error(`Unexpected command ${method}`);
     const next = readActivityDocument(args.activityJson);
     await beforeSave?.(next);
-    if (args.expectedRevision !== revision) throw 'character-activity-conflict';
+    if (args.expectedRevision !== revision) throw 'RPC error [-32603]: character-activity-conflict';
     document = next;
     revision += 7;
     return { revision };
@@ -235,14 +238,112 @@ describe('character activity scheduling', () => {
     expect(fake.runner).not.toHaveBeenCalled();
   });
 
-  it('skips a missing persisted role even with an enabled schedule', async () => {
+  it('retries a desktop host conflict without overwriting another role’s change', async () => {
+    await store().start('a');
+    beforeSave = async () => {
+      beforeSave = undefined;
+      document = { ...document, activities: {
+        ...document.activities, b: { ...newActivity(NOW), objective: 'From another window' },
+      } };
+      revision += 1;
+    };
+
+    await store().configure('a', { objective: 'From this window' });
+
+    expect(document.activities.a.objective).toBe('From this window');
+    expect(document.activities.b.objective).toBe('From another window');
+  });
+
+  it('removes an enabled schedule for a confirmed missing role without a model call', async () => {
     await store().start('a');
     fake.roles.delete('a');
     vi.setSystemTime(NOW + 3_600_001);
     await store().tick();
-    await vi.waitFor(() => expect(fake.invoke.mock.calls.filter(([method]) => method === 'load_character_activity').length).toBeGreaterThan(2));
-    expect(document.activities.a.enabled).toBe(true);
+    await vi.waitFor(() => expect(document.activities.a).toBeUndefined());
+    expect(document.claim).toBeNull();
     expect(fake.runner).not.toHaveBeenCalled();
+  });
+
+  it('recovers slots from previously deleted roles and retains other settings across reload', async () => {
+    document.activities = Object.fromEntries(Array.from({ length: MAX_ACTIVITIES - 1 }, (_, index) => [
+      `deleted-${index}`, newActivity(NOW),
+    ]));
+    document.activities.b = { ...newActivity(NOW), summary: 'B journal' };
+    revision = 7;
+
+    await store().configure('a', { objective: 'A new activity' });
+    await store().start('a');
+    useCharacterActivityStore.setState({ loaded: false, activities: {} });
+    await store().initialize();
+
+    expect(Object.keys(document.activities).sort()).toEqual(['a', 'b']);
+    expect(store().activities.a).toMatchObject({ enabled: true, objective: 'A new activity' });
+    expect(store().activities.b.summary).toBe('B journal');
+    expect(fake.listCharacters).toHaveBeenCalledWith({ requireComplete: true });
+  });
+
+  it('leaves records unchanged when the role inventory cannot be verified', async () => {
+    await store().start('a');
+    const before = document;
+    fake.invoke.mockClear();
+    fake.listCharacters.mockRejectedValueOnce(new Error('Incomplete role inventory'));
+
+    await expect(store().initialize()).rejects.toThrow('Incomplete role inventory');
+
+    expect(document).toBe(before);
+    expect(fake.invoke).toHaveBeenCalledExactlyOnceWith('load_character_activity', undefined);
+    expect(fake.runner).not.toHaveBeenCalled();
+  });
+
+  it('releases a removed role’s slot while retaining a foreign execution claim until expiry', async () => {
+    const deleted = 'deleted-active';
+    for (let index = 0; index < MAX_ACTIVITIES - 1; index += 1) {
+      const id = `role-${index}`;
+      fake.roles.add(id);
+      document.activities[id] = newActivity(NOW);
+    }
+    document.claim = { id: 'foreign-claim', characterId: deleted, day: dayOf(NOW), expiresAt: NOW + CHARACTER_ACTIVITY_CLAIM_MS };
+    document.activities[deleted] = { ...newActivity(NOW), enabled: true, status: 'running', nextRunAt: NOW + 3_600_000,
+      summary: 'Old private journal', logs: [
+        { id: 'foreign-claim', startedAt: NOW, finishedAt: null, status: 'running', trigger: 'scheduled' },
+        { id: 'previous', startedAt: NOW - 1000, finishedAt: NOW - 900, status: 'succeeded', trigger: 'scheduled', summary: 'Old private journal' },
+      ],
+    };
+    revision = 7;
+
+    await removeCharacterActivity(deleted);
+    expect(document.claim).toMatchObject({ id: 'foreign-claim', removed: true, revoked: true });
+    expect(document.activities[deleted]).toMatchObject({ enabled: false, summary: null, logs: [{ id: 'foreign-claim' }] });
+    expect(document.activities[deleted].logs).toHaveLength(1);
+    await store().start('a');
+    expect(Object.keys(document.activities)).toHaveLength(MAX_ACTIVITIES + 1);
+    await expect(store().runNow('a')).rejects.toThrow(/another character activity is running/i);
+
+    vi.setSystemTime(NOW + CHARACTER_ACTIVITY_CLAIM_MS + 1);
+    await store().initialize();
+    expect(document.claim).toBeNull();
+    expect(document.activities[deleted]).toBeUndefined();
+    expect(document.activities.a.enabled).toBe(true);
+    expect(Object.keys(document.activities)).toHaveLength(MAX_ACTIVITIES);
+    expect(fake.runner).not.toHaveBeenCalled();
+  });
+
+  it('does not recreate a removed role’s journal when its local model returns late', async () => {
+    await store().start('a');
+    let resolve!: (result: CharacterActivityResult) => void;
+    fake.runner.mockImplementationOnce(() => new Promise<CharacterActivityResult>((done) => { resolve = done; }));
+    const running = store().runNow('a');
+    await vi.waitFor(() => expect(fake.runner).toHaveBeenCalledOnce());
+    fake.roles.delete('a');
+
+    await removeCharacterActivity('a');
+    await running;
+    resolve({ status: 'completed', summary: 'Late private note', sources: [], usage: null, costUsd: null });
+    await store().initialize();
+
+    expect(document.claim).toBeNull();
+    expect(document.activities.a).toBeUndefined();
+    expect(store().activities.a).toBeUndefined();
   });
 
   it('coalesces overdue ticks and waits for the next interval after a model failure', async () => {

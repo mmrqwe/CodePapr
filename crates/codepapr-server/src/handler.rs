@@ -377,8 +377,14 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
         ).await?),
         "db/noteRecentWorkspace" => json_ok(codepapr_core::db::note_recent_workspace(require_string(&params, "path")?)?),
         "db/setRecentWorkspaces" => json_ok(codepapr_core::db::set_recent_workspaces(require_string(&params, "workspacesJson")?)?),
-        "db/loadCharacters" => json_ok(codepapr_core::db::load_app_characters()?),
-        "db/saveCharacters" => json_ok(codepapr_core::db::save_app_characters(require_string(&params, "charactersJson")?)?),
+        "db/loadCharacters" => json_ok(codepapr_core::db::load_app_characters().await?),
+        "db/saveCharacters" => {
+            let expected_revision = opt_i64(&params, "expectedRevision")
+                .ok_or("expectedRevision must be an integer")?;
+            json_ok(codepapr_core::db::save_app_characters(
+                require_string(&params, "charactersJson")?, expected_revision,
+            ).await?)
+        }
         "db/loadCharacterActivity" => json_ok(codepapr_core::db::load_character_activity().await?),
         "db/saveCharacterActivity" => {
             let expected_revision = opt_i64(&params, "expectedRevision")

@@ -34,6 +34,7 @@ export async function configureVoiceTest(page: Page, playbackMode?: string) {
       mock.setHandler('load_app_settings', () => ({ settingsJson: JSON.stringify(settings) }));
       mock.setHandler('load_app_characters', () => ({
         charactersJson: JSON.stringify({ characters: [character] }),
+        revision: 1, dbPath: '',
       }));
       mock.setHandler('tts_server_status', () => true);
       mock.setHandler('tts_check_installed', () => ({ installed: true }));
