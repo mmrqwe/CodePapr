@@ -90,9 +90,10 @@ async function saveProjectStateNormalized(state: AgentState): Promise<void> {
     // 该会话的全部消息。跳过回写，等重载成功后才允许持久化。
     if (state._messageLoadFailedSessions?.[sessionId]) continue;
     try {
-      await saveMessageBatch(path, sessionId, messages as ProjectMessage[]);
+      if (!await saveMessageBatch(path, sessionId, messages as ProjectMessage[])) continue;
     } catch (err) {
       console.warn('[CodePapr] 保存消息失败:', err instanceof Error ? err.message : err);
+      continue;
     }
     // PR1（ADR-001/005）：维护 context surface（generation 0 引导 + 普通
     // 追加时按 model-visible 投影更新节点）。压缩提交由 commit 路径负责，

@@ -25,6 +25,7 @@ import {
 import {
   loadSessions,
   loadSessionMessages,
+  rememberLoadedMessageBatch,
   loadAllProjectMeta,
   aggregateSessionRuntimeInDb,
   enqueueProjectStateSave,
@@ -84,6 +85,7 @@ import {
   normalizeSessionProvider,
   normalizeSkillEnabledState,
   projectMessageImagesForPersistence,
+  sanitizeMessageForPersistence,
 } from './internals/persistence';
 import { saveCurrentProjectState } from './internals/projectSnapshot';
 import {
@@ -691,6 +693,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
         let messageCheckpoints: Record<string, { sha: string; sessionId: string }> = {};
         let sessionTodoLists: Record<string, unknown> = {};
         let pendingRestoreUndos: PendingRestoreUndo[] = [];
+        let loadedNormalizedMessages = false;
         const messageLoadFailed: Record<string, boolean> = {};
 
         try {
@@ -721,6 +724,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
                 normalizedWorkspacePath,
                 msgs
               );
+              loadedNormalizedMessages = true;
             } catch {
               // 读取失败 ≠ 会话为空：置 [] 但标记失败，禁止后续把空数组
               // 全量替换回 DB（会抹掉该会话的全部消息）。
@@ -764,6 +768,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
             throw new Error('新表无数据，尝试旧格式');
           }
         } catch (metaErr) {
+          loadedNormalizedMessages = false;
           console.warn('[CodePapr] 从新表加载失败，回退到旧格式:', metaErr);
           const snapshot = normalizeProjectSnapshot(await loadProjectState(normalizedWorkspacePath));
           sessions = snapshot.sessions.map((meta) => ({
@@ -852,6 +857,10 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
         // 加载成功：先持久化最近项目（原子读改写，重启不恢复成旧列表），
         // 再关闭旧工作区（销毁 agent/清空状态），随后 set 新工作区状态。
         await invoke('note_recent_workspace', { path: normalizedWorkspacePath }).catch(() => undefined);
+        if (workspaceSeq !== openWorkspaceSeq) return;
+        if (activeSessionId && loadedNormalizedMessages) {
+          rememberLoadedMessageBatch(normalizedWorkspacePath, activeSessionId, messages.map(sanitizeMessageForPersistence));
+        }
         get().closeWorkspace();
 
         set({
@@ -1393,6 +1402,9 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
           // workspace) while the load was in flight.
           const current = get();
           if (current.activeSessionId !== id || current.workspacePath !== workspacePath) return;
+          if (!loadFailed) {
+            rememberLoadedMessageBatch(workspacePath, id, loaded.map(sanitizeMessageForPersistence));
+          }
           set((s) => ({
             messages: loaded,
             sessionMessages: { ...s.sessionMessages, [id]: loaded },
@@ -1431,6 +1443,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
           ) {
             return false;
           }
+          rememberLoadedMessageBatch(workspacePath, activeSessionId, loaded.map(sanitizeMessageForPersistence));
           set((s) => ({
             messages: loaded,
             sessionMessages: { ...s.sessionMessages, [activeSessionId]: loaded },

@@ -87,7 +87,7 @@ import { runPreCompactCurator, scheduleDeliveryCuratorForTurn } from './memoryTu
 import { applyEpochCompaction } from './epochCompaction';
 import { createSessionProjectMemoryReader, resetSessionProjectMemory } from './sessionProjectMemory';
 import type { MidLoopCompactionCommit } from '../../agent/agentWorkerProtocol';
-import { loadSessionMessages, waitForPendingProjectStateSave } from '../../utils/projectStorage';
+import { loadSessionMessages, rememberLoadedMessageBatch, waitForPendingProjectStateSave } from '../../utils/projectStorage';
 import { runVerifierSubagent } from '../../utils/verifierRunner';
 import { useGoalStore } from '../goalStore';
 
@@ -104,7 +104,7 @@ interface CommandResult {
 
 import { normalizeSettings, getSettingsError, resolveFastProfile } from './settingsNormalizer';
 import { addConversationRuntime, addConversationStats, addTierRuntimeMs, getSessionConversationStats } from './stats';
-import { maybeApplySessionTitle, touchSession } from './persistence';
+import { maybeApplySessionTitle, sanitizeMessageForPersistence, touchSession } from './persistence';
 import { saveCurrentProjectState } from './projectSnapshot';
 import {
   appendErrorMessage,
@@ -1007,6 +1007,8 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
                 workspacePath,
                 await loadSessionMessages(workspacePath, guardSid)
               );
+              ensureNotStopped();
+              rememberLoadedMessageBatch(workspacePath, guardSid, reloaded.map(sanitizeMessageForPersistence));
               set((s) => ({
                 messages: s.activeSessionId === guardSid ? reloaded : s.messages,
                 sessionMessages: { ...s.sessionMessages, [guardSid]: reloaded },

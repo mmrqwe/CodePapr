@@ -47,7 +47,7 @@ export function sortedStringify(obj: unknown, space = 0): string {
 
 function sortedKeysReplacer(key: string, value: unknown): unknown {
   if (value && typeof value === 'object' && !Array.isArray(value)) {
-    const sorted: Record<string, unknown> = {};
+    const sorted: Record<string, unknown> = Object.create(null);
     Object.keys(value as Record<string, unknown>)
       .sort()
       .forEach((k) => {

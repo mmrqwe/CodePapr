@@ -1,9 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
+import { sha256, sortedStringify } from '@codepapr/common';
 import type { QuestionData } from '@codepapr/types';
 import type { ProjectDiagnosticsReport } from './projectDiagnostics';
 import type { ContextCheckpointPayload } from './contextCompaction';
 
 const projectStateSaveTails = new Map<string, Promise<void>>();
+const persistedMessageHashes = new Map<string, string>();
 
 interface ProjectStateStorageResult {
   stateJson: string | null;
@@ -545,20 +547,38 @@ export async function deleteSessionById(workspacePath: string, sessionId: string
     workspacePath: workspacePath.trim(),
     sessionId,
   });
+  persistedMessageHashes.delete(JSON.stringify([workspacePath.trim(), sessionId]));
+}
+
+export function rememberLoadedMessageBatch(
+  workspacePath: string,
+  sessionId: string,
+  messages: readonly ProjectMessage[]
+): void {
+  const key = JSON.stringify([workspacePath.trim(), sessionId]);
+  persistedMessageHashes.set(key, sha256(sortedStringify(messages)));
 }
 
 export async function saveMessageBatch(
   workspacePath: string,
   sessionId: string,
   messages: ProjectMessage[]
-): Promise<void> {
-  // 空数组必须落库：后端为全量替换语义（先 DELETE 后 INSERT），
-  // 跳过会导致 clearMessages/resetToMessage 截断到空后重启时旧消息复活。
+): Promise<boolean> {
+  const path = workspacePath.trim();
+  const key = JSON.stringify([path, sessionId]);
+  const messagesJson = sortedStringify(messages);
+  const hash = sha256(messagesJson);
+  // An unchanged desktop copy may be older than a CLI write. Keep the last
+  // accepted read or successful write as the baseline, including empty arrays.
+  if (persistedMessageHashes.get(key) === hash) return false;
+
   await invoke('save_message_batch', {
-    workspacePath: workspacePath.trim(),
+    workspacePath: path,
     sessionId,
-    messagesJson: JSON.stringify(messages),
+    messagesJson,
   });
+  persistedMessageHashes.set(key, hash);
+  return true;
 }
 
 interface MessageListResult {
@@ -574,7 +594,7 @@ export async function loadSessionMessages(
     sessionId,
   });
   const parsed: unknown = JSON.parse(result.messagesJson);
-  if (!Array.isArray(parsed)) return [];
+  if (!Array.isArray(parsed)) throw new Error('Invalid session message list');
   return parsed as ProjectMessage[];
 }
 

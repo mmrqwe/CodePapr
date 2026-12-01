@@ -6,7 +6,7 @@ vi.mock('../../utils/projectStorage', () => ({
     throw new Error('RPC error [-32603]: 项目状态内容超过上限 20000000 bytes');
   }),
   saveSession: vi.fn(async () => undefined),
-  saveMessageBatch: vi.fn(async () => undefined),
+  saveMessageBatch: vi.fn(async () => true),
   deleteSessionById: vi.fn(async () => undefined),
   saveProjectMeta: vi.fn(async () => undefined),
   loadSessions: vi.fn(async () => []),
@@ -24,6 +24,7 @@ vi.mock('../../agent/compactionHandler', () => ({
 import { saveCurrentProjectState } from './projectSnapshot';
 import { deleteSessionById, loadSessions, saveMessageBatch, saveProjectStateDirect } from '../../utils/projectStorage';
 import { toast } from '../toastStore';
+import { maintainContextSurface } from './contextSurfaceStore';
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -70,4 +71,18 @@ it('preserves a CLI session created after the desktop snapshot when purging clea
   expect(saveProjectStateDirect).toHaveBeenCalledWith('/ws', expect.any(Object), { purgeDeletedContent: true });
   expect(saveMessageBatch).toHaveBeenCalledWith('/ws', 's1', []);
   expect(deleteSessionById).not.toHaveBeenCalledWith('/ws', cliSession.id);
+});
+
+it('keeps the context surface untouched when the message batch is skipped or fails', async () => {
+  vi.clearAllMocks();
+  vi.mocked(saveProjectStateDirect).mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
+  vi.mocked(saveMessageBatch).mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('disk full'));
+
+  saveCurrentProjectState(state);
+  await flush();
+  saveCurrentProjectState(state);
+  await flush();
+
+  expect(saveMessageBatch).toHaveBeenCalledTimes(2);
+  expect(maintainContextSurface).not.toHaveBeenCalled();
 });

@@ -10,7 +10,9 @@ interface DeferredWrite {
 
 const { invokeMock } = vi.hoisted(() => ({
   invokeMock: vi.fn<
-    (command: string, payload?: Record<string, unknown>) => Promise<{ stateJson: string | null; dbPath: string } | void>
+    (command: string, payload?: Record<string, unknown>) => Promise<
+      { stateJson: string | null; dbPath: string } | { messagesJson: string } | void
+    >
   >(async () => undefined),
 }));
 
@@ -208,5 +210,76 @@ describe('projectStorage', () => {
 
     const loaded = await loadProjectState('/tmp/codepapr-test');
     expect(loaded.skillEnabledById).toEqual({ search: false });
+  });
+
+  it('skips replaying the unchanged desktop transcript after an external CLI turn', async () => {
+    const { loadSessionMessages, rememberLoadedMessageBatch, saveMessageBatch } = await import('./projectStorage');
+    const workspace = '/tmp/codepapr-test';
+    const sessionId = 'session-1';
+    const original = buildSnapshot(['Desktop saw this turn']).sessionMessages[sessionId]!;
+    const external = buildSnapshot(['Desktop saw this turn', 'New CLI answer']).sessionMessages[sessionId]!;
+    let storedMessagesJson = JSON.stringify(original);
+    invokeMock.mockImplementation(async (command, payload) => {
+      if (command === 'load_session_messages') return { messagesJson: storedMessagesJson };
+      if (command === 'save_message_batch') {
+        storedMessagesJson = String(payload?.messagesJson);
+        return;
+      }
+      throw new Error(`Unexpected invoke call: ${command}`);
+    });
+
+    const desktop = await loadSessionMessages(` ${workspace} `, sessionId);
+    rememberLoadedMessageBatch(` ${workspace} `, sessionId, desktop);
+    storedMessagesJson = JSON.stringify(external);
+    // An unaccepted read must not replace the visible desktop baseline.
+    await loadSessionMessages(workspace, sessionId);
+    const unchanged = desktop.map(({ timestamp, content, role, id }) => ({ timestamp, content, role, id }));
+    const written = await saveMessageBatch(workspace, sessionId, unchanged);
+    expect(JSON.parse(storedMessagesJson)).toEqual(external);
+    expect(invokeMock.mock.calls).toEqual([
+      ['load_session_messages', { workspacePath: workspace, sessionId }],
+      ['load_session_messages', { workspacePath: workspace, sessionId }],
+    ]);
+    expect(written).toBe(false);
+  });
+
+  it('writes changed and empty transcripts and scopes no-op detection to workspace and session', async () => {
+    const { saveMessageBatch } = await import('./projectStorage');
+    const workspace = '/tmp/codepapr-test';
+    const otherWorkspace = '/tmp/codepapr-other';
+    const sessionId = 'session-1';
+    const otherSession = 'session-2';
+    const original = buildSnapshot(['Original']).sessionMessages[sessionId]!;
+    const changed = buildSnapshot(['Changed']).sessionMessages[sessionId]!;
+    invokeMock.mockResolvedValue(undefined);
+
+    expect(await saveMessageBatch(workspace, sessionId, original)).toBe(true);
+    expect(await saveMessageBatch(workspace, sessionId, original)).toBe(false);
+    expect(await saveMessageBatch(otherWorkspace, sessionId, original)).toBe(true);
+    expect(await saveMessageBatch(workspace, otherSession, original)).toBe(true);
+    expect(await saveMessageBatch(workspace, sessionId, changed)).toBe(true);
+    expect(await saveMessageBatch(workspace, sessionId, [])).toBe(true);
+    expect(await saveMessageBatch(workspace, sessionId, [])).toBe(false);
+
+    const writes = invokeMock.mock.calls.map(([command, payload]) => [
+      command, payload?.workspacePath, payload?.sessionId, JSON.parse(String(payload?.messagesJson)),
+    ]);
+    expect(writes).toEqual([
+      ['save_message_batch', workspace, sessionId, original],
+      ['save_message_batch', otherWorkspace, sessionId, original],
+      ['save_message_batch', workspace, otherSession, original],
+      ['save_message_batch', workspace, sessionId, changed],
+      ['save_message_batch', workspace, sessionId, []],
+    ]);
+  });
+
+  it('retries a failed transcript write even when the next payload is unchanged', async () => {
+    const { saveMessageBatch } = await import('./projectStorage');
+    const messages = buildSnapshot(['Needs retry']).sessionMessages['session-1']!;
+    invokeMock.mockRejectedValueOnce(new Error('disk full')).mockResolvedValueOnce(undefined);
+
+    await expect(saveMessageBatch('/tmp/codepapr-test', 'session-1', messages)).rejects.toThrow('disk full');
+    expect(await saveMessageBatch('/tmp/codepapr-test', 'session-1', messages)).toBe(true);
+    expect(invokeMock).toHaveBeenCalledTimes(2);
   });
 });
