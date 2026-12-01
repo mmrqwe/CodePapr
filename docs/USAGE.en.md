@@ -109,6 +109,7 @@ const history = await papr.db.get('inbox:cards');
 
 - **Tool rounds**: bounded by the manifest `agents[].maxToolRounds` (defaults to 50 when omitted, and any declared value is capped at 50). Search calls such as websearch/webfetch count toward the total — there is no separate search-round limit.
 - **Timeout**: a **300-second idle timeout** (consistent across all three layers: iframe SDK, main thread, Worker). As long as the Agent keeps emitting progress events (streaming output, tool calls) the run continues uninterrupted; only 300s of total silence is treated as a timeout. Multi-round search / long analysis tasks no longer hit a fixed 5-minute ceiling.
+- **Workspace** — The App Agent uses project memory from the request's workspace. Switching workspaces during startup ends the request. You can retry in the current workspace.
 
 ### Creating Apps
 

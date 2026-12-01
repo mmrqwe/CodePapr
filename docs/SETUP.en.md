@@ -206,7 +206,7 @@ If you changed LSP hover, definition, background warmup in code preview, or adde
 npm run smoke:lsp-preview
 ```
 
-This smoke generates small TypeScript, C#, Rust, Java, Python, and C++ projects and validates real LSP hover, definition, and `documentSymbol`. For official desktop release packages, these default language assets should be bundled with the installer. In dev mode or non-official builds without Node.js runtime, `rust-analyzer` component, `jdtls`, or `clangd`, the test will still follow the real runtime path to fill in missing pieces. For fully offline validation, prepare these tools beforehand or set `CODEPAPR_DISABLE_MANAGED_LSP_DOWNLOAD=1`.
+This smoke generates small TypeScript, C#, Rust, Java, Python, and C++ projects and checks LSP hover, definition, and `documentSymbol`. The C++ case requires `clangd` and verifies the exact definition location. Official desktop builds bundle the default language assets. For offline testing, provision the tools and set `CODEPAPR_DISABLE_MANAGED_LSP_DOWNLOAD=1`.
 
 ### 5.3 Verification Item Descriptions
 

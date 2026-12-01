@@ -208,7 +208,7 @@ CODEPAPR_EXTERNAL_WORKSPACE=/absolute/path/to/workspace npm run smoke:desktop-di
 npm run smoke:lsp-preview
 ```
 
-这条 smoke 会生成 TypeScript、C#、Rust、Java、Python、C++ 小工程，并验证真实 LSP 的 hover、definition、`documentSymbol`。对官方桌面发布包，这些默认语言资产应当已随安装包内置；开发态或非官方构建缺少 Node.js runtime、`rust-analyzer` component、`jdtls` 或 `clangd` 时，仍会按真实运行路径补齐。需要完全离线验证时可先准备好这些工具，或设置 `CODEPAPR_DISABLE_MANAGED_LSP_DOWNLOAD=1`。
+这条 smoke 会生成 TypeScript、C#、Rust、Java、Python、C++ 小工程，并验证 LSP 的 hover、definition、`documentSymbol`。C++ 测试要求真实的 `clangd`，并核对定义所在的文件和行列。官方桌面发布包随安装包提供默认语言资产。完全离线验证时请先备好所需工具，再设置 `CODEPAPR_DISABLE_MANAGED_LSP_DOWNLOAD=1`。
 
 ### 5.3 各验证项说明
 

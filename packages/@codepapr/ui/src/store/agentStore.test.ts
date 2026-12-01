@@ -6117,6 +6117,67 @@ describe('useAgentStore.ensureAgentForApp', () => {
     expect(createAgentMock).toHaveBeenCalledTimes(1);
   });
 
+  it('starts the new workspace App agent while the previous memory read is still pending', async () => {
+    const baseInvoke = invokeMock.getMockImplementation()!;
+    let finishOld!: (value: string) => void;
+    const oldRead = new Promise<string>((resolve) => { finishOld = resolve; });
+    const read = vi.fn((workspace: string) => workspace === '/tmp/codepapr-test' ? oldRead : Promise.resolve('Other workspace only.'));
+    invokeMock.mockImplementation((command, args) => {
+      if (command === 'read_memory_file') return read(String(args?.workspacePath));
+      if (command === 'grant_workspace_asset_scope') return Promise.resolve();
+      return baseInvoke(command, args);
+    });
+    const other = createMockAgent();
+    createAgentMock.mockReturnValue(other);
+    const pending = useAgentStore.getState().ensureAgentForApp().catch((error: unknown) => error);
+    try {
+      await vi.waitFor(() => expect(read).toHaveBeenCalledWith('/tmp/codepapr-test'));
+      useAgentStore.getState().setWorkspacePath('/tmp/other-app-workspace');
+      const next = useAgentStore.getState().ensureAgentForApp().catch((error: unknown) => error);
+      await vi.waitFor(() => expect(read).toHaveBeenCalledWith('/tmp/other-app-workspace'), { timeout: 400 });
+      expect(await next).toBe(other);
+      expect(createAgentMock.mock.calls[0]?.[5]).toMatchObject({ memorySection: 'Other workspace only.' });
+      finishOld('Old workspace only.');
+      expect(await pending).toBeInstanceOf(Error);
+      expect(useAgentStore.getState()._appAgent).toBe(other);
+      expect(createAgentMock).toHaveBeenCalledOnce();
+    } finally {
+      finishOld('Old workspace only.');
+      await pending;
+      invokeMock.mockImplementation(baseInvoke);
+    }
+  });
+
+  it('discards a late App memory read after leaving and reopening the same workspace path', async () => {
+    const baseInvoke = invokeMock.getMockImplementation()!;
+    let finishOld!: (value: string) => void;
+    const oldRead = new Promise<string>((resolve) => { finishOld = resolve; });
+    const read = vi.fn().mockReturnValueOnce(oldRead).mockResolvedValue('Current workspace lifetime.');
+    invokeMock.mockImplementation((command, args) => {
+      if (command === 'read_memory_file') return read();
+      if (command === 'grant_workspace_asset_scope') return Promise.resolve();
+      return baseInvoke(command, args);
+    });
+    const app = createMockAgent();
+    createAgentMock.mockReturnValue(app);
+    const pending = useAgentStore.getState().ensureAgentForApp().catch((error: unknown) => error);
+    try {
+      await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+      useAgentStore.getState().setWorkspacePath('/tmp/intermediate-app-workspace');
+      useAgentStore.getState().setWorkspacePath('/tmp/codepapr-test');
+      finishOld('Previous workspace lifetime.');
+      expect(await pending).toBeInstanceOf(Error);
+      expect(useAgentStore.getState()._appAgent).toBeNull();
+      await expect(useAgentStore.getState().ensureAgentForApp()).resolves.toBe(app);
+      expect(createAgentMock).toHaveBeenCalledOnce();
+      expect(createAgentMock.mock.calls[0]?.[5]).toMatchObject({ memorySection: 'Current workspace lifetime.' });
+    } finally {
+      finishOld('Previous workspace lifetime.');
+      await pending;
+      invokeMock.mockImplementation(baseInvoke);
+    }
+  });
+
   it('creates a session when none is active', async () => {
     useAgentStore.setState({
       sessions: [],
@@ -6138,6 +6199,161 @@ describe('useAgentStore.ensureAgentForApp', () => {
       expect.anything(),
       expect.anything(),
     );
+  });
+
+  it('uses one App agent after concurrent requests open the default workspace', async () => {
+    const baseInvoke = invokeMock.getMockImplementation()!;
+    const defaultPath = '/tmp/app-default-workspace';
+    let openDefault!: (result: { path: string }) => void;
+    const ensureDefault = vi.fn(() => new Promise<{ path: string }>((resolve) => { openDefault = resolve; }));
+    invokeMock.mockImplementation((command, args) => {
+      if (command === 'ensure_default_project') return ensureDefault();
+      if (command === 'grant_workspace_asset_scope') return Promise.resolve(undefined);
+      if (command === 'read_memory_file') return Promise.resolve('Default workspace memory.');
+      return baseInvoke(command, args);
+    });
+    const app = createMockAgent();
+    createAgentMock.mockReturnValue(app);
+    useAgentStore.setState({ workspacePath: '', activeSessionId: null, sessions: [], sessionMessages: {} });
+    const first = useAgentStore.getState().ensureAgentForApp();
+    const second = useAgentStore.getState().ensureAgentForApp();
+    try {
+      await vi.waitFor(() => expect(ensureDefault).toHaveBeenCalledOnce());
+      openDefault({ path: defaultPath });
+      await expect(Promise.all([first, second])).resolves.toEqual([app, app]);
+      expect(createAgentMock).toHaveBeenCalledOnce();
+      expect(createAgentMock.mock.calls[0]?.[2]).toBe(defaultPath);
+      expect(createAgentMock.mock.calls[0]?.[5]).toMatchObject({ memorySection: 'Default workspace memory.' });
+    } finally {
+      openDefault?.({ path: defaultPath });
+      await Promise.allSettled([first, second]);
+      invokeMock.mockImplementation(baseInvoke);
+    }
+  });
+
+  it('keeps the new settings initialization shared after a superseded one settles', async () => {
+    const baseInvoke = invokeMock.getMockImplementation()!;
+    let finishOld!: (content: string) => void;
+    let finishNew!: (content: string) => void;
+    const read = vi.fn().mockReturnValueOnce(new Promise<string>((resolve) => { finishOld = resolve; }))
+      .mockReturnValueOnce(new Promise<string>((resolve) => { finishNew = resolve; }));
+    invokeMock.mockImplementation((command, args) => command === 'read_memory_file' ? read() : baseInvoke(command, args));
+    const app = createMockAgent();
+    const destroyChat = vi.fn();
+    const chat = createMockAgent({ destroy: destroyChat });
+    useAgentStore.setState({ _agent: chat, isLoading: true, _settingsPersistable: false });
+    createAgentMock.mockReturnValue(app);
+    const stale = useAgentStore.getState().ensureAgentForApp().catch((error: unknown) => error);
+    let next: Promise<unknown> | undefined;
+    try {
+      await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+      useAgentStore.getState().setSettings({ systemPrompt: 'Current runtime preference.' });
+      const fresh = useAgentStore.getState().ensureAgentForApp();
+      next = fresh.catch((error: unknown) => error);
+      await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+      finishOld('Obsolete initialization.');
+      expect(await stale).toBeInstanceOf(Error);
+      expect(useAgentStore.getState().ensureAgentForApp()).toBe(fresh);
+      expect(useAgentStore.getState()._appAgent).toBeNull();
+      finishNew('Current initialization.');
+      expect(await next).toBe(app);
+      expect(useAgentStore.getState()._agent).toBe(chat);
+      expect(destroyChat).not.toHaveBeenCalled();
+      expect(createAgentMock).toHaveBeenCalledOnce();
+      expect(createAgentMock.mock.calls[0]?.[5]).toMatchObject({
+        memorySection: 'Current initialization.', customPrompt: 'Current runtime preference.',
+      });
+    } finally {
+      finishOld('Obsolete initialization.');
+      finishNew('Current initialization.');
+      await Promise.allSettled([stale, next]);
+      useAgentStore.setState({ isLoading: false });
+      invokeMock.mockImplementation(baseInvoke);
+    }
+  });
+
+  it('loads the bound card before creating the App agent and captures its freshest profile', async () => {
+    const character = { ...createEmptyCharacter(), name: 'First Draft', description: 'Outdated persona description' };
+    const fresh = { ...character, name: 'Current Card', description: 'Current persona description' };
+    const original = useCharactersStore.getState();
+    const baseInvoke = invokeMock.getMockImplementation()!;
+    let finishCard!: () => void;
+    let finishMemory!: (content: string) => void;
+    const loadCharacters = vi.fn(async () => {
+      await new Promise<void>((resolve) => { finishCard = resolve; });
+      useCharactersStore.setState({ loaded: true, characters: [character] });
+    });
+    const readMemory = vi.fn(() => new Promise<string>((resolve) => { finishMemory = resolve; }));
+    useCharactersStore.setState({ loaded: false, characters: [], loadCharacters });
+    useAgentStore.setState((state) => ({
+      settings: { ...state.settings, experimentalCharacters: true },
+      sessions: state.sessions.map((session) => ({ ...session, activeCharacterId: character.id })),
+    }));
+    invokeMock.mockImplementation((command, args) => command === 'read_memory_file' ? readMemory() : baseInvoke(command, args));
+    const app = createMockAgent();
+    createAgentMock.mockReturnValue(app);
+    const pending = useAgentStore.getState().ensureAgentForApp();
+    try {
+      await vi.waitFor(() => expect(loadCharacters).toHaveBeenCalledOnce());
+      expect(createAgentMock).not.toHaveBeenCalled();
+      finishCard();
+      await vi.waitFor(() => expect(readMemory).toHaveBeenCalledOnce());
+      useCharactersStore.setState({ characters: [fresh] });
+      finishMemory('Current workspace memory.');
+      await expect(pending).resolves.toBe(app);
+      const prompt = createAgentMock.mock.calls[0]?.[5]?.characterPrompt?.prompt;
+      expect(prompt).toContain('Current persona description');
+      expect(prompt).not.toContain('Outdated persona description');
+    } finally {
+      finishCard?.();
+      finishMemory?.('Current workspace memory.');
+      await pending.catch(() => undefined);
+      useCharactersStore.setState(original);
+      invokeMock.mockImplementation(baseInvoke);
+    }
+  });
+
+  it('rejects displaced App setups when the selected session returns to the first session', async () => {
+    const baseInvoke = invokeMock.getMockImplementation()!;
+    const resolveReads: Array<(content: string) => void> = [];
+    const read = vi.fn(() => new Promise<string>((resolve) => resolveReads.push(resolve)));
+    invokeMock.mockImplementation((command, args) => command === 'read_memory_file' ? read() : baseInvoke(command, args));
+    const original = useAgentStore.getState().sessions[0]!;
+    const other = { ...original, id: 'session-2' };
+    useAgentStore.setState({ sessions: [original, other] });
+    const app = createMockAgent();
+    createAgentMock.mockReturnValue(app);
+    const pending: Promise<unknown>[] = [];
+    const begin = () => {
+      const result = useAgentStore.getState().ensureAgentForApp().catch((error: unknown) => error);
+      pending.push(result);
+      return result;
+    };
+
+    try {
+      const first = begin();
+      await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+      useAgentStore.getState().selectSession(other.id);
+      const second = begin();
+      await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+      useAgentStore.getState().selectSession(original.id);
+      const latest = begin();
+      await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+
+      resolveReads[0]!('Displaced snapshot');
+      resolveReads[1]!('Other session snapshot');
+      expect(await first).toBeInstanceOf(Error);
+      expect(await second).toBeInstanceOf(Error);
+      expect(useAgentStore.getState()._appAgent).toBeNull();
+      resolveReads[2]!('Active scope snapshot');
+      expect(await latest).toBe(app);
+      expect(createAgentMock).toHaveBeenCalledOnce();
+      expect(createAgentMock.mock.calls[0]?.[5]).toMatchObject({ memorySection: 'Active scope snapshot' });
+    } finally {
+      for (const finish of resolveReads) finish('Test finished');
+      await Promise.allSettled(pending);
+      invokeMock.mockImplementation(baseInvoke);
+    }
   });
 });
 

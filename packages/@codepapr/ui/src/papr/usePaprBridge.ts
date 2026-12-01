@@ -6,7 +6,7 @@ import { usePermissionStore } from './permissionStore';
 import { normalizeWorkspaceId } from './projectRecordScope';
 import { accessAllows, resolveEffectiveAccess } from './levelGrants';
 import { registerAppPoster, flushPendingAppEvents } from './appChannelHub';
-import { useAgentStore } from '../store/agentStore';
+import { getWorkspaceSelectionRevision, useAgentStore } from '../store/agentStore';
 import { useAppRuntimeStore } from '../store/appRuntimeStore';
 import {
   clampOverlayRect,
@@ -395,6 +395,9 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
         }
 
         const runId = data.reqId;
+        const requestedWorkspace = useAgentStore.getState().workspacePath;
+        const requestedWorkspaceRevision = getWorkspaceSelectionRevision();
+        const requestingFrame = iframeRef.current;
 
         void (async () => {
           // 用户可能从未发过聊天消息（_agent 为空）：按需初始化 Agent，
@@ -403,23 +406,32 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
           try {
             agent = await useAgentStore.getState().ensureAgentForApp();
           } catch (err) {
+            if (iframeRef.current !== requestingFrame) return;
             respond(undefined, {
               code: 'NO_AGENT',
               message: err instanceof Error ? err.message : String(err),
             });
             return;
           }
-
           // 初始化期间 App 可能已被关闭：避免启动无人消费的后台运行。
-          if (!iframeRef.current) return;
+          if (!requestingFrame || iframeRef.current !== requestingFrame) return;
 
-          const workspacePath = useAgentStore.getState().workspacePath;
+          const { workspacePath, _appAgent } = useAgentStore.getState();
+          if (_appAgent !== agent || (requestedWorkspace && (
+            requestedWorkspace !== workspacePath || requestedWorkspaceRevision !== getWorkspaceSelectionRevision()
+          ))) {
+            respond(undefined, { code: 'NO_AGENT', message: 'The workspace changed while the App Agent was starting.' });
+            return;
+          }
+          const runAccess = resolveEffectiveAccess(
+            resolvedManifest, usePermissionStore.getState().appSettings, appId, normalizeWorkspaceId(workspacePath),
+          );
 
           // C-5：非 macOS 平台两轴沙箱不生效——app agent 的 bash 进程实际
           // 不受 network:false / local 收窄约束，向 UI 显式推一条告警。
           const sandboxWarning = platformSandboxWarning({
-            network: currentAccess.network,
-            local: currentAccess.local,
+            network: runAccess.network,
+            local: runAccess.local,
           });
           if (sandboxWarning) pushDebugLog('papr', `[${appId}] ${sandboxWarning}`);
 
@@ -437,8 +449,8 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
               tools: agentDef.tools,
               maxToolRounds: agentDef.maxToolRounds,
               workspacePath,
-              local: currentAccess.local,
-              network: currentAccess.network,
+              local: runAccess.local,
+              network: runAccess.network,
               inheritContext: agentDef.inheritContext,
             },
             (event) => {

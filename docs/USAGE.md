@@ -109,6 +109,7 @@ const history = await papr.db.get('inbox:cards');
 
 - **工具轮数**：受 manifest `agents[].maxToolRounds` 限制（未声明时默认 50，声明值也封顶 50），websearch/webfetch 等搜索调用计入总轮数，没有单独的搜索轮数限制
 - **超时**：采用 **300 秒空闲超时**（iframe SDK、主线程、Worker 三层一致）——只要 Agent 持续产出进度事件（流式输出、工具调用）就会一直运行下去，不会被掐断；仅当连续 300 秒没有任何事件才判定超时。因此多轮搜索/长分析任务无需担心固定 5 分钟上限
+- **工作区**：App Agent 使用发起请求时的项目记忆。初始化期间切换工作区会结束该请求，可在当前工作区重试。
 
 ### 创建 App
 

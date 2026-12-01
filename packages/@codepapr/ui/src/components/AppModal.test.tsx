@@ -31,6 +31,27 @@ function dispatchReadyHandshake(iframe: HTMLIFrameElement | null): void {
   window.dispatchEvent(event);
 }
 
+function dispatchAgentRun(iframe: HTMLIFrameElement | null): void {
+  if (!iframe) throw new Error('Expected iframe to exist.');
+  const event = new MessageEvent('message', {
+    data: { __papr: true, reqId: 'run-1', type: 'papr://agent.run', payload: { agent: 'assistant', task: 'do it' } },
+  });
+  Object.defineProperty(event, 'origin', { value: 'codepapr-app://app-1' });
+  Object.defineProperty(event, 'source', { value: iframe.contentWindow });
+  window.dispatchEvent(event);
+}
+
+function openAgentFixture(local: 'none' | 'write', network: boolean): void {
+  useAppRuntimeStore.setState({
+    apps: [{
+      appId: 'app-1', title: 'Test App', html: '', filePath: '.CodePapr/apps/app-1/index.html',
+      createdAt: 1, updatedAt: 2,
+      manifestJson: JSON.stringify({ local, network, agents: [{ name: 'assistant' }] }),
+    }],
+    openedAppId: 'app-1',
+  });
+}
+
 describe('AppModal', () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -393,34 +414,20 @@ describe('AppModal', () => {
   });
 
   it('C-1 热重载换 iframe 文档（updatedAt 变化）时取消旧文档在飞的 agent run', async () => {
-    useAppRuntimeStore.setState({
-      apps: [
-        {
-          appId: 'app-1',
-          title: 'Test App',
-          html: '',
-          filePath: '.CodePapr/apps/app-1/index.html',
-          createdAt: 1,
-          updatedAt: 2,
-          manifestJson: JSON.stringify({
-            local: 'none',
-            network: false,
-            agents: [{ name: 'assistant' }],
-          }),
-        },
-      ],
-      openedAppId: 'app-1',
-    });
+    openAgentFixture('none', false);
 
     const cancelAppAgent = vi.fn();
     const fakeAgent = {
-      runAppAgent: () => new Promise<never>(() => {}),
+      runAppAgent: vi.fn(() => new Promise<never>(() => {})),
       cancelAppAgent,
       destroy: vi.fn(),
     };
-    const ensureSpy = vi
-      .spyOn(useAgentStore.getState(), 'ensureAgentForApp')
-      .mockResolvedValue(fakeAgent as never);
+    const { ensureAgentForApp, _appAgent } = useAgentStore.getState();
+    const ensureSpy = vi.fn(async () => {
+      useAgentStore.setState({ _appAgent: fakeAgent as never });
+      return fakeAgent as never;
+    });
+    useAgentStore.setState({ ensureAgentForApp: ensureSpy });
 
     try {
       await act(async () => {
@@ -429,21 +436,12 @@ describe('AppModal', () => {
       const iframe = container.querySelector('iframe');
       expect(iframe).toBeTruthy();
 
-      const event = new MessageEvent('message', {
-        data: {
-          __papr: true,
-          reqId: 'run-1',
-          type: 'papr://agent.run',
-          payload: { agent: 'assistant', task: 'do it' },
-        },
-      });
-      Object.defineProperty(event, 'origin', { value: 'codepapr-app://app-1' });
-      Object.defineProperty(event, 'source', { value: iframe?.contentWindow });
       await act(async () => {
-        window.dispatchEvent(event);
+        dispatchAgentRun(iframe);
         await new Promise((resolve) => setTimeout(resolve, 0));
       });
       expect(ensureSpy).toHaveBeenCalled();
+      expect(fakeAgent.runAppAgent).toHaveBeenCalledOnce();
       expect(cancelAppAgent).not.toHaveBeenCalled();
 
       // 模拟 mtime 轮询触发的热重载：updatedAt 变化 → iframe key 换文档，宿主不卸载。
@@ -454,7 +452,64 @@ describe('AppModal', () => {
 
       expect(cancelAppAgent).toHaveBeenCalledWith('run-1');
     } finally {
-      ensureSpy.mockRestore();
+      useAgentStore.setState({ ensureAgentForApp, _appAgent });
+    }
+  });
+
+  it('runs the first App request with the actual default workspace and its local access', async () => {
+    const defaultWorkspace = '/tmp/default-app-workspace';
+    openAgentFixture('write', true);
+    usePaprPermissionStore.getState().setAppSettings({
+      defaultLocal: 'write', defaultNetwork: true,
+      appOverrides: { [`${defaultWorkspace}::app-1`]: { local: 'read', network: false } },
+    });
+    const { ensureAgentForApp, workspacePath, _appAgent } = useAgentStore.getState();
+    const runAppAgent = vi.fn(async () => ({}));
+    const fakeAgent = { runAppAgent } as never;
+    useAgentStore.setState({
+      workspacePath: '', _appAgent: null,
+      ensureAgentForApp: async () => {
+        useAgentStore.setState({ workspacePath: defaultWorkspace, _appAgent: fakeAgent });
+        return fakeAgent;
+      },
+    });
+    try {
+      await act(async () => root.render(<AppModal lang="en" />));
+      await act(async () => dispatchAgentRun(container.querySelector('iframe')));
+      expect(runAppAgent).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ workspacePath: defaultWorkspace, local: 'read', network: false }),
+        expect.any(Function), 'run-1',
+      );
+    } finally {
+      useAgentStore.setState({ ensureAgentForApp, workspacePath, _appAgent });
+    }
+  });
+
+  it('never dispatches or cancels an App run whose ready worker was retired before dispatch', async () => {
+    openAgentFixture('none', false);
+    const { ensureAgentForApp, workspacePath, _appAgent } = useAgentStore.getState();
+    const runAppAgent = vi.fn(async () => ({}));
+    const cancelAppAgent = vi.fn();
+    const oldAgent = { runAppAgent, cancelAppAgent } as never;
+    let finishStartup!: () => void;
+    const startup = new Promise<never>((resolve) => { finishStartup = () => resolve(oldAgent); });
+    const ensure = vi.fn(() => startup);
+    useAgentStore.setState({ workspacePath: '/tmp/old-app-workspace', _appAgent: null, ensureAgentForApp: ensure });
+    try {
+      await act(async () => root.render(<AppModal lang="en" />));
+      await act(async () => dispatchAgentRun(container.querySelector('iframe')));
+      expect(ensure).toHaveBeenCalledOnce();
+
+      await act(async () => {
+        useAgentStore.setState({ _appAgent: oldAgent });
+        finishStartup();
+        useAgentStore.setState({ workspacePath: '/tmp/new-app-workspace', _appAgent: null });
+      });
+      expect(runAppAgent).not.toHaveBeenCalled();
+      await act(async () => useAppRuntimeStore.getState().reloadApp('app-1'));
+      expect(cancelAppAgent).not.toHaveBeenCalled();
+    } finally {
+      useAgentStore.setState({ ensureAgentForApp, workspacePath, _appAgent });
     }
   });
 });

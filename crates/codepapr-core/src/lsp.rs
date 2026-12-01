@@ -3140,31 +3140,55 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a runnable clangd (bundled, managed, or on PATH)"]
     fn lsp_smoke_cpp_hover_definition_outline() {
         let _guard = lsp_smoke_lock();
-
-        let workspace = make_temp_workspace("cpp-lsp-smoke");
+        let workspace = crate::test_helpers::TestWorkspace::new("cpp lsp smoke");
+        let workspace_path = workspace.workspace_arg();
         let source = "int add(int left, int right) { return left + right; }\n\nint main() {\n    return add(1, 2);\n}\n";
-        let compile_commands = format!(
-            "[{{\"directory\":\"{}\",\"command\":\"clang++ -std=c++20 -c main.cpp\",\"file\":\"main.cpp\"}}]",
-            workspace.display()
-        );
-        write_workspace_file(&workspace, "main.cpp", source);
-        write_workspace_file(&workspace, "compile_commands.json", &compile_commands);
-
-        run_lsp_smoke_case(
-            &workspace,
-            "cpp",
-            "main.cpp",
-            source,
-            (3, 12),
-            "add",
-            (3, 12),
-            0,
-            &["add", "main"],
-        );
-
-        let _ = fs::remove_dir_all(workspace);
+        let compile_commands = json!([{
+            "directory": workspace_path,
+            "arguments": ["clang++", "-std=c++20", "-c", "main.cpp"],
+            "file": "main.cpp",
+        }]);
+        write_workspace_file(&workspace.path, "main.cpp", source);
+        write_workspace_file(&workspace.path, "compile_commands.json", &compile_commands.to_string());
+        let runtime = tokio::runtime::Runtime::new().expect("start C++ fixture runtime");
+        let result = (|| -> Result<(), String> {
+            let opened = lsp_open_document_with_sink(None, workspace_path.clone(), "cpp".into(),
+                "main.cpp".into(), source.into(), 1, None)?;
+            let server = &opened.message["server"];
+            if opened.message["opened"] != true || server["pid"].as_u64().is_none() {
+                return Err(format!("A real clangd process is required, got {server}"));
+            }
+            let uri = file_uri_for(&workspace.path.canonicalize().map_err(|err| err.to_string())?, "main.cpp")?;
+            let request = |method: &str, params: Value| -> Result<Value, String> {
+                let reply = runtime.block_on(lsp_request(workspace_path.clone(), "cpp".into(), method.into(), params))?.message;
+                if reply["jsonrpc"] != "2.0" || reply["id"].as_u64().is_none() {
+                    return Err(format!("{method} did not return a clangd protocol response: {reply}"));
+                }
+                Ok(reply["result"].clone())
+            };
+            let at_call = json!({"textDocument":{"uri":uri}, "position":{"line":3,"character":12}});
+            let hover = request("textDocument/hover", at_call.clone())?;
+            if !value_contains_text(&hover, "add") {
+                return Err(format!("clangd hover did not resolve add: {hover}"));
+            }
+            let definition = request("textDocument/definition", at_call)?;
+            if !definition.as_array().is_some_and(|locations| locations.iter().any(|location| {
+                location["uri"] == uri && location["range"]["start"] == json!({"line":0,"character":4})
+            })) {
+                return Err(format!("clangd definition missed the add declaration: {definition}"));
+            }
+            let symbols = request("textDocument/documentSymbol", json!({"textDocument":{"uri":uri}}))?;
+            if !["add", "main"].iter().all(|name| value_contains_text(&symbols, name)) {
+                return Err(format!("clangd outline missed add or main: {symbols}"));
+            }
+            Ok(())
+        })();
+        let _ = lsp_close_document_impl(&workspace_path, "cpp", "main.cpp");
+        let _ = lsp_stop_server_impl(&workspace_path, "cpp");
+        result.expect("native C++ hover, definition and outline must resolve");
     }
 
     #[test]

@@ -213,9 +213,14 @@ function evictSessionMessageCache(get: StoreGet, set: StoreSet, protectIds: stri
   });
 }
 
-// App Agent 初始化去重：并发的 papr://agent.run 请求共享同一次创建，
-// 避免重复拉起 Worker。
-let appAgentEnsureInFlight: Promise<AgentRuntimeHandle> | null = null;
+interface AppAgentInitialization {
+  scopeKey: string;
+  promise: Promise<AgentRuntimeHandle>;
+}
+
+let appAgentEnsureInFlight: AppAgentInitialization | null = null;
+let appAgentConfigRevision = 0;
+let workspaceConfigReadiness: { workspaceSeq: number; path: string; promise: Promise<void> } | null = null;
 
 // openWorkspace 的工作区身份令牌：每次打开递增；异步加载完成后凭令牌判断
 // 是否仍是当前工作区，防止旧加载结果覆盖新工作区（读旧覆新）。
@@ -224,6 +229,15 @@ let archivedSessionsLoadSeq = 0;
 
 export function getWorkspaceSelectionRevision(): number {
   return openWorkspaceSeq;
+}
+
+function appAgentScopeKey(get: StoreGet): string {
+  const { workspacePath, activeSessionId, sessions, settings } = get();
+  const characterId = settings.experimentalCharacters
+    ? sessions.find((session) => session.id === activeSessionId)?.activeCharacterId
+    : undefined;
+  return JSON.stringify([workspacePath, workspacePath ? openWorkspaceSeq : null,
+    appAgentConfigRevision, activeSessionId, characterId]);
 }
 
 async function loadLegacySessionBindings(path: string, sessions: ProjectSessionMeta[]): Promise<ProjectSessionMeta[]> {
@@ -258,7 +272,8 @@ function disposeAppAgentHandle(get: StoreGet): void {
   }
 }
 
-function disposeWorkspaceAgents(get: StoreGet): void {
+function disposeWorkspaceAgents(get: StoreGet, options?: { preserveAppInitialization?: boolean }): void {
+  if (!options?.preserveAppInitialization) appAgentConfigRevision += 1;
   disposeAgentHandle(get);
   disposeAppAgentHandle(get);
 }
@@ -344,7 +359,24 @@ function persistAppSettings(get: StoreGet, set: StoreSet, settings: Settings): v
 async function ensureAgentForAppInternal(
   get: StoreGet,
   set: StoreSet,
+  initialization: AppAgentInitialization,
 ): Promise<AgentRuntimeHandle> {
+  const ensureCurrent = () => {
+    if (appAgentEnsureInFlight !== initialization || initialization.scopeKey !== appAgentScopeKey(get)) {
+      throw new Error('工作区、会话或 Agent 配置已变更，请重试');
+    }
+  };
+  ensureCurrent();
+  const workspacePath = get().workspacePath;
+  const workspaceSeq = openWorkspaceSeq;
+  const waitForProjectConfig = async () => {
+    while (workspaceConfigReadiness?.workspaceSeq === workspaceSeq && workspaceConfigReadiness.path === workspacePath) {
+      await workspaceConfigReadiness.promise;
+      ensureCurrent();
+    }
+  };
+  await waitForProjectConfig();
+  ensureCurrent();
   const existing = get()._appAgent;
   if (existing && !existing.isCrashed()) return existing;
   if (existing) {
@@ -360,24 +392,31 @@ async function ensureAgentForAppInternal(
   const settingsError = getSettingsError(normalizedSettings);
   if (settingsError) throw new Error(settingsError);
 
-  // 兜底：没有打开任何项目时自动创建默认项目，保证文件工具有落点。
-  if (!get().workspacePath.trim()) {
-    await get().ensureDefaultWorkspace();
-  }
-  const workspacePath = get().workspacePath;
   if (!workspacePath.trim()) {
-    throw new Error('没有可用的工作区，无法初始化 Agent');
+    const defaultPath = await get().ensureDefaultWorkspace();
+    if (!defaultPath || get().workspacePath !== defaultPath) {
+      throw new Error('没有可用的默认工作区，无法初始化 Agent');
+    }
+    // Opening the default workspace intentionally changes the owner. Join the
+    // same readiness promise as any request already issued in the new scope.
+    return get().ensureAgentForApp();
   }
 
   let sessionId = get().activeSessionId;
   if (!sessionId) {
     get().newSession();
     sessionId = get().activeSessionId;
+    initialization.scopeKey = appAgentScopeKey(get);
   }
   if (!sessionId) {
     throw new Error('无法初始化会话');
   }
-  const characterPrompt = captureSessionCharacterPrompt(normalizedSettings, get().sessions, sessionId, 'app');
+  const boundCharacterId = normalizedSettings.experimentalCharacters
+    ? get().sessions.find((session) => session.id === sessionId)?.activeCharacterId : null;
+  if (boundCharacterId && !useCharactersStore.getState().loaded) {
+    await useCharactersStore.getState().loadCharacters();
+    ensureCurrent();
+  }
 
   let memorySection: string | undefined;
   try {
@@ -385,6 +424,7 @@ async function ensureAgentForAppInternal(
   } catch {
     memorySection = undefined;
   }
+  ensureCurrent();
 
   let mcpToolDefinitions: IToolDefinition[] = [];
   let mcpToolMappings: Array<{ serverId: string; toolName: string; displayName: string }> = [];
@@ -398,21 +438,21 @@ async function ensureAgentForAppInternal(
     }
   }
 
-  // 竞态保护：异步加载期间工作区已切换，放弃本次创建由调用方重试。
-  if (get().workspacePath !== workspacePath) {
-    throw new Error('工作区已变更，请重试');
-  }
+  await waitForProjectConfig();
+  ensureCurrent();
+  const state = get();
+  const characterPrompt = captureSessionCharacterPrompt(normalizedSettings, state.sessions, sessionId, 'app');
 
   const runtimeConfig: AgentRuntimeConfig = {
-    editHistory: get()._editHistory,
-    rulesSection: get()._projectRulesSection,
+    editHistory: state._editHistory,
+    rulesSection: state._projectRulesSection,
     customPrompt: normalizedSettings.systemPrompt,
     memorySection,
     characterPrompt,
     lang: normalizedSettings.lang,
     mode: 'app',
-    skillDefinitions: get()._skillDefinitions,
-    agentDefinitions: get()._agentDefinitions,
+    skillDefinitions: state._skillDefinitions,
+    agentDefinitions: state._agentDefinitions,
     mcpToolDefinitions,
     mcpToolMappings,
   };
@@ -604,8 +644,9 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
         // 的复用检查（model/promptKey 不匹配即重建）据此按新设置重建 agent，
         // 避免旧配置（temperature/maxTokens 等不进 promptKey 的字段）被复用。
         const turnRunning = get().isLoading;
-        if (!options?.preserveAgent && !turnRunning) {
-          disposeWorkspaceAgents(get);
+        if (!options?.preserveAgent) {
+          if (turnRunning) appAgentConfigRevision += 1;
+          else disposeWorkspaceAgents(get);
         }
         set(options?.preserveAgent || turnRunning
           ? {
@@ -984,48 +1025,53 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
         });
       },
 
-      _loadProjectConfig: async (path) => {
-        if (!path) {
-          return;
-        }
-        await ensureProjectAgentsFile(invoke, path, get().settings.lang).catch(() => undefined);
-        await ensureDefaultSearchSkill(invoke, path, get().settings.lang).catch(() => undefined);
-        const [rulesSection, skillDefinitions, agentDefinitions] = await Promise.all([
-          loadProjectRulesSection(invoke, path, get().settings.lang).catch(() => ''),
-          loadSkillDefinitions(invoke, path).catch(() => [] as SkillDefinition[]),
-          loadAgentDefinitions(invoke, path).catch(() => [] as AgentDefinition[]),
-        ]);
-        const mergedAgents = mergeAgentDefinitions(BUILTIN_AGENTS, agentDefinitions);
-        const { settings } = get();
-        const customPrompts: Record<string, string> = {
-          explore: settings.explorePrompt,
-          scout: settings.scoutPrompt,
-          mentor: settings.mentorPrompt,
-        };
-        for (const agent of mergedAgents) {
-          const custom = customPrompts[agent.name];
-          if (custom?.trim()) {
-            agent.prompt = sanitizeAgentPrompt(custom.trim());
+      _loadProjectConfig: (path) => {
+        if (!path || get().workspacePath !== path) return Promise.resolve();
+        const workspaceSeq = openWorkspaceSeq;
+        const load = async () => {
+          await ensureProjectAgentsFile(invoke, path, get().settings.lang).catch(() => undefined);
+          await ensureDefaultSearchSkill(invoke, path, get().settings.lang).catch(() => undefined);
+          const [rulesSection, skillDefinitions, agentDefinitions] = await Promise.all([
+            loadProjectRulesSection(invoke, path, get().settings.lang).catch(() => ''),
+            loadSkillDefinitions(invoke, path).catch(() => [] as SkillDefinition[]),
+            loadAgentDefinitions(invoke, path).catch(() => [] as AgentDefinition[]),
+          ]);
+          if (workspaceConfigReadiness !== readiness || workspaceSeq !== openWorkspaceSeq || get().workspacePath !== path) return;
+
+          const mergedAgents = mergeAgentDefinitions(BUILTIN_AGENTS, agentDefinitions);
+          const { settings } = get();
+          const customPrompts: Record<string, string> = {
+            explore: settings.explorePrompt,
+            scout: settings.scoutPrompt,
+            mentor: settings.mentorPrompt,
+          };
+          for (const agent of mergedAgents) {
+            const custom = customPrompts[agent.name];
+            if (custom?.trim()) {
+              agent.prompt = sanitizeAgentPrompt(custom.trim());
+            }
           }
-        }
-        // 仅当仍停留在同一工作区时写回，避免竞态覆盖。
-        if (get().workspacePath !== path) {
-          return;
-        }
-        const enabledSkillDefinitions = applySkillEnablement(
-          skillDefinitions,
-          get().skillEnabledById
-        );
-        disposeWorkspaceAgents(get);
-        set({
-          _projectRulesSection: rulesSection,
-          _skillDefinitions: enabledSkillDefinitions,
-          _agentDefinitions: mergedAgents,
-          _agent: null,
-          _agentPromptKey: null,
-          _agentSessionId: null,
-          _appAgent: null,
-        });
+          const enabledSkillDefinitions = applySkillEnablement(skillDefinitions, get().skillEnabledById);
+          disposeWorkspaceAgents(get, { preserveAppInitialization: true });
+          set({
+            _projectRulesSection: rulesSection,
+            _skillDefinitions: enabledSkillDefinitions,
+            _agentDefinitions: mergedAgents,
+            _agent: null,
+            _agentPromptKey: null,
+            _agentSessionId: null,
+            _appAgent: null,
+          });
+        };
+        const readiness = {
+          workspaceSeq,
+          path,
+          promise: Promise.resolve().then(load).finally(() => {
+            if (workspaceConfigReadiness === readiness) workspaceConfigReadiness = null;
+          }),
+        };
+        workspaceConfigReadiness = readiness;
+        return readiness.promise;
       },
 
       _ensureWorkspaceGitReady: async (path) => {
@@ -1295,12 +1341,16 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
       },
 
       ensureAgentForApp: () => {
-        if (appAgentEnsureInFlight) return appAgentEnsureInFlight;
-        const promise = ensureAgentForAppInternal(get, set).finally(() => {
-          appAgentEnsureInFlight = null;
-        });
-        appAgentEnsureInFlight = promise;
-        return promise;
+        const scopeKey = appAgentScopeKey(get);
+        if (appAgentEnsureInFlight?.scopeKey === scopeKey) return appAgentEnsureInFlight.promise;
+        const initialization: AppAgentInitialization = {
+          scopeKey,
+          promise: Promise.resolve().then(() => ensureAgentForAppInternal(get, set, initialization)).finally(() => {
+            if (appAgentEnsureInFlight === initialization) appAgentEnsureInFlight = null;
+          }),
+        };
+        appAgentEnsureInFlight = initialization;
+        return initialization.promise;
       },
 
       setShowSettings: (v) => set({ showSettings: v }),

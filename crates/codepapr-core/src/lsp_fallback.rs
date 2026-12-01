@@ -302,15 +302,43 @@ fn parse_java_symbols(text: &str, lines: &[usize]) -> Vec<ParsedSymbol> {
 fn parse_cpp_symbols(text: &str, lines: &[usize]) -> Vec<ParsedSymbol> {
     let mut symbols = Vec::new();
     let mut seen = HashSet::new();
+    let callable_positions = cpp_callable_positions(text, lines);
     for (line_index, line) in iter_lines(text, lines) {
         if let Some(symbol) = class_like_symbol(line_index, line, cpp_type_regex(), "cpp") {
             push_unique(&mut symbols, &mut seen, symbol);
         }
         if let Some(symbol) = callable_symbol(line_index, line, cpp_callable_regex(), "cpp") {
-            push_unique(&mut symbols, &mut seen, symbol);
+            if callable_positions.contains(&(symbol.line, symbol.column)) {
+                push_unique(&mut symbols, &mut seen, symbol);
+            }
         }
     }
     symbols
+}
+
+fn cpp_callable_positions(text: &str, lines: &[usize]) -> HashSet<(usize, usize)> {
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&tree_sitter_cpp::LANGUAGE.into()).is_err() {
+        return HashSet::new();
+    }
+    let Some(tree) = parser.parse(text, None) else { return HashSet::new() };
+    let mut positions = HashSet::new();
+    let mut pending = vec![tree.root_node()];
+    while let Some(node) = pending.pop() {
+        // A call expression can look like a prototype to the signature regex.
+        // Only use candidates that actually begin a function declarator.
+        if node.kind() == "function_declarator" {
+            if let Some(declarator) = node.child_by_field_name("declarator") {
+                let point = declarator.start_position();
+                if let Some(line) = line_text(text, lines, point.row) {
+                    positions.insert((point.row, byte_to_column(line, point.column)));
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.named_children(&mut cursor));
+    }
+    positions
 }
 
 fn parse_swift_symbols(text: &str, lines: &[usize]) -> Vec<ParsedSymbol> {
@@ -636,7 +664,8 @@ fn go_callable_regex() -> &'static Regex {
 
 #[cfg(test)]
 mod tests {
-    use super::{nearest_symbol, parse_symbols};
+    use super::{definition_result, nearest_symbol, parse_symbols};
+    use serde_json::json;
 
     #[test]
     fn parses_csharp_symbols() {
@@ -661,6 +690,30 @@ mod tests {
         let symbols = parse_symbols("cpp", text);
         assert!(symbols.iter().any(|symbol| symbol.name == "Math"));
         assert!(symbols.iter().any(|symbol| symbol.name == "add"));
+    }
+
+    #[test]
+    fn cpp_fallback_jumps_to_declaration_from_call_statements() {
+        let text = "class C {\n    C();\n};\nint add(int a, int b) { return a + b; }\nint main() {\n    add(1, 2);\n    unknown();\n    return add(1, 2);\n}\n";
+        let symbols = parse_symbols("cpp", text);
+        assert!(symbols.iter().any(|symbol| symbol.name == "C" && symbol.line == 1));
+        assert_eq!(symbols.iter().filter(|symbol| symbol.name == "add").count(), 1);
+        let uri = "file:///test/main.cpp";
+        for (line, character) in [(5, 5), (7, 12)] {
+            let result = definition_result(&json!({"position":{"line":line,"character":character}}), uri, text, &symbols).unwrap();
+            assert_eq!(result[0]["uri"], uri);
+            assert_eq!(result[0]["range"]["start"], json!({"line":3,"character":4}));
+        }
+        assert!(!symbols.iter().any(|symbol| symbol.name == "unknown"));
+
+        let qualified = "struct C { int get(); ~C(); };\nint C::get() { return 42; }\nC::~C() {}\n";
+        let symbols = parse_symbols("cpp", qualified);
+        assert!(symbols.iter().any(|symbol|
+            symbol.name == "get" && (symbol.line, symbol.column) == (1, 4)
+        ));
+        assert!(symbols.iter().any(|symbol|
+            symbol.name == "~C" && (symbol.line, symbol.column) == (2, 0)
+        ));
     }
 
     #[test]
