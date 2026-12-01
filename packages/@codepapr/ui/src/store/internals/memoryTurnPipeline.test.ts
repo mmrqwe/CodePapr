@@ -416,6 +416,42 @@ describe('预算压力整理（ADR-017：无信号也整理）', () => {
 });
 
 describe('pre-compact 卡点（无条件）', () => {
+  it.each([
+    { kind: 'failed', message: 'temporary provider failure' },
+    { kind: 'rejected', reasons: ['concurrent-change'] },
+  ])('retries folded history after a transient $kind result', async (outcome) => {
+    vi.useFakeTimers();
+    try {
+      const workspacePath = '/folded-memory';
+      const fact = 'This workspace permanently uses port 6543.';
+      runMemoryCuratorMock.mockResolvedValueOnce(outcome);
+      await runPreCompactCurator({
+        workspacePath,
+        settings,
+        skeleton: [{ userId: 'u1', q: fact, a: 'Understood.' }],
+      });
+
+      const nextTurn = { workspacePath, settings, turnMessages: [userMsg('u2', 'Check the button color.')] };
+      await runDeliveryCuratorForTurn(nextTurn);
+      expect(runMemoryCuratorMock).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      await runDeliveryCuratorForTurn({ ...nextTurn, workspacePath: '/other-workspace' });
+      expect(runMemoryCuratorMock).toHaveBeenCalledTimes(1);
+      await runDeliveryCuratorForTurn(nextTurn);
+
+      expect(runMemoryCuratorMock).toHaveBeenCalledTimes(2);
+      expect(runMemoryCuratorMock.mock.calls[1]?.[0]).toMatchObject({
+        workspacePath,
+        material: expect.stringContaining(fact),
+      });
+      await runDeliveryCuratorForTurn(nextTurn);
+      expect(runMemoryCuratorMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('同一工作区的整理依序读取刚保存的记忆，其他工作区不受阻塞', async () => {
     let finishFirst!: (value: unknown) => void;
     const firstResult = new Promise((resolve) => { finishFirst = resolve; });

@@ -220,7 +220,8 @@ async function runCuratorSafe(params: {
   let pressure: ReturnType<typeof getMemoryMdPressure> | null = null;
   let mode: MemoryCuratorMode = 'update';
 
-  const explicitMaterial = signals && memorySignalBypassesWall(signals) ? material : '';
+  // A failed compaction may already have folded this material out of future turns.
+  const retryableMaterial = !signals || memorySignalBypassesWall(signals) ? material : '';
 
   function storeDeferred(chunks: string[]): void {
     const retained = [...new Set(chunks.map((chunk) => chunk.slice(0, DEFERRED_MATERIAL_MAX_CHARS))
@@ -238,7 +239,7 @@ async function runCuratorSafe(params: {
       currentMd = await readMemoryMd(workspacePath);
       readComplete = true;
     } catch (err) {
-      if (!controller.signal.aborted) deferCurrentMaterial(signals ? explicitMaterial : material);
+      if (!controller.signal.aborted) deferCurrentMaterial(retryableMaterial);
       throw err;
     }
     if (controller.signal.aborted) return;
@@ -247,7 +248,7 @@ async function runCuratorSafe(params: {
     if (retry && (retry.currentMd !== currentMd || Date.now() >= retry.until)) {
       retryAfter.delete(workspacePath);
     } else if (signals && retry) {
-      deferCurrentMaterial(explicitMaterial);
+      deferCurrentMaterial(retryableMaterial);
       return;
     }
 
@@ -285,7 +286,7 @@ async function runCuratorSafe(params: {
     task,
     trigger === 'compact' ? PRE_COMPACT_TIMEOUT_MS : DELIVERY_TIMEOUT_MS,
     (): RunOutcome => {
-      if (!readComplete) deferCurrentMaterial(signals ? explicitMaterial : material);
+      if (!readComplete) deferCurrentMaterial(retryableMaterial);
       controller.abort();
       return { kind: 'timeout' };
     }
@@ -305,7 +306,7 @@ async function runCuratorSafe(params: {
       if (isTransientOutcome(outcome)) {
         if (modelStarted) {
           retryAfter.set(workspacePath, { currentMd, until: Date.now() + TRANSIENT_RETRY_DELAY_MS });
-          storeDeferred([...usedDeferred, explicitMaterial, ...(deferredMaterial.get(workspacePath) ?? [])]);
+          storeDeferred([...usedDeferred, retryableMaterial, ...(deferredMaterial.get(workspacePath) ?? [])]);
         }
       } else {
         if (modelStarted) retryAfter.delete(workspacePath);
