@@ -2,6 +2,7 @@ import {
   saveProjectStateDirect,
   saveSession,
   saveMessageBatch,
+  captureMessageBatchBaseline,
   deleteSessionById,
   saveProjectMeta,
   enqueueProjectStateSave,
@@ -17,10 +18,17 @@ import type { AgentState } from './types';
 import { sessionActiveCharacterMap } from '../charactersStore';
 
 /** 项目状态落盘失败的可见提示。内部模块（无 store 依赖）直接 toast。 */
-function reportProjectStateSaveError(label: string, err: unknown): void {
+function reportProjectStateSaveError(label: string, err: unknown, lang?: AgentState['settings']['lang']): void {
   const detail = err instanceof Error ? err.message : String(err);
   const message = `${label}：${detail}`;
   console.warn('[CodePapr]', message);
+  if (detail.includes('session-history-conflict')) {
+    const guidance = lang === 'en'
+      ? 'Another process changed this conversation. Copy any unsaved messages before reopening the workspace.'
+      : '另一进程已更新此会话。重新打开工作区前，请先复制尚未保存的消息。';
+    toast.error(guidance);
+    return;
+  }
   if (COMPAT_OVERFLOW_RE.test(detail)) {
     // 兼容快照只是旧版本回退用的全量副本（新格式表才是 source of truth），
     // 超限后每次保存都会复发同一错误——toast 只提示一次，之后仅记 console，
@@ -67,41 +75,35 @@ export function toProjectSnapshot(state: AgentState): ProjectStateSnapshot {
   };
 }
 
-async function saveProjectStateNormalized(state: AgentState): Promise<void> {
+async function saveProjectStateNormalized(
+  state: AgentState,
+  messageBaselines: ReadonlyMap<string, ReturnType<typeof captureMessageBatchBaseline>>,
+  acknowledgeSessionId?: string
+): Promise<string | undefined> {
   if (!state.workspacePath) return;
 
   const path = state.workspacePath;
   const sanitizedMessages = sanitizeSessionMessagesForPersistence(state.sessionMessages);
-
-  const knownSessionIds = new Set<string>();
+  let acknowledgedRevision: string | undefined;
 
   for (const session of state.sessions) {
-    knownSessionIds.add(session.id);
+    const sessionId = session.id;
+    const messages = sanitizedMessages[sessionId];
+    const baseline = messageBaselines.get(sessionId);
     try {
-      await saveSession(path, session);
+      if (!messages || !baseline) {
+        await saveSession(path, session);
+        continue;
+      }
+      const { revision, changed } = await saveMessageBatch(path, session, messages as ProjectMessage[], baseline);
+      if (sessionId === acknowledgeSessionId) acknowledgedRevision = revision;
+      if (!changed) {
+        await saveSession(path, session);
+        continue;
+      }
+      await maintainContextSurface(path, sessionId, messages as unknown as ContextMessageLike[], revision);
     } catch (err) {
-      console.warn('[CodePapr] 保存会话失败:', err instanceof Error ? err.message : err);
-    }
-  }
-
-  for (const [sessionId, messages] of Object.entries(sanitizedMessages)) {
-    if (!knownSessionIds.has(sessionId)) continue;
-    // 读取失败的会话内存中是空/残缺视图：全量替换语义下回写会抹掉 DB 里
-    // 该会话的全部消息。跳过回写，等重载成功后才允许持久化。
-    if (state._messageLoadFailedSessions?.[sessionId]) continue;
-    try {
-      if (!await saveMessageBatch(path, sessionId, messages as ProjectMessage[])) continue;
-    } catch (err) {
-      console.warn('[CodePapr] 保存消息失败:', err instanceof Error ? err.message : err);
-      continue;
-    }
-    // PR1（ADR-001/005）：维护 context surface（generation 0 引导 + 普通
-    // 追加时按 model-visible 投影更新节点）。压缩提交由 commit 路径负责，
-    // 维护路径检测到在途/失败压缩时自动跳过。
-    try {
-      await maintainContextSurface(path, sessionId, messages as unknown as ContextMessageLike[]);
-    } catch (err) {
-      console.warn('[CodePapr] 维护 surface 失败:', err instanceof Error ? err.message : err);
+      reportProjectStateSaveError(`保存会话「${session.name}」失败`, err, state.settings.lang);
     }
   }
 
@@ -132,17 +134,24 @@ async function saveProjectStateNormalized(state: AgentState): Promise<void> {
       reportProjectStateSaveError(`保存元数据 ${key} 失败`, err);
     }
   }
+  return acknowledgedRevision;
 }
 
 export function saveCurrentProjectState(
   state: AgentState,
-  options?: { purgeDeletedContent?: boolean; deletedSessionId?: string }
-): void {
-  if (!state.workspacePath) return;
+  options?: { purgeDeletedContent?: boolean; deletedSessionId?: string; acknowledgeSessionId?: string }
+): Promise<string | undefined> {
+  if (!state.workspacePath) return Promise.resolve(undefined);
 
   const workspacePath = state.workspacePath;
+  const messageBaselines = new Map<string, ReturnType<typeof captureMessageBatchBaseline>>();
+  for (const session of state.sessions) {
+    if (state.sessionMessages[session.id] && !state._messageLoadFailedSessions?.[session.id]) {
+      messageBaselines.set(session.id, captureMessageBatchBaseline(workspacePath, session.id));
+    }
+  }
 
-  enqueueProjectStateSave(workspacePath, async () => {
+  return enqueueProjectStateSave(workspacePath, async () => {
     // Earlier queued saves may still contain this session. Delete the explicit
     // target in queue order so those saves cannot restore it afterward.
     if (options?.deletedSessionId !== undefined) {
@@ -164,8 +173,9 @@ export function saveCurrentProjectState(
       reportProjectStateSaveError('保存项目状态(兼容)失败', err);
     }
 
-    await saveProjectStateNormalized(state);
+    return saveProjectStateNormalized(state, messageBaselines, options?.acknowledgeSessionId);
   }).catch((err) => {
     reportProjectStateSaveError('保存项目状态失败', err);
+    return undefined;
   });
 }

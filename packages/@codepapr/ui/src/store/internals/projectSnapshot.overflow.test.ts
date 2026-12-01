@@ -6,7 +6,8 @@ vi.mock('../../utils/projectStorage', () => ({
     throw new Error('RPC error [-32603]: 项目状态内容超过上限 20000000 bytes');
   }),
   saveSession: vi.fn(async () => undefined),
-  saveMessageBatch: vi.fn(async () => true),
+  saveMessageBatch: vi.fn(async () => ({ revision: 'history-revision', changed: true })),
+  captureMessageBatchBaseline: vi.fn(() => ({})),
   deleteSessionById: vi.fn(async () => undefined),
   saveProjectMeta: vi.fn(async () => undefined),
   loadSessions: vi.fn(async () => []),
@@ -69,20 +70,29 @@ it('preserves a CLI session created after the desktop snapshot when purging clea
   await flush();
 
   expect(saveProjectStateDirect).toHaveBeenCalledWith('/ws', expect.any(Object), { purgeDeletedContent: true });
-  expect(saveMessageBatch).toHaveBeenCalledWith('/ws', 's1', []);
+  expect(saveMessageBatch).toHaveBeenCalledWith('/ws', state.sessions[0], [], expect.any(Object));
   expect(deleteSessionById).not.toHaveBeenCalledWith('/ws', cliSession.id);
 });
 
 it('keeps the context surface untouched when the message batch is skipped or fails', async () => {
   vi.clearAllMocks();
   vi.mocked(saveProjectStateDirect).mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
-  vi.mocked(saveMessageBatch).mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('disk full'));
+  vi.mocked(saveMessageBatch).mockResolvedValueOnce({ revision: 'history-revision', changed: false })
+    .mockRejectedValueOnce(new Error('session-history-conflict'));
 
-  saveCurrentProjectState(state);
-  await flush();
-  saveCurrentProjectState(state);
-  await flush();
+  expect(await saveCurrentProjectState(state, { acknowledgeSessionId: 's1' })).toBe('history-revision');
+  expect(await saveCurrentProjectState(state, { acknowledgeSessionId: 's1' })).toBeUndefined();
 
   expect(saveMessageBatch).toHaveBeenCalledTimes(2);
   expect(maintainContextSurface).not.toHaveBeenCalled();
+  expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('另一进程已更新'));
+});
+
+it('updates context only with the revision acknowledged for the saved messages', async () => {
+  vi.clearAllMocks();
+  vi.mocked(saveProjectStateDirect).mockResolvedValueOnce(undefined);
+  vi.mocked(saveMessageBatch).mockResolvedValueOnce({ revision: 'checkpoint-revision', changed: true });
+
+  expect(await saveCurrentProjectState(state, { acknowledgeSessionId: 's1' })).toBe('checkpoint-revision');
+  expect(maintainContextSurface).toHaveBeenCalledExactlyOnceWith('/ws', 's1', [], 'checkpoint-revision');
 });

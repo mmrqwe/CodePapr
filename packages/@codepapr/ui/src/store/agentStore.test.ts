@@ -42,20 +42,25 @@ const { loadProjectStateMock, saveProjectStateMock, saveProjectStateWithPurgeMoc
   saveProjectStateDirectMock: vi.fn(async () => undefined),
   loadSessionsMock: vi.fn(async (): Promise<ProjectSessionMeta[]> => []),
   loadSessionMessagesMock: vi.fn(
-    async (_workspacePath: string, _sessionId: string): Promise<ProjectMessage[]> => []
+    async (_workspacePath: string, _sessionId: string): Promise<{ messages: ProjectMessage[]; revision: string }> =>
+      ({ messages: [], revision: 'history-revision' })
   ),
   loadAllProjectMetaMock: vi.fn(async () => ({})),
   saveSessionMock: vi.fn(async () => undefined),
-  saveMessageBatchMock: vi.fn(async () => true),
+  saveMessageBatchMock: vi.fn(async () => ({ revision: 'history-revision', changed: true })),
   deleteSessionByIdMock: vi.fn(async () => undefined),
   archiveSessionByIdMock: vi.fn(async () => undefined),
   restoreSessionByIdMock: vi.fn(async () => undefined),
   loadArchivedSessionsMock: vi.fn(async (): Promise<ProjectSessionMeta[]> => []),
   saveProjectMetaMock: vi.fn(async (_path: string, _key: string, _value: unknown): Promise<void> => undefined),
-  enqueueProjectStateSaveMock: vi.fn(async (_path: string, writer: () => Promise<void>) => { await writer(); }),
+  enqueueProjectStateSaveMock: vi.fn(async (_path: string, writer: () => Promise<unknown>) => writer()),
   aggregateSessionRuntimeInDbMock: vi.fn(async (): Promise<Record<string, number>> => ({})),
   waitForPendingProjectStateSaveMock: vi.fn(async () => undefined),
 }));
+
+function sessionHistory(messages: ProjectMessage[] = []) {
+  return { messages, revision: 'history-revision' };
+}
 
 const { loadAppSettingsMock, saveAppSettingsMock, queueAppSettingsSaveMock } = vi.hoisted(() => ({
   loadAppSettingsMock: vi.fn(async (): Promise<Partial<Settings> | null> => null),
@@ -110,6 +115,7 @@ vi.mock('../utils/projectStorage', () => ({
   loadAllProjectMeta: loadAllProjectMetaMock,
   saveSession: saveSessionMock,
   saveMessageBatch: saveMessageBatchMock,
+  captureMessageBatchBaseline: vi.fn(() => ({})),
   rememberLoadedMessageBatch: vi.fn(),
   deleteSessionById: deleteSessionByIdMock,
   archiveSessionById: archiveSessionByIdMock,
@@ -442,14 +448,14 @@ describe('useAgentStore.sendMessage', () => {
         createdAt: 1,
       },
     ]);
-    loadSessionMessagesMock.mockResolvedValueOnce([
+    loadSessionMessagesMock.mockResolvedValueOnce(sessionHistory([
       {
         id: 'message-1',
         role: 'user',
         content: '之前的聊天',
         timestamp: 1,
       },
-    ]);
+    ]));
     loadAllProjectMetaMock.mockResolvedValueOnce({
       active_session_id: 'session-restored',
       conversation_stats: createEmptyConversation(),
@@ -4499,9 +4505,9 @@ describe('retryLoadSessionMessages（N16）', () => {
 
   it('重试成功：恢复消息并清除失败标记', async () => {
     setN16State();
-    loadSessionMessagesMock.mockResolvedValueOnce([
+    loadSessionMessagesMock.mockResolvedValueOnce(sessionHistory([
       { id: 'm-1', role: 'user', content: '历史消息', timestamp: 1 },
-    ]);
+    ]));
 
     const ok = await useAgentStore.getState().retryLoadSessionMessages();
 
@@ -5158,7 +5164,7 @@ describe('session lazy loading and LRU cache', () => {
     saveSessionMock.mockClear();
     saveProjectMetaMock.mockClear();
     loadSessionsMock.mockResolvedValue([]);
-    loadSessionMessagesMock.mockResolvedValue([]);
+    loadSessionMessagesMock.mockResolvedValue(sessionHistory([]));
     loadAllProjectMetaMock.mockResolvedValue({});
     useAgentStore.setState((state) => ({
       ...state,
@@ -5191,7 +5197,7 @@ describe('session lazy loading and LRU cache', () => {
       conversation_stats: createEmptyConversation(),
       session_conversation_stats: {},
     });
-    loadSessionMessagesMock.mockResolvedValue([createMessage('m-1', '活跃会话的消息')]);
+    loadSessionMessagesMock.mockResolvedValue(sessionHistory([createMessage('m-1', '活跃会话的消息')]));
 
     await useAgentStore.getState().openWorkspace('/tmp/codepapr-lazy-test');
 
@@ -5215,7 +5221,7 @@ describe('session lazy loading and LRU cache', () => {
         's-legacy': createEmptyConversation(),
       },
     });
-    loadSessionMessagesMock.mockResolvedValue([]);
+    loadSessionMessagesMock.mockResolvedValue(sessionHistory([]));
     aggregateSessionRuntimeInDbMock.mockResolvedValueOnce({ 's-legacy': 4200 });
 
     await useAgentStore.getState().openWorkspace('/tmp/codepapr-lazy-test');
@@ -5235,7 +5241,7 @@ describe('session lazy loading and LRU cache', () => {
         's-live': { ...createEmptyConversation(), runtimeMs: 100 },
       },
     });
-    loadSessionMessagesMock.mockResolvedValue([]);
+    loadSessionMessagesMock.mockResolvedValue(sessionHistory([]));
     aggregateSessionRuntimeInDbMock.mockResolvedValueOnce({ 's-live': 999999 });
 
     await useAgentStore.getState().openWorkspace('/tmp/codepapr-lazy-test');
@@ -5246,7 +5252,7 @@ describe('session lazy loading and LRU cache', () => {
   it('selectSession loads messages on demand and shows a loading state', async () => {
     const deferred: { resolve: ((messages: ProjectMessage[]) => void) | null } = { resolve: null };
     loadSessionMessagesMock.mockImplementation(
-      () => new Promise<ProjectMessage[]>((resolve) => { deferred.resolve = resolve; })
+      () => new Promise<ProjectMessage[]>((resolve) => { deferred.resolve = resolve; }).then(sessionHistory)
     );
     useAgentStore.setState((state) => ({
       ...state,
@@ -5325,7 +5331,7 @@ describe('session lazy loading and LRU cache', () => {
       // s-1 most recently used … s-5 least recently used
       _sessionLru: [...sessionIds],
     }));
-    loadSessionMessagesMock.mockResolvedValue([createMessage('m-new', '新会话的消息')]);
+    loadSessionMessagesMock.mockResolvedValue(sessionHistory([createMessage('m-new', '新会话的消息')]));
 
     useAgentStore.getState().selectSession('s-new');
     await waitForCondition(() => !useAgentStore.getState().sessionMessagesLoading);
@@ -5346,9 +5352,9 @@ describe('session lazy loading and LRU cache', () => {
     loadSessionMessagesMock.mockImplementation(
       (_workspace: string, sessionId: string) => {
         if (sessionId === 's-slow') {
-          return new Promise<ProjectMessage[]>((resolve) => { deferred.resolve = resolve; });
+          return new Promise<ProjectMessage[]>((resolve) => { deferred.resolve = resolve; }).then(sessionHistory);
         }
-        return Promise.resolve([createMessage('m-fast', '快速会话')]);
+        return Promise.resolve(sessionHistory([createMessage('m-fast', '快速会话')]));
       }
     );
     useAgentStore.setState((state) => ({

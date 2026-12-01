@@ -4,8 +4,12 @@ import type { QuestionData } from '@codepapr/types';
 import type { ProjectDiagnosticsReport } from './projectDiagnostics';
 import type { ContextCheckpointPayload } from './contextCompaction';
 
-const projectStateSaveTails = new Map<string, Promise<void>>();
-const persistedMessageHashes = new Map<string, string>();
+const projectStateSaveTails = new Map<string, Promise<unknown>>();
+interface MessageBatchBaseline {
+  hash?: string;
+  revision?: string;
+}
+const persistedMessageBatches = new Map<string, MessageBatchBaseline>();
 
 interface ProjectStateStorageResult {
   stateJson: string | null;
@@ -146,10 +150,11 @@ export function createEmptyProjectState(): ProjectStateSnapshot {
   };
 }
 
-export function enqueueProjectStateSave(
+export function enqueueProjectStateSave<T>(
   workspacePath: string,
-  writer: () => Promise<void>
-): Promise<void> {
+  writer: () => Promise<T>
+): Promise<T> {
+  workspacePath = workspacePath.trim();
   const previous = projectStateSaveTails.get(workspacePath) ?? Promise.resolve();
   const next = previous.catch(() => undefined).then(writer);
 
@@ -174,7 +179,7 @@ export function enqueueProjectStateSave(
  *  openWorkspace 等读路径必须先调用它：A→B→A 快速切换时，A 的挂起保存
  *  尚未落库就读 A，会读到旧数据并回写覆盖新数据。 */
 export async function waitForPendingProjectStateSave(workspacePath: string): Promise<void> {
-  const pending = projectStateSaveTails.get(workspacePath);
+  const pending = projectStateSaveTails.get(workspacePath.trim());
   if (!pending) {
     return;
   }
@@ -547,55 +552,74 @@ export async function deleteSessionById(workspacePath: string, sessionId: string
     workspacePath: workspacePath.trim(),
     sessionId,
   });
-  persistedMessageHashes.delete(JSON.stringify([workspacePath.trim(), sessionId]));
+  persistedMessageBatches.delete(JSON.stringify([workspacePath.trim(), sessionId]));
 }
 
 export function rememberLoadedMessageBatch(
   workspacePath: string,
   sessionId: string,
-  messages: readonly ProjectMessage[]
+  messages: readonly ProjectMessage[],
+  revision: string
 ): void {
   const key = JSON.stringify([workspacePath.trim(), sessionId]);
-  persistedMessageHashes.set(key, sha256(sortedStringify(messages)));
+  persistedMessageBatches.set(key, { hash: sha256(sortedStringify(messages)), revision });
+}
+
+export function captureMessageBatchBaseline(workspacePath: string, sessionId: string): MessageBatchBaseline {
+  const key = JSON.stringify([workspacePath.trim(), sessionId]);
+  let baseline = persistedMessageBatches.get(key);
+  if (!baseline) {
+    baseline = {};
+    persistedMessageBatches.set(key, baseline);
+  }
+  return baseline;
 }
 
 export async function saveMessageBatch(
   workspacePath: string,
-  sessionId: string,
-  messages: ProjectMessage[]
-): Promise<boolean> {
+  session: ProjectSessionMeta,
+  messages: ProjectMessage[],
+  baseline = captureMessageBatchBaseline(workspacePath, session.id)
+): Promise<{ revision: string; changed: boolean }> {
   const path = workspacePath.trim();
-  const key = JSON.stringify([path, sessionId]);
+  const key = JSON.stringify([path, session.id]);
+  // An accepted reload starts a new baseline. Earlier queued snapshots may
+  // advance their own baseline after a save, but cannot adopt a reload's token.
+  if (persistedMessageBatches.get(key) !== baseline) throw new Error('session-history-conflict');
   const messagesJson = sortedStringify(messages);
   const hash = sha256(messagesJson);
-  // An unchanged desktop copy may be older than a CLI write. Keep the last
-  // accepted read or successful write as the baseline, including empty arrays.
-  if (persistedMessageHashes.get(key) === hash) return false;
+  if (baseline.revision && baseline.hash === hash) return { revision: baseline.revision, changed: false };
 
-  await invoke('save_message_batch', {
+  const { revision } = await invoke<{ revision: string }>('save_message_batch', {
     workspacePath: path,
-    sessionId,
+    sessionId: session.id,
+    sessionJson: JSON.stringify(session),
     messagesJson,
+    expectedRevision: baseline.revision ?? null,
   });
-  persistedMessageHashes.set(key, hash);
-  return true;
+  if (!revision) throw new Error('Missing session history revision');
+  baseline.revision = revision;
+  baseline.hash = hash;
+  return { revision, changed: true };
 }
 
 interface MessageListResult {
   messagesJson: string;
+  revision: string | null;
 }
 
 export async function loadSessionMessages(
   workspacePath: string,
   sessionId: string
-): Promise<ProjectMessage[]> {
+): Promise<{ messages: ProjectMessage[]; revision: string }> {
   const result = await invoke<MessageListResult>('load_session_messages', {
     workspacePath: workspacePath.trim(),
     sessionId,
   });
   const parsed: unknown = JSON.parse(result.messagesJson);
   if (!Array.isArray(parsed)) throw new Error('Invalid session message list');
-  return parsed as ProjectMessage[];
+  if (!result.revision) throw new Error('Session history is unavailable');
+  return { messages: parsed as ProjectMessage[], revision: result.revision };
 }
 
 interface AllMessagesResult {
@@ -766,7 +790,8 @@ export async function saveContextSurface(
     compactionId: string | null;
     renderParamsJson: string;
     nodes: PersistedSurfaceNode[];
-  }
+  },
+  expectedHistoryRevision?: string
 ): Promise<void> {
   await invoke('save_context_surface', {
     workspacePath: workspacePath.trim(),
@@ -776,6 +801,7 @@ export async function saveContextSurface(
     compactionId: surface.compactionId,
     renderParamsJson: surface.renderParamsJson,
     nodesJson: JSON.stringify(surface.nodes),
+    expectedHistoryRevision,
   });
 }
 
@@ -805,6 +831,7 @@ export interface PersistedCompactionRecord {
 export interface CompactionCommitRequest {
   id: string;
   sessionId: string;
+  expectedHistoryRevision?: string;
   trigger: string;
   sourceGeneration: number;
   targetGeneration: number;

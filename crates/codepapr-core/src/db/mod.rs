@@ -22,7 +22,6 @@ use std::time::{Duration, Instant};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::shared::{canonical_workspace, home_dir, unix_millis};
 
@@ -86,7 +85,8 @@ const EXTERNAL_ACCESS_POLICY_KEY: &str = "fs.externalAccessPolicy";
 const PROJECT_STORAGE_DIR: &str = ".CodePapr";
 const PROJECT_DB_FILE: &str = "project.sqlite";
 /// 当前 project.sqlite schema 版本。已达此版本的连接跳过全量 DDL 批。
-const PROJECT_SCHEMA_VERSION: i64 = 9;
+const PROJECT_SCHEMA_VERSION: i64 = 10;
+const MEMORY_LEDGER_MIGRATION_VERSION: i64 = 9;
 /// 每个 project.sqlite 路径在本进程只跑一次 ADR-005 启动防御清理。
 static STARTUP_DEFENSE_DONE: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 const PAPR_APP_DB_FILE: &str = "db.sqlite";
@@ -292,7 +292,7 @@ pub(crate) fn migrate_existing_legacy_project_memory(workspace: &Path) -> Result
     let version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|err| format!("Could not read project database version: {err}"))?;
-    if version >= PROJECT_SCHEMA_VERSION {
+    if version >= MEMORY_LEDGER_MIGRATION_VERSION {
         return Ok(false);
     }
     drop(conn);
@@ -565,11 +565,15 @@ fn migrate_project_db(conn: &Connection, workspace: &Path) -> Result<(), String>
             .map_err(|err| format!("设置数据库版本失败: {err}"))?;
     }
 
-    if version < 9 {
+    if version < MEMORY_LEDGER_MIGRATION_VERSION {
         // v9: 账本退役——confirmed+active 条目导出为 MEMORY.md 种子（文件
         // 已存在时跳过），随后 DROP 全部记忆表。记忆此后由记忆管家与面板
         // 维护的 .CodePapr/MEMORY.md 承载。
         migrate_project_db_v9(conn, workspace)?;
+    }
+
+    if version < 10 {
+        migrate_project_db_v10(conn)?;
     }
 
     Ok(())
@@ -628,11 +632,64 @@ fn migrate_project_db_v9(conn: &Connection, workspace: &Path) -> Result<(), Stri
          DROP TABLE IF EXISTS memory_recalls;",
     )
     .map_err(|err| format!("删除记忆账本表失败: {err}"))?;
-    tx.pragma_update(None, "user_version", 9_i64)
+    tx.pragma_update(None, "user_version", MEMORY_LEDGER_MIGRATION_VERSION)
         .map_err(|err| format!("设置数据库版本失败: {err}"))?;
     tx.commit()
         .map_err(|err| format!("提交记忆账本迁移失败: {err}"))?;
     Ok(())
+}
+
+fn migrate_project_db_v10(conn: &Connection) -> Result<(), String> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|err| format!("Could not start session revision migration: {err}"))?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|err| format!("Could not read workspace schema version: {err}"))?;
+    if version >= 10 {
+        return Ok(());
+    }
+
+    let has_revision: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'history_revision')",
+        [],
+        |row| row.get(0),
+    ).map_err(|err| format!("Could not inspect session columns: {err}"))?;
+    if !has_revision {
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN history_revision TEXT NOT NULL DEFAULT '';")
+            .map_err(|err| format!("Could not add session revision: {err}"))?;
+    }
+
+    // Persist a fresh generation even when a later edit restores identical content.
+    // Triggers also cover older clients and maintenance paths that write rows directly.
+    tx.execute_batch(
+        "UPDATE sessions SET history_revision = lower(hex(randomblob(32))) WHERE history_revision = '';
+         CREATE TRIGGER IF NOT EXISTS sessions_create_history_revision
+         AFTER INSERT ON sessions BEGIN
+           UPDATE sessions SET history_revision = lower(hex(randomblob(32))) WHERE id = NEW.id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS sessions_lifecycle_history_revision
+         AFTER UPDATE OF id, created_at, archived_at ON sessions
+         WHEN NEW.id IS NOT OLD.id OR NEW.created_at IS NOT OLD.created_at
+           OR NEW.archived_at IS NOT OLD.archived_at BEGIN
+           UPDATE sessions SET history_revision = lower(hex(randomblob(32))) WHERE id = NEW.id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS messages_insert_history_revision
+         AFTER INSERT ON messages BEGIN
+           UPDATE sessions SET history_revision = lower(hex(randomblob(32))) WHERE id = NEW.session_id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS messages_update_history_revision
+         AFTER UPDATE ON messages BEGIN
+           UPDATE sessions SET history_revision = lower(hex(randomblob(32)))
+           WHERE id IN (OLD.session_id, NEW.session_id);
+         END;
+         CREATE TRIGGER IF NOT EXISTS messages_delete_history_revision
+         AFTER DELETE ON messages BEGIN
+           UPDATE sessions SET history_revision = lower(hex(randomblob(32))) WHERE id = OLD.session_id;
+         END;",
+    ).map_err(|err| format!("Could not initialize session revisions: {err}"))?;
+    tx.pragma_update(None, "user_version", 10_i64)
+        .map_err(|err| format!("Could not set workspace schema version: {err}"))?;
+    tx.commit()
+        .map_err(|err| format!("Could not commit session revision migration: {err}"))
 }
 
 /// 账本条目 → 三节种子 Markdown。按内容去重；上限 60 行。
@@ -1906,7 +1963,16 @@ pub fn save_session(workspace_path: String, session_json: String) -> Result<(), 
     write_session_metadata(&conn, id, &parsed)
 }
 
-fn write_session_metadata(conn: &Connection, id: &str, parsed: &serde_json::Value) -> Result<(), String> {
+pub fn update_session(workspace_path: String, session_json: String) -> Result<(), String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(&session_json).map_err(|err| format!("会话 JSON 不合法: {err}"))?;
+    let id = parsed.get("id").and_then(serde_json::Value::as_str).filter(|id| !id.is_empty())
+        .ok_or("会话 ID 不能为空")?;
+    let (conn, ..) = open_project_db(&workspace_path)?;
+    update_session_metadata(&conn, id, &parsed)
+}
+
+fn session_metadata(parsed: &serde_json::Value) -> (&str, &str, &str, i64, i64) {
     let name = parsed.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let provider = parsed
         .get("provider")
@@ -1921,7 +1987,11 @@ fn write_session_metadata(conn: &Connection, id: &str, parsed: &serde_json::Valu
         .get("updatedAt")
         .and_then(|v| v.as_i64())
         .unwrap_or(created_at);
+    (name, provider, model, created_at, updated_at)
+}
 
+fn write_session_metadata(conn: &Connection, id: &str, parsed: &serde_json::Value) -> Result<(), String> {
+    let (name, provider, model, created_at, updated_at) = session_metadata(parsed);
     conn.execute(
         "INSERT INTO sessions (id, name, provider, model, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1935,6 +2005,20 @@ fn write_session_metadata(conn: &Connection, id: &str, parsed: &serde_json::Valu
     )
     .map_err(|err| format!("保存会话失败: {err}"))?;
 
+    Ok(())
+}
+
+fn update_session_metadata(conn: &Connection, id: &str, parsed: &serde_json::Value) -> Result<(), String> {
+    let (name, provider, model, created_at, updated_at) = session_metadata(parsed);
+    let updated = conn.execute(
+        "UPDATE sessions SET name = ?1, provider = ?2, model = ?3,
+             updated_at = MAX(COALESCE(updated_at, created_at), ?4)
+         WHERE id = ?5 AND created_at = ?6 AND archived_at IS NULL",
+        params![name, provider, model, updated_at, id, created_at],
+    ).map_err(|err| format!("更新会话失败: {err}"))?;
+    if updated != 1 {
+        return Err(SESSION_HISTORY_CONFLICT.into());
+    }
     Ok(())
 }
 
@@ -2167,7 +2251,10 @@ pub struct MessageListResult {
 pub struct SessionSnapshot {
     messages_json: String,
     revision: Option<String>,
-    #[serde(skip)]
+}
+
+struct SessionHistoryVersion {
+    revision: String,
     archived: bool,
 }
 
@@ -2263,12 +2350,25 @@ pub fn load_session_messages(
 
 const SESSION_HISTORY_CONFLICT: &str = "session-history-conflict";
 
-fn read_session_snapshot(conn: &Connection, session_id: &str) -> Result<SessionSnapshot, String> {
-    let metadata = conn.query_row(
-        "SELECT created_at, archived_at FROM sessions WHERE id = ?1",
+fn read_session_history_version(conn: &Connection, session_id: &str) -> Result<Option<SessionHistoryVersion>, String> {
+    let version = conn.query_row(
+        "SELECT history_revision, archived_at IS NOT NULL FROM sessions WHERE id = ?1",
         [session_id],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+        |row| Ok(SessionHistoryVersion { revision: row.get(0)?, archived: row.get(1)? }),
     ).optional().map_err(|err| format!("Could not read session metadata: {err}"))?;
+    if version.as_ref().is_some_and(|version| {
+        version.revision.len() != 64 || !version.revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) {
+        return Err("Invalid stored session history revision".into());
+    }
+    Ok(version)
+}
+
+fn read_session_history_messages(
+    conn: &Connection,
+    session_id: &str,
+    has_session: bool,
+) -> Result<Vec<serde_json::Value>, String> {
     let mut stmt = conn.prepare(
         "SELECT id, role, work_mode, content, reasoning_content, tool_invocations, extras, timestamp
          FROM messages WHERE session_id = ?1 ORDER BY message_index ASC",
@@ -2277,32 +2377,23 @@ fn read_session_snapshot(conn: &Connection, session_id: &str) -> Result<SessionS
         .map_err(|err| format!("Could not read session history: {err}"))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| format!("Could not decode session history: {err}"))?;
-    if metadata.is_none() && !messages.is_empty() {
+    if !has_session && !messages.is_empty() {
         return Err("Session messages exist without session metadata".into());
     }
-    let messages_json = serde_json::to_string(&messages)
-        .map_err(|err| format!("Could not encode session history: {err}"))?;
-    let revision = metadata.map(|(created_at, _)| {
-        let mut hash = Sha256::new();
-        hash.update(created_at.to_le_bytes());
-        hash.update(messages_json.as_bytes());
-        format!("{:x}", hash.finalize())
-    });
-    Ok(SessionSnapshot {
-        messages_json,
-        revision,
-        archived: metadata.is_some_and(|(_, archived_at)| archived_at.is_some()),
-    })
+    Ok(messages)
 }
 
 pub fn load_session_snapshot(workspace_path: String, session_id: String) -> Result<SessionSnapshot, String> {
     let (conn, ..) = open_project_db(&workspace_path)?;
     let tx = conn.unchecked_transaction().map_err(|err| format!("Could not begin session read: {err}"))?;
-    let snapshot = read_session_snapshot(&tx, &session_id)?;
-    if snapshot.archived {
+    let version = read_session_history_version(&tx, &session_id)?;
+    if version.as_ref().is_some_and(|version| version.archived) {
         return Err("Restore the archived session before resuming it".into());
     }
-    Ok(snapshot)
+    let messages = read_session_history_messages(&tx, &session_id, version.is_some())?;
+    let messages_json = serde_json::to_string(&messages)
+        .map_err(|err| format!("Could not encode session history: {err}"))?;
+    Ok(SessionSnapshot { messages_json, revision: version.map(|version| version.revision) })
 }
 
 pub fn save_session_snapshot(
@@ -2312,6 +2403,29 @@ pub fn save_session_snapshot(
     messages_json: String,
     expected_revision: Option<String>,
 ) -> Result<(), String> {
+    write_session_snapshot(workspace_path, session_id, session_json, messages_json, expected_revision, false)
+        .map(|_| ())
+}
+
+pub fn save_desktop_session(
+    workspace_path: String,
+    session_id: String,
+    session_json: String,
+    messages_json: String,
+    expected_revision: Option<String>,
+) -> Result<String, String> {
+    write_session_snapshot(workspace_path, session_id, session_json, messages_json, expected_revision, true)?
+        .ok_or_else(|| "Saved session has no revision".into())
+}
+
+fn write_session_snapshot(
+    workspace_path: String,
+    session_id: String,
+    session_json: String,
+    messages_json: String,
+    expected_revision: Option<String>,
+    desktop: bool,
+) -> Result<Option<String>, String> {
     let metadata: serde_json::Value = serde_json::from_str(&session_json)
         .map_err(|err| format!("Invalid session metadata: {err}"))?;
     if session_id.is_empty() || metadata.get("id").and_then(serde_json::Value::as_str) != Some(session_id.as_str()) {
@@ -2319,22 +2433,32 @@ pub fn save_session_snapshot(
     }
     let messages: Vec<serde_json::Value> = serde_json::from_str(&messages_json)
         .map_err(|err| format!("Invalid session history: {err}"))?;
-    if messages.is_empty() || messages.iter().any(|message| {
+    if (!desktop && messages.is_empty()) || messages.iter().any(|message| {
         message.get("id").and_then(serde_json::Value::as_str).is_none_or(str::is_empty)
     }) {
         return Err("Session history must contain identified messages".into());
+    }
+    if messages.iter().any(|message| {
+        message.get("toolInvocations").is_some_and(|value| !value.is_null() && !value.is_array())
+    }) {
+        return Err("Session tool invocations must be an array".into());
     }
 
     let (mut conn, ..) = open_project_db(&workspace_path)?;
     // Keep the comparison and replacement under the same cross-process writer lock.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| format!("Could not begin session save: {err}"))?;
-    let current = read_session_snapshot(&tx, &session_id)?;
-    if current.archived || current.revision != expected_revision {
+    let current = read_session_history_version(&tx, &session_id)?;
+    let current_revision = current.as_ref().map(|version| version.revision.as_str());
+    if current.as_ref().is_some_and(|version| version.archived) || current_revision != expected_revision.as_deref() {
         return Err(SESSION_HISTORY_CONFLICT.into());
     }
-    if current.revision.is_none() {
+    // Do not replace unreadable legacy history even when the caller has the current token.
+    read_session_history_messages(&tx, &session_id, current.is_some())?;
+    if current.is_none() {
         write_session_metadata(&tx, &session_id, &metadata)?;
+    } else if desktop {
+        update_session_metadata(&tx, &session_id, &metadata)?;
     } else {
         // The desktop can rename a session while the CLI is running.
         tx.execute(
@@ -2343,7 +2467,20 @@ pub fn save_session_snapshot(
         ).map_err(|err| format!("Could not update session timestamp: {err}"))?;
     }
     replace_session_messages(&tx, &session_id, &messages)?;
+    let revision = if desktop {
+        Some(read_session_history_version(&tx, &session_id)?.ok_or("Saved session has no revision")?.revision)
+    } else {
+        None
+    };
     tx.commit().map_err(|err| format!("Could not commit session history: {err}"))?;
+    Ok(revision)
+}
+
+fn require_session_history_revision(conn: &Connection, session_id: &str, expected: &str) -> Result<(), String> {
+    let current = read_session_history_version(conn, session_id)?;
+    if !current.is_some_and(|version| !version.archived && version.revision == expected) {
+        return Err(SESSION_HISTORY_CONFLICT.into());
+    }
     Ok(())
 }
 
@@ -3150,14 +3287,18 @@ pub fn save_context_surface(
     compaction_id: Option<String>,
     render_params_json: String,
     nodes_json: String,
+    expected_history_revision: Option<String>,
 ) -> Result<(), String> {
     let nodes: Vec<ContextSurfaceNodeInput> = serde_json::from_str(&nodes_json)
         .map_err(|err| format!("surface 节点 JSON 不合法: {err}"))?;
 
-    let (conn, ..) = open_project_db(&workspace_path)?;
+    let (mut conn, ..) = open_project_db(&workspace_path)?;
     let tx = conn
-        .unchecked_transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| format!("开启事务失败: {err}"))?;
+    if let Some(expected) = expected_history_revision.as_deref() {
+        require_session_history_revision(&tx, &session_id, expected)?;
+    }
 
     // 维护路径只允许更新节点与 render_params（PR3 prune-first）。
     // compaction_id / parent_generation 是 generation 身份，禁止在此覆写
@@ -3216,6 +3357,8 @@ pub struct CompactionCommitInput {
     pub(crate) trigger: String,
     pub(crate) source_generation: i64,
     pub(crate) target_generation: i64,
+    #[serde(default)]
+    pub(crate) expected_history_revision: Option<String>,
     pub(crate) checkpoint_message_id: Option<String>,
     pub(crate) parent_checkpoint_message_id: Option<String>,
     pub(crate) source_start_message_id: Option<String>,
@@ -3250,10 +3393,24 @@ pub fn commit_context_compaction(
     let input: CompactionCommitInput = serde_json::from_str(&request_json)
         .map_err(|err| format!("压缩提交 JSON 不合法: {err}"))?;
 
-    let (conn, ..) = open_project_db(&workspace_path)?;
+    let (mut conn, ..) = open_project_db(&workspace_path)?;
     let tx = conn
-        .unchecked_transaction()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| format!("开启事务失败: {err}"))?;
+    if let Some(expected) = input.expected_history_revision.as_deref() {
+        require_session_history_revision(&tx, &input.session_id, expected)?;
+        let checkpoint_id = input.checkpoint_message_id.as_deref().ok_or(SESSION_HISTORY_CONFLICT)?;
+        let has_checkpoint: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND session_id = ?2)",
+                params![checkpoint_id, input.session_id],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("Could not verify the saved checkpoint: {err}"))?;
+        if !has_checkpoint {
+            return Err(SESSION_HISTORY_CONFLICT.into());
+        }
+    }
 
     // 幂等：同一 compaction id 已 completed（IPC 响应丢失后的重试）直接成功。
     let existing: Option<(String, Option<i64>)> = tx
@@ -4161,13 +4318,13 @@ mod tests {
         }
         std::fs::create_dir_all(workspace.file_path(".CodePapr/apps/live-app")).unwrap();
 
-        // 重新打开触发 v4 迁移（当前最新版本为 v9，v4 迁移后继续升级）
+        // 重新打开触发 v4 迁移，随后推进到当前版本。
         {
             let (conn, ..) = open_project_db(&ws).unwrap();
             let version: i64 = conn
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 9);
+            assert_eq!(version, PROJECT_SCHEMA_VERSION);
             let table_gone: bool = conn
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'app_storage')",
@@ -4912,6 +5069,104 @@ mod tests {
     }
 
     #[test]
+    fn desktop_session_rejects_stale_writes_and_only_clears_with_current_revision() {
+        let workspace = TestWorkspace::new("desktop-session-conflict");
+        let ws = workspace.workspace_arg();
+        let id = "shared".to_owned();
+        let metadata = serde_json::json!({"id": id, "name": "Desktop", "createdAt": 17}).to_string();
+        let cli_history = serde_json::json!([
+            {"id":"cli", "role":"user", "content":"saved by CLI", "timestamp":18}
+        ]).to_string();
+        let desktop_history = serde_json::json!([
+            {"id":"desktop", "role":"user", "content":"stale edit", "timestamp":19}
+        ]).to_string();
+
+        let empty_revision = save_desktop_session(ws.clone(), id.clone(), metadata.clone(), "[]".into(), None).unwrap();
+        let empty = load_session_snapshot(ws.clone(), id.clone()).unwrap();
+        assert_eq!(empty.revision.as_deref(), Some(empty_revision.as_str()));
+        assert_eq!(empty.messages_json, "[]");
+        assert_eq!(
+            save_desktop_session(ws.clone(), id.clone(), metadata.clone(), "[]".into(), None).unwrap_err(),
+            SESSION_HISTORY_CONFLICT,
+        );
+        save_session_snapshot(ws.clone(), id.clone(), metadata.clone(), cli_history.clone(), Some(empty_revision.clone())).unwrap();
+        for stale in [desktop_history, "[]".into()] {
+            assert_eq!(
+                save_desktop_session(ws.clone(), id.clone(), metadata.clone(), stale, Some(empty_revision.clone())).unwrap_err(),
+                SESSION_HISTORY_CONFLICT,
+            );
+        }
+        let winner = load_session_snapshot(ws.clone(), id.clone()).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&winner.messages_json).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&cli_history).unwrap());
+
+        let cleared = save_desktop_session(ws.clone(), id.clone(), metadata.clone(), "[]".into(), winner.revision).unwrap();
+        assert_ne!(cleared, empty_revision, "an empty history must not reuse its earlier revision");
+        let current = load_session_snapshot(ws.clone(), id.clone()).unwrap();
+        assert_eq!(current.revision.as_deref(), Some(cleared.as_str()));
+        assert_eq!(current.messages_json, "[]");
+        assert_eq!(
+            save_desktop_session(ws.clone(), id.clone(), metadata.clone(), cli_history, Some(empty_revision)).unwrap_err(),
+            SESSION_HISTORY_CONFLICT,
+        );
+
+        let mismatched = serde_json::json!({"id": id, "name": "Other", "createdAt": 999}).to_string();
+        assert_eq!(update_session(ws.clone(), mismatched).unwrap_err(), SESSION_HISTORY_CONFLICT);
+        archive_session(ws.clone(), id.clone()).unwrap();
+        assert_eq!(update_session(ws.clone(), metadata.clone()).unwrap_err(), SESSION_HISTORY_CONFLICT);
+        assert_eq!(
+            save_desktop_session(ws.clone(), id.clone(), metadata.clone(), "[]".into(), Some(cleared.clone())).unwrap_err(),
+            SESSION_HISTORY_CONFLICT,
+        );
+        restore_session(ws.clone(), id.clone()).unwrap();
+        let restored = load_session_snapshot(ws.clone(), id.clone()).unwrap().revision.unwrap();
+        assert_ne!(restored, cleared);
+        delete_session(ws.clone(), id.clone()).unwrap();
+        assert_eq!(update_session(ws.clone(), metadata.clone()).unwrap_err(), SESSION_HISTORY_CONFLICT);
+        assert_eq!(
+            save_desktop_session(ws.clone(), id.clone(), metadata.clone(), "[]".into(), Some(restored.clone())).unwrap_err(),
+            SESSION_HISTORY_CONFLICT,
+        );
+        assert!(load_session_snapshot(ws.clone(), id.clone()).unwrap().revision.is_none());
+        let recreated = save_desktop_session(ws, id, metadata, "[]".into(), None).unwrap();
+        assert_ne!(recreated, restored);
+    }
+
+    #[test]
+    fn desktop_session_context_writes_require_current_history_revision() {
+        let workspace = TestWorkspace::new("desktop-session-context-conflict");
+        let ws = workspace.workspace_arg();
+        let id = "s1".to_owned();
+        let metadata = serde_json::json!({"id": id, "createdAt": 10}).to_string();
+        let baseline = save_desktop_session(ws.clone(), id.clone(), metadata.clone(), "[]".into(), None).unwrap();
+        save_context_surface(ws.clone(), id.clone(), 0, None, None, "{}".into(), "[]".into(), Some(baseline.clone())).unwrap();
+
+        let messages = r#"[{"id":"cp-1","role":"assistant","content":"checkpoint","timestamp":10}]"#;
+        let current = save_desktop_session(ws.clone(), id.clone(), metadata, messages.into(), Some(baseline.clone())).unwrap();
+        assert_eq!(
+            save_context_surface(ws.clone(), id.clone(), 0, None, None, "{\"stale\":true}".into(), "[]".into(), Some(baseline.clone())).unwrap_err(),
+            SESSION_HISTORY_CONFLICT,
+        );
+        let mut request: serde_json::Value = serde_json::from_str(&compaction_commit_json("c1", &id, 0, 1)).unwrap();
+        request["expectedHistoryRevision"] = serde_json::json!(baseline);
+        assert_eq!(commit_context_compaction(ws.clone(), request.to_string()).unwrap_err(), SESSION_HISTORY_CONFLICT);
+        let surface = load_context_surface(ws.clone(), id.clone(), None).unwrap().unwrap();
+        assert_eq!(surface.generation, 0);
+        assert_eq!(surface.render_params_json, "{}");
+
+        request["expectedHistoryRevision"] = serde_json::json!(current);
+        save_desktop_session(
+            ws.clone(), "other".into(), r#"{"id":"other","createdAt":11}"#.into(),
+            r#"[{"id":"foreign-cp","role":"assistant","content":"another checkpoint","timestamp":11}]"#.into(), None,
+        ).unwrap();
+        request["checkpointMessageId"] = serde_json::json!("foreign-cp");
+        assert_eq!(commit_context_compaction(ws.clone(), request.to_string()).unwrap_err(), SESSION_HISTORY_CONFLICT);
+        request["checkpointMessageId"] = serde_json::json!("cp-1");
+        commit_context_compaction(ws.clone(), request.to_string()).unwrap();
+        assert_eq!(load_context_surface(ws, id, None).unwrap().unwrap().generation, 1);
+    }
+
+    #[test]
     fn session_snapshot_fails_closed_on_corruption_archive_and_deletion() {
         let workspace = TestWorkspace::new("session-snapshot-fail-closed");
         let ws = workspace.workspace_arg();
@@ -4919,16 +5174,17 @@ mod tests {
         let metadata = serde_json::json!({"id": id, "createdAt": 15}).to_string();
         let messages = serde_json::json!([{"id":"existing","role":"user","content":"saved","timestamp":15}]).to_string();
         save_session_snapshot(ws.clone(), id.clone(), metadata.clone(), messages.clone(), None).unwrap();
-        let baseline = load_session_snapshot(ws.clone(), id.clone()).unwrap();
-
         let (conn, ..) = open_project_db(&ws).unwrap();
         conn.execute("UPDATE messages SET extras = '{' WHERE id = 'existing'", []).unwrap();
         assert!(load_session_snapshot(ws.clone(), id.clone()).unwrap_err().contains("decode session history"));
-        assert!(save_session_snapshot(ws.clone(), id.clone(), metadata.clone(), messages.clone(), baseline.revision.clone()).is_err());
+        let corrupt_revision = read_session_history_version(&conn, &id).unwrap().unwrap().revision;
+        let error = save_session_snapshot(ws.clone(), id.clone(), metadata.clone(), messages.clone(), Some(corrupt_revision)).unwrap_err();
+        assert!(error.contains("decode session history"));
         let extras: String = conn.query_row("SELECT extras FROM messages WHERE id = 'existing'", [], |row| row.get(0)).unwrap();
         assert_eq!(extras, "{");
         conn.execute("UPDATE messages SET extras = NULL WHERE id = 'existing'", []).unwrap();
 
+        let baseline = load_session_snapshot(ws.clone(), id.clone()).unwrap();
         archive_session(ws.clone(), id.clone()).unwrap();
         assert!(load_session_snapshot(ws.clone(), id.clone()).unwrap_err().contains("archived"));
         assert_eq!(save_session_snapshot(ws.clone(), id.clone(), metadata.clone(), messages.clone(), baseline.revision.clone()).unwrap_err(), SESSION_HISTORY_CONFLICT);
@@ -5075,7 +5331,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, PROJECT_SCHEMA_VERSION);
         let leftover: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = '_codepapr_fts_probe')",
@@ -5153,7 +5409,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, PROJECT_SCHEMA_VERSION);
         assert_eq!(fs::read_to_string(&memory_md).unwrap(), seed);
         assert!(seed.starts_with("# 项目与用户长期记忆"));
         assert!(seed.contains("用户偏好中文回复"));
@@ -5194,6 +5450,45 @@ mod tests {
         let _ = open_project_db(&ws).unwrap();
         let content = fs::read_to_string(&memory_md).expect("read MEMORY.md");
         assert_eq!(content, "# 手工维护内容\n");
+    }
+
+    #[test]
+    fn v10_migration_preserves_history_and_versions_legacy_writes() {
+        let workspace = TestWorkspace::new("v10-session-history");
+        let ws = workspace.workspace_arg();
+        let (_, path) = project_db_path(&ws).unwrap();
+        let messages = serde_json::json!([
+            {"id":"first", "role":"user", "content":"legacy message", "timestamp":1}
+        ]);
+        {
+            // An actual v9 schema has no revision column or triggers.
+            let conn = Connection::open(&path).unwrap();
+            init_project_schema(&conn).unwrap();
+            conn.pragma_update(None, "user_version", 9_i64).unwrap();
+            write_session_metadata(&conn, "a", &serde_json::json!({"id":"a","createdAt":1})).unwrap();
+            write_session_metadata(&conn, "b", &serde_json::json!({"id":"b","createdAt":1})).unwrap();
+            replace_session_messages(&conn, "a", messages.as_array().unwrap()).unwrap();
+        }
+
+        let a = load_session_snapshot(ws.clone(), "a".into()).unwrap();
+        let b = load_session_snapshot(ws.clone(), "b".into()).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&a.messages_json).unwrap(), messages);
+        assert_eq!(b.messages_json, "[]");
+        assert_ne!(a.revision, b.revision);
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 10);
+        assert_eq!(load_session_snapshot(ws.clone(), "a".into()).unwrap().revision, a.revision);
+
+        // An older bridge writes through the unguarded, normalized batch API.
+        save_message_batch(ws.clone(), "a".into(), messages.to_string()).unwrap();
+        let replaced = load_session_snapshot(ws.clone(), "a".into()).unwrap();
+        assert_eq!(replaced.messages_json, a.messages_json);
+        assert_ne!(replaced.revision, a.revision);
+        assert_eq!(load_session_snapshot(ws.clone(), "b".into()).unwrap().revision, b.revision);
+        save_message_batch(ws.clone(), "a".into(), "[]".into()).unwrap();
+        let cleared = load_session_snapshot(ws, "a".into()).unwrap();
+        assert_eq!(cleared.messages_json, "[]");
+        assert_ne!(cleared.revision, replaced.revision);
     }
 
     #[test]

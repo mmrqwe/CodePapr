@@ -136,7 +136,8 @@ export function forgetContextSurfacesForWorkspace(workspacePath: string): void {
 export async function maintainContextSurface(
   workspacePath: string,
   sessionId: string,
-  messages: readonly ContextMessageLike[]
+  messages: readonly ContextMessageLike[],
+  expectedHistoryRevision?: string
 ): Promise<void> {
   try {
     const surface = await getContextSurfaceCached(workspacePath, sessionId);
@@ -179,7 +180,7 @@ export async function maintainContextSurface(
         createdAt: Date.now(),
         nodes,
       };
-      await saveContextSurface(workspacePath, created);
+      await saveContextSurface(workspacePath, created, expectedHistoryRevision);
       rememberContextSurface(workspacePath, created);
       return;
     }
@@ -193,7 +194,7 @@ export async function maintainContextSurface(
       createdAt: surface.createdAt,
       nodes,
     };
-    await saveContextSurface(workspacePath, updated);
+    await saveContextSurface(workspacePath, updated, expectedHistoryRevision);
     // 缓存必须镜像刚落库的节点：hydrateSessionContext 视缓存为权威
     // （getContextSurfaceCached 命中不回源 DB）。不刷新的话，重建会拿到
     // 「本进程内首次加载/创建时」的旧节点子集，静默截掉之后新增的消息
@@ -207,6 +208,7 @@ export async function maintainContextSurface(
 export interface CommitContextCheckpointOptions {
   workspacePath: string;
   sessionId: string;
+  expectedHistoryRevision?: string;
   /** 已插入 checkpoint 的消息数组（checkpoint 位于 insertIndex 处）。 */
   messages: readonly ContextMessageLike[];
   /** payload 缺 trigger 时的兜底。 */
@@ -252,6 +254,7 @@ export async function commitContextCheckpoint(
   const request = {
     id: payload.compactionId ?? createId(),
     sessionId: options.sessionId,
+    expectedHistoryRevision: options.expectedHistoryRevision,
     trigger: payload.trigger ?? options.trigger,
     sourceGeneration,
     targetGeneration,

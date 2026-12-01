@@ -693,7 +693,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
         let messageCheckpoints: Record<string, { sha: string; sessionId: string }> = {};
         let sessionTodoLists: Record<string, unknown> = {};
         let pendingRestoreUndos: PendingRestoreUndo[] = [];
-        let loadedNormalizedMessages = false;
+        let loadedHistoryRevision: string | undefined;
         const messageLoadFailed: Record<string, boolean> = {};
 
         try {
@@ -718,13 +718,13 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
           // with many sessions.
           if (activeSessionId) {
             try {
-              const msgs = await loadSessionMessages(normalizedWorkspacePath, activeSessionId);
+              const loaded = await loadSessionMessages(normalizedWorkspacePath, activeSessionId);
               // 图片在消息里只有落盘引用（path），从磁盘回填 base64 供展示。
               sessionMessages[activeSessionId] = await hydrateImageMessages(
                 normalizedWorkspacePath,
-                msgs
+                loaded.messages
               );
-              loadedNormalizedMessages = true;
+              loadedHistoryRevision = loaded.revision;
             } catch {
               // 读取失败 ≠ 会话为空：置 [] 但标记失败，禁止后续把空数组
               // 全量替换回 DB（会抹掉该会话的全部消息）。
@@ -768,7 +768,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
             throw new Error('新表无数据，尝试旧格式');
           }
         } catch (metaErr) {
-          loadedNormalizedMessages = false;
+          loadedHistoryRevision = undefined;
           console.warn('[CodePapr] 从新表加载失败，回退到旧格式:', metaErr);
           const snapshot = normalizeProjectSnapshot(await loadProjectState(normalizedWorkspacePath));
           sessions = snapshot.sessions.map((meta) => ({
@@ -858,8 +858,10 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
         // 再关闭旧工作区（销毁 agent/清空状态），随后 set 新工作区状态。
         await invoke('note_recent_workspace', { path: normalizedWorkspacePath }).catch(() => undefined);
         if (workspaceSeq !== openWorkspaceSeq) return;
-        if (activeSessionId && loadedNormalizedMessages) {
-          rememberLoadedMessageBatch(normalizedWorkspacePath, activeSessionId, messages.map(sanitizeMessageForPersistence));
+        if (activeSessionId && loadedHistoryRevision) {
+          rememberLoadedMessageBatch(
+            normalizedWorkspacePath, activeSessionId, messages.map(sanitizeMessageForPersistence), loadedHistoryRevision
+          );
         }
         get().closeWorkspace();
 
@@ -1387,23 +1389,21 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
           // （内部不会抛错。）
           await waitForPendingProjectStateSave(workspacePath);
           let loaded: UIMessage[] = [];
-          let loadFailed = false;
+          let loadedHistoryRevision: string | undefined;
           try {
-            loaded = await hydrateImageMessages(
-              workspacePath,
-              await loadSessionMessages(workspacePath, id)
-            );
+            const snapshot = await loadSessionMessages(workspacePath, id);
+            loaded = await hydrateImageMessages(workspacePath, snapshot.messages);
+            loadedHistoryRevision = snapshot.revision;
           } catch {
             // 读取失败 ≠ 会话为空：标记失败，禁止把空数组全量替换回 DB。
             loaded = [];
-            loadFailed = true;
           }
           // Race guard: the user may have switched to another session (or
           // workspace) while the load was in flight.
           const current = get();
           if (current.activeSessionId !== id || current.workspacePath !== workspacePath) return;
-          if (!loadFailed) {
-            rememberLoadedMessageBatch(workspacePath, id, loaded.map(sanitizeMessageForPersistence));
+          if (loadedHistoryRevision) {
+            rememberLoadedMessageBatch(workspacePath, id, loaded.map(sanitizeMessageForPersistence), loadedHistoryRevision);
           }
           set((s) => ({
             messages: loaded,
@@ -1411,7 +1411,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
             sessionMessagesLoading: false,
             _messageLoadFailedSessions: {
               ...s._messageLoadFailedSessions,
-              [id]: loadFailed,
+              [id]: !loadedHistoryRevision,
             },
           }));
           evictSessionMessageCache(get, set, [id]);
@@ -1431,10 +1431,8 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
           // 读前排空挂起保存队列（与 selectSession/openWorkspace 对齐），
           // 避免读到旧数据。
           await waitForPendingProjectStateSave(workspacePath);
-          const loaded = await hydrateImageMessages(
-            workspacePath,
-            await loadSessionMessages(workspacePath, activeSessionId)
-          );
+          const snapshot = await loadSessionMessages(workspacePath, activeSessionId);
+          const loaded = await hydrateImageMessages(workspacePath, snapshot.messages);
           // 竞态守卫：加载期间用户可能已切换会话/工作区。
           const current = get();
           if (
@@ -1443,7 +1441,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
           ) {
             return false;
           }
-          rememberLoadedMessageBatch(workspacePath, activeSessionId, loaded.map(sanitizeMessageForPersistence));
+          rememberLoadedMessageBatch(workspacePath, activeSessionId, loaded.map(sanitizeMessageForPersistence), snapshot.revision);
           set((s) => ({
             messages: loaded,
             sessionMessages: { ...s.sessionMessages, [activeSessionId]: loaded },

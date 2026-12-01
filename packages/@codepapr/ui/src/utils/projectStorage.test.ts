@@ -11,7 +11,7 @@ interface DeferredWrite {
 const { invokeMock } = vi.hoisted(() => ({
   invokeMock: vi.fn<
     (command: string, payload?: Record<string, unknown>) => Promise<
-      { stateJson: string | null; dbPath: string } | { messagesJson: string } | void
+      { stateJson: string | null; dbPath: string } | { messagesJson: string; revision: string } | { revision: string } | void
     >
   >(async () => undefined),
 }));
@@ -212,35 +212,44 @@ describe('projectStorage', () => {
     expect(loaded.skillEnabledById).toEqual({ search: false });
   });
 
-  it('skips replaying the unchanged desktop transcript after an external CLI turn', async () => {
+  it('keeps a CLI turn when unchanged or dirty desktop history uses an older revision', async () => {
     const { loadSessionMessages, rememberLoadedMessageBatch, saveMessageBatch } = await import('./projectStorage');
     const workspace = '/tmp/codepapr-test';
     const sessionId = 'session-1';
+    const session = buildSnapshot([]).sessions[0]!;
     const original = buildSnapshot(['Desktop saw this turn']).sessionMessages[sessionId]!;
     const external = buildSnapshot(['Desktop saw this turn', 'New CLI answer']).sessionMessages[sessionId]!;
     let storedMessagesJson = JSON.stringify(original);
+    let storedRevision = 'desktop-read';
     invokeMock.mockImplementation(async (command, payload) => {
-      if (command === 'load_session_messages') return { messagesJson: storedMessagesJson };
+      if (command === 'load_session_messages') return { messagesJson: storedMessagesJson, revision: storedRevision };
       if (command === 'save_message_batch') {
+        if (payload?.expectedRevision !== storedRevision) throw new Error('session-history-conflict');
         storedMessagesJson = String(payload?.messagesJson);
-        return;
+        return { revision: 'desktop-write' };
       }
       throw new Error(`Unexpected invoke call: ${command}`);
     });
 
     const desktop = await loadSessionMessages(` ${workspace} `, sessionId);
-    rememberLoadedMessageBatch(` ${workspace} `, sessionId, desktop);
+    rememberLoadedMessageBatch(` ${workspace} `, sessionId, desktop.messages, desktop.revision);
     storedMessagesJson = JSON.stringify(external);
+    storedRevision = 'cli-write';
     // An unaccepted read must not replace the visible desktop baseline.
     await loadSessionMessages(workspace, sessionId);
-    const unchanged = desktop.map(({ timestamp, content, role, id }) => ({ timestamp, content, role, id }));
-    const written = await saveMessageBatch(workspace, sessionId, unchanged);
-    expect(JSON.parse(storedMessagesJson)).toEqual(external);
+    const unchanged = desktop.messages.map(({ timestamp, content, role, id }) => ({ timestamp, content, role, id }));
+    const written = await saveMessageBatch(workspace, session, unchanged);
     expect(invokeMock.mock.calls).toEqual([
       ['load_session_messages', { workspacePath: workspace, sessionId }],
       ['load_session_messages', { workspacePath: workspace, sessionId }],
     ]);
-    expect(written).toBe(false);
+    expect(written).toEqual({ revision: 'desktop-read', changed: false });
+
+    await expect(saveMessageBatch(workspace, session, [])).rejects.toThrow('session-history-conflict');
+    await expect(saveMessageBatch(workspace, session, [])).rejects.toThrow('session-history-conflict');
+    expect(invokeMock.mock.calls.slice(2).map(([, payload]) => payload?.expectedRevision))
+      .toEqual(['desktop-read', 'desktop-read']);
+    expect(JSON.parse(storedMessagesJson)).toEqual(external);
   });
 
   it('writes changed and empty transcripts and scopes no-op detection to workspace and session', async () => {
@@ -249,37 +258,59 @@ describe('projectStorage', () => {
     const otherWorkspace = '/tmp/codepapr-other';
     const sessionId = 'session-1';
     const otherSession = 'session-2';
+    const session = buildSnapshot([]).sessions[0]!;
     const original = buildSnapshot(['Original']).sessionMessages[sessionId]!;
     const changed = buildSnapshot(['Changed']).sessionMessages[sessionId]!;
-    invokeMock.mockResolvedValue(undefined);
+    invokeMock.mockImplementation(async () => ({ revision: `rev-${invokeMock.mock.calls.length}` }));
 
-    expect(await saveMessageBatch(workspace, sessionId, original)).toBe(true);
-    expect(await saveMessageBatch(workspace, sessionId, original)).toBe(false);
-    expect(await saveMessageBatch(otherWorkspace, sessionId, original)).toBe(true);
-    expect(await saveMessageBatch(workspace, otherSession, original)).toBe(true);
-    expect(await saveMessageBatch(workspace, sessionId, changed)).toBe(true);
-    expect(await saveMessageBatch(workspace, sessionId, [])).toBe(true);
-    expect(await saveMessageBatch(workspace, sessionId, [])).toBe(false);
+    expect(await saveMessageBatch(workspace, session, original)).toEqual({ revision: 'rev-1', changed: true });
+    expect(await saveMessageBatch(workspace, session, original)).toEqual({ revision: 'rev-1', changed: false });
+    expect(await saveMessageBatch(otherWorkspace, session, original)).toEqual({ revision: 'rev-2', changed: true });
+    expect(await saveMessageBatch(workspace, { ...session, id: otherSession }, original))
+      .toEqual({ revision: 'rev-3', changed: true });
+    expect(await saveMessageBatch(workspace, session, changed)).toEqual({ revision: 'rev-4', changed: true });
+    expect(await saveMessageBatch(workspace, session, [])).toEqual({ revision: 'rev-5', changed: true });
+    expect(await saveMessageBatch(workspace, session, [])).toEqual({ revision: 'rev-5', changed: false });
 
     const writes = invokeMock.mock.calls.map(([command, payload]) => [
-      command, payload?.workspacePath, payload?.sessionId, JSON.parse(String(payload?.messagesJson)),
+      command, payload?.workspacePath, payload?.sessionId, payload?.expectedRevision, JSON.parse(String(payload?.messagesJson)),
     ]);
     expect(writes).toEqual([
-      ['save_message_batch', workspace, sessionId, original],
-      ['save_message_batch', otherWorkspace, sessionId, original],
-      ['save_message_batch', workspace, otherSession, original],
-      ['save_message_batch', workspace, sessionId, changed],
-      ['save_message_batch', workspace, sessionId, []],
+      ['save_message_batch', workspace, sessionId, null, original],
+      ['save_message_batch', otherWorkspace, sessionId, null, original],
+      ['save_message_batch', workspace, otherSession, null, original],
+      ['save_message_batch', workspace, sessionId, 'rev-1', changed],
+      ['save_message_batch', workspace, sessionId, 'rev-4', []],
     ]);
   });
 
   it('retries a failed transcript write even when the next payload is unchanged', async () => {
     const { saveMessageBatch } = await import('./projectStorage');
-    const messages = buildSnapshot(['Needs retry']).sessionMessages['session-1']!;
-    invokeMock.mockRejectedValueOnce(new Error('disk full')).mockResolvedValueOnce(undefined);
+    const snapshot = buildSnapshot(['Needs retry']);
+    const session = snapshot.sessions[0]!;
+    const messages = snapshot.sessionMessages[session.id]!;
+    invokeMock.mockRejectedValueOnce(new Error('disk full')).mockResolvedValueOnce({ revision: 'retry' });
 
-    await expect(saveMessageBatch('/tmp/codepapr-test', 'session-1', messages)).rejects.toThrow('disk full');
-    expect(await saveMessageBatch('/tmp/codepapr-test', 'session-1', messages)).toBe(true);
+    await expect(saveMessageBatch('/tmp/codepapr-test', session, messages)).rejects.toThrow('disk full');
+    expect(await saveMessageBatch('/tmp/codepapr-test', session, messages))
+      .toEqual({ revision: 'retry', changed: true });
     expect(invokeMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not rebase a queued desktop save onto a later accepted reload', async () => {
+    const { captureMessageBatchBaseline, rememberLoadedMessageBatch, saveMessageBatch } = await import('./projectStorage');
+    const workspace = '/tmp/codepapr-test';
+    const snapshot = buildSnapshot(['Original']);
+    const session = snapshot.sessions[0]!;
+    const original = snapshot.sessionMessages[session.id]!;
+    const reloaded = buildSnapshot(['Original', 'Later CLI turn']).sessionMessages[session.id]!;
+
+    rememberLoadedMessageBatch(workspace, session.id, original, 'original-revision');
+    const queued = captureMessageBatchBaseline(workspace, session.id);
+    rememberLoadedMessageBatch(workspace, session.id, reloaded, 'cli-revision');
+
+    await expect(saveMessageBatch(workspace, session, [], queued)).rejects.toThrow('session-history-conflict');
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(await saveMessageBatch(workspace, session, reloaded)).toEqual({ revision: 'cli-revision', changed: false });
   });
 });

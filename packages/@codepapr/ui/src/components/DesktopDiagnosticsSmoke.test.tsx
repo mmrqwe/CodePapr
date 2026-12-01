@@ -378,7 +378,7 @@ beforeEach(() => {
       return { metaJson: '{}' };
     }
     if (command === 'load_session_messages') {
-      return { messagesJson: '[]' };
+      return { messagesJson: '[]', revision: null };
     }
     if (command === 'load_all_session_messages') {
       return { messagesBySessionJson: '{}' };
@@ -392,12 +392,14 @@ beforeEach(() => {
     if (command === 'cache_get') {
       return null;
     }
+    if (command === 'save_message_batch') {
+      return { revision: 'sample-revision' };
+    }
     if (
       command === 'start_workspace_watcher' ||
       command === 'stop_workspace_watcher' ||
       command === 'grant_workspace_asset_scope' ||
       command === 'save_session' ||
-      command === 'save_message_batch' ||
       command === 'save_project_meta' ||
       command === 'save_project_state' ||
       command === 'delete_session' ||

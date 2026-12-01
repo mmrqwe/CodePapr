@@ -415,13 +415,14 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             markCompactionInFlight(compactionId);
           }
           try {
-            saveCurrentProjectState(get());
-            await waitForPendingProjectStateSave(workspace);
+            const historyRevision = await saveCurrentProjectState(get(), { acknowledgeSessionId: sessionId });
+            if (!historyRevision) throw new Error('Checkpoint history could not be saved');
             const result = await commitContextCheckpoint({
               workspacePath: workspace,
               sessionId,
               messages,
               trigger,
+              expectedHistoryRevision: historyRevision,
             });
             if (compactionId) {
               clearCompactionInFlight(compactionId);
@@ -1003,12 +1004,10 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
               // 读前排空挂起保存队列，避免重载读到旧数据（与 openWorkspace 对齐）。
               await waitForPendingProjectStateSave(workspacePath);
               ensureNotStopped();
-              const reloaded = await hydrateImageMessages(
-                workspacePath,
-                await loadSessionMessages(workspacePath, guardSid)
-              );
+              const snapshot = await loadSessionMessages(workspacePath, guardSid);
+              const reloaded = await hydrateImageMessages(workspacePath, snapshot.messages);
               ensureNotStopped();
-              rememberLoadedMessageBatch(workspacePath, guardSid, reloaded.map(sanitizeMessageForPersistence));
+              rememberLoadedMessageBatch(workspacePath, guardSid, reloaded.map(sanitizeMessageForPersistence), snapshot.revision);
               set((s) => ({
                 messages: s.activeSessionId === guardSid ? reloaded : s.messages,
                 sessionMessages: { ...s.sessionMessages, [guardSid]: reloaded },

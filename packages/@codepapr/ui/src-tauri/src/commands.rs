@@ -86,7 +86,7 @@ pub async fn save_project_state(
 
 #[tauri::command]
 pub async fn save_session(app: AppHandle, workspace_path: String, session_json: String) -> Result<(), String> {
-    rpc_ok(&app, "db/saveSession", json!({ "workspacePath": workspace_path, "sessionJson": session_json })).await
+    rpc_ok(&app, "db/updateSession", json!({ "workspacePath": workspace_path, "sessionJson": session_json })).await
 }
 
 #[tauri::command]
@@ -119,12 +119,16 @@ pub async fn save_message_batch(
     app: AppHandle,
     workspace_path: String,
     session_id: String,
+    session_json: String,
     messages_json: String,
-) -> Result<(), String> {
-    rpc_ok(&app, "db/saveMessageBatch", json!({
+    expected_revision: Value,
+) -> Result<Value, String> {
+    rpc(&app, "db/saveDesktopSession", json!({
         "workspacePath": workspace_path,
         "sessionId": session_id,
+        "sessionJson": session_json,
         "messagesJson": messages_json,
+        "expectedRevision": expected_revision,
     })).await
 }
 
@@ -134,7 +138,7 @@ pub async fn load_session_messages(
     workspace_path: String,
     session_id: String,
 ) -> Result<Value, String> {
-    rpc(&app, "db/loadSessionMessages", json!({ "workspacePath": workspace_path, "sessionId": session_id })).await
+    rpc(&app, "db/loadSessionSnapshot", json!({ "workspacePath": workspace_path, "sessionId": session_id })).await
 }
 
 #[tauri::command]
@@ -189,6 +193,7 @@ pub async fn save_context_surface(
     compaction_id: Option<String>,
     render_params_json: String,
     nodes_json: String,
+    expected_history_revision: Option<String>,
 ) -> Result<(), String> {
     rpc_ok(&app, "db/saveContextSurface", json!({
         "workspacePath": workspace_path,
@@ -198,6 +203,7 @@ pub async fn save_context_surface(
         "compactionId": compaction_id,
         "renderParamsJson": render_params_json,
         "nodesJson": nodes_json,
+        "expectedHistoryRevision": expected_history_revision,
     })).await
 }
 

@@ -395,6 +395,14 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
             opt_bool(&params, "purgeDeletedContent"),
         )?),
         "db/saveSession" => { codepapr_core::db::save_session(require_workspace(ctx, &params)?, require_string(&params, "sessionJson")?)?; Ok(json!({ "ok": true })) }
+        "db/updateSession" => {
+            let workspace = require_workspace(ctx, &params)?;
+            let session_json = require_string(&params, "sessionJson")?;
+            codepapr_core::shared::run_blocking_workspace_task(move || {
+                codepapr_core::db::update_session(workspace, session_json)
+            }).await?;
+            Ok(json!({ "ok": true }))
+        }
         "db/loadSessions" => json_ok(codepapr_core::db::load_sessions(require_workspace(ctx, &params)?)?),
         "db/loadArchivedSessions" => json_ok(codepapr_core::db::load_archived_sessions(require_workspace(ctx, &params)?)?),
         "db/archiveSession" => { codepapr_core::db::archive_session(require_workspace(ctx, &params)?, require_string(&params, "sessionId")?)?; Ok(json!({ "ok": true })) }
@@ -411,13 +419,7 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
             json_ok(snapshot)
         }
         "db/saveSessionSnapshot" => {
-            let expected_revision = match params.get("expectedRevision") {
-                Some(Value::Null) => None,
-                Some(Value::String(value)) if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
-                    Some(value.clone())
-                }
-                _ => return Err("expectedRevision must be a session revision or null".into()),
-            };
+            let expected_revision = parse_session_revision(&params, "expectedRevision", false)?;
             let workspace = require_workspace(ctx, &params)?;
             let session_id = require_string(&params, "sessionId")?;
             let session_json = require_string(&params, "sessionJson")?;
@@ -427,6 +429,17 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
             }).await?;
             Ok(json!({ "ok": true }))
         }
+        "db/saveDesktopSession" => {
+            let expected_revision = parse_session_revision(&params, "expectedRevision", false)?;
+            let workspace = require_workspace(ctx, &params)?;
+            let session_id = require_string(&params, "sessionId")?;
+            let session_json = require_string(&params, "sessionJson")?;
+            let messages_json = require_string(&params, "messagesJson")?;
+            let revision = codepapr_core::shared::run_blocking_workspace_task(move || {
+                codepapr_core::db::save_desktop_session(workspace, session_id, session_json, messages_json, expected_revision)
+            }).await?;
+            Ok(json!({ "revision": revision }))
+        }
         "db/loadAllSessionMessages" => json_ok(codepapr_core::db::load_all_session_messages(require_workspace(ctx, &params)?)?),
         "db/aggregateToolUsage" => json_ok(codepapr_core::db::aggregate_tool_usage(require_workspace(ctx, &params)?)?),
         "db/aggregateSessionRuntime" => json_ok(codepapr_core::db::aggregate_session_runtime(require_workspace(ctx, &params)?)?),
@@ -434,9 +447,28 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
         "db/loadProjectMeta" => json_ok(codepapr_core::db::load_project_meta(require_workspace(ctx, &params)?, require_string(&params, "key")?)?),
         "db/loadAllProjectMeta" => json_ok(codepapr_core::db::load_all_project_meta(require_workspace(ctx, &params)?)?),
         "db/loadContextSurface" => json_ok(codepapr_core::db::load_context_surface(require_workspace(ctx, &params)?, require_string(&params, "sessionId")?, opt_i64(&params, "generation"))?),
-        "db/saveContextSurface" => { codepapr_core::db::save_context_surface(require_workspace(ctx, &params)?, require_string(&params, "sessionId")?, opt_i64(&params, "generation").unwrap_or(0), opt_i64(&params, "parentGeneration"), opt_string(&params, "compactionId"), require_string(&params, "renderParamsJson")?, require_string(&params, "nodesJson")?)?; Ok(json!({ "ok": true })) }
+        "db/saveContextSurface" => {
+            let workspace = require_workspace(ctx, &params)?;
+            let session_id = require_string(&params, "sessionId")?;
+            let revision = parse_session_revision(&params, "expectedHistoryRevision", true)?;
+            codepapr_core::shared::run_blocking_workspace_task(move || {
+                codepapr_core::db::save_context_surface(
+                    workspace, session_id,
+                    opt_i64(&params, "generation").unwrap_or(0), opt_i64(&params, "parentGeneration"),
+                    opt_string(&params, "compactionId"), require_string(&params, "renderParamsJson")?,
+                    require_string(&params, "nodesJson")?, revision,
+                )
+            }).await?;
+            Ok(json!({ "ok": true }))
+        }
         "db/discardContextSurfacesFromGeneration" => { codepapr_core::db::discard_context_surfaces_from_generation(require_workspace(ctx, &params)?, require_string(&params, "sessionId")?, opt_i64(&params, "fromGeneration").unwrap_or(0))?; Ok(json!({ "ok": true })) }
-        "db/commitContextCompaction" => json_ok(codepapr_core::db::commit_context_compaction(require_workspace(ctx, &params)?, require_string(&params, "requestJson")?)?),
+        "db/commitContextCompaction" => {
+            let workspace = require_workspace(ctx, &params)?;
+            let request_json = require_string(&params, "requestJson")?;
+            json_ok(codepapr_core::shared::run_blocking_workspace_task(move || {
+                codepapr_core::db::commit_context_compaction(workspace, request_json)
+            }).await?)
+        }
         "db/markContextCompactionFailed" => { codepapr_core::db::mark_context_compaction_failed(require_workspace(ctx, &params)?, require_string(&params, "failureJson")?)?; Ok(json!({ "ok": true })) }
         "db/loadContextCompactions" => json_ok(codepapr_core::db::load_context_compactions(require_workspace(ctx, &params)?, require_string(&params, "sessionId")?, opt_i64(&params, "limit"))?),
         "db/saveCheckpointRecord" => { codepapr_core::db::save_checkpoint_record(require_workspace(ctx, &params)?, require_string(&params, "sessionId")?, require_string(&params, "messageId")?, require_string(&params, "sha")?, require_string(&params, "label")?, opt_i64(&params, "fileCount").unwrap_or(0))?; Ok(json!({ "ok": true })) }
@@ -620,6 +652,19 @@ fn require_string(params: &Value, camel: &str) -> Result<String, String> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| format!("Missing required string parameter: {camel}"))
+}
+
+fn parse_session_revision(params: &Value, name: &str, optional: bool) -> Result<Option<String>, String> {
+    match pget(params, name) {
+        Some(Value::Null) => Ok(None),
+        None if optional => Ok(None),
+        Some(Value::String(value))
+            if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            Ok(Some(value.clone()))
+        }
+        _ => Err(format!("{name} must be a session revision or null")),
+    }
 }
 
 fn opt_string(params: &Value, camel: &str) -> Option<String> {

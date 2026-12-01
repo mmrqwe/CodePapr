@@ -2303,6 +2303,7 @@ describe('ChatPanel', () => {
 
     // 重试成功：横幅消失、消息恢复
     invokeMock.mockResolvedValueOnce({
+      revision: 'history-revision',
       messagesJson: JSON.stringify([
         { id: 'user-1', role: 'user', content: '把回复布局改成 VS Code 那样', timestamp: 1 },
       ]),
