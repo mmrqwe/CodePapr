@@ -28,20 +28,30 @@ async function fetchJson<T>(url: string): Promise<T> {
 
 function mapOfficialRegistry(entry: RegistryServerEntry): MarketMCPListing {
   const server = entry.server;
-  const firstRemote = server.remotes?.find((remote) =>
+  const remotes = (server.remotes ?? []).filter((remote) =>
     (remote.type === 'streamable-http' || remote.type === 'sse') && remote.url?.trim()
   );
-  const supportedPackage = server.packages?.find((pkg) => computeCommand(pkg));
-  const firstPkg = supportedPackage ?? (firstRemote ? undefined : server.packages?.[0]);
+  const readyRemote = remotes.find(isReadyRemote);
+  const firstRemote = readyRemote ?? remotes[0];
+  const supportedPackages = (server.packages ?? []).filter((pkg) => computeCommand(pkg));
+  const readyPackage = supportedPackages.find((pkg) => pkg.identifier?.trim()
+    && !computeArgs(pkg).missingRequired && !needsPackageEnvironment(pkg)
+    && (!pkg.transport || pkg.transport.type === 'stdio' || isReadyRemote(pkg.transport)));
+  // Keep package precedence for ready routes. A ready alternative outranks a route that still needs input.
+  const fallbackPackage = supportedPackages[0] ?? (firstRemote ? undefined : server.packages?.[0]);
+  const firstPkg = readyPackage ?? (readyRemote ? undefined : fallbackPackage);
 
-  const transport = firstPkg?.transport ?? firstRemote ?? { type: 'stdio' as const };
+  const transport = (firstPkg ? firstPkg.transport : firstRemote) ?? { type: 'stdio' as const };
 
   const command = firstPkg ? computeCommand(firstPkg) : '';
   const argsResult = firstPkg ? computeArgs(firstPkg) : { args: '', missingRequired: false };
   const url = transport.url ?? '';
   const unmappedRuntime = Boolean(firstPkg && !command);
-  const missingRemoteConfig = !firstPkg && (!firstRemote || remoteRequiresConfiguration(firstRemote));
-  const needsManualConfig = unmappedRuntime || argsResult.missingRequired || missingRemoteConfig;
+  const missingEnvironment = firstPkg ? needsPackageEnvironment(firstPkg) : false;
+  const missingRemoteConfig = firstPkg
+    ? transport.type !== 'stdio' && !isReadyRemote(transport)
+    : !isReadyRemote(firstRemote);
+  const needsManualConfig = unmappedRuntime || argsResult.missingRequired || missingRemoteConfig || missingEnvironment;
 
   return {
     id: server.name.replace(/[./]/g, '_'),
@@ -71,6 +81,7 @@ function mapOfficialRegistry(entry: RegistryServerEntry): MarketMCPListing {
       ? `Unsupported package type '${firstPkg?.registryType}'. Install then configure the command in MCP Settings.`
       : missingRemoteConfig
         ? 'Complete the remote URL and required headers in MCP Settings.'
+        : missingEnvironment ? 'Complete the required environment variables in MCP Settings.'
         : argsResult.missingRequired ? 'Complete the required arguments in MCP Settings.' : '',
   };
 }
@@ -91,6 +102,23 @@ function remoteRequiresConfiguration(remote: RegistryTransport): boolean {
       const value = (header.value ?? header.default ?? '').trim();
       return header.isRequired && (!value || looksLikeTemplate(value));
     })
+  );
+}
+
+function isReadyRemote(remote: RegistryTransport | undefined): boolean {
+  if (!remote?.url || (remote.type !== 'streamable-http' && remote.type !== 'sse')
+    || remoteRequiresConfiguration(remote)) return false;
+  try {
+    const protocol = new URL(remote.url).protocol;
+    return protocol === 'https:' || protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function needsPackageEnvironment(pkg: RegistryPackage): boolean {
+  return (pkg.environmentVariables ?? []).some(({ isRequired, default: value }) =>
+    isRequired && (!value?.trim() || looksLikeTemplate(value))
   );
 }
 
@@ -167,11 +195,13 @@ export function computeCommand(pkg?: RegistryPackage): string {
 
 export function computeArgs(pkg?: RegistryPackage): { args: string; missingRequired: boolean } {
   if (!pkg) return { args: '', missingRequired: false };
+  const identifier = pkg.identifier?.trim();
+  if (!identifier) return { args: '', missingRequired: true };
   const runtime = flattenRegistryArgs(pkg.runtimeArguments);
   const pack = flattenRegistryArgs(pkg.packageArguments);
   const missingRequired = runtime.missingRequired || pack.missingRequired;
   const command = computeCommand(pkg);
-  const { identifier, version } = pkg;
+  const { version } = pkg;
   const hasPackagePin = identifier.includes('@', identifier.startsWith('@') ? 1 : 0);
   const packageSpec = (command === 'npx' || command === 'uvx') && version &&
     /^[0-9][\w.+-]*$/.test(version) && !hasPackagePin ? `${identifier}@${version}` : identifier;
@@ -195,7 +225,7 @@ export function computeArgs(pkg?: RegistryPackage): { args: string; missingRequi
     parts.push(...pack.parts);
   } else {
     parts.push(...runtime.parts);
-    if (pkg.identifier) parts.push(pkg.identifier);
+    parts.push(identifier);
     parts.push(...pack.parts);
   }
   return { args: parts.join(' '), missingRequired };
@@ -240,7 +270,7 @@ export async function fetchOfficialRegistry(cursor?: string, search?: string): P
   if (query) params.set('search', query);
   const url = `${OFFICIAL_REGISTRY_URL}?${params.toString()}`;
 
-  const ck = `official_active_${query || 'all'}_${cursor || 'page1'}`;
+  const ck = `official_ready_route_${query || 'all'}_${cursor || 'page1'}`;
   const cached = await cacheGet<Awaited<ReturnType<typeof fetchOfficialRegistry>>>(cacheKey(ck));
   if (cached) return cached;
 

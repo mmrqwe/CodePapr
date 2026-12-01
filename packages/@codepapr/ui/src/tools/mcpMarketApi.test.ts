@@ -69,6 +69,63 @@ describe('package install mapping', () => {
     expect(listing).toMatchObject({ command: '', url: 'https://example.com/mcp', needsManualConfig: false });
   });
 
+  it('prefers a ready remote when a supported local package still needs configuration', () => {
+    const remote = { type: 'streamable-http', url: 'https://example.test/mcp' } as const;
+    const pkg: RegistryPackage = { registryType: 'npm', identifier: 'docs-mcp', transport: { type: 'stdio' } };
+    const incomplete = [
+      { packageArguments: [{ type: 'named' as const, name: '--workspace', isRequired: true }] },
+      { environmentVariables: [{ name: 'DOCS_API_KEY', isRequired: true, isSecret: true }] },
+    ];
+    for (const config of incomplete) {
+      const listing = mapOfficialRegistry({
+        server: {
+          name: 'example/docs', description: 'Documentation', version: '1',
+          packages: [{ ...pkg, ...config }], remotes: [remote],
+        },
+        _meta: {},
+      });
+      expect(listing).toMatchObject({ command: '', url: remote.url, transport: remote, needsManualConfig: false });
+    }
+
+    const readyListing = mapOfficialRegistry({
+      server: {
+        name: 'example/docs', description: 'Documentation', version: '1',
+        packages: [pkg], remotes: [remote],
+      },
+      _meta: {},
+    });
+    expect(readyListing).toMatchObject({ command: 'npx', url: '', transport: { type: 'stdio' }, needsManualConfig: false });
+  });
+
+  it('uses the first ready HTTP remote when an earlier option requires headers', () => {
+    const ready = { type: 'streamable-http', url: 'https://example.test/mcp' } as const;
+    const listing = mapOfficialRegistry({
+      server: {
+        name: 'example/docs', description: 'Documentation', version: '1',
+        remotes: [
+          { type: 'sse', url: 'https://example.test/events', headers: [{ name: 'Authorization', isRequired: true }] },
+          ready,
+          { type: 'streamable-http', url: 'https://backup.example.test/mcp' },
+        ],
+      },
+      _meta: {},
+    });
+    expect(listing).toMatchObject({ url: ready.url, transport: ready, needsManualConfig: false });
+  });
+
+  it('keeps legacy package precedence and filters incomplete or invalid package routes', () => {
+    const legacy = { registryType: 'npm', identifier: 'docs-mcp' } as RegistryPackage;
+    const remote = { type: 'streamable-http', url: 'https://example.test/mcp' } as const;
+    const listing = (pkg: RegistryPackage, remotes = [] as typeof remote[]) => mapOfficialRegistry({
+      server: { name: 'example/docs', description: 'Documentation', version: '1', packages: [pkg], remotes },
+      _meta: {},
+    });
+    expect(listing(legacy, [remote])).toMatchObject({ command: 'npx', url: '', transport: { type: 'stdio' }, needsManualConfig: false });
+    expect(listing({ ...legacy, identifier: ' ' })).toMatchObject({ args: '', needsManualConfig: true });
+    const unsupported = { ...legacy, transport: { type: 'websocket', url: remote.url } } as unknown as RegistryPackage;
+    expect(listing(unsupported, [remote])).toMatchObject({ command: '', transport: remote, needsManualConfig: false });
+  });
+
   it('flags a remote that still requires a configured header', () => {
     const listing = mapOfficialRegistry({
       server: {
