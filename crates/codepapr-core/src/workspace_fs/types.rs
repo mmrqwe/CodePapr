@@ -61,6 +61,8 @@ pub struct WriteFileResult {
     /// 非 UTF-8（或带 BOM）文件按原编码回写时的编码标识
     pub(crate) encoding: Option<String>,
     pub(crate) change: WriteFileChangeSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) written_revision: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

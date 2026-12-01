@@ -244,10 +244,16 @@ export interface HarnessRunPayload {
 
 export type HarnessMemoryOperation =
   | { kind: 'read' }
-  | { kind: 'write'; content: string; expectedContent: string | null; deadlineUnixMs?: number };
+  | {
+      kind: 'write';
+      content: string;
+      expectedContent: string | null;
+      expectedRevision?: string;
+      deadlineUnixMs?: number;
+    };
 
 export type HarnessMemoryReply =
-  | { ok: true; content?: string | null }
+  | { ok: true; content?: string | null; revision?: string }
   | { ok: false; reason: 'conflict' | 'expired' | 'unavailable' };
 
 export type HarnessEventName =

@@ -111,7 +111,7 @@ import { finalizeCancelledToolInvocations } from './internals/messageMutators';
 import { useGoalStore } from './goalStore';
 import { upsertRecentWorkspace, sortRecentWorkspaces } from './internals/recentWorkspaces';
 import { toast } from './toastStore';
-import { applySessionCharacterMap, syncActiveCharacterFromSession } from './charactersStore';
+import { applySessionCharacterMap, syncActiveCharacterFromSession, useCharactersStore } from './charactersStore';
 import type {
   AgentActions,
   AgentState,
@@ -468,6 +468,7 @@ export function createWorkspaceResetPatch(path: string = '') {
     _agentPromptKey: null,
     _agentSessionId: null,
     _appAgent: null,
+    _latestContextSnapshot: null,
     _sessionInputState: {},
     _editHistory: new EditHistory(),
     _projectRulesSection: '',
@@ -1132,12 +1133,18 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
       computeContextSnapshot: async () => {
         const { workspacePath, activeSessionId, sessionMessages, sessions, settings, _currentMode: mode } = get();
         if (!activeSessionId || !workspacePath) return;
+        const workspaceSeq = openWorkspaceSeq;
+        const isCurrent = () => workspaceSeq === openWorkspaceSeq && get().workspacePath === workspacePath
+          && get().activeSessionId === activeSessionId;
         const readMemory = createSessionProjectMemoryReader(workspacePath, activeSessionId);
         const normalizedSettings = normalizeSettings(settings);
         const characterPrompt = captureSessionCharacterPrompt(normalizedSettings, sessions, activeSessionId, mode);
+        const roleUnresolved = !characterPrompt && mode === 'agent' && normalizedSettings.experimentalCharacters &&
+          !useCharactersStore.getState().loaded && sessions.some((session) => session.id === activeSessionId && session.activeCharacterId);
         // 读前排空挂起保存：surface 缓存由保存流程（maintainContextSurface）
         // 维护，未落库时水合会拿到过期节点，Inspector 与实际重建上下文不一致。
         await waitForPendingProjectStateSave(workspacePath);
+        if (!isCurrent()) return;
         const messages = sessionMessages[activeSessionId] ?? [];
         const rulesSection = get()._projectRulesSection;
         const skillDefinitions = get()._skillDefinitions;
@@ -1161,9 +1168,10 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
           // 无 ProjectGraph 缓存：跳过
         }
 
-        const memorySection = normalizedSettings.agentToolProfile === 'minimal'
+        const memorySection = normalizedSettings.agentToolProfile === 'minimal' || characterPrompt?.roleplay || roleUnresolved
           ? undefined
           : await readMemory();
+        if (!isCurrent()) return;
 
         let mcpToolDefinitions: IToolDefinition[] = [];
         let mcpToolMappings: Array<{ serverId: string; toolName: string; displayName: string }> = [];
@@ -1281,8 +1289,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
           // surface 观测失败不阻塞上下文快照
         }
 
-        const current = get();
-        if (current.workspacePath === workspacePath && current.activeSessionId === activeSessionId) {
+        if (isCurrent()) {
           set({ _latestContextSnapshot: { sessionId: activeSessionId, snapshot } });
         }
       },

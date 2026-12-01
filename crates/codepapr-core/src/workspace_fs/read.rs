@@ -1,9 +1,11 @@
 use std::fs;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use serde::Serialize;
 
+use crate::memory_write_seq::{self, MemoryGeneration};
 use crate::shared::{
     canonical_workspace, parse_workspace_path_input, path_is_same_or_child, relative_string,
     resolve_existing_path, run_blocking_workspace_task, PathLocationInput,
@@ -32,12 +34,70 @@ pub(crate) fn read_memory_file_impl(
     for_editor: bool,
 ) -> Result<Option<String>, String> {
     let workspace = canonical_workspace(workspace_path)?;
+    let Some(target) = locate_memory_file(&workspace, audit_log)? else { return Ok(None) };
+    // Older builds could write an oversized file. The editor needs its full
+    // contents for a conditional repair, while prompts and the audit log stay bounded.
+    let max_bytes = if for_editor && !audit_log { MAX_READ_BYTES } else { MAX_PROJECT_MEMORY_BYTES };
+    read_memory_text(&workspace, &target, max_bytes).map(Some)
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemoryFileSnapshot {
+    pub content: Option<String>,
+    pub revision: String,
+}
+
+pub async fn read_memory_file_snapshot(
+    workspace_path: String,
+    for_editor: bool,
+) -> Result<MemoryFileSnapshot, String> {
+    run_blocking_workspace_task(move || read_memory_file_snapshot_impl(&workspace_path, for_editor)).await
+}
+
+pub(crate) fn read_memory_file_snapshot_impl(workspace_path: &str, for_editor: bool) -> Result<MemoryFileSnapshot, String> {
+    let workspace = canonical_workspace(workspace_path)?;
+    // Legacy seeding takes the writer lock itself. Resolve it before opening
+    // an existing lock for the snapshot.
+    locate_memory_file(&workspace, false)?;
+    let directory = workspace.join(".CodePapr");
+    let target = directory.join("MEMORY.md");
+    let max_bytes = if for_editor { MAX_READ_BYTES } else { MAX_PROJECT_MEMORY_BYTES };
+    let read_bytes = || match fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.is_file() => read_memory_bytes(&workspace, &target, max_bytes).map(Some),
+        Ok(_) => Err("Invalid project memory file".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("Could not access project memory file: {err}")),
+    };
+    let read_locked = |mut lock: fs::File| -> Result<_, String> {
+        let generation = memory_write_seq::current(&mut lock)
+            .map_err(|err| format!("Could not read project memory generation: {err}"))?;
+        Ok((read_bytes()?, generation))
+    };
+    let try_lock = || super::write::lock_existing_memory_directory(&workspace, &directory);
+    let (bytes, generation) = if let Some(lock) = try_lock()? {
+        read_locked(lock)?
+    } else {
+        let bytes = read_bytes()?;
+        // A first writer creates the lock. Recheck after reading so old
+        // projects and missing memory can be snapshotted without creating it.
+        if let Some(lock) = try_lock()? {
+            read_locked(lock)?
+        } else {
+            (bytes, MemoryGeneration::default())
+        }
+    };
+    let revision = memory_write_seq::revision(&workspace, generation, bytes.as_deref());
+    let content = bytes.map(|bytes| decode_memory_text(bytes, max_bytes)).transpose()?;
+    Ok(MemoryFileSnapshot { content, revision })
+}
+
+fn locate_memory_file(workspace: &Path, audit_log: bool) -> Result<Option<PathBuf>, String> {
     let (directories, name): (&[&str], _) = if audit_log {
         (&[".CodePapr", "logs"], "memory-curator.log")
     } else {
         (&[".CodePapr"], "MEMORY.md")
     };
-    let mut target = workspace.clone();
+    let mut target = workspace.to_path_buf();
     for part in directories {
         target.push(part);
         match fs::symlink_metadata(&target) {
@@ -51,7 +111,7 @@ pub(crate) fn read_memory_file_impl(
     let mut metadata = fs::symlink_metadata(&target);
     if !audit_log
         && matches!(&metadata, Err(err) if err.kind() == std::io::ErrorKind::NotFound)
-        && crate::db::migrate_existing_legacy_project_memory(&workspace)?
+        && crate::db::migrate_existing_legacy_project_memory(workspace)?
     {
         metadata = fs::symlink_metadata(&target);
     }
@@ -61,10 +121,7 @@ pub(crate) fn read_memory_file_impl(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("Could not access project memory file: {err}")),
     }
-    // Older builds could write an oversized file. The editor needs its full
-    // contents for a conditional repair, while prompts and the audit log stay bounded.
-    let max_bytes = if for_editor && !audit_log { MAX_READ_BYTES } else { MAX_PROJECT_MEMORY_BYTES };
-    read_memory_text(&workspace, &target, max_bytes).map(Some)
+    Ok(Some(target))
 }
 
 /// Read the memory document without attempting a database migration.
@@ -73,6 +130,10 @@ pub(crate) fn read_bounded_memory_text(workspace: &std::path::Path, target: &std
 }
 
 fn read_memory_text(workspace: &std::path::Path, target: &std::path::Path, max_bytes: usize) -> Result<String, String> {
+    decode_memory_text(read_memory_bytes(workspace, target, max_bytes)?, max_bytes)
+}
+
+fn read_memory_bytes(workspace: &Path, target: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
     let metadata = fs::symlink_metadata(target)
         .map_err(|err| format!("Could not access project memory file: {err}"))?;
     if !metadata.is_file() {
@@ -89,7 +150,7 @@ fn read_memory_text(workspace: &std::path::Path, target: &std::path::Path, max_b
     file.take((max_bytes + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|err| format!("Could not read project memory file: {err}"))?;
-    decode_memory_text(bytes, max_bytes)
+    Ok(bytes)
 }
 
 pub(crate) fn decode_bounded_memory_text(bytes: Vec<u8>) -> Result<String, String> {

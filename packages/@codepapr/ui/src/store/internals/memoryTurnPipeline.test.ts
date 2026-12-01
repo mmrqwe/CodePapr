@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { sha256 } from '@codepapr/common';
 
 const { runMemoryCuratorMock, readMemoryMdMock, getMemoryMdPressureMock, invokeMock } = vi.hoisted(() => ({
   runMemoryCuratorMock: vi.fn(async (..._args: unknown[]): Promise<unknown> => ({ kind: 'nochange' })),
@@ -14,7 +15,10 @@ vi.mock('../../utils/memoryCuratorRunner', () => ({
 }));
 
 vi.mock('../../utils/memoryFile', () => ({
-  readMemoryMd: readMemoryMdMock,
+  readMemoryMdSnapshot: async () => {
+    const content = await readMemoryMdMock();
+    return { content, revision: sha256(JSON.stringify(content)) };
+  },
   getMemoryMdPressure: getMemoryMdPressureMock,
 }));
 
@@ -104,10 +108,12 @@ describe('交付卡点（多信号门）', () => {
     const call = runMemoryCuratorMock.mock.calls[0]![0] as {
       material: string;
       currentMd: string | null;
+      currentRevision: string;
     };
     expect(call.material).toContain('以后都必须用 pnpm');
     expect(call.material).toContain('明白，已记录');
     expect(call.currentMd).toContain('记忆');
+    expect(call.currentRevision).toBe(sha256(JSON.stringify(call.currentMd)));
     expect(getLastCuratorOutcome('/ws')).toMatchObject({ kind: 'nochange', trigger: 'turn' });
   });
 

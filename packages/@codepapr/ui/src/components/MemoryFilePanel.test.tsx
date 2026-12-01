@@ -16,6 +16,9 @@ Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
 
 describe('MemoryFilePanel workspace reads', () => {
   const text = getTranslation('en');
+  const firstRevision = '1'.repeat(64);
+  const secondRevision = '2'.repeat(64);
+  const thirdRevision = '3'.repeat(64);
   let root: Root;
   let container: HTMLDivElement;
 
@@ -45,7 +48,8 @@ describe('MemoryFilePanel workspace reads', () => {
   }
 
   it('keeps a same-workspace draft after a failed reload', async () => {
-    invokeMock.mockResolvedValueOnce('# Project A\n- Existing entry').mockRejectedValueOnce(Error('read failed'));
+    invokeMock.mockResolvedValueOnce({ content: '# Project A\n- Existing entry', revision: firstRevision })
+      .mockRejectedValueOnce(Error('read failed'));
     await act(async () => root.render(<MemoryFilePanel workspacePath="/a" lang="en" />));
     await editDraft('# Project A\n- Unsaved edit');
     expect(button(text.memoryFileSave).disabled).toBe(false);
@@ -56,14 +60,16 @@ describe('MemoryFilePanel workspace reads', () => {
 
   it('uses the persisted baseline for subsequent saves and preserves edits during an in-flight save', async () => {
     let disk = '# Project A\n- Existing entry\n';
+    let revision = firstRevision;
     let writeCount = 0;
     let finishFirstWrite!: () => void;
     const firstWrite = new Promise<void>((resolve) => { finishFirstWrite = resolve; });
     invokeMock.mockImplementation(async (method, args) => {
-      if (method === 'read_memory_file') return disk;
+      if (method === 'read_memory_file') return { content: disk, revision };
       if (writeCount++ === 0) await firstWrite;
       disk = (args as { content: string }).content;
-      return {};
+      revision = writeCount === 1 ? secondRevision : thirdRevision;
+      return { writtenRevision: revision };
     });
     await act(async () => root.render(<MemoryFilePanel workspacePath="/a" lang="en" />));
     const first = '# Project A\n- First edit';
@@ -78,16 +84,41 @@ describe('MemoryFilePanel workspace reads', () => {
 
     await act(async () => button(text.memoryFileSave).click());
     const writes = invokeMock.mock.calls.filter(([method]) => method === 'write_text_file');
+    expect(writes[0]?.[1]).toMatchObject({ expectedMemory: { revision: firstRevision } });
     expect(writes[1]?.[1]).toMatchObject({
-      expectedMemory: { content: `${first}\n` },
+      expectedMemory: { content: `${first}\n`, revision: secondRevision },
       content: `${second}\n`,
     });
     expect(container.querySelector('textarea')?.value).toBe(`${second}\n`);
     expect(button(text.memoryFileSave).disabled).toBe(true);
   });
 
+  it('retains the acknowledged revision when the file changes and returns to the same bytes', async () => {
+    let disk = '# Project A\n- Original file\n';
+    let revision = firstRevision;
+    invokeMock.mockImplementation(async (method, args) => {
+      if (method === 'read_memory_file') return { content: disk, revision };
+      disk = (args as { content: string }).content;
+      // Simulate an intervening A → B → A with the same contents the panel wrote.
+      revision = thirdRevision;
+      return { writtenRevision: secondRevision };
+    });
+    await act(async () => root.render(<MemoryFilePanel workspacePath="/revision-race" lang="en" />));
+    await editDraft('# Project A\n- First edit');
+    await act(async () => button(text.memoryFileSave).click());
+    expect(invokeMock.mock.calls.filter(([method]) => method === 'read_memory_file')).toHaveLength(2);
+
+    const newerDraft = '# Project A\n- Unsaved second edit';
+    await editDraft(newerDraft);
+    await act(async () => button(text.memoryFileSave).click());
+    expect(invokeMock.mock.calls.filter(([method]) => method === 'write_text_file')).toHaveLength(1);
+    expect(container.textContent).toContain(text.memoryFileConflict);
+    expect(container.querySelector('textarea')?.value).toBe(newerDraft);
+  });
+
   it('clears the old workspace content and disables save if the new read fails', async () => {
-    invokeMock.mockResolvedValueOnce('# Project A\n- Private entry').mockRejectedValueOnce(Error('read failed'));
+    invokeMock.mockResolvedValueOnce({ content: '# Project A\n- Private entry', revision: firstRevision })
+      .mockRejectedValueOnce(Error('read failed'));
     await act(async () => root.render(<MemoryFilePanel workspacePath="/a" lang="en" />));
     expect(container.querySelector('textarea')?.value).toContain('Private entry');
     await act(async () => root.render(<MemoryFilePanel workspacePath="/b" lang="en" />));
@@ -95,8 +126,8 @@ describe('MemoryFilePanel workspace reads', () => {
     expect(container.querySelector('textarea')?.readOnly).toBe(true);
     expect(button(text.memoryFileSave).disabled).toBe(true);
     expect(invokeMock.mock.calls).toEqual([
-      ['read_memory_file', { workspacePath: '/a', forEditor: true }],
-      ['read_memory_file', { workspacePath: '/b', forEditor: true }],
+      ['read_memory_file', { workspacePath: '/a', forEditor: true, withRevision: true }],
+      ['read_memory_file', { workspacePath: '/b', forEditor: true, withRevision: true }],
     ]);
   });
 
@@ -106,10 +137,10 @@ describe('MemoryFilePanel workspace reads', () => {
     invokeMock.mockImplementation(async (method, args) => {
       if (method === 'read_memory_file') {
         if (!(args as { forEditor?: boolean }).forEditor) throw Error('Project memory exceeds 64000 bytes');
-        return disk;
+        return { content: disk, revision: firstRevision };
       }
       disk = (args as { content: string }).content;
-      return {};
+      return { writtenRevision: secondRevision };
     });
     await act(async () => root.render(<MemoryFilePanel workspacePath="/a" lang="en" />));
     await editDraft('');
@@ -119,7 +150,7 @@ describe('MemoryFilePanel workspace reads', () => {
       workspacePath: '/a',
       relativePath: '.CodePapr/MEMORY.md',
       content: '',
-      expectedMemory: { content: legacy },
+      expectedMemory: { content: legacy, revision: firstRevision },
     });
     expect(disk).toBe('');
     expect(button(text.memoryFileSave).disabled).toBe(true);

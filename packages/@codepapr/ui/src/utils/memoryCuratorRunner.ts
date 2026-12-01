@@ -205,6 +205,7 @@ export function parseCuratorOutput(
 export interface RunMemoryCuratorParams {
   workspacePath: string;
   currentMd: string | null;
+  currentRevision?: string;
   material: string;
   settings: CompactionSettings;
   lang: MemoryMdLang;
@@ -255,6 +256,7 @@ export async function runMemoryCurator(
     }
     const written = await (params.writeMemory ?? requestMemoryMdWrite)(workspacePath, outcome.content, {
       expectedContent: currentMd,
+      ...(params.currentRevision !== undefined ? { expectedRevision: params.currentRevision } : {}),
       origin: 'memory-curator',
       consolidate,
       abortSignal,

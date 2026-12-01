@@ -592,9 +592,10 @@ async fn drive(
                 let remaining = active_deadline
                     .map(|at| at.saturating_duration_since(Instant::now()))
                     .unwrap_or(MEMORY_RPC_TIMEOUT);
+                let rpc_timeout = remaining.min(MEMORY_RPC_TIMEOUT);
                 let _ = tokio::time::timeout(
-                    remaining.min(MEMORY_RPC_TIMEOUT),
-                    answer_memory_request(client, &runtime_id, workspace, &run_request_id, message),
+                    rpc_timeout,
+                    answer_memory_request(client, &runtime_id, workspace, &run_request_id, message, rpc_timeout),
                 )
                 .await;
                 continue;
@@ -899,18 +900,35 @@ fn is_tool_image_history_row(message: &Value) -> bool {
             .is_some_and(|name| !name.is_empty() && !name.contains([']', '\r', '\n']))
 }
 
+fn memory_read_reply(response: Value) -> Value {
+    match response {
+        // Older external hosts return just the project memory text.
+        Value::Null | Value::String(_) => json!({ "ok": true, "content": response }),
+        Value::Object(ref fields) if fields.get("content").is_some_and(|value| value.is_null() || value.is_string())
+            && fields.get("revision").and_then(Value::as_str).is_some_and(valid_hex_revision) =>
+        {
+            json!({ "ok": true, "content": response["content"], "revision": response["revision"] })
+        }
+        _ => json!({ "ok": false, "reason": "unavailable" }),
+    }
+}
+
 async fn answer_memory_request(
     client: &RpcClient,
     runtime_id: &str,
     workspace: &str,
     request_id: &str,
     frame: &Value,
+    rpc_timeout: Duration,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let operation_id = frame.get("operationId").and_then(Value::as_str).ok_or("missing memory operation id")?;
     let operation = &frame["operation"];
     let reply = match operation["kind"].as_str() {
-        Some("read") => match load_project_memory(client, workspace).await {
-            Ok(content) => json!({ "ok": true, "content": content }),
+        Some("read") => match client.call("fs/readMemoryFile", json!({
+            "workspacePath": workspace,
+            "withRevision": true,
+        })).await {
+            Ok(response) => memory_read_reply(response),
             Err(_) => json!({ "ok": false, "reason": "unavailable" }),
         },
         Some("write") => {
@@ -921,10 +939,19 @@ async fn answer_memory_request(
             let deadline = operation.get("deadlineUnixMs")
                 .map(|value| value.as_i64().filter(|deadline| *deadline > 0).ok_or(()))
                 .transpose();
-            if let (Some(content), Some(expected), Ok(deadline)) = (content, expected, deadline) {
-                let mut expectation = json!({ "content": expected });
-                if let Some(deadline) = deadline {
-                    expectation["deadlineUnixMs"] = json!(deadline);
+            let revision = operation.get("expectedRevision")
+                .map(|value| value.as_str().filter(|revision| valid_hex_revision(revision)).ok_or(()))
+                .transpose();
+            if let (Some(content), Some(expected), Ok(deadline), Ok(revision)) = (content, expected, deadline, revision) {
+                // The host must abandon a queued write when this process stops waiting for it.
+                let rpc_deadline = codepapr_core::shared::unix_millis()?
+                    .saturating_add(rpc_timeout.as_millis() as i64);
+                let mut expectation = json!({
+                    "content": expected,
+                    "deadlineUnixMs": deadline.map_or(rpc_deadline, |deadline| deadline.min(rpc_deadline)),
+                });
+                if let Some(revision) = revision {
+                    expectation["revision"] = json!(revision);
                 }
                 match client.call("fs/writeTextFile", json!({
                     "workspacePath": workspace,
@@ -981,19 +1008,19 @@ async fn load_session_history(
     Ok(parse_session_history(&response)?)
 }
 
-fn valid_session_revision(value: &str) -> bool {
+fn valid_hex_revision(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn parse_session_history(response: &Value) -> Result<SessionHistorySnapshot, &'static str> {
     let revision = match response.get("revision") {
         Some(Value::Null) => None,
-        Some(Value::String(value)) if valid_session_revision(value) => Some(value.clone()),
+        Some(Value::String(value)) if valid_hex_revision(value) => Some(value.clone()),
         _ => return Err("Host returned a missing or invalid session revision"),
     };
     let context_revision = match response.get("contextRevision") {
         None => None,
-        Some(Value::String(value)) if valid_session_revision(value) => Some(value.clone()),
+        Some(Value::String(value)) if valid_hex_revision(value) => Some(value.clone()),
         _ => return Err("Host returned an invalid session context revision"),
     };
     let raw = response["messagesJson"]
@@ -1391,6 +1418,26 @@ mod tests {
         assert!(!state.tool_calls[0].1);
         // closed once: a second sweep finds nothing left to report
         assert!(state.close_unfinished_tool_calls().is_empty());
+    }
+
+    #[test]
+    fn memory_reply_preserves_revision_and_supports_older_hosts() {
+        let revision = "ab".repeat(32);
+        assert_eq!(
+            memory_read_reply(json!({ "content": null, "revision": revision })),
+            json!({ "ok": true, "content": null, "revision": revision }),
+        );
+        assert_eq!(
+            memory_read_reply(json!("legacy notes")),
+            json!({ "ok": true, "content": "legacy notes" }),
+        );
+        for malformed in [
+            json!({ "content": "# Memory" }),
+            json!({ "content": "", "revision": "short" }),
+            json!({ "content": [], "revision": revision }),
+        ] {
+            assert_eq!(memory_read_reply(malformed), json!({ "ok": false, "reason": "unavailable" }));
+        }
     }
 
     #[test]

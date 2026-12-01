@@ -28,7 +28,7 @@ import {
   shouldRunDeliveryCurator,
   takeProjectMemoryTurn,
 } from '../../utils/memoryGate';
-import { getMemoryMdPressure, readMemoryMd } from '../../utils/memoryFile';
+import { getMemoryMdPressure, readMemoryMdSnapshot } from '../../utils/memoryFile';
 import {
   runMemoryCurator,
   type CuratorOutcome,
@@ -57,7 +57,7 @@ const lastOutcome = new Map<string, CuratorAuditEntry>();
 const curatorQueue = new Map<string, Promise<void>>();
 const curatorLogQueue = new Map<string, Promise<void>>();
 const deferredMaterial = new Map<string, string[]>();
-const retryAfter = new Map<string, { currentMd: string | null; until: number }>();
+const retryAfter = new Map<string, { currentRevision: string | undefined; until: number }>();
 
 /**
  * 预算压力整理节流：记录上次无变化或被校验拒绝时的文件内容。文件未变时，
@@ -219,6 +219,7 @@ async function runCuratorSafe(params: {
   let modelStarted = false;
   let usedDeferred: string[] = [];
   let currentMd: string | null = null;
+  let currentRevision: string | undefined;
   let pressure: ReturnType<typeof getMemoryMdPressure> | null = null;
   let mode: MemoryCuratorMode = 'update';
 
@@ -239,7 +240,7 @@ async function runCuratorSafe(params: {
     if (controller.signal.aborted) return;
     const deadline = writeDeadlineMs ??= Date.now() + timeoutMs;
     try {
-      currentMd = await readMemoryMd(workspacePath);
+      ({ content: currentMd, revision: currentRevision } = await readMemoryMdSnapshot(workspacePath));
       readComplete = true;
     } catch (err) {
       if (!controller.signal.aborted) deferCurrentMaterial(retryableMaterial);
@@ -248,7 +249,7 @@ async function runCuratorSafe(params: {
     if (controller.signal.aborted) return;
 
     const retry = retryAfter.get(workspacePath);
-    if (retry && (retry.currentMd !== currentMd || Date.now() >= retry.until)) {
+    if (retry && (retry.currentRevision !== currentRevision || Date.now() >= retry.until)) {
       retryAfter.delete(workspacePath);
     } else if (signals && retry) {
       deferCurrentMaterial(retryableMaterial);
@@ -276,6 +277,7 @@ async function runCuratorSafe(params: {
     return runMemoryCurator({
       workspacePath,
       currentMd,
+      currentRevision,
       material: [...new Set([...deferred, eligibleMaterial])].filter(Boolean).join('\n\n'),
       settings,
       lang: settings.lang === 'en' ? 'en' : settings.lang === 'zh-TW' ? 'zh-TW' : 'zh-CN',
@@ -309,7 +311,7 @@ async function runCuratorSafe(params: {
       record(workspacePath, trigger, { kind: outcome.kind, reasons }, mode, pressure);
       if (isTransientOutcome(outcome)) {
         if (modelStarted) {
-          retryAfter.set(workspacePath, { currentMd, until: Date.now() + TRANSIENT_RETRY_DELAY_MS });
+          retryAfter.set(workspacePath, { currentRevision, until: Date.now() + TRANSIENT_RETRY_DELAY_MS });
           storeDeferred([...usedDeferred, retryableMaterial, ...(deferredMaterial.get(workspacePath) ?? [])]);
         }
       } else {

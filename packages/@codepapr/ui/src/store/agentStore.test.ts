@@ -2246,6 +2246,42 @@ describe('useAgentStore.sendMessage', () => {
     expect(hasMemory()).toBe(false);
   });
 
+  it.each([true, false])('rebuilds roleplay in the context Inspector without reading project memory (library loaded: %s)', async (loaded) => {
+    const character = { ...createEmptyCharacter(), name: 'Private Fable', interactionMode: 'roleplay' as const };
+    const characterState = useCharactersStore.getState();
+    const baseInvoke = invokeMock.getMockImplementation()!;
+    const readMemory = vi.fn(async () => 'Shared memory fixture');
+    useCharactersStore.setState({ loaded, characters: loaded ? [character] : [] });
+    useAgentStore.setState((state) => ({
+      workspacePath: '/tmp/roleplay-inspector',
+      settings: { ...state.settings, experimentalCharacters: true, agentToolProfile: 'default' },
+      _currentMode: 'agent',
+      _latestContextSnapshot: null,
+      sessions: state.sessions.map((entry) => entry.id === state.activeSessionId
+        ? { ...entry, activeCharacterId: character.id } : entry),
+      sessionMessages: {
+        'session-1': [{ id: 'private-1', role: 'user', content: 'The fable starts here.', timestamp: 1, projectMemoryScope: 'roleplay' }],
+      },
+    }));
+    invokeMock.mockImplementation((command, args) => (
+      command === 'read_memory_file' ? readMemory() : baseInvoke(command, args)
+    ));
+
+    try {
+      await useAgentStore.getState().computeContextSnapshot();
+      const report = useAgentStore.getState()._latestContextSnapshot;
+      expect(report?.sessionId).toBe('session-1');
+      const texts = report?.snapshot.messages.map((message) => message.content).join('\n');
+      if (loaded) expect(texts).toContain('Private Fable');
+      expect(texts).toContain('The fable starts here.');
+      expect(texts).not.toContain('Shared memory fixture');
+      expect(readMemory).not.toHaveBeenCalled();
+    } finally {
+      invokeMock.mockImplementation(baseInvoke);
+      useCharactersStore.setState(characterState);
+    }
+  });
+
   it('drops an Inspector snapshot if the active workspace changes during its memory read', async () => {
     const baseInvoke = invokeMock.getMockImplementation()!;
     let finishRead: (result: string) => void = () => {};
@@ -2260,6 +2296,54 @@ describe('useAgentStore.sendMessage', () => {
     finishRead('Old workspace memory');
     await rebuilding;
     expect(useAgentStore.getState()._latestContextSnapshot).toBeNull();
+  });
+
+  it('clears the Inspector when another project opens with the same named session ID', async () => {
+    const original = useAgentStore.getState().sessions[0]!;
+    useAgentStore.setState({ workspacePath: '/tmp/inspector-first-project', _latestContextSnapshot: null });
+    const baseInvoke = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command, args) => command === 'read_memory_file'
+      ? Promise.resolve('Only the first project uses this registry.')
+      : baseInvoke(command, args));
+    await useAgentStore.getState().computeContextSnapshot();
+    expect(useAgentStore.getState()._latestContextSnapshot?.snapshot.messages.some((message) =>
+      message.content.includes('Only the first project uses this registry.'))).toBe(true);
+
+    loadSessionsMock.mockResolvedValueOnce([original]);
+    loadAllProjectMetaMock.mockResolvedValueOnce({ active_session_id: original.id });
+    await useAgentStore.getState().openWorkspace('/tmp/inspector-second-project');
+    expect(useAgentStore.getState().activeSessionId).toBe(original.id);
+    expect(Boolean(useAgentStore.getState()._latestContextSnapshot)).toBe(false);
+  });
+
+  it('ignores a pending Inspector snapshot from before reopening the same project', async () => {
+    const original = useAgentStore.getState().sessions[0]!;
+    const firstWorkspace = '/tmp/inspector-reopen-project';
+    const secondWorkspace = '/tmp/inspector-other-project';
+    const baseInvoke = invokeMock.getMockImplementation()!;
+    let finishRead!: (content: string) => void;
+    const readMemory = vi.fn(() => new Promise<string>((resolve) => { finishRead = resolve; }));
+    invokeMock.mockImplementation((command, args) => command === 'read_memory_file' ? readMemory() : baseInvoke(command, args));
+    useAgentStore.setState({
+      workspacePath: firstWorkspace,
+      _latestContextSnapshot: null,
+      sessionMessages: {
+        [original.id]: [{ id: 'previous-user', role: 'user', content: 'Earlier workspace lifetime', timestamp: 2 }],
+      },
+    });
+    const stale = useAgentStore.getState().computeContextSnapshot();
+    await vi.waitFor(() => expect(readMemory).toHaveBeenCalledOnce());
+
+    for (const path of [secondWorkspace, firstWorkspace]) {
+      loadSessionsMock.mockResolvedValueOnce([original]);
+      loadAllProjectMetaMock.mockResolvedValueOnce({ active_session_id: original.id });
+      await useAgentStore.getState().openWorkspace(path);
+    }
+    expect(useAgentStore.getState().workspacePath).toBe(firstWorkspace);
+    expect(useAgentStore.getState().activeSessionId).toBe(original.id);
+    finishRead('Memory from the earlier workspace lifetime');
+    await stale;
+    expect(Boolean(useAgentStore.getState()._latestContextSnapshot)).toBe(false);
   });
 
   it('computeContextSnapshot includes the latest assistant summary even if the live snapshot was captured at request time', async () => {

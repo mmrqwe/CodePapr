@@ -113,7 +113,7 @@ export function createHeadlessMemoryMaintenance(
           resolve('timeout');
         }, MEMORY_TIMEOUT_MS);
       });
-      const maintain = async (): Promise<Outcome> => {
+      const maintain = async (): Promise<Outcome | 'conflict'> => {
         const read = await request(requestId, { kind: 'read' }, signal);
         signal.throwIfAborted();
         if (!read.ok || read.content === undefined) return 'failed';
@@ -130,6 +130,7 @@ export function createHeadlessMemoryMaintenance(
         const outcome = await runMemoryCurator({
           workspacePath,
           currentMd: current,
+          currentRevision: read.revision,
           material,
           settings: resolveHeadlessCuratorSettings(settings),
           lang: toMemoryMdLang(settings.lang),
@@ -141,6 +142,9 @@ export function createHeadlessMemoryMaintenance(
               kind: 'write',
               content: content.endsWith('\n') ? content : `${content}\n`,
               expectedContent: options.expectedContent,
+              ...(options.expectedRevision !== undefined
+                ? { expectedRevision: options.expectedRevision }
+                : {}),
               deadlineUnixMs: options.writeDeadlineMs,
             }, signal);
             signal.throwIfAborted();
@@ -157,17 +161,26 @@ export function createHeadlessMemoryMaintenance(
         });
         if (outcome.kind === 'updated') {
           consolidationWall = undefined;
+        } else if (outcome.kind === 'rejected' && outcome.reasons.includes('concurrent-change')) {
+          return 'conflict';
         } else if (overPressure && current !== null && (
           outcome.kind === 'nochange' || (outcome.kind === 'rejected'
-            && !outcome.reasons.some((reason) => reason === 'concurrent-change' || reason.startsWith('write-failed')))
+            && !outcome.reasons.some((reason) => reason.startsWith('write-failed')))
         )) {
           consolidationWall = { workspacePath, content: current };
         }
         return outcome.kind;
       };
+      const retryOnConflict = async (): Promise<Outcome> => {
+        const first = await maintain();
+        if (first !== 'conflict') return first;
+        // Rebuild the proposal from the newest file within this run's original deadline.
+        const retry = await maintain();
+        return retry === 'conflict' ? 'rejected' : retry;
+      };
       try {
         return await Promise.race([
-          maintain().catch((): Outcome => signal.aborted ? 'timeout' : 'failed'),
+          retryOnConflict().catch((): Outcome => signal.aborted ? 'timeout' : 'failed'),
           timeout,
         ]);
       } finally {

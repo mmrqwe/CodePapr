@@ -52,11 +52,20 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
         }
 
         // ── FS ────────────────────────────────────────────────────────────
-        "fs/readMemoryFile" => json_ok(codepapr_core::workspace_fs::read::read_memory_file(
-            require_workspace(ctx, &params)?,
-            opt_bool(&params, "auditLog").unwrap_or(false),
-            opt_bool(&params, "forEditor").unwrap_or(false),
-        ).await?),
+        "fs/readMemoryFile" => {
+            use codepapr_core::workspace_fs::read::{read_memory_file, read_memory_file_snapshot};
+            let workspace = require_workspace(ctx, &params)?;
+            let audit_log = opt_bool(&params, "auditLog").unwrap_or(false);
+            let for_editor = opt_bool(&params, "forEditor").unwrap_or(false);
+            if opt_bool(&params, "withRevision").unwrap_or(false) {
+                if audit_log {
+                    return Err("A revision is only available for .CodePapr/MEMORY.md".into());
+                }
+                json_ok(read_memory_file_snapshot(workspace, for_editor).await?)
+            } else {
+                json_ok(read_memory_file(workspace, audit_log, for_editor).await?)
+            }
+        }
         "fs/readTextFile" => json_ok(codepapr_core::workspace_fs::read::read_text_file(
             require_workspace(ctx, &params)?,
             require_path(&params)?,
@@ -83,7 +92,7 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
             opt_usize(&params, "limitChars"),
         ).await?),
         "fs/writeTextFile" => {
-            use codepapr_core::workspace_fs::write::{write_text_file, write_text_file_if_memory_unchanged};
+            use codepapr_core::workspace_fs::write::{write_text_file, write_text_file_if_memory_version_matches};
             let workspace = require_workspace(ctx, &params)?;
             let path = require_path(&params)?;
             let content = require_string(&params, "content")?;
@@ -97,7 +106,11 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
                     .map(|value| value.as_i64().filter(|deadline| *deadline > 0)
                         .ok_or("expectedMemory.deadlineUnixMs must be a positive integer"))
                     .transpose()?;
-                json_ok(write_text_file_if_memory_unchanged(workspace, path, content, expected, deadline_unix_ms).await?)
+                let revision = expectation.get("revision").map(|value| {
+                    value.as_str().filter(|revision| revision.len() == 64 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                        .map(str::to_owned).ok_or("expectedMemory.revision must be a 64-character hexadecimal string")
+                }).transpose()?;
+                json_ok(write_text_file_if_memory_version_matches(workspace, path, content, expected, revision, deadline_unix_ms).await?)
             } else {
                 json_ok(write_text_file(workspace, path, content).await?)
             }

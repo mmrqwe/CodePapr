@@ -108,6 +108,28 @@ export async function readMemoryMd(workspacePath: string, forEditor = false): Pr
   return result;
 }
 
+export interface MemoryMdSnapshot {
+  content: string | null;
+  revision: string;
+}
+
+function isMemoryRevision(value: unknown): value is string {
+  return typeof value === 'string' && value.length === 64 && /^[0-9a-f]{64}$/.test(value);
+}
+
+/** An immutable write baseline. Empty and missing files have distinct content. */
+export async function readMemoryMdSnapshot(workspacePath: string, forEditor = false): Promise<MemoryMdSnapshot> {
+  const result = await invoke<Partial<MemoryMdSnapshot> | null>('read_memory_file', {
+    workspacePath: workspacePath.trim(),
+    ...(forEditor ? { forEditor: true } : {}),
+    withRevision: true,
+  });
+  if (!result || (result.content !== null && typeof result.content !== 'string') || !isMemoryRevision(result.revision)) {
+    throw new Error('Invalid project memory snapshot');
+  }
+  return { content: result.content, revision: result.revision };
+}
+
 /** 写盘机械门。prev=null 表示新建文件。 */
 export interface MemoryMdGateVerdict {
   ok: boolean;
@@ -269,6 +291,8 @@ export interface MemoryMdWriteResult extends MemoryMdGateVerdict {
   stale?: boolean;
   /** 写入成功后的完整文件内容，包括补齐的尾换行。 */
   writtenContent?: string;
+  /** Native revision of this exact committed write. */
+  writtenRevision?: string;
 }
 
 export async function requestMemoryMdWrite(
@@ -277,6 +301,7 @@ export async function requestMemoryMdWrite(
   options: {
     /** 生成 next 时读到的当前内容；null = 期望文件不存在。不匹配则拒绝。 */
     expectedContent: string | null;
+    expectedRevision?: string;
     origin: MemoryMdWriteOrigin;
     /** 迁移种子的生成场景：expected 为 null 且允许跳过「已有文件」。 */
     skipIfExists?: boolean;
@@ -287,11 +312,19 @@ export async function requestMemoryMdWrite(
   }
 ): Promise<MemoryMdWriteResult> {
   const workspace = workspacePath.trim();
+  const forEditor = options.origin === 'panel';
+  const expected = options.expectedContent;
+  const expectedRevision = options.expectedRevision;
   const run = async (): Promise<MemoryMdWriteResult> => {
     options.abortSignal?.throwIfAborted();
     let current: string | null;
+    let currentRevision: string | undefined;
     try {
-      current = await readMemoryMd(workspace, options.origin === 'panel');
+      if (expectedRevision === undefined) {
+        current = await readMemoryMd(workspace, forEditor);
+      } else {
+        ({ content: current, revision: currentRevision } = await readMemoryMdSnapshot(workspace, forEditor));
+      }
     } catch (error) {
       options.abortSignal?.throwIfAborted();
       return { ok: false, reasons: [`read-failed:${error instanceof Error ? error.message : String(error)}`] };
@@ -300,8 +333,7 @@ export async function requestMemoryMdWrite(
     if (options.skipIfExists && current !== null) {
       return { ok: true, reasons: ['skipped:already-exists'] };
     }
-    const expected = options.expectedContent;
-    if (current !== expected) {
+    if (current !== expected || currentRevision !== expectedRevision) {
       return { ok: false, reasons: ['concurrent-change'], stale: true };
     }
     const verdict = validateMemoryMdContent(current, next, options.origin, {
@@ -313,12 +345,19 @@ export async function requestMemoryMdWrite(
     let content = next.trim() ? next : '';
     if (content && !content.endsWith('\n')) content += '\n';
     try {
-      await invoke('write_text_file', {
+      const written = await invoke<{ writtenRevision?: unknown } | null>('write_text_file', {
         workspacePath: workspace,
         relativePath: MEMORY_MD_PATH,
         content,
-        expectedMemory: { content: expected, deadlineUnixMs: options.writeDeadlineMs },
+        expectedMemory: {
+          content: expected,
+          deadlineUnixMs: options.writeDeadlineMs,
+          ...(expectedRevision !== undefined ? { revision: expectedRevision } : {}),
+        },
       });
+      const writtenRevision = written?.writtenRevision;
+      if (isMemoryRevision(writtenRevision)) return { ok: true, reasons: [], writtenContent: content, writtenRevision };
+      if (expectedRevision !== undefined) throw new Error('Missing project memory write revision');
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (/^(?:RPC error \[-?\d+\]: )?memory-write-conflict$/.test(message)) {

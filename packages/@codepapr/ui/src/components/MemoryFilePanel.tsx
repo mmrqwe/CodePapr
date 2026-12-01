@@ -5,9 +5,10 @@ import {
   MEMORY_MD_MAX_TOKENS,
   buildMemoryMdTemplate,
   getMemoryMdPressure,
-  readMemoryMd,
+  readMemoryMdSnapshot,
   requestMemoryMdWrite,
   toMemoryMdLang,
+  type MemoryMdSnapshot,
 } from '../utils/memoryFile';
 import { getLastCuratorOutcome } from '../store/internals/memoryTurnPipeline';
 
@@ -48,7 +49,7 @@ export function MemoryFilePanel(props: MemoryFilePanelProps) {
 function WorkspaceMemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps) {
   const t = getTranslation(lang);
   const mdLang = toMemoryMdLang(lang);
-  const [saved, setSaved] = useState<string | null>();
+  const [saved, setSaved] = useState<MemoryMdSnapshot>();
   const [draft, setDraft] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -63,9 +64,9 @@ function WorkspaceMemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps)
     setNotice(null);
     setConflict(false);
     try {
-      const content = await readMemoryMd(workspacePath, true);
-      setSaved(content);
-      setDraft(content ?? buildMemoryMdTemplate(mdLang));
+      const snapshot = await readMemoryMdSnapshot(workspacePath, true);
+      setSaved(snapshot);
+      setDraft(snapshot.content ?? buildMemoryMdTemplate(mdLang));
     } catch (err) {
       setError(`${t.memoryFileLoadError} · ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -87,7 +88,8 @@ function WorkspaceMemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps)
     setConflict(false);
     try {
       const result = await requestMemoryMdWrite(workspacePath, draft, {
-        expectedContent: saved,
+        expectedContent: saved.content,
+        expectedRevision: saved.revision,
         origin: 'panel',
       });
       if (result.stale) {
@@ -98,9 +100,9 @@ function WorkspaceMemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps)
         setError(`${t.memoryFileSaveRejected}：${result.reasons.map((r) => describeReason(r, t)).join('；')}`);
         return;
       }
-      const { writtenContent } = result;
-      if (writtenContent !== undefined) {
-        setSaved(writtenContent);
+      const { writtenContent, writtenRevision } = result;
+      if (writtenContent !== undefined && writtenRevision !== undefined) {
+        setSaved({ content: writtenContent, revision: writtenRevision });
         setDraft((current) => (current === draft ? writtenContent : current));
       }
       setNotice(t.memoryFileSaved);
@@ -119,7 +121,7 @@ function WorkspaceMemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps)
     [workspacePath, curatorTick]
   );
 
-  const dirty = saved !== undefined && (saved === null ? draft.trim().length > 0 : draft !== saved);
+  const dirty = saved !== undefined && (saved.content === null ? draft.trim().length > 0 : draft !== saved.content);
   const { lines: lineCount, tokens: tokenCount } = getMemoryMdPressure(draft);
   const overBudget = lineCount > MEMORY_MD_MAX_LINES || tokenCount > MEMORY_MD_MAX_TOKENS;
 

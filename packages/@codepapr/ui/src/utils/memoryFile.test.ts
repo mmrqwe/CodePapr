@@ -23,6 +23,7 @@ import {
   MEMORY_MD_TARGET_TOKENS,
   getMemoryMdPressure,
   loadMemorySectionForPrompt,
+  readMemoryMdSnapshot,
   requestMemoryMdWrite,
   validateMemoryMdContent,
 } from './memoryFile';
@@ -227,6 +228,39 @@ describe('requestMemoryMdWrite', () => {
     expect(String(write?.[1]?.content).endsWith('\n')).toBe(true);
   });
 
+  it('checks the original revision again at the host and keeps the exact write acknowledgement', async () => {
+    const original = 'a'.repeat(64);
+    const committed = 'b'.repeat(64);
+    const content = `${good}- 另一条记忆\n`;
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === 'read_memory_file') return { content: good, revision: original };
+      expect(args?.expectedMemory).toMatchObject({ content: good, revision: original });
+      return { writtenRevision: committed };
+    });
+    const options = { expectedContent: good, expectedRevision: original, origin: 'panel' } as const;
+    await expect(requestMemoryMdWrite('/ws', content, options)).resolves.toEqual({
+      ok: true, reasons: [], writtenContent: content, writtenRevision: committed,
+    });
+    expect(invokeMock.mock.calls).toHaveLength(2);
+
+    invokeMock.mockResolvedValueOnce({ content: good, revision: original })
+      .mockRejectedValueOnce('RPC error [-32603]: memory-write-conflict');
+    await expect(requestMemoryMdWrite('/ws', content, options)).resolves.toEqual({
+      ok: false, reasons: ['concurrent-change'], stale: true,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith('write_text_file', expect.objectContaining({
+      expectedMemory: expect.objectContaining({ revision: original }),
+    }));
+  });
+
+  it('rejects a versioned write response with no committed revision', async () => {
+    const revision = 'a'.repeat(64);
+    invokeMock.mockResolvedValueOnce({ content: null, revision }).mockResolvedValueOnce({});
+    await expect(requestMemoryMdWrite('/ws', good, {
+      expectedContent: null, expectedRevision: revision, origin: 'panel',
+    })).resolves.toEqual({ ok: false, reasons: ['write-failed:Missing project memory write revision'] });
+  });
+
   it('迁移种子：文件已存在时跳过（skipIfExists）', async () => {
     invokeMock.mockImplementation(async (cmd) =>
       cmd === 'read_memory_file' ? '# 用户先建的文件\n' : {}
@@ -306,6 +340,25 @@ describe('requestMemoryMdWrite', () => {
     })).resolves.toEqual({ ok: false, reasons: ['read-failed:I/O unavailable'] });
     expect(invokeMock).toHaveBeenCalledExactlyOnceWith('read_memory_file', { workspacePath: '/ws', forEditor: true });
   });
+});
+
+describe('readMemoryMdSnapshot', () => {
+  const revision = 'a'.repeat(64);
+
+  it.each([null, ''])('preserves the difference between missing and empty content (%s)', async (content) => {
+    invokeMock.mockResolvedValue({ content, revision });
+    await expect(readMemoryMdSnapshot('/ws', true)).resolves.toEqual({ content, revision });
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith('read_memory_file', {
+      workspacePath: '/ws', forEditor: true, withRevision: true,
+    });
+  });
+
+  it.each([null, 'old wire content', { content: null }, { content: null, revision: 'invalid' }])(
+    'refuses to establish a write baseline from a malformed response (%j)', async (result) => {
+      invokeMock.mockResolvedValue(result);
+      await expect(readMemoryMdSnapshot('/ws')).rejects.toThrow('Invalid project memory snapshot');
+    },
+  );
 });
 
 describe('loadMemorySectionForPrompt（纯文件；账本 seed 已由 Rust v9 迁移承担）', () => {

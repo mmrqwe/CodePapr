@@ -109,6 +109,7 @@ function startMockProvider(turns, delayMs = 0, responseGate) {
         const request = JSON.parse(body || '{}');
         requests.push(request);
         recordFirstRequest(request);
+        const requestIndex = turn;
         const script = turns[Math.min(turn, turns.length - 1)] ?? sseContent('done');
         turn += 1;
         const send = () => {
@@ -122,7 +123,8 @@ function startMockProvider(turns, delayMs = 0, responseGate) {
           res.write('data: [DONE]\n\n');
           res.end();
         };
-        if (responseGate) await responseGate;
+        if (typeof responseGate === 'function') await responseGate(requestIndex);
+        else if (responseGate) await responseGate;
         if (delayMs > 0) setTimeout(send, delayMs);
         else send();
       });
@@ -923,6 +925,69 @@ async function scenarioDurableMemory() {
   }
 }
 
+async function scenarioMemoryConflictRetry() {
+  const pathInProject = '.CodePapr/MEMORY.md';
+  const stale = 'outdated-panel-fixture';
+  const newer = 'new-hand-edited-fixture';
+  const explicit = 'explicit-cli-fixture';
+  const base = `# Project memory\n- Retain this fixture fact.\n- Current project convention is ${stale}.\n`;
+  const panel = base.replace(stale, newer);
+  const proposed = `- Remember the new choice ${explicit}.\n`;
+  const merged = `${panel}${proposed}`;
+  const workspace = makeWorkspace({ [pathInProject]: base });
+  const events = path.join(workspace, 'memory-conflict.jsonl');
+  const cliEnv = explicitProviderFixtureEnv();
+  let panelError;
+  const provider = await startMockProvider([
+    sseContent('Acknowledged the new choice.'), sseContent(`${base}${proposed}`),
+    sseContent(merged), sseContent('Read the resulting project memory.'),
+  ], 0, (requestIndex) => {
+    // The first curator request already contains the baseline. Commit a panel
+    // edit through a second native host before allowing the stale reply.
+    if (requestIndex !== 1) return;
+    try {
+      const baseline = fixtureRpc(workspace, 'fs/readMemoryFile', { withRevision: true });
+      if (baseline.content !== base || typeof baseline.revision !== 'string') throw new Error('Invalid panel baseline');
+      fixtureRpc(workspace, 'fs/writeTextFile', {
+        relativePath: pathInProject, content: panel, expectedMemory: { content: base, revision: baseline.revision },
+      });
+    } catch (error) {
+      panelError = error;
+    }
+  });
+  try {
+    const args = [
+      'run', '-p', 'openai', '-m', 'mock-model', '--api-key', 'k', '--base-url', provider.url,
+      '--timeout-ms', '30000', '--tools-preset', 'default',
+    ];
+    const result = await runCli(workspace, [
+      ...args, '--events-jsonl', events,
+      `Please remember that my latest choice is ${explicit}.`,
+    ], cliEnv);
+    const firstCurator = JSON.stringify(provider.requests[1] ?? {});
+    const retryCurator = JSON.stringify(provider.requests[2] ?? {});
+    const disk = fs.readFileSync(path.join(workspace, pathInProject), 'utf8');
+    const outcomes = readJsonl(events).filter((event) => event.type === 'memory.maintenance').map((event) => event.outcome);
+    check('CLI memory conflict: a separate host advances the baseline before the first curator response', !panelError
+      && firstCurator.includes('<current_memory>') && firstCurator.includes(stale) && firstCurator.includes(explicit),
+    String(panelError ?? ''));
+    check('CLI memory conflict: retries exactly once with fresh memory and explicit intent', provider.requests.length === 3
+      && retryCurator.includes('<current_memory>') && retryCurator.includes(newer) && retryCurator.includes(explicit)
+      && !retryCurator.includes(stale) && !(provider.requests[2]?.tools?.length > 0), `requests=${provider.requests.length}`);
+    check('CLI memory conflict: saves both changes and discards the stale note', result.code === 0 && disk === merged
+      && outcomes.length === 1 && outcomes[0] === 'updated',
+    `code=${result.code} outcomes=${outcomes.join(',')} current=${disk.includes(newer)} new=${disk.includes(explicit)} ${result.stderr.slice(0, 200)}`);
+    const count = provider.requests.length;
+    const reopened = await runCli(workspace, [...args, '--mode', 'ask', 'What are the current preferences?'], cliEnv);
+    const reopenedRequest = JSON.stringify(provider.requests[count] ?? {});
+    check('CLI memory conflict: a fresh process sees both current preferences and omits the outdated one', reopened.code === 0
+      && provider.requests.length === count + 1 && reopenedRequest.includes(newer) && reopenedRequest.includes(explicit)
+      && !reopenedRequest.includes(stale), `code=${reopened.code}`);
+  } finally {
+    provider.close();
+  }
+}
+
 async function scenarioNamedRoleplayMemory() {
   const memory = '# Shared workspace memory\n- workspace-memory-only-fixture\n';
   const ws = makeWorkspace({ '.CodePapr/MEMORY.md': memory });
@@ -982,6 +1047,7 @@ const scenarios = [
   ['unexpected sidecar exit', scenarioSidecarExit],
   ['project memory', scenarioProjectMemory],
   ['durable CLI memory', scenarioDurableMemory],
+  ['CLI memory conflict retry', scenarioMemoryConflictRetry],
   ['named roleplay memory', scenarioNamedRoleplayMemory],
 ];
 

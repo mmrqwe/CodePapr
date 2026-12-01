@@ -36,14 +36,89 @@ async fn project_memory_editor_can_recover_a_legacy_oversized_file() {
     let oversized = format!("# Legacy\n- {}\n", "x".repeat(MAX_PROJECT_MEMORY_BYTES));
     fs::write(&memory, &oversized).unwrap();
     assert!(read::read_memory_file_impl(&root, false, false).is_err());
-    let baseline = read::read_memory_file_impl(&root, false, true).unwrap();
-    assert_eq!(baseline.as_deref(), Some(oversized.as_str()));
+    let baseline = read::read_memory_file_snapshot_impl(&root, true).unwrap();
+    assert_eq!(baseline.content.as_deref(), Some(oversized.as_str()));
 
     let fixed = "# Legacy\n- Retained entry\n".to_owned();
-    write::write_text_file_if_memory_unchanged(root.clone(), ".CodePapr/MEMORY.md".into(), fixed.clone(), baseline, None)
+    let written = write::write_text_file_if_memory_version_matches(
+        root.clone(), ".CodePapr/MEMORY.md".into(), fixed.clone(), baseline.content, Some(baseline.revision), None,
+    )
         .await
         .unwrap();
     assert_eq!(read::read_memory_file_impl(&root, false, false).unwrap(), Some(fixed));
+    assert_eq!(written.written_revision, Some(read::read_memory_file_snapshot_impl(&root, false).unwrap().revision));
+}
+
+#[tokio::test]
+async fn project_memory_revision_rejects_same_text_after_later_trusted_saves() {
+    let workspace = TestWorkspace::new("memory-revision-aba");
+    let path = ".CodePapr/MEMORY.md";
+    let old = "# Memory\n- Original\n";
+    let edited = "# Memory\n- Manual edit\n";
+    let snapshot = || read::read_memory_file_snapshot_impl(&workspace.workspace_arg(), false).unwrap();
+    let versioned_write = |content: &str, baseline: read::MemoryFileSnapshot| {
+        write::write_text_file_if_memory_version_matches(
+            workspace.workspace_arg(), path.into(), content.into(), baseline.content, Some(baseline.revision), None,
+        )
+    };
+    let missing = snapshot();
+    assert!(missing.content.is_none());
+    assert!(!workspace.file_path(".CodePapr").exists());
+    assert_eq!(missing.revision, snapshot().revision);
+    let initial = versioned_write(old, missing).await.unwrap();
+    let stale = snapshot();
+    assert_eq!(initial.written_revision.as_deref(), Some(stale.revision.as_str()));
+
+    let manual = versioned_write(edited, snapshot()).await.unwrap();
+    let restored = versioned_write(old, read::MemoryFileSnapshot {
+        content: Some(edited.into()), revision: manual.written_revision.unwrap(),
+    }).await.unwrap();
+    assert_ne!(restored.written_revision.as_deref(), Some(stale.revision.as_str()));
+    assert_eq!(restored.written_revision.as_deref(), Some(snapshot().revision.as_str()));
+    assert_eq!(versioned_write("# Stale curator content\n", stale).await.unwrap_err(), "memory-write-conflict");
+    assert_eq!(snapshot().content.as_deref(), Some(old));
+}
+
+#[tokio::test]
+async fn project_memory_revision_binds_legacy_bytes_and_workspace_without_creating_locks_on_read() {
+    let first = TestWorkspace::new("memory-revision-workspace-first");
+    let second = TestWorkspace::new("memory-revision-workspace-second");
+    let path = ".CodePapr/MEMORY.md";
+    let text = "# Identical memory\n";
+    for workspace in [&first, &second] {
+        fs::create_dir(workspace.file_path(".CodePapr")).unwrap();
+        fs::write(workspace.file_path(path), text).unwrap();
+    }
+    let before = read::read_memory_file_snapshot_impl(&first.workspace_arg(), false).unwrap();
+    let other = read::read_memory_file_snapshot_impl(&second.workspace_arg(), false).unwrap();
+    assert_eq!(before.content, other.content);
+    assert_ne!(before.revision, other.revision);
+    for workspace in [&first, &second] {
+        assert!(!workspace.file_path(".CodePapr/memory-write.lock").exists());
+    }
+    let wrong_path = write::write_text_file_if_memory_version_matches(
+        first.workspace_arg(), ".CodePapr/memory.md".into(), "# Noncanonical path\n".into(),
+        before.content.clone(), Some(before.revision.clone()), None,
+    ).await;
+    assert_eq!(wrong_path.unwrap_err(), "Conditional memory revision requires .CodePapr/MEMORY.md");
+    let wrong_workspace = write::write_text_file_if_memory_version_matches(
+        second.workspace_arg(), path.into(), "# Wrong project\n".into(), before.content.clone(),
+        Some(before.revision.clone()), None,
+    ).await;
+    assert_eq!(wrong_workspace.unwrap_err(), "memory-write-conflict");
+    assert_eq!(read::read_memory_file_snapshot_impl(&second.workspace_arg(), false).unwrap().revision, other.revision);
+
+    let mut bom = vec![0xEF, 0xBB, 0xBF];
+    bom.extend(text.as_bytes());
+    fs::write(first.file_path(path), bom).unwrap();
+    let current = read::read_memory_file_snapshot_impl(&first.workspace_arg(), false).unwrap();
+    assert_eq!(before.content, current.content);
+    assert_ne!(before.revision, current.revision);
+    let stale_bytes = write::write_text_file_if_memory_version_matches(
+        first.workspace_arg(), path.into(), "# Stale encoding\n".into(), before.content,
+        Some(before.revision), None,
+    ).await;
+    assert_eq!(stale_bytes.unwrap_err(), "memory-write-conflict");
 }
 
 #[cfg(unix)]
