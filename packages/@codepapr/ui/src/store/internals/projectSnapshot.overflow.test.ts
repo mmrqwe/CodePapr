@@ -22,7 +22,7 @@ vi.mock('../../agent/compactionHandler', () => ({
 }));
 
 import { saveCurrentProjectState } from './projectSnapshot';
-import { saveMessageBatch } from '../../utils/projectStorage';
+import { deleteSessionById, loadSessions, saveMessageBatch, saveProjectStateDirect } from '../../utils/projectStorage';
 import { toast } from '../toastStore';
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -56,4 +56,18 @@ describe('saveCurrentProjectState 兼容快照超限降级', () => {
     // 新格式表是 source of truth：兼容写失败不影响消息批写
     expect(saveMessageBatch).toHaveBeenCalledTimes(3);
   });
+});
+
+it('preserves a CLI session created after the desktop snapshot when purging cleared history', async () => {
+  vi.clearAllMocks();
+  const cliSession = { id: 'cli-new', name: 'CLI session', provider: 'openai', model: 'm', createdAt: 2 };
+  vi.mocked(loadSessions).mockResolvedValueOnce([...state.sessions, cliSession]);
+  vi.mocked(saveProjectStateDirect).mockResolvedValueOnce(undefined);
+
+  saveCurrentProjectState(state, { purgeDeletedContent: true });
+  await flush();
+
+  expect(saveProjectStateDirect).toHaveBeenCalledWith('/ws', expect.any(Object), { purgeDeletedContent: true });
+  expect(saveMessageBatch).toHaveBeenCalledWith('/ws', 's1', []);
+  expect(deleteSessionById).not.toHaveBeenCalledWith('/ws', cliSession.id);
 });

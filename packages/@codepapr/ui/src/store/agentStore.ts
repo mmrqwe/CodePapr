@@ -27,12 +27,13 @@ import {
   loadSessionMessages,
   loadAllProjectMeta,
   aggregateSessionRuntimeInDb,
+  enqueueProjectStateSave,
   waitForPendingProjectStateSave,
   loadContextCompactions,
   archiveSessionById,
   restoreSessionById,
-  loadArchivedSessions as loadArchivedSessionsFromDb,
   deleteSessionById,
+  loadArchivedSessions as loadArchivedSessionsFromDb,
 } from '../utils/projectStorage';
 import { getContextSurfaceCached, forgetContextSurface, hydrateSessionContext } from './internals/contextSurfaceStore';
 import { runProjectDiagnostics } from '../utils/projectDiagnostics';
@@ -253,7 +254,6 @@ function detachSessionFromUi(
   get: StoreGet,
   set: StoreSet,
   id: string,
-  options: { deleteCheckpoints: boolean },
 ): void {
   const running = get();
   resetTodoListContext(id);
@@ -262,9 +262,6 @@ function detachSessionFromUi(
   }
   if (running.workspacePath) {
     forgetContextSurface(running.workspacePath, id);
-    if (options.deleteCheckpoints) {
-      void deleteCheckpointsForSession(running.workspacePath, id).catch(() => undefined);
-    }
   }
   set((s) => {
     const sessions = s.sessions.filter((x) => x.id !== id);
@@ -1453,8 +1450,9 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
       },
 
       deleteSession: (id) => {
-        detachSessionFromUi(get, set, id, { deleteCheckpoints: true });
-        saveCurrentProjectState(get(), { purgeDeletedContent: true });
+        if (!get().sessions.some((session) => session.id === id)) return;
+        detachSessionFromUi(get, set, id);
+        saveCurrentProjectState(get(), { purgeDeletedContent: true, deletedSessionId: id });
       },
 
       archiveSession: (id) => {
@@ -1469,7 +1467,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
             toast.error(message);
           });
         }
-        detachSessionFromUi(get, set, id, { deleteCheckpoints: false });
+        detachSessionFromUi(get, set, id);
         set((s) => ({
           archivedSessions: [
             { ...session, archivedAt: Date.now() },
@@ -1544,12 +1542,15 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
         const running = get();
         if (running.sessions.some((item) => item.id === id)) {
           get().deleteSession(id);
+          return;
         }
+        if (!running.archivedSessions.some((item) => item.id === id)) return;
         resetTodoListContext(id);
         if (running.workspacePath) {
           forgetContextSurface(running.workspacePath, id);
-          void deleteCheckpointsForSession(running.workspacePath, id).catch(() => undefined);
-          void deleteSessionById(running.workspacePath, id).catch((err) => {
+          void enqueueProjectStateSave(running.workspacePath, () =>
+            deleteSessionById(running.workspacePath, id)
+          ).catch((err) => {
             toast.error(
               `${getTranslation(get().settings.lang).deleteSession}：${
                 err instanceof Error ? err.message : String(err)

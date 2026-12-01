@@ -5,7 +5,6 @@ import {
   deleteSessionById,
   saveProjectMeta,
   enqueueProjectStateSave,
-  loadSessions,
   type ProjectStateSnapshot,
   type ProjectMessage,
 } from '../../utils/projectStorage';
@@ -68,10 +67,7 @@ export function toProjectSnapshot(state: AgentState): ProjectStateSnapshot {
   };
 }
 
-async function saveProjectStateNormalized(
-  state: AgentState,
-  options?: { purgeDeletedContent?: boolean }
-): Promise<void> {
+async function saveProjectStateNormalized(state: AgentState): Promise<void> {
   if (!state.workspacePath) return;
 
   const path = state.workspacePath;
@@ -108,19 +104,6 @@ async function saveProjectStateNormalized(
     }
   }
 
-  if (options?.purgeDeletedContent) {
-    try {
-      const persisted = await loadSessions(path);
-      for (const persistedSession of persisted) {
-        if (!knownSessionIds.has(persistedSession.id)) {
-          await deleteSessionById(path, persistedSession.id);
-        }
-      }
-    } catch (err) {
-      console.warn('[CodePapr] 清理已删除会话失败:', err instanceof Error ? err.message : err);
-    }
-  }
-
   const todoContexts = getAllTodoListContexts();
   const sessionTodoLists: Record<string, unknown> = {};
   for (const [sessionId, ctx] of todoContexts) {
@@ -152,13 +135,23 @@ async function saveProjectStateNormalized(
 
 export function saveCurrentProjectState(
   state: AgentState,
-  options?: { purgeDeletedContent?: boolean }
+  options?: { purgeDeletedContent?: boolean; deletedSessionId?: string }
 ): void {
   if (!state.workspacePath) return;
 
   const workspacePath = state.workspacePath;
 
   enqueueProjectStateSave(workspacePath, async () => {
+    // Earlier queued saves may still contain this session. Delete the explicit
+    // target in queue order so those saves cannot restore it afterward.
+    if (options?.deletedSessionId !== undefined) {
+      try {
+        await deleteSessionById(workspacePath, options.deletedSessionId);
+      } catch (err) {
+        reportProjectStateSaveError('删除会话失败', err);
+        return;
+      }
+    }
     // Use saveProjectStateDirect (no nested enqueueProjectStateSave) to avoid
     // a circular promise dependency that would deadlock the save queue and
     // prevent any data from ever reaching disk.
@@ -170,7 +163,7 @@ export function saveCurrentProjectState(
       reportProjectStateSaveError('保存项目状态(兼容)失败', err);
     }
 
-    await saveProjectStateNormalized(state, options);
+    await saveProjectStateNormalized(state);
   }).catch((err) => {
     reportProjectStateSaveError('保存项目状态失败', err);
   });

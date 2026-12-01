@@ -1296,6 +1296,8 @@ describe('useAgentStore.sendMessage', () => {
   });
 
   it('purges deleted session content from project storage when deleting a session', async () => {
+    saveProjectStateDirectMock.mockClear();
+    deleteSessionByIdMock.mockClear();
     useAgentStore.setState((state) => ({
       ...state,
       messages: [
@@ -1320,14 +1322,16 @@ describe('useAgentStore.sendMessage', () => {
 
     useAgentStore.getState().deleteSession('session-1');
 
-    expect(saveProjectStateDirectMock).toHaveBeenCalledWith(
+    expect(deleteSessionByIdMock).toHaveBeenCalledExactlyOnceWith('/tmp/codepapr-test', 'session-1');
+    await vi.waitFor(() => expect(saveProjectStateDirectMock).toHaveBeenCalledWith(
       '/tmp/codepapr-test',
       expect.objectContaining({
         sessions: [],
         sessionMessages: {},
       }),
       expect.objectContaining({ purgeDeletedContent: true })
-    );
+    ));
+    expect(deleteSessionByIdMock.mock.invocationCallOrder[0]).toBeLessThan(saveProjectStateDirectMock.mock.invocationCallOrder[0]);
     expect(useAgentStore.getState().sessions).toEqual([]);
   });
 
@@ -4265,15 +4269,11 @@ describe('resetToMessage 撤销（N8）', () => {
   it('deleteSession 清理该会话的 timeline 记录与内存锚点，并失效撤销入口', async () => {
     setResetState();
     await useAgentStore.getState().resetToMessage('m3');
+    deleteSessionByIdMock.mockClear();
 
     useAgentStore.getState().deleteSession(sessionId);
-    // timeline 记录按会话整体清理（覆盖会话自身锚点 + 待撤销重置截掉的记录）
-    expect(
-      invokeMock.mock.calls.some(
-        ([command, payload]) =>
-          command === 'delete_checkpoints_for_session' && payload?.sessionId === sessionId
-      )
-    ).toBe(true);
+    // The database deletes the session and its checkpoint timeline together.
+    expect(deleteSessionByIdMock).toHaveBeenCalledExactlyOnceWith(useAgentStore.getState().workspacePath, sessionId);
     // 内存锚点同步清理
     expect(useAgentStore.getState()._messageCheckpoints['m1']).toBeUndefined();
     expect(useAgentStore.getState()._pendingRestoreUndos).toHaveLength(0);
