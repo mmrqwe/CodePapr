@@ -157,13 +157,15 @@ fn read_roster(
 mod tests {
     use std::time::Duration;
 
+    use crate::test_helpers::TestWorkspace;
+
     use super::super::{open_app_db_at, write_app_characters};
     use super::*;
 
     #[test]
     fn character_voice_roster_requires_proven_retirement_and_serializes_with_saves() {
-        let temp = tempfile::tempdir().unwrap();
-        let db = temp.path().join("voices.sqlite");
+        let temp = TestWorkspace::new("character-voice-retirement");
+        let db = temp.file_path("voices.sqlite");
         let mut first = open_app_db_at(&db).unwrap();
         let mut second = open_app_db_at(&db).unwrap();
         second.busy_timeout(Duration::ZERO).unwrap();
@@ -203,8 +205,8 @@ mod tests {
             r#"{"characters":[{"id":"A"},{"id":"a"}]}"#,
             r#"{"characters":[{"id":"good","voice":{"referenceSamplePath":false}}]}"#,
         ] {
-            let temp = tempfile::tempdir().unwrap();
-            let mut conn = open_app_db_at(&temp.path().join("voices.sqlite")).unwrap();
+            let temp = TestWorkspace::new("character-voice-invalid-roster");
+            let mut conn = open_app_db_at(&temp.file_path("voices.sqlite")).unwrap();
             let revision = write_app_characters(&mut conn, json, 0).unwrap();
             let result: Result<(), _> = with_roster(&mut conn, Some(revision), |_| {
                 panic!("unverified cleanup ran")
