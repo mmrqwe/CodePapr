@@ -7,6 +7,54 @@ import type { WorkerAgentSettings } from '../../agent/agentWorkerProtocol';
 import { resolveProviderName } from './settingsNormalizer';
 import type { Settings } from './types';
 
+type PrimaryProviderRoute = Pick<WorkerAgentSettings, 'apiMode' | 'apiFormat' | 'apiKey' | 'baseURL'>;
+type FastProviderRouteSettings = PrimaryProviderRoute & Pick<WorkerAgentSettings,
+  'extraHeaders' | 'fastApiMode' | 'fastApiFormat' | 'fastApiKey' | 'fastBaseURL'>;
+type MentorProviderRouteSettings = PrimaryProviderRoute & Pick<WorkerAgentSettings,
+  'mentorApiMode' | 'mentorApiFormat' | 'mentorApiKey' | 'mentorBaseURL'>;
+
+function resolveTierProviderRoute(
+  settings: PrimaryProviderRoute,
+  apiMode: WorkerAgentSettings['apiMode'],
+  apiFormat: WorkerAgentSettings['apiFormat'],
+  selectedBaseURL?: string,
+  selectedApiKey?: string,
+) {
+  const sameProvider = apiMode === settings.apiMode && apiFormat === settings.apiFormat;
+  const primaryBase = settings.baseURL.trim().replace(/\/+$/, '');
+  const baseURL = selectedBaseURL?.trim().replace(/\/+$/, '') || (sameProvider ? primaryBase : '');
+  const sameRoute = sameProvider && baseURL === primaryBase;
+  return {
+    apiMode,
+    apiFormat,
+    baseURL,
+    apiKey: selectedApiKey?.trim() || (sameRoute ? settings.apiKey.trim() : ''),
+    sameRoute,
+  };
+}
+
+export function resolveFastProviderRoute(settings: FastProviderRouteSettings) {
+  const { sameRoute, ...route } = resolveTierProviderRoute(
+    settings,
+    settings.fastApiMode ?? settings.apiMode,
+    settings.fastApiFormat ?? settings.apiFormat,
+    settings.fastBaseURL,
+    settings.fastApiKey,
+  );
+  return { ...route, extraHeaders: sameRoute ? settings.extraHeaders : undefined };
+}
+
+export function resolveMentorProviderRoute(settings: MentorProviderRouteSettings) {
+  const { apiMode, apiFormat, baseURL, apiKey } = resolveTierProviderRoute(
+    settings,
+    settings.mentorApiMode ?? 'custom',
+    settings.mentorApiFormat,
+    settings.mentorBaseURL,
+    settings.mentorApiKey,
+  );
+  return { apiMode, apiFormat, baseURL, apiKey };
+}
+
 export function toWorkerAgentSettings(settings: Settings): WorkerAgentSettings {
   return {
     apiMode: settings.apiMode,

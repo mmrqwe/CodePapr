@@ -140,8 +140,8 @@ export async function runSubagent(
         maxDepth: context.scoutMaxDepth,
       },
       mentor: context.mentor,
-      fallbackApiKey: context.apiKey ?? '',
-      fallbackBaseURL: context.baseURL ?? '',
+      fallbackApiKey: '',
+      fallbackBaseURL: '',
     });
 
     const subagentModel = exec.route.model;

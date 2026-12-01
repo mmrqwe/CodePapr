@@ -46,6 +46,7 @@ import {
   toWorkerAgentSettings,
 } from './providerFactory';
 import { resolveProviderName } from './settingsNormalizer';
+import { resolveMentorProviderRoute } from './workerSettings';
 import { modelSupportsVision, shouldExposeReadImage } from '../../utils/visionRouting';
 import { replaceImagesInToolResult } from '../../utils/visionOffload';
 import { createSessionProjectMemoryReader } from './sessionProjectMemory';
@@ -55,7 +56,7 @@ import {
   toCoreMessages,
   type CharacterPromptSnapshot,
 } from './promptBuilders';
-import type { ApiFormat, Lang, Settings, UIMessage } from './types';
+import type { Lang, Settings, UIMessage } from './types';
 
 function subagentMultimodalAllowed(settings: Settings, agentTier: 'primary' | 'fast'): boolean {
   const model = agentTier === 'fast' ? settings.fastModel : settings.model;
@@ -374,10 +375,7 @@ export function buildUiTaskToolContext(
     mentor: {
       enabled: settings.mentorEnabled,
       model: settings.mentorModel,
-      baseURL: settings.mentorBaseURL,
-      apiKey: settings.mentorApiKey,
-      apiFormat: settings.mentorApiFormat as ApiFormat,
-      apiMode: settings.mentorApiMode,
+      ...resolveMentorProviderRoute(settings),
       extraHeaders: settings.mentorExtraHeaders,
       requestBodyOverrides: settings.mentorRequestBodyOverrides,
       maxTokens: settings.mentorMaxTokens,

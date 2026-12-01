@@ -7,6 +7,7 @@ import {
   ResponseProvider,
 } from '@codepapr/api';
 import { resolveProviderName } from './settingsNormalizer';
+import { resolveFastProviderRoute } from './workerSettings';
 import type { ApiFormat, ApiMode, ModelProfile } from './types';
 import type { RequestBodyOverrides } from '@codepapr/types';
 import type { ProviderConfig } from '@codepapr/api';
@@ -87,28 +88,16 @@ interface FastProviderBuildInput extends ProviderBuildInput {
   fastRequestBodyOverrides?: RequestBodyOverrides;
 }
 
-/**
- * 快速档 provider：fast profile 与主档同类型时继承主档 baseURL；否则用自身
- * 端点（空 = 各自服务商默认端点）。key 为空时回退主档 key（与 mentor 语义一致）。
- */
+/** 快速档只在请求目标一致时继承主档凭据。 */
 export function buildFastProviderInstance(
   s: FastProviderBuildInput,
   sessionId?: string
 ) {
-  const apiMode = s.fastApiMode ?? s.apiMode;
-  const apiFormat = s.fastApiFormat ?? s.apiFormat;
-  const apiKey = (s.fastApiKey ?? '').trim() || s.apiKey;
-  const sameProviderKind = apiMode === s.apiMode && apiFormat === s.apiFormat;
-  const baseURL = (s.fastBaseURL ?? '').trim() || (sameProviderKind ? s.baseURL : '');
   return buildProviderInstance(
     {
-      apiMode,
-      apiFormat,
-      apiKey,
-      baseURL,
+      ...resolveFastProviderRoute(s),
       streamIdleTimeoutMs: s.streamIdleTimeoutMs,
       maxRetries: s.maxRetries,
-      extraHeaders: s.extraHeaders,
       requestBodyOverrides: s.fastRequestBodyOverrides,
     },
     sessionId

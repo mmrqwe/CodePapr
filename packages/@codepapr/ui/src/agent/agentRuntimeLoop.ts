@@ -60,6 +60,7 @@ import {
 } from '../utils/contextSurface';
 import type { ContextCompactionIntent } from '@codepapr/types';
 import type { CompactionSettings } from '../store/internals/types';
+import { resolveFastProviderRoute, resolveMentorProviderRoute } from '../store/internals/workerSettings';
 import {
   TOOL_IPC_TIMEOUT_MS,
   resolveToolIpcTimeoutMs,
@@ -588,21 +589,12 @@ function resolveFastProviderKind(settings: WorkerAgentSettings): WorkerProviderK
   );
 }
 
-/** 快速档 provider：与 providerFactory.buildFastProviderInstance 同语义——
- *  同 provider 类型继承主档 baseURL，key 为空回退主档；异类用自身端点默认值。 */
+/** 快速档只在请求目标一致时继承主档凭据。 */
 function buildFastProvider(settings: WorkerAgentSettings, sessionId?: string) {
-  const apiMode = settings.fastApiMode ?? settings.apiMode;
-  const apiFormat = settings.fastApiFormat ?? settings.apiFormat;
-  const apiKey = (settings.fastApiKey ?? '').trim() || settings.apiKey.trim();
-  const sameProviderKind = apiMode === settings.apiMode && apiFormat === settings.apiFormat;
-  const baseURL = (settings.fastBaseURL ?? '').trim() || (sameProviderKind ? settings.baseURL : '');
   return buildProviderFrom(
     {
-      apiMode,
+      ...resolveFastProviderRoute(settings),
       provider: resolveFastProviderKind(settings),
-      apiKey,
-      baseURL,
-      extraHeaders: settings.extraHeaders,
       requestBodyOverrides: settings.fastRequestBodyOverrides,
       streamIdleTimeoutMs: settings.streamIdleTimeoutMs,
     },
@@ -956,10 +948,7 @@ async function runSubagent(
     mentor: {
       enabled: s.mentorEnabled,
       model: s.mentorModel,
-      apiKey: s.mentorApiKey,
-      baseURL: s.mentorBaseURL,
-      apiFormat: s.mentorApiFormat,
-      apiMode: s.mentorApiMode ?? 'custom',
+      ...resolveMentorProviderRoute(s),
       ...(s.mentorExtraHeaders ? { extraHeaders: s.mentorExtraHeaders } : {}),
       requestBodyOverrides: s.mentorRequestBodyOverrides,
       maxTokens: s.mentorMaxTokens,
@@ -968,8 +957,8 @@ async function runSubagent(
       thinkingBudgetTokens: s.mentorThinkingBudgetTokens ?? 0,
       thinkingPayload: s.mentorThinkingPayload,
     },
-    fallbackApiKey: s.apiKey,
-    fallbackBaseURL: s.baseURL,
+    fallbackApiKey: '',
+    fallbackBaseURL: '',
   });
 
   const runId =
@@ -1377,24 +1366,18 @@ async function handleRunAppAgent(
     const s = cachedSettings;
     if (s.mentorModel.trim()) {
       model = s.mentorModel.trim();
-      const apiKey = s.mentorApiKey.trim() || s.apiKey.trim();
-      const mentorBaseURL = s.mentorBaseURL.trim().replace(/\/+$/, '');
-      const baseURL = mentorBaseURL || s.baseURL.trim().replace(/\/+$/, '');
-      const mentorApiMode = s.mentorApiMode ?? 'custom';
-      const mentorApiFormat = s.mentorApiFormat;
+      const route = resolveMentorProviderRoute(s);
+      agentProviderName = resolveProviderKind(route.apiMode, route.apiFormat);
       agentProvider = buildProviderFrom(
         {
-          apiMode: mentorApiMode,
-          provider: resolveProviderKind(mentorApiMode, mentorApiFormat),
-          apiKey,
-          baseURL,
+          ...route,
+          provider: agentProviderName,
           extraHeaders: s.mentorExtraHeaders,
           requestBodyOverrides: s.mentorRequestBodyOverrides,
           streamIdleTimeoutMs: s.streamIdleTimeoutMs,
         },
         `${appAgentSessionId}:mentor`
       );
-      agentProviderName = resolveProviderKind(mentorApiMode, mentorApiFormat);
     } else {
       console.warn('[App Agent] Mentor model not set, falling back to main provider');
       model = cachedSettings.model;

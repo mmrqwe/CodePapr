@@ -765,7 +765,11 @@ fn harness_settings_override(config: &ResolvedLlmConfig, saved: Option<&Value>) 
         Some(Value::Object(map)) => map.clone(),
         _ => serde_json::Map::new(),
     };
-    base.insert("apiMode".into(), json!(if config.provider == "deepseek" { "deepseek" } else { "custom" }));
+    if !config.matches_saved_route(saved) {
+        base.remove("extraHeaders");
+        base.remove("requestBodyOverrides");
+    }
+    base.insert("apiMode".into(), json!(config.api_mode()));
     base.insert("apiFormat".into(), json!(config.api_format));
     base.insert("provider".into(), json!(config.provider));
     base.insert("baseURL".into(), json!(config.base_url));
@@ -1100,7 +1104,7 @@ mod tests {
     fn settings_override_maps_deepseek_to_its_api_mode() {
         let config = ResolvedLlmConfig {
             provider: "deepseek".into(),
-            model: "deepseek-chat".into(),
+            model: "deepseek-flash".into(),
             api_key: "k".into(),
             base_url: "https://api.deepseek.com".into(),
             api_format: "openai".into(),
@@ -1108,6 +1112,12 @@ mod tests {
         let value = harness_settings_override(&config, None);
         assert_eq!(value["apiMode"], "deepseek");
         assert_eq!(value["provider"], "deepseek");
+
+        let config = ResolvedLlmConfig { base_url: "https://example.test/v1".into(), ..config };
+        let value = harness_settings_override(&config, None);
+        assert_eq!(value["apiMode"], "custom");
+        assert_eq!(value["provider"], "deepseek");
+        assert_eq!(value["baseURL"], "https://example.test/v1");
     }
 
     #[test]
@@ -1161,6 +1171,29 @@ mod tests {
         let value = harness_settings_override(&config, None);
         assert_eq!(value["apiMode"], "custom");
         assert_eq!(value["apiFormat"], "claude");
+    }
+
+    #[test]
+    fn settings_override_keeps_extra_transport_options_only_for_the_saved_route() {
+        let saved = json!({
+            "provider": "openai", "baseURL": "https://example.test/v1/",
+            "extraHeaders": { "X-API-Key": "fixture-only" },
+            "requestBodyOverrides": { "set": { "fixtureField": "fixture-value" } },
+            "temperature": 0.4,
+        });
+        let config = ResolvedLlmConfig {
+            provider: "openai".into(), model: "fixture-model".into(),
+            api_key: "fixture-direct".into(), base_url: "https://example.test/v1".into(),
+            api_format: "openai".into(),
+        };
+        let matching = harness_settings_override(&config, Some(&saved));
+        assert_eq!(matching["extraHeaders"], saved["extraHeaders"]);
+        assert_eq!(matching["requestBodyOverrides"], saved["requestBodyOverrides"]);
+        let config = ResolvedLlmConfig { base_url: "https://example.test/v2".into(), ..config };
+        let different = harness_settings_override(&config, Some(&saved));
+        assert!(different.get("extraHeaders").is_none());
+        assert!(different.get("requestBodyOverrides").is_none());
+        assert_eq!(different["temperature"], 0.4);
     }
 
     #[test]

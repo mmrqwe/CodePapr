@@ -609,7 +609,7 @@ Without `--server` the CLI auto-spawns `codepapr-server` in stdio mode (lookup:
 ```bash
 codepapr-cli -C /path/to/workspace run \
   --mode agent \
-  -m deepseek-chat -p deepseek --api-key "$DEEPSEEK_API_KEY" \
+  -m deepseek-flash -p deepseek --api-key "$DEEPSEEK_API_KEY" \
   --yolo --timeout-ms 300000 \
   --events-jsonl ./run.jsonl --result-json ./out.json \
   "add unit tests for src/util.ts"

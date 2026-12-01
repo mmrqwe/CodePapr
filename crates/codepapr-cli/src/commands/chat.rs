@@ -13,7 +13,7 @@ pub struct ChatArgs {
     #[arg(help = "Prompt / query for the AI coding agent")]
     pub prompt: Option<String>,
 
-    #[arg(short = 'm', long, help = "Model identifier (e.g. deepseek-chat, gpt-4o)")]
+    #[arg(short = 'm', long, help = "Model identifier (e.g. deepseek-flash, gpt-4o)")]
     pub model: Option<String>,
 
     #[arg(short = 'p', long, help = "Provider (deepseek, openai, claude)")]
@@ -42,6 +42,22 @@ pub struct ResolvedLlmConfig {
     pub api_key: String,
     pub base_url: String,
     pub api_format: String,
+}
+
+impl ResolvedLlmConfig {
+    pub(crate) fn api_mode(&self) -> &'static str {
+        if self.provider == "deepseek"
+            && matches!(self.base_url.trim_end_matches('/'), "https://api.deepseek.com" | "https://api.deepseek.com/v1")
+        {
+            "deepseek"
+        } else {
+            "custom"
+        }
+    }
+
+    pub(crate) fn matches_saved_route(&self, settings: Option<&Value>) -> bool {
+        saved_llm_settings(settings).matches_route(&self.provider, &self.base_url)
+    }
 }
 
 pub async fn run(
@@ -467,117 +483,159 @@ pub(crate) async fn resolve_llm_config(
     base_url_arg: Option<&str>,
     model_arg: Option<&str>,
 ) -> Result<ResolvedLlmConfig, Box<dyn std::error::Error>> {
-    // 1. Try to load saved settings from CodePapr DB
     let db_settings = load_saved_settings(client).await;
+    resolve_llm_settings(db_settings.as_ref(), provider_arg, api_key_arg, base_url_arg, model_arg, |name| {
+        std::env::var(name).ok()
+    })
+}
 
-    // 2. Resolve provider and API key
-    let mut provider = provider_arg.unwrap_or_default().to_string();
-    let mut api_key = api_key_arg.unwrap_or_default().to_string();
-    let mut base_url = base_url_arg.unwrap_or_default().to_string();
-    let mut model = model_arg.unwrap_or_default().to_string();
+fn resolve_llm_settings(
+    db_settings: Option<&Value>,
+    provider_arg: Option<&str>,
+    api_key_arg: Option<&str>,
+    base_url_arg: Option<&str>,
+    model_arg: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<ResolvedLlmConfig, Box<dyn std::error::Error>> {
+    let provider_arg = provider_arg.and_then(nonempty);
+    let base_url_arg = base_url_arg.and_then(nonempty);
+    let api_key_arg = api_key_arg.and_then(nonempty);
+    let saved = saved_llm_settings(db_settings);
+    let saved_provider_for_route = saved.provider.filter(|provider| {
+        base_url_arg.is_none_or(|base| same_endpoint(base, saved.endpoint(provider)))
+    });
+    let provider = provider_arg
+        .or_else(|| saved_provider_for_route.filter(|provider| {
+            api_key_arg.is_some() || saved.key.is_some() || saved.url.is_some_and(|url| !is_vendor_url(provider, url))
+        }))
+        .or_else(|| {
+            if let Some(base) = base_url_arg {
+                ["deepseek", "openai", "claude"].into_iter().find(|provider| is_vendor_url(provider, base))
+            } else if api_key_arg.is_none() {
+                ["deepseek", "openai", "claude"].into_iter().find(|provider| {
+                    vendor_key(provider).and_then(|(name, _)| env(name)).is_some_and(|key| nonempty(&key).is_some())
+                })
+            } else {
+                None
+            }
+        })
+        .or(saved_provider_for_route)
+        .unwrap_or("deepseek");
 
-    // From env vars
-    if api_key.is_empty() {
-        if let Ok(k) = std::env::var("DEEPSEEK_API_KEY") {
-            api_key = k;
-            if provider.is_empty() {
-                provider = "deepseek".to_string();
-            }
-        } else if let Ok(k) = std::env::var("OPENAI_API_KEY") {
-            api_key = k;
-            if provider.is_empty() {
-                provider = "openai".to_string();
-            }
-        } else if let Ok(k) = std::env::var("ANTHROPIC_API_KEY") {
-            api_key = k;
-            if provider.is_empty() {
-                provider = "claude".to_string();
-            }
-        }
-    }
+    let (default_model, default_url, api_format) = provider_defaults(provider);
+    let matches_saved_provider = saved.provider.is_none_or(|saved| saved == provider);
+    let saved_route = matches_saved_provider.then_some(saved.endpoint(provider));
+    let base_url = base_url_arg.or(saved_route).unwrap_or(default_url);
+    let matches_saved_route = saved_route.is_some_and(|saved| same_endpoint(saved, base_url));
+    let model = model_arg.and_then(nonempty)
+        .or(saved.model.filter(|_| matches_saved_route))
+        .unwrap_or(default_model);
 
-    // From saved DB settings
-    if let Some(settings) = db_settings {
-        if provider.is_empty() {
-            if let Some(p) = settings.get("provider").and_then(|v| v.as_str()) {
-                provider = p.to_string();
-            }
-        }
-        if api_key.is_empty() {
-            if let Some(k) = settings.get("apiKey").and_then(|v| v.as_str()) {
-                api_key = k.to_string();
-            }
-        }
-        if base_url.is_empty() {
-            if let Some(u) = settings.get("baseURL").and_then(|v| v.as_str()) {
-                base_url = u.to_string();
-            }
-        }
-        if model.is_empty() {
-            if let Some(m) = settings.get("model").and_then(|v| v.as_str()) {
-                model = m.to_string();
-            }
-        }
-        // The desktop normalizes per-profile sub-configs (`custom`/`deepseek`/
-        // `local`) into the active fields; saved API keys usually live ONLY
-        // there. Mirror that: fall back to the sub-config named by `apiMode`.
-        let mode = settings.get("apiMode").and_then(|v| v.as_str()).unwrap_or("custom");
-        if let Some(profile) = settings.get(mode).filter(|v| v.is_object()) {
-            if api_key.is_empty() {
-                if let Some(k) = profile.get("apiKey").and_then(|v| v.as_str()) {
-                    api_key = k.to_string();
-                }
-            }
-            if base_url.is_empty() {
-                if let Some(u) = profile.get("baseURL").and_then(|v| v.as_str()) {
-                    base_url = u.to_string();
-                }
-            }
-            if model.is_empty() {
-                if let Some(m) = profile.get("model").and_then(|v| v.as_str()) {
-                    model = m.to_string();
-                }
-            }
-        }
-    }
-
-    if provider.is_empty() {
-        provider = "deepseek".to_string();
-    }
-
-    let (default_model, default_url, api_format) = match provider.as_str() {
-        "deepseek" => ("deepseek-chat", "https://api.deepseek.com", "openai"),
-        "claude" => ("claude-3-5-sonnet-20241022", "https://api.anthropic.com", "claude"),
-        "response" => ("", "", "response"),
-        _ => ("gpt-4o", "https://api.openai.com/v1", "openai"),
-    };
-
-    if model.is_empty() {
-        model = default_model.to_string();
-    }
-    if base_url.is_empty() {
-        base_url = default_url.to_string();
-    }
-
-    if api_key.is_empty() {
-        return Err(format!(
-            "No API key found for provider '{provider}'.\n\
-            Set it via environment variable (e.g. export DEEPSEEK_API_KEY=\"...\") or flag --api-key <KEY>."
-        ).into());
-    }
+    // Explicit keys may be scoped to a gateway. Only infer a saved key for its
+    // own endpoint, or a vendor environment key for the vendor's HTTPS origin.
+    let api_key = api_key_arg.map(str::to_owned)
+        .or_else(|| saved.key.filter(|_| saved.matches_route(provider, base_url)).map(str::to_owned))
+        .or_else(|| {
+            vendor_key(provider).filter(|_| is_vendor_url(provider, base_url))
+                .and_then(|(name, _)| env(name))
+                .filter(|key| nonempty(key).is_some())
+        })
+        .ok_or_else(|| {
+            let hint = vendor_key(provider).filter(|_| is_vendor_url(provider, base_url))
+                .map(|(name, _)| format!(" Set {name} for the official endpoint."))
+                .unwrap_or_default();
+            format!("No API key found for provider '{provider}' at the configured endpoint. Use --api-key or a matching saved profile.{hint}")
+        })?;
 
     Ok(ResolvedLlmConfig {
-        provider,
-        model,
+        provider: provider.to_owned(),
+        model: model.to_owned(),
         api_key,
-        base_url,
-        api_format: api_format.to_string(),
+        base_url: base_url.to_owned(),
+        api_format: api_format.to_owned(),
     })
+}
+
+struct SavedLlmSettings<'a> {
+    provider: Option<&'a str>,
+    url: Option<&'a str>,
+    key: Option<&'a str>,
+    model: Option<&'a str>,
+}
+
+impl SavedLlmSettings<'_> {
+    fn endpoint(&self, provider: &str) -> &str {
+        self.url.unwrap_or(provider_defaults(provider).1)
+    }
+
+    fn matches_route(&self, provider: &str, base_url: &str) -> bool {
+        (self.provider.is_some() || self.url.is_some())
+            && self.provider.is_none_or(|saved| saved == provider)
+            && same_endpoint(self.endpoint(provider), base_url)
+    }
+}
+
+fn saved_llm_settings(settings: Option<&Value>) -> SavedLlmSettings<'_> {
+    let mode = llm_setting(settings, "apiMode").unwrap_or("custom");
+    let profile = settings.and_then(|settings| settings.get(mode));
+    let provider = match mode {
+        "deepseek" => Some("deepseek"),
+        "local" => Some("openai"),
+        "custom" => llm_setting(settings, "apiFormat").or_else(|| llm_setting(settings, "provider")),
+        _ => llm_setting(settings, "provider"),
+    };
+    let flat_url = llm_setting(settings, "baseURL");
+    let profile_url = llm_setting(profile, "baseURL");
+    let profile = profile.filter(|_| {
+        flat_url.zip(profile_url).is_none_or(|(flat, nested)| same_endpoint(flat, nested))
+    });
+    SavedLlmSettings {
+        provider,
+        url: flat_url.or(profile_url),
+        key: llm_setting(settings, "apiKey").or_else(|| llm_setting(profile, "apiKey")),
+        model: llm_setting(settings, "model").or_else(|| llm_setting(profile, "model")),
+    }
+}
+
+fn nonempty(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty()).then_some(value)
+}
+
+fn llm_setting<'a>(settings: Option<&'a Value>, name: &str) -> Option<&'a str> {
+    settings?.get(name)?.as_str().and_then(nonempty)
+}
+
+fn same_endpoint(left: &str, right: &str) -> bool {
+    left.trim_end_matches('/') == right.trim_end_matches('/')
+}
+
+fn vendor_key(provider: &str) -> Option<(&'static str, &'static str)> {
+    match provider {
+        "deepseek" => Some(("DEEPSEEK_API_KEY", "https://api.deepseek.com")),
+        "openai" | "response" => Some(("OPENAI_API_KEY", "https://api.openai.com")),
+        "claude" => Some(("ANTHROPIC_API_KEY", "https://api.anthropic.com")),
+        _ => None,
+    }
+}
+
+fn is_vendor_url(provider: &str, base_url: &str) -> bool {
+    vendor_key(provider).and_then(|(_, origin)| base_url.strip_prefix(origin))
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/') || suffix == ":443" || suffix.starts_with(":443/"))
+}
+
+fn provider_defaults(provider: &str) -> (&'static str, &'static str, &'static str) {
+    match provider {
+        "deepseek" => ("deepseek-flash", "https://api.deepseek.com", "openai"),
+        "claude" => ("claude-sonnet-4-6", "https://api.anthropic.com", "claude"),
+        "response" => ("gpt-6-luna", "https://api.openai.com/v1", "response"),
+        _ => ("gpt-4o", "https://api.openai.com/v1", "openai"),
+    }
 }
 
 fn build_worker_settings(config: &ResolvedLlmConfig) -> Value {
     json!({
-        "apiMode": if config.provider == "deepseek" { "deepseek" } else { "custom" },
+        "apiMode": config.api_mode(),
         "apiFormat": config.api_format,
         "provider": config.provider,
         "baseURL": config.base_url,
@@ -729,4 +787,155 @@ fn chrono_now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_env(name: &str) -> Option<String> {
+        match name {
+            "DEEPSEEK_API_KEY" => Some("deepseek-fixture"),
+            "OPENAI_API_KEY" => Some("openai-fixture"),
+            "ANTHROPIC_API_KEY" => Some("anthropic-fixture"),
+            _ => None,
+        }
+        .map(str::to_owned)
+    }
+
+    #[test]
+    fn deepseek_uses_flash_as_its_default_model() {
+        let config = resolve_llm_settings(None, Some("deepseek"), None, None, None, fixture_env)
+            .unwrap();
+        assert_eq!(config.model, "deepseek-flash");
+        assert_eq!(config.base_url, "https://api.deepseek.com");
+        assert_eq!(config.api_key, "deepseek-fixture");
+        assert_eq!(build_worker_settings(&config)["apiMode"], "deepseek");
+    }
+
+    #[test]
+    fn deepseek_default_preserves_saved_custom_and_explicit_models() {
+        let settings = json!({
+            "apiMode": "custom",
+            "custom": { "baseURL": "https://example.test/v1", "model": "custom-deepseek-model" },
+        });
+        let saved = resolve_llm_settings(
+            Some(&settings),
+            Some("deepseek"),
+            Some("fixture-key"),
+            None,
+            None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(saved.model, "custom-deepseek-model");
+        assert_eq!(saved.base_url, "https://example.test/v1");
+        assert_eq!(build_worker_settings(&saved)["apiMode"], "custom");
+
+        let explicit = resolve_llm_settings(
+            Some(&settings),
+            Some("deepseek"),
+            Some("fixture-key"),
+            None,
+            Some("deepseek-v4-pro"),
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(explicit.model, "deepseek-v4-pro");
+    }
+
+    #[test]
+    fn explicit_vendor_uses_only_its_own_credential_and_route() {
+        let saved = json!({
+            "provider": "deepseek", "apiKey": "saved-deepseek-fixture",
+            "baseURL": "https://api.deepseek.com/v1", "model": "deepseek-v4-pro",
+        });
+        for (provider, key, url, model) in [
+            ("openai", "openai-fixture", "https://api.openai.com/v1", "gpt-4o"),
+            ("claude", "anthropic-fixture", "https://api.anthropic.com", "claude-sonnet-4-6"),
+        ] {
+            let config = resolve_llm_settings(Some(&saved), Some(provider), None, None, None, fixture_env)
+                .unwrap();
+            assert_eq!(config.api_key, key);
+            assert_eq!(config.base_url, url);
+            assert_eq!(config.model, model);
+        }
+        let deepseek_only = |name: &str| fixture_env(name).filter(|_| name == "DEEPSEEK_API_KEY");
+        assert!(resolve_llm_settings(Some(&saved), Some("openai"), None, None, None, deepseek_only)
+            .is_err());
+
+        let unbound = json!({ "apiKey": "unbound-fixture" });
+        assert!(resolve_llm_settings(Some(&unbound), Some("openai"), None, None, None, deepseek_only)
+            .is_err());
+    }
+
+    #[test]
+    fn responses_uses_official_openai_endpoint_unless_overridden() {
+        let config = resolve_llm_settings(None, Some("response"), None, None, None, fixture_env)
+            .unwrap();
+        assert_eq!(config.base_url, "https://api.openai.com/v1");
+        assert_eq!(config.api_format, "response");
+        assert_eq!(config.api_key, "openai-fixture");
+        assert_eq!(config.model, "gpt-6-luna");
+
+        let custom = "https://example.test/responses-provider/v1";
+        let config = resolve_llm_settings(
+            None, Some("response"), Some("custom-fixture"), Some(custom), Some("custom-model"), fixture_env,
+        )
+        .unwrap();
+        assert_eq!(config.base_url, custom);
+        assert_eq!(config.api_key, "custom-fixture");
+        assert_eq!(config.model, "custom-model");
+    }
+
+    #[test]
+    fn vendor_environment_key_is_only_available_at_official_https_origin() {
+        for url in [
+            "http://api.deepseek.com/v1",
+            "https://api.deepseek.com:444/v1",
+            "https://api.deepseek.com.example.test/v1",
+            "https://api.deepseek.com@example.test/v1",
+            "https://example.test/v1",
+        ] {
+            assert!(resolve_llm_settings(None, Some("deepseek"), None, Some(url), None, fixture_env)
+                .is_err(), "ambient key routed to {url}");
+        }
+
+        let config = resolve_llm_settings(
+            None, None, None, Some("https://api.openai.com:443/v1"), None, fixture_env,
+        )
+        .unwrap();
+        assert_eq!(config.provider, "openai");
+        assert_eq!(config.api_key, "openai-fixture");
+    }
+
+    #[test]
+    fn custom_keys_stay_on_explicit_or_matching_saved_endpoints() {
+        let saved = json!({
+            "apiMode": "custom", "apiFormat": "openai",
+            "custom": { "baseURL": "https://example.test/v1", "apiKey": "saved-gateway-fixture", "model": "gateway-model" },
+        });
+        let selected = resolve_llm_settings(Some(&saved), None, None, None, None, fixture_env)
+            .unwrap();
+        assert_eq!(selected.provider, "openai");
+        assert_eq!(selected.base_url, "https://example.test/v1");
+        assert_eq!(selected.model, "gateway-model");
+        assert_eq!(selected.api_key, "saved-gateway-fixture");
+
+        let other = "https://example.test/other";
+        assert!(resolve_llm_settings(Some(&saved), Some("openai"), None, Some(other), None, fixture_env)
+            .is_err());
+        let explicit = resolve_llm_settings(
+            Some(&saved), Some("openai"), Some("explicit-fixture"), Some(other), Some("explicit-model"), fixture_env,
+        )
+        .unwrap();
+        assert_eq!(explicit.api_key, "explicit-fixture");
+        assert_eq!(explicit.model, "explicit-model");
+        assert_eq!(explicit.base_url, other);
+
+        let mut mismatched_profile = saved.clone();
+        mismatched_profile["baseURL"] = json!(other);
+        assert!(resolve_llm_settings(Some(&mismatched_profile), Some("openai"), None, None, None, fixture_env)
+            .is_err());
+    }
 }

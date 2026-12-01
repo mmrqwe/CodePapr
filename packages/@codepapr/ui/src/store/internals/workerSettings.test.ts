@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeSettings } from './settingsNormalizer';
-import { toWorkerAgentSettings } from './workerSettings';
+import { resolveMentorProviderRoute, toWorkerAgentSettings } from './workerSettings';
 
 describe('toWorkerAgentSettings: fast profile 凭据映射', () => {
   it('默认档：fast 凭据来自默认 fast profile（deepseek，空 key 回退运行时的主 key）', () => {
@@ -61,6 +61,33 @@ describe('toWorkerAgentSettings: mentor profile 凭据映射', () => {
     expect(worker.mentorApiKey).toBe('sk-mentor');
     expect(worker.mentorBaseURL).toBe('');
     expect(worker.mentorExtraHeaders).toEqual({ 'X-Mentor': '1' });
+  });
+});
+
+it('scopes the mentor key and fallback base URL to its own API route', () => {
+  const settings = {
+    apiMode: 'custom' as const,
+    apiFormat: 'openai' as const,
+    apiKey: 'primary-fixture',
+    baseURL: 'https://primary.example.test/v1/',
+    mentorApiMode: 'custom' as const,
+    mentorApiFormat: 'openai' as const,
+    mentorApiKey: '',
+    mentorBaseURL: '',
+  };
+  expect(resolveMentorProviderRoute(settings)).toMatchObject({
+    apiKey: 'primary-fixture',
+    baseURL: 'https://primary.example.test/v1',
+  });
+  expect(resolveMentorProviderRoute({ ...settings, mentorApiFormat: 'claude' })).toMatchObject({
+    apiKey: '', baseURL: '', apiFormat: 'claude',
+  });
+  const different = { ...settings, mentorBaseURL: 'https://primary.example.test/other-tenant' };
+  expect(resolveMentorProviderRoute(different)).toMatchObject({
+    apiKey: '', baseURL: different.mentorBaseURL,
+  });
+  expect(resolveMentorProviderRoute({ ...different, mentorApiKey: 'mentor-fixture' })).toMatchObject({
+    apiKey: 'mentor-fixture', baseURL: different.mentorBaseURL,
   });
 });
 

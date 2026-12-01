@@ -664,7 +664,7 @@ CLI 未指定 `--server` 时会自动拉起 stdio 模式的 `codepapr-server`（
 ```bash
 codepapr-cli -C /path/to/workspace run \
   --mode agent \
-  -m deepseek-chat -p deepseek --api-key "$DEEPSEEK_API_KEY" \
+  -m deepseek-flash -p deepseek --api-key "$DEEPSEEK_API_KEY" \
   --yolo --timeout-ms 300000 \
   --events-jsonl ./run.jsonl --result-json ./out.json \
   "为 src/util.ts 补单元测试"

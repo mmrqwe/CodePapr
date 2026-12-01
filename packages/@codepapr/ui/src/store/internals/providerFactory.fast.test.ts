@@ -12,6 +12,7 @@ const primary = {
   apiFormat: 'openai' as const,
   apiKey: 'sk-primary',
   baseURL: 'https://relay.example.com/v1',
+  extraHeaders: { 'X-API-Key': 'primary-header-fixture' },
   streamIdleTimeoutMs: 30_000,
 };
 
@@ -28,6 +29,7 @@ describe('buildFastProviderInstance', () => {
     const config = providerConfig(provider);
     expect(config.apiKey).toBe('sk-primary');
     expect(config.baseURL).toBe('https://relay.example.com/v1');
+    expect(config.extraHeaders).toEqual(primary.extraHeaders);
   });
 
   it('异类 fast（deepseek）：用 DeepSeekProvider，空 baseURL 不继承主档中转地址', () => {
@@ -42,6 +44,7 @@ describe('buildFastProviderInstance', () => {
     const config = providerConfig(provider);
     expect(config.apiKey).toBe('sk-fast');
     expect(config.baseURL).toBe('https://api.deepseek.com/v1');
+    expect(config.extraHeaders).toBeUndefined();
   });
 
   it('fast 自身 key/baseURL 优先于主档', () => {
@@ -55,6 +58,23 @@ describe('buildFastProviderInstance', () => {
     const config = providerConfig(provider);
     expect(config.apiKey).toBe('sk-fast');
     expect(config.baseURL).toBe('https://fast.example.com/v1');
+    expect(config.extraHeaders).toBeUndefined();
+  });
+
+  it('keeps the primary credential and headers on the configured endpoint only', () => {
+    const different = providerConfig(buildFastProviderInstance({
+      ...primary,
+      fastBaseURL: 'https://relay.example.com/another-tenant/v1',
+    }));
+    expect(different.apiKey).toBe('');
+    expect(different.extraHeaders).toBeUndefined();
+
+    const same = providerConfig(buildFastProviderInstance({
+      ...primary,
+      fastBaseURL: 'https://relay.example.com/v1/',
+    }));
+    expect(same.apiKey).toBe(primary.apiKey);
+    expect(same.extraHeaders).toEqual(primary.extraHeaders);
   });
 
   it('旧档缺 fast 字段：完全回退主档', () => {
