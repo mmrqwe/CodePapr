@@ -1408,15 +1408,15 @@ async function handleRunAppAgent(
 
   const log = new AppendOnlyLog(appAgentSessionId);
 
-  if (ctx && (ctx.skills || ctx.customPrompt || ctx.projectMemory) && cachedRuntimeConfig) {
+  if (ctx && (ctx.skills || ctx.customPrompt || ctx.projectMemory)) {
     const skillsSection = ctx.skills
-      ? buildSkillsSection(cachedRuntimeConfig.skillDefinitions ?? [], cachedSettings.lang)
+      ? buildSkillsSection(cachedRuntimeConfig?.skillDefinitions ?? [], cachedSettings.lang)
       : undefined;
     const customPromptSection = ctx.customPrompt
-      ? ((cachedRuntimeConfig.customPrompt ?? '').trim() || undefined)
+      ? (cachedRuntimeConfig?.customPrompt?.trim() || undefined)
       : undefined;
-    const memorySection = ctx.projectMemory
-      ? ((cachedRuntimeConfig.memorySection ?? '').trim() || undefined)
+    const memorySection = ctx.projectMemory && cachedSettings.agentToolProfile !== 'minimal'
+      ? (payload.projectMemorySection?.trim() || undefined)
       : undefined;
     if (skillsSection || customPromptSection || memorySection) {
       const bootstrapPrompt = buildSessionBootstrapPrompt({

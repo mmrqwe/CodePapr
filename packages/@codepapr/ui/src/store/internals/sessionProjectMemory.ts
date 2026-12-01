@@ -18,10 +18,22 @@ export function createSessionProjectMemoryReader(
   sessionId: string,
   initialMemory?: string,
 ): () => Promise<string | undefined> {
+  return createProjectMemoryReader(workspacePath, [sessionId], initialMemory);
+}
+
+export function createAppProjectMemoryReader(workspacePath: string, appId: string): () => Promise<string | undefined> {
+  return createProjectMemoryReader(workspacePath, ['app', appId]);
+}
+
+function createProjectMemoryReader(
+  workspacePath: string,
+  scope: readonly string[],
+  initialMemory?: string,
+): () => Promise<string | undefined> {
   const cache = snapshots;
-  const key = JSON.stringify([workspacePath, sessionId]);
+  const key = JSON.stringify([workspacePath, ...scope]);
   return async () => {
-    if (!workspacePath.trim() || !sessionId || cache !== snapshots) return undefined;
+    if (!workspacePath.trim() || scope.some((part) => !part) || cache !== snapshots) return undefined;
     const readSequence = ++sequence;
     try {
       const content = (await loadMemorySectionForPrompt(workspacePath)) ?? undefined;

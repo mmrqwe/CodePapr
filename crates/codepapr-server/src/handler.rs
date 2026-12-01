@@ -6,11 +6,13 @@ use codepapr_core::lsp::LspBatchSymbolInput;
 use codepapr_core::mcp_host::McpSettings;
 use codepapr_core::shell::sandbox::SandboxAccessArgs;
 use codepapr_core::workspace_fs::stats::StatsProgressCallback;
+use crate::memory_write::MemoryWriteLeases;
 
 pub struct ServerContext {
     pub default_workspace: Option<String>,
     pub event_sink: SharedEventSink,
     pub secrets: Arc<InMemorySecretStorage>,
+    memory_writes: MemoryWriteLeases,
 }
 
 impl ServerContext {
@@ -19,6 +21,7 @@ impl ServerContext {
             default_workspace,
             event_sink,
             secrets: Arc::new(InMemorySecretStorage::new()),
+            memory_writes: MemoryWriteLeases::default(),
         }
     }
 }
@@ -66,6 +69,20 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
                 json_ok(read_memory_file(workspace, audit_log, for_editor).await?)
             }
         }
+        "fs/beginMemoryWrite" => {
+            let workspace = require_workspace(ctx, &params)?;
+            let deadline = opt_i64(&params, "deadlineUnixMs").filter(|value| *value > 0)
+                .ok_or("deadlineUnixMs must be a positive integer")?;
+            let ctx = Arc::clone(ctx);
+            let lease = codepapr_core::shared::run_blocking_workspace_task(move || {
+                ctx.memory_writes.begin(&workspace, deadline)
+            }).await?;
+            Ok(json!({"lease": lease}))
+        }
+        "fs/cancelMemoryWrite" => {
+            let lease = require_string(&params, "lease")?;
+            Ok(json!({"status": ctx.memory_writes.cancel(&lease)?}))
+        }
         "fs/readTextFile" => json_ok(codepapr_core::workspace_fs::read::read_text_file(
             require_workspace(ctx, &params)?,
             require_path(&params)?,
@@ -92,7 +109,8 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
             opt_usize(&params, "limitChars"),
         ).await?),
         "fs/writeTextFile" => {
-            use codepapr_core::workspace_fs::write::{write_text_file, write_text_file_if_memory_version_matches};
+            use codepapr_core::workspace_fs::memory_write_lease::MEMORY_WRITE_CANCELLED;
+            use codepapr_core::workspace_fs::write::{write_text_file, write_text_file_with_memory_lease};
             let workspace = require_workspace(ctx, &params)?;
             let path = require_path(&params)?;
             let content = require_string(&params, "content")?;
@@ -110,7 +128,10 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
                     value.as_str().filter(|revision| revision.len() == 64 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()))
                         .map(str::to_owned).ok_or("expectedMemory.revision must be a 64-character hexadecimal string")
                 }).transpose()?;
-                json_ok(write_text_file_if_memory_version_matches(workspace, path, content, expected, revision, deadline_unix_ms).await?)
+                let lease = expectation.get("lease").map(|value| {
+                    ctx.memory_writes.get(value.as_str().ok_or(MEMORY_WRITE_CANCELLED)?)
+                }).transpose()?;
+                json_ok(write_text_file_with_memory_lease(workspace, path, content, expected, revision, deadline_unix_ms, lease).await?)
             } else {
                 json_ok(write_text_file(workspace, path, content).await?)
             }

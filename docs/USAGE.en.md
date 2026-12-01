@@ -109,7 +109,7 @@ const history = await papr.db.get('inbox:cards');
 
 - **Tool rounds**: bounded by the manifest `agents[].maxToolRounds` (defaults to 50 when omitted, and any declared value is capped at 50). Search calls such as websearch/webfetch count toward the total — there is no separate search-round limit.
 - **Timeout**: a **300-second idle timeout** (consistent across all three layers: iframe SDK, main thread, Worker). As long as the Agent keeps emitting progress events (streaming output, tool calls) the run continues uninterrupted; only 300s of total silence is treated as a timeout. Multi-round search / long analysis tasks no longer hit a fixed 5-minute ceiling.
-- **Workspace** — The App Agent uses project memory from the request's workspace. Switching workspaces during startup ends the request. You can retry in the current workspace.
+- **Workspace** — Each App Agent run reads current project memory from its workspace. Switching workspaces during startup ends the request. You can retry in the current workspace.
 
 ### Creating Apps
 
@@ -300,7 +300,7 @@ Cross-session project memory is a single file in your workspace: **`.CodePapr/ME
 | Checkpoint | When | Trigger |
 | --- | --- | --- |
 | Delivery | End of turn | Multi-signal: explicit memory intent (“remember / from now on / please remember…”), durable prohibitions (“never use … again”), the Agent's `Memory candidate:` proposal in its final answer, or a verified test/build command. Never in Ask mode; plain modal words (“must / always…”) do not trigger. Plus a budget fallback: at 90% budget the file is condensed even without any signal (see below) |
-| Pre-compaction | Before any compaction commit (turn-end epoch, `/compact`, Goal, mid-loop) | Always runs, 20s timeout (on timeout the in-flight session is cancelled; this epoch keeps the pre-compaction memory) |
+| Pre-compaction | Before a compaction commit (turn-end epoch, `/compact`, Goal, mid-loop) | Uses folded project turns. Pending memory writes are canceled when the turn or workspace changes or the 20-second budget expires. |
 
 The curator only sees the turn's user text and the assistant's final text (for compaction it sees the skeleton being folded) — **never raw tool output**. It returns the full file content or `NO_CHANGE`, and writes immediately.
 

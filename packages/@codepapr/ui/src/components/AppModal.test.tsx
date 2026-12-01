@@ -13,7 +13,10 @@ vi.mock('@tauri-apps/api/core', () => ({
 import { AppModal } from './AppModal';
 import { useAppRuntimeStore } from '../store/appRuntimeStore';
 import { useAgentStore } from '../store/agentStore';
+import { useCharactersStore } from '../store/charactersStore';
 import { usePermissionStore as usePaprPermissionStore } from '../papr/permissionStore';
+import type { AppAgentPayload } from '../agent/agentWorkerProtocol';
+import { createEmptyCharacter } from '../utils/characterTypes';
 
 Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
 
@@ -31,22 +34,24 @@ function dispatchReadyHandshake(iframe: HTMLIFrameElement | null): void {
   window.dispatchEvent(event);
 }
 
-function dispatchAgentRun(iframe: HTMLIFrameElement | null): void {
+function dispatchAppMessage(iframe: HTMLIFrameElement | null, data: Record<string, unknown>): void {
   if (!iframe) throw new Error('Expected iframe to exist.');
-  const event = new MessageEvent('message', {
-    data: { __papr: true, reqId: 'run-1', type: 'papr://agent.run', payload: { agent: 'assistant', task: 'do it' } },
-  });
+  const event = new MessageEvent('message', { data: { __papr: true, ...data } });
   Object.defineProperty(event, 'origin', { value: 'codepapr-app://app-1' });
   Object.defineProperty(event, 'source', { value: iframe.contentWindow });
   window.dispatchEvent(event);
 }
 
-function openAgentFixture(local: 'none' | 'write', network: boolean): void {
+function dispatchAgentRun(iframe: HTMLIFrameElement | null, reqId = 'run-1'): void {
+  dispatchAppMessage(iframe, { reqId, type: 'papr://agent.run', payload: { agent: 'assistant', task: 'do it' } });
+}
+
+function openAgentFixture(local: 'none' | 'write', network: boolean, projectMemory = false): void {
   useAppRuntimeStore.setState({
     apps: [{
       appId: 'app-1', title: 'Test App', html: '', filePath: '.CodePapr/apps/app-1/index.html',
       createdAt: 1, updatedAt: 2,
-      manifestJson: JSON.stringify({ local, network, agents: [{ name: 'assistant' }] }),
+      manifestJson: JSON.stringify({ local, network, agents: [{ name: 'assistant', inheritContext: { projectMemory } }] }),
     }],
     openedAppId: 'app-1',
   });
@@ -510,6 +515,123 @@ describe('AppModal', () => {
       expect(cancelAppAgent).not.toHaveBeenCalled();
     } finally {
       useAgentStore.setState({ ensureAgentForApp, workspacePath, _appAgent });
+    }
+  });
+
+  it('refreshes project memory per run on the same Worker and drops a confirmed deletion', async () => {
+    openAgentFixture('none', false, true);
+    const original = useAgentStore.getState();
+    const path = '/tmp/app-refresh-memory';
+    let contents: string | null = 'Initial project fact.';
+    let readFailed = false;
+    const runAppAgent = vi.fn(async (_payload: AppAgentPayload) => ({}));
+    const worker = { runAppAgent } as never;
+    const ensureAgentForApp = vi.fn(async () => worker);
+    useAgentStore.setState({ workspacePath: path, _appAgent: worker, ensureAgentForApp });
+    invokeMock.mockImplementation(async (command) => {
+      if (command !== 'read_memory_file') return null;
+      if (readFailed) throw new Error('Temporary read error');
+      return contents;
+    });
+    try {
+      await act(async () => root.render(<AppModal lang="en" />));
+      const iframe = container.querySelector('iframe');
+      await act(async () => dispatchAgentRun(iframe, 'initial'));
+      contents = 'Saved project fact.';
+      await act(async () => dispatchAgentRun(iframe, 'updated'));
+      readFailed = true;
+      await act(async () => dispatchAgentRun(iframe, 'failed'));
+      readFailed = false;
+      contents = null;
+      await act(async () => dispatchAgentRun(iframe, 'deleted'));
+      readFailed = true;
+      await act(async () => dispatchAgentRun(iframe, 'deleted-read-failed'));
+
+      expect(runAppAgent.mock.calls.map(([payload]) => payload.projectMemorySection)).toEqual([
+        'Initial project fact.', 'Saved project fact.', 'Saved project fact.', null, null,
+      ]);
+      expect(useAgentStore.getState()._appAgent).toBe(worker);
+      expect(ensureAgentForApp).toHaveBeenCalledTimes(5);
+      expect(invokeMock.mock.calls.filter(([command]) => command === 'read_memory_file'))
+        .toEqual(Array.from({ length: 5 }, () => ['read_memory_file', { workspacePath: path }]));
+    } finally {
+      useAgentStore.setState(original);
+    }
+  });
+
+  it.each(['manifest opt-out', 'minimal', 'roleplay', 'unresolved role'])('skips the project-memory read for %s', async (gate) => {
+    openAgentFixture('none', false, gate !== 'manifest opt-out');
+    const original = useAgentStore.getState();
+    const characters = useCharactersStore.getState();
+    const role = { ...createEmptyCharacter(), interactionMode: 'roleplay' as const };
+    const hasRole = gate === 'roleplay' || gate === 'unresolved role';
+    const runAppAgent = vi.fn(async (_payload: AppAgentPayload) => ({}));
+    const worker = { runAppAgent } as never;
+    useCharactersStore.setState({ loaded: gate !== 'unresolved role', characters: gate === 'roleplay' ? [role] : [] });
+    useAgentStore.setState({
+      settings: { ...original.settings, experimentalCharacters: hasRole, agentToolProfile: gate === 'minimal' ? 'minimal' : 'default' },
+      workspacePath: '/tmp/app-memory-gates', activeSessionId: 'session', _appAgent: worker,
+      sessions: [{ id: 'session', name: '', provider: 'deepseek', model: 'fixture', createdAt: 1, updatedAt: 1,
+        activeCharacterId: hasRole ? role.id : null }],
+      ensureAgentForApp: async () => worker,
+    });
+    try {
+      await act(async () => root.render(<AppModal lang="en" />));
+      await act(async () => dispatchAgentRun(container.querySelector('iframe')));
+      expect(runAppAgent).toHaveBeenCalledOnce();
+      expect(runAppAgent.mock.calls[0]?.[0].projectMemorySection).toBeNull();
+      expect(invokeMock.mock.calls.some(([command]) => command === 'read_memory_file')).toBe(false);
+    } finally {
+      useAgentStore.setState(original);
+      useCharactersStore.setState(characters);
+    }
+  });
+
+  it.each(['cancel', 'switch workspace', 'reload iframe', 'enter roleplay'])('discards an in-flight project-memory read on %s', async (change) => {
+    openAgentFixture('none', false, true);
+    const original = useAgentStore.getState();
+    const characters = useCharactersStore.getState();
+    const runAppAgent = vi.fn(async (_payload: AppAgentPayload) => ({}));
+    const cancelAppAgent = vi.fn();
+    const worker = { runAppAgent, cancelAppAgent } as never;
+    let finishRead!: (value: string) => void;
+    const read = vi.fn(() => new Promise<string>((resolve) => { finishRead = resolve; }));
+    useAgentStore.setState({ workspacePath: '/tmp/app-memory-pending', _appAgent: worker, ensureAgentForApp: async () => worker });
+    invokeMock.mockImplementation((command) => command === 'read_memory_file' ? read() : Promise.resolve(null));
+    try {
+      await act(async () => root.render(<AppModal lang="en" />));
+      const iframe = container.querySelector('iframe')!;
+      const post = vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation(() => undefined);
+      await act(async () => dispatchAgentRun(iframe));
+      expect(read).toHaveBeenCalledOnce();
+      await act(async () => {
+        if (change === 'cancel') {
+          dispatchAppMessage(iframe, { type: 'papr://agent.cancel', reqId: 'cancel', payload: { reqId: 'run-1' } });
+          expect(post).toHaveBeenCalledWith(expect.objectContaining({ reqId: 'run-1', error: expect.objectContaining({ code: 'CANCELLED' }) }), 'codepapr-app://app-1');
+        } else if (change === 'switch workspace') {
+          useAgentStore.setState({ workspacePath: '/tmp/app-memory-next', _appAgent: null });
+        } else if (change === 'reload iframe') {
+          useAppRuntimeStore.getState().reloadApp('app-1');
+        } else {
+          const role = { ...createEmptyCharacter(), interactionMode: 'roleplay' as const };
+          useCharactersStore.setState({ loaded: true, characters: [role] });
+          useAgentStore.setState({
+            settings: { ...original.settings, experimentalCharacters: true },
+            activeSessionId: 'private',
+            sessions: [{ id: 'private', name: '', provider: 'deepseek', model: 'fixture', createdAt: 1, updatedAt: 1, activeCharacterId: role.id }],
+          });
+        }
+      });
+      await act(async () => finishRead('Late project-memory snapshot.'));
+      if (change === 'enter roleplay') {
+        expect(runAppAgent).toHaveBeenCalledOnce();
+        expect(runAppAgent.mock.calls[0]?.[0].projectMemorySection).toBeNull();
+      } else expect(runAppAgent).not.toHaveBeenCalled();
+      expect(cancelAppAgent).not.toHaveBeenCalled();
+    } finally {
+      finishRead?.('Finished');
+      useAgentStore.setState(original);
+      useCharactersStore.setState(characters);
     }
   });
 });

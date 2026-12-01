@@ -190,6 +190,8 @@ fn main() {
             commands::cancel_project_stats,
             commands::read_text_file,
             commands::read_memory_file,
+            commands::begin_memory_write,
+            commands::cancel_memory_write,
             commands::read_text_files_batch,
             commands::read_image_file,
             commands::read_artifact,

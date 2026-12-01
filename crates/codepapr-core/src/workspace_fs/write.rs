@@ -2,6 +2,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::memory_write_seq::{self, MemoryGeneration};
 use crate::shared::{
@@ -11,13 +13,13 @@ use crate::shared::{
 };
 
 use super::diff::compute_line_change_summary;
+use super::memory_write_lease::{MemoryWriteLease, MEMORY_WRITE_CANCELLED, MEMORY_WRITE_EXPIRED};
 use super::read::{decode_bounded_memory_text, decode_text_bytes, detect_text_encoding, encode_text_with_encoding};
 use super::types::WriteFileResult;
 use super::{MAX_PROJECT_MEMORY_BYTES, MAX_WRITE_BYTES};
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MEMORY_WRITE_CONFLICT: &str = "memory-write-conflict";
-const MEMORY_WRITE_EXPIRED: &str = "memory-write-expired";
 const MEMORY_PATH: &str = ".CodePapr/MEMORY.md";
 
 fn check_memory_write_deadline(deadline_unix_ms: Option<i64>) -> Result<(), String> {
@@ -82,19 +84,23 @@ fn open_tmp_file_exclusive(tmp: &Path) -> Result<fs::File, String> {
 }
 
 pub(crate) fn lock_memory_directory(workspace: &Path, directory: &Path) -> Result<fs::File, String> {
+    lock_memory_directory_for_write(workspace, directory, None)
+}
+
+fn lock_memory_directory_for_write(workspace: &Path, directory: &Path, lease: Option<&MemoryWriteLease>) -> Result<fs::File, String> {
     match fs::create_dir(directory) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(format!("Could not create project memory directory: {err}")),
     }
-    memory_directory_lock(workspace, directory, true)?.ok_or("Project memory lock was not created".into())
+    memory_directory_lock(workspace, directory, true, lease)?.ok_or("Project memory lock was not created".into())
 }
 
 pub(crate) fn lock_existing_memory_directory(workspace: &Path, directory: &Path) -> Result<Option<fs::File>, String> {
-    memory_directory_lock(workspace, directory, false)
+    memory_directory_lock(workspace, directory, false, None)
 }
 
-fn memory_directory_lock(workspace: &Path, directory: &Path, create: bool) -> Result<Option<fs::File>, String> {
+fn memory_directory_lock(workspace: &Path, directory: &Path, create: bool, lease: Option<&MemoryWriteLease>) -> Result<Option<fs::File>, String> {
     let metadata = match fs::symlink_metadata(directory) {
         Ok(metadata) => metadata,
         Err(err) if !create && err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -140,6 +146,18 @@ fn memory_directory_lock(workspace: &Path, directory: &Path, create: bool) -> Re
     if !metadata.is_file() {
         return Err("Invalid project memory lock file".into());
     }
+    if let Some(lease) = lease {
+        // An abandoned pre-compaction write should release the blocking
+        // worker even if another process still owns the file lock.
+        loop {
+            lease.check_active()?;
+            match lock.try_lock() {
+                Ok(()) => return Ok(Some(lock)),
+                Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+                Err(fs::TryLockError::Error(err)) => return Err(format!("Could not lock project memory: {err}")),
+            }
+        }
+    }
     let locked = if create { lock.lock() } else { lock.lock_shared() };
     locked.map_err(|err| format!("Could not lock project memory: {err}"))?;
     Ok(Some(lock))
@@ -178,9 +196,14 @@ fn replace_staged_file(
     target: &Path,
     memory_lock: Option<&mut fs::File>,
     deadline_unix_ms: Option<i64>,
+    lease: Option<&MemoryWriteLease>,
 ) -> Result<Option<MemoryGeneration>, String> {
     let replace = || -> Result<Option<MemoryGeneration>, String> {
         check_memory_write_deadline(deadline_unix_ms)?;
+        if let Some(lease) = lease {
+            // Cancellation and commit race here, before touching the generation.
+            lease.claim_commit()?;
+        }
         let generation = if let Some(lock) = memory_lock {
             // Publish before the rename. A guard must leave a trusted commit in
             // place even if this host exits immediately after the rename.
@@ -207,7 +230,7 @@ pub(crate) fn restore_project_memory_bytes(
     memory_lock: &mut fs::File,
 ) -> Result<(), String> {
     let tmp = stage_file(target, bytes, true)?;
-    replace_staged_file(&tmp, target, Some(memory_lock), None).map(|_| ())
+    replace_staged_file(&tmp, target, Some(memory_lock), None, None).map(|_| ())
 }
 
 pub async fn write_text_file(
@@ -241,6 +264,20 @@ pub async fn write_text_file_if_memory_version_matches(
     expected_memory_revision: Option<String>,
     deadline_unix_ms: Option<i64>,
 ) -> Result<WriteFileResult, String> {
+    write_text_file_with_memory_lease(
+        workspace_path, relative_path, content, expected_memory, expected_memory_revision, deadline_unix_ms, None,
+    ).await
+}
+
+pub async fn write_text_file_with_memory_lease(
+    workspace_path: String,
+    relative_path: String,
+    content: String,
+    expected_memory: Option<String>,
+    expected_memory_revision: Option<String>,
+    deadline_unix_ms: Option<i64>,
+    lease: Option<Arc<MemoryWriteLease>>,
+) -> Result<WriteFileResult, String> {
     run_blocking_workspace_task(move || {
         write_text_file_checked(
             workspace_path,
@@ -249,6 +286,7 @@ pub async fn write_text_file_if_memory_version_matches(
             Some(expected_memory),
             expected_memory_revision,
             deadline_unix_ms,
+            lease.as_deref(),
         )
     })
     .await
@@ -259,12 +297,12 @@ pub(crate) fn write_text_file_impl(
     relative_path: String,
     content: String,
 ) -> Result<WriteFileResult, String> {
-    write_text_file_checked(workspace_path, relative_path, content, None, None, None)
+    write_text_file_checked(workspace_path, relative_path, content, None, None, None, None)
 }
 
 pub(crate) fn seed_absent_project_memory(workspace: &Path, content: String) -> Result<(), String> {
     let workspace = workspace.to_str().ok_or("Invalid project memory path")?;
-    match write_text_file_checked(workspace.into(), MEMORY_PATH.into(), content, Some(None), None, None) {
+    match write_text_file_checked(workspace.into(), MEMORY_PATH.into(), content, Some(None), None, None, None) {
         Ok(_) => Ok(()),
         Err(err) if err == MEMORY_WRITE_CONFLICT => Ok(()),
         Err(err) => Err(err),
@@ -278,6 +316,7 @@ fn write_text_file_checked(
     expected_memory: Option<Option<String>>,
     expected_memory_revision: Option<String>,
     deadline_unix_ms: Option<i64>,
+    lease: Option<&MemoryWriteLease>,
 ) -> Result<WriteFileResult, String> {
     if content.len() > MAX_WRITE_BYTES {
         return Err(format!("写入内容超过上限 {MAX_WRITE_BYTES} bytes"));
@@ -298,6 +337,13 @@ fn write_text_file_checked(
         }
     };
     let rel = relative_string(&workspace, &target);
+    if let Some(lease) = lease {
+        if expected_memory_revision.is_none() || rel != MEMORY_PATH {
+            return Err(MEMORY_WRITE_CANCELLED.into());
+        }
+        lease.start(&workspace, deadline_unix_ms)?;
+        lease.check_active()?;
+    }
     if expected_memory_revision.is_some() && rel != MEMORY_PATH {
         return Err("Conditional memory revision requires .CodePapr/MEMORY.md".into());
     }
@@ -309,8 +355,11 @@ fn write_text_file_checked(
         .parent()
         .ok_or_else(|| "无法确定目标文件目录".to_string())?;
     let mut memory_lock = if is_memory {
-        let lock = lock_memory_directory(&workspace, parent)?;
+        let lock = lock_memory_directory_for_write(&workspace, parent, lease)?;
         check_memory_write_deadline(deadline_unix_ms)?;
+        if let Some(lease) = lease {
+            lease.check_active()?;
+        }
         match fs::symlink_metadata(&target) {
             Ok(meta) if !meta.is_file() => {
                 return Err("Invalid project memory file".into());
@@ -406,7 +455,7 @@ fn write_text_file_checked(
             return Err(err);
         }
     }
-    let generation = replace_staged_file(&tmp, &target, memory_lock.as_mut(), deadline_unix_ms)?;
+    let generation = replace_staged_file(&tmp, &target, memory_lock.as_mut(), deadline_unix_ms, lease)?;
     let written_revision = generation.map(|generation| memory_write_seq::revision(&workspace, generation, Some(&bytes_to_write)));
 
     Ok(WriteFileResult {

@@ -307,6 +307,83 @@ describe('requestMemoryMdWrite', () => {
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'write_text_file')).toBe(false);
   });
 
+  it('cancels a lease returned after its owner stops without sending the file write', async () => {
+    const controller = new AbortController();
+    const revision = 'a'.repeat(64);
+    const lease = 'b'.repeat(64);
+    const deadline = Date.now() + 20_000;
+    let resolveLease!: (reservation: { lease: string }) => void;
+    const reservation = new Promise<{ lease: string }>((resolve) => { resolveLease = resolve; });
+    invokeMock.mockImplementation(async (command) => {
+      if (command === 'read_memory_file') return { content: null, revision };
+      if (command === 'begin_memory_write') return reservation;
+      if (command === 'cancel_memory_write') return { status: 'cancelled' };
+      throw new Error(`Unexpected native command ${command}`);
+    });
+    const result = requestMemoryMdWrite('/ws', good, {
+      expectedContent: null, expectedRevision: revision, origin: 'memory-curator',
+      abortSignal: controller.signal, writeDeadlineMs: deadline, cancelableWrite: true,
+    }).catch((error: unknown) => error);
+    try {
+      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith('begin_memory_write', {
+        workspacePath: '/ws', deadlineUnixMs: deadline,
+      }));
+      controller.abort();
+      resolveLease({ lease });
+      expect(await result).toMatchObject({ name: 'AbortError' });
+
+      expect(invokeMock.mock.calls.map(([command]) => command)).toEqual([
+        'read_memory_file', 'begin_memory_write', 'cancel_memory_write',
+      ]);
+      expect(invokeMock).toHaveBeenLastCalledWith('cancel_memory_write', { lease });
+    } finally {
+      controller.abort();
+      resolveLease({ lease });
+      await result;
+    }
+  });
+
+  it('forwards the revision and original deadline and cancels a pending native write once', async () => {
+    const controller = new AbortController();
+    const revision = 'a'.repeat(64);
+    const lease = 'b'.repeat(64);
+    const deadline = Date.now() + 20_000;
+    const content = `${good}- 只提交当前版本\n`;
+    let rejectWrite!: (error: Error) => void;
+    const write = new Promise<never>((_resolve, reject) => { rejectWrite = reject; });
+    invokeMock.mockImplementation(async (command) => {
+      if (command === 'read_memory_file') return { content: good, revision };
+      if (command === 'begin_memory_write') return { lease };
+      if (command === 'write_text_file') return write;
+      if (command === 'cancel_memory_write') return { status: 'cancelled' };
+      throw new Error(`Unexpected native command ${command}`);
+    });
+    const result = requestMemoryMdWrite('/ws', content, {
+      expectedContent: good, expectedRevision: revision, origin: 'memory-curator',
+      abortSignal: controller.signal, writeDeadlineMs: deadline, cancelableWrite: true,
+    }).catch((error: unknown) => error);
+    const hostError = new Error('RPC error [-32603]: memory-write-cancelled');
+    try {
+      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith('write_text_file', {
+        workspacePath: '/ws', relativePath: MEMORY_MD_PATH, content,
+        expectedMemory: { content: good, revision, deadlineUnixMs: deadline, lease },
+      }));
+      controller.abort();
+      expect(invokeMock).toHaveBeenLastCalledWith('cancel_memory_write', { lease });
+      rejectWrite(hostError);
+      expect(await result).toMatchObject({ name: 'AbortError' });
+
+      expect(invokeMock.mock.calls.map(([command]) => command)).toEqual([
+        'read_memory_file', 'begin_memory_write', 'write_text_file', 'cancel_memory_write',
+      ]);
+    } finally {
+      controller.abort();
+      rejectWrite(hostError);
+      await write.catch(() => undefined);
+      await result;
+    }
+  });
+
   it.each(['memory-write-conflict', 'RPC error [-32603]: memory-write-conflict'])(
     '宿主发现新版本时向面板返回并发冲突（%s）', async (hostError) => {
       invokeMock.mockImplementation(async (cmd) => {

@@ -84,7 +84,7 @@ import {
   verifyCompactionLanded,
 } from './contextSurfaceStore';
 import { runPreCompactCurator, scheduleDeliveryCuratorForTurn } from './memoryTurnPipeline';
-import { applyEpochCompaction, isSafeCheckpointInsert } from './epochCompaction';
+import { applyEpochCompaction, isSafeCheckpointInsert, type EpochCompactionParams } from './epochCompaction';
 import { useCharactersStore } from '../charactersStore';
 import { createSessionProjectMemoryReader, resetSessionProjectMemory } from './sessionProjectMemory';
 import type { MidLoopCompactionCommit } from '../../agent/agentWorkerProtocol';
@@ -164,7 +164,7 @@ function formatRetryCounter(attempt: number, maxRetries?: number): string {
 
 // N22：/compact 在飞标记——压缩是 LLM 调用（可达数十秒），重复触发会并行
 // 生成双检查点。第二次触发只提示进行中，不发起新压缩。
-let compactCheckpointInFlight = false;
+let compactCheckpointInFlight: { workspaceRevision: number; turnSeq: number } | null = null;
 // 单执行守卫：sendMessage 在置 isLoading=true 之前有多个前置 await（消息重载、
 // project-graph 缓存、MCP 发现等，可达数十秒）。该窗口内
 // isLoading 仍是 false，第二次调用（用户重复点击、后台自动修复）会通过
@@ -195,7 +195,7 @@ function currentTodoDigest(sessionId: string | null): string | undefined {
 
 /** 切工作区：放下在飞守卫。旧回合的 finally 也会再清一次，幂等。 */
 export function resetSendMessageWorkspaceGuards(): void {
-  compactCheckpointInFlight = false;
+  compactCheckpointInFlight = null;
   resetSessionProjectMemory();
 }
 
@@ -310,7 +310,47 @@ export function invalidateAgentHandle(get: StoreGet, set: StoreSet): void {
   }
 }
 
-export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['sendMessage'] {
+export function createSendMessage(
+  set: StoreSet,
+  get: StoreGet,
+  subscribe: (listener: (state: ReturnType<StoreGet>) => void) => () => void,
+  getWorkspaceRevision: () => number,
+): AgentActions['sendMessage'] {
+  async function withCompactionOwner<T>(
+    ownsScope: (state: ReturnType<StoreGet>) => boolean,
+    run: (signal: AbortSignal) => Promise<T>,
+    additionalSignal?: AbortSignal,
+  ): Promise<T> {
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    const check = (state: ReturnType<StoreGet>) => {
+      if (!ownsScope(state)) cancel();
+    };
+    const unsubscribe = subscribe(check);
+    additionalSignal?.addEventListener('abort', cancel, { once: true });
+    try {
+      if (additionalSignal?.aborted) cancel();
+      check(get());
+      return await run(controller.signal);
+    } finally {
+      unsubscribe();
+      additionalSignal?.removeEventListener('abort', cancel);
+    }
+  }
+
+  function applyOwnedCompaction(
+    params: EpochCompactionParams,
+    ownsScope: (state: ReturnType<StoreGet>) => boolean,
+    additionalSignal?: AbortSignal,
+  ) {
+    return withCompactionOwner(
+      (state) => ownsScope(state) && state.workspacePath === params.workspacePath &&
+        isSafeCheckpointInsert(params.baseMessages, state.sessionMessages[params.sessionId] ?? [], params.checkpoint.insertIndex),
+      (abortSignal) => applyEpochCompaction(get, set, { ...params, abortSignal }),
+      additionalSignal,
+    );
+  }
+
   return async (input, displayContent, mode = 'agent', images, attachedFiles) => {
         const { settings, workspacePath: initialWorkspacePath, activeSessionId: initialSessionId } = get();
         let ownerWorkspacePath = initialWorkspacePath;
@@ -549,6 +589,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             // 以 await 前捕获的会话为准：压缩模型调用期间用户可能切换会话，
             // 压缩结果不得写入其它会话，也不得污染当前查看会话的视图。
             const compactSessionId = get().activeSessionId;
+            const compactRequest = { workspaceRevision: getWorkspaceRevision(), turnSeq: get()._turnSeq };
             const sessionMsgs = get().sessionMessages[compactSessionId ?? ''] ?? [];
             const compactCharacter = compactSessionId
               ? captureSessionCharacterPrompt(normalizedSettings, get().sessions, compactSessionId, mode)
@@ -566,7 +607,8 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             }
             // N22：防重复触发——第二次 /compact 只提示进行中，不并行生成
             // 双检查点。
-            if (compactCheckpointInFlight) {
+            if (compactCheckpointInFlight?.workspaceRevision === compactRequest.workspaceRevision &&
+                compactCheckpointInFlight.turnSeq === compactRequest.turnSeq) {
               appendInfoMessage(
                 set,
                 getTranslation(normalizedSettings.lang).compactInProgress,
@@ -575,7 +617,11 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
               );
               return true;
             }
-            compactCheckpointInFlight = true;
+            compactCheckpointInFlight = compactRequest;
+            const ownsManualCompaction = (state: ReturnType<StoreGet>) =>
+              compactCheckpointInFlight === compactRequest &&
+              getWorkspaceRevision() === compactRequest.workspaceRevision && state.workspacePath === workspaceForSlash &&
+              state._stopRequestedSeq === stopSeqAtStart && state._turnSeq === compactRequest.turnSeq && !state.isLoading;
             try {
             // N22：进度反馈——压缩是 LLM 调用（可达数十秒），先给出可见提示。
             appendInfoMessage(set, getTranslation(normalizedSettings.lang).compactingContext, compactSessionId, {
@@ -590,6 +636,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
                     compactSessionId ?? ''
                   ).catch(() => null)
                 : null;
+              if (!ownsManualCompaction(get())) return true;
               checkpointResult = await maybeGenerateContextCheckpoint(
                 normalizedSettings,
                 sessionMsgs,
@@ -604,6 +651,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
                 compactSessionId ?? undefined
               );
             } catch (err) {
+              if (!ownsManualCompaction(get())) return true;
               appendInfoMessage(
                 set,
                 `上下文压缩失败：${errorMessage(err)}`,
@@ -612,6 +660,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
               );
               return true;
             }
+            if (!ownsManualCompaction(get())) return true;
             if (checkpointResult && 'message' in checkpointResult) {
               // 统一 epoch 提交（与回合末 / Goal 同一条路）：curator → 基座校验插
               // checkpoint → 销毁旧 agent → await 单事务提交。destroy 策略：
@@ -619,7 +668,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
               // 重建即可；无 workspace 时不落 surface（旧行为），commit 由调用方
               // 注入 no-op。
               if (compactSessionId) {
-                const compactResult = await applyEpochCompaction(get, set, {
+                const compactResult = await applyOwnedCompaction({
                   checkpoint: checkpointResult,
                   baseMessages: sessionMsgs,
                   trigger: 'manual',
@@ -629,10 +678,10 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
                   settings: normalizedSettings,
                   workspacePath: workspaceForSlash ?? '',
                   commit: workspaceForSlash ? commitCheckpointOrdered : async () => true,
-                });
+                }, ownsManualCompaction);
                 // 基座失效（并发 reset/清空未复活已删内容）或提交失败（commit
                 // 内部已回滚并 toast）：不报成功。
-                if (!compactResult.applied || !compactResult.committed) {
+                if (!compactResult.applied || !compactResult.committed || !ownsManualCompaction(get())) {
                   return true;
                 }
               }
@@ -658,7 +707,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             }
             return true;
             } finally {
-              compactCheckpointInFlight = false;
+              if (compactCheckpointInFlight === compactRequest) compactCheckpointInFlight = null;
             }
           }
 
@@ -996,6 +1045,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
 
           const { workspacePath, sessionMessages } = get();
           turnWorkspacePath = workspacePath;
+          const turnWorkspaceRevision = getWorkspaceRevision();
 
           // 回合序号：异步收尾（取消/崩溃 catch）用它判断自己是否仍是当前回合，
           // 避免旧回合的收尾踩掉新回合的 isLoading（单执行模型）。
@@ -1005,9 +1055,11 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
           // N11：前置 await 阶段（agent 创建前）的停止检查器——cancelMessage
           // 在此阶段没有在飞的 agent 请求可取消，只能递增 _stopRequestedSeq；
           // 本回合在每次前置 await 之后检查序号变化即抛 AbortError 终止。
+          const ownsTurn = (state: ReturnType<StoreGet>) =>
+            state._turnSeq === turnSeq && state._stopRequestedSeq === stopSeqAtStart &&
+            state.workspacePath === workspacePath && getWorkspaceRevision() === turnWorkspaceRevision;
           const ensureNotStopped = () => {
-            const current = get();
-            if (current._stopRequestedSeq !== stopSeqAtStart || current.workspacePath !== workspacePath) {
+            if (!ownsTurn(get())) {
               throw new DOMException('Turn was cancelled', 'AbortError');
             }
           };
@@ -1185,6 +1237,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
           // worker 只产出 commit 数据；这里按 message ID 定位插入 checkpoint、
           // 提交 surface，失败只记 failed 行（不变式 5）。
           const handleMidLoopCompactionCommit = async (commit: MidLoopCompactionCommit): Promise<void> => {
+            ensureNotStopped();
             const sid = activeSessionId!;
             const commitPayload = commit.checkpointMessage.contextCheckpoint ?? null;
             const validated = validateCompactionCommit(commitPayload);
@@ -1198,7 +1251,6 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
               });
               throw new Error(validated.error);
             }
-            if (get().workspacePath !== workspacePath) throw new Error('Workspace changed during compaction');
             const liveMessages = get().sessionMessages[sid] ?? [];
             const insertIndex = findCheckpointInsertIndex(
               liveMessages,
@@ -1222,16 +1274,21 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
               });
               throw error;
             }
+            const ownsCompaction = (state: ReturnType<StoreGet>) => ownsTurn(state) &&
+              isSafeCheckpointInsert(liveMessages, state.sessionMessages[sid], insertIndex);
             if (!roleplay) {
-              await runPreCompactCurator({
-                workspacePath,
-                foldedMessages: liveMessages.slice(0, insertIndex),
-                settings: normalizedSettings,
+              await withCompactionOwner(ownsCompaction, async (abortSignal) => {
+                await runPreCompactCurator({
+                  workspacePath,
+                  foldedMessages: liveMessages.slice(0, insertIndex),
+                  settings: normalizedSettings,
+                  abortSignal,
+                });
+                abortSignal.throwIfAborted();
               });
             }
-            if (get().workspacePath !== workspacePath ||
-                !isSafeCheckpointInsert(liveMessages, get().sessionMessages[sid], insertIndex)) {
-              throw new Error('Conversation changed during compaction');
+            if (!ownsCompaction(get())) {
+              throw new DOMException('Conversation changed during compaction', 'AbortError');
             }
             const checkpointMessage = commit.checkpointMessage as UIMessage;
             let appliedMessages: UIMessage[] | null = null;
@@ -2286,7 +2343,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
                     activeSessionId ?? undefined
                   );
                   if (cp && 'message' in cp && activeSessionId) {
-                    const epochResult = await applyEpochCompaction(get, set, {
+                    const epochResult = await applyOwnedCompaction({
                       checkpoint: cp,
                       baseMessages: compactionBaseMessages,
                       trigger: 'manual',
@@ -2303,7 +2360,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
                         fallbackBootstrapPrompt: runtimeSessionBootstrapPrompt,
                         runtimeAgentConfig,
                       },
-                    });
+                    }, ownsTurn, useGoalStore.getState().goalAbortController?.signal);
                     // Goal 循环继续在同一变量上跑：句柄换到新实例。
                     if (epochResult.rebuiltAgent) {
                       agent = epochResult.rebuiltAgent;
@@ -2623,7 +2680,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             // 的 agent。
             const anotherTurnRunning = get().isLoading || get().loadingSessionId !== null;
             if (!anotherTurnRunning) {
-              await applyEpochCompaction(get, set, {
+              await applyOwnedCompaction({
                 checkpoint: checkpointResult,
                 baseMessages: checkpointBaseMessages,
                 trigger: 'token-limit',
@@ -2640,7 +2697,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
                   fallbackBootstrapPrompt: runtimeSessionBootstrapPrompt,
                   runtimeAgentConfig,
                 },
-              });
+              }, (state) => ownsTurn(state) && !state.isLoading && state.loadingSessionId === null);
             }
           }
           // PR5（ADR-009 B3/第11条）：回合结束归档 Recall 与 re-recall 审计行

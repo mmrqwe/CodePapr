@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadMemorySectionForPrompt } from '../../utils/memoryFile';
-import { createSessionProjectMemoryReader, resetSessionProjectMemory } from './sessionProjectMemory';
+import { createAppProjectMemoryReader, createSessionProjectMemoryReader, resetSessionProjectMemory } from './sessionProjectMemory';
 
 vi.mock('../../utils/memoryFile', () => ({ loadMemorySectionForPrompt: vi.fn() }));
 
@@ -51,5 +51,19 @@ describe('session project memory', () => {
     await expect(read()).resolves.toBeUndefined();
     finishOldRead('outdated');
     await expect(pending).resolves.toBeUndefined();
+  });
+
+  it('scopes an App fallback to the same App and workspace lifetime', async () => {
+    const workspace = '/first';
+    const readApp = createAppProjectMemoryReader(workspace, 'same-id');
+    load.mockResolvedValueOnce('Chat only fallback').mockRejectedValueOnce(new Error('I/O unavailable'));
+    await expect(createSessionProjectMemoryReader(workspace, 'same-id')()).resolves.toBe('Chat only fallback');
+    await expect(readApp()).resolves.toBeUndefined();
+    load.mockResolvedValueOnce('App fallback').mockRejectedValue(new Error('I/O unavailable'));
+    await expect(readApp()).resolves.toBe('App fallback');
+    await expect(createAppProjectMemoryReader(workspace, 'other-app')()).resolves.toBeUndefined();
+    await expect(createAppProjectMemoryReader('/other', 'same-id')()).resolves.toBeUndefined();
+    resetSessionProjectMemory();
+    await expect(createAppProjectMemoryReader(workspace, 'same-id')()).resolves.toBeUndefined();
   });
 });

@@ -172,6 +172,49 @@ describe('applyEpochCompaction', () => {
     expect(commit).toHaveBeenCalledWith(expect.objectContaining({ payload: cp.message.contextCheckpoint }));
   });
 
+  it.each(['curator', 'bootstrap'] as const)('does not rebuild or commit a checkpoint after cancelling during %s', async (phase) => {
+    const destroy = vi.fn();
+    const previous = { destroy, hasActiveAppAgentRequests: () => false };
+    const { state, set, get, messages: baseMessages } = makeStore({ _agent: previous, _agentSessionId: 's1' });
+    const commit = vi.fn(async () => true);
+    const controller = new AbortController();
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    if (phase === 'curator') {
+      runPreCompactCuratorMock.mockImplementationOnce(async () => { await blocked; });
+    } else {
+      loadMemorySectionMock.mockImplementationOnce(async () => { await blocked; return 'Late project memory'; });
+    }
+    const runtimeAgentConfig = { sessionBootstrapPrompt: 'Existing bootstrap' };
+    const params = {
+      checkpoint: checkpoint(), baseMessages, trigger: 'token-limit' as const, sessionId: 's1',
+      workspacePath: '/ws', settings: {} as never, commit, abortSignal: controller.signal,
+      rebuild: {
+        skillDefinitions: [], mode: 'agent' as const, route: { model: 'm' } as never,
+        runtimeSystemPrompt: 'SYS', fallbackBootstrapPrompt: 'Existing bootstrap', runtimeAgentConfig,
+      },
+    };
+    const pending = applyEpochCompaction(get, set, params).catch((error: unknown) => error);
+    try {
+      const current = phase === 'curator' ? runPreCompactCuratorMock : loadMemorySectionMock;
+      await vi.waitFor(() => expect(current).toHaveBeenCalledOnce());
+      controller.abort();
+      release();
+      await pending;
+
+      expect(commit).not.toHaveBeenCalled();
+      expect(createAgentMock).not.toHaveBeenCalled();
+      expect(destroy).not.toHaveBeenCalled();
+      expect(state.sessionMessages).toEqual({ s1: baseMessages });
+      expect(state._agent).toBe(previous);
+      expect(runtimeAgentConfig.sessionBootstrapPrompt).toBe('Existing bootstrap');
+      if (phase === 'curator') expect(loadMemorySectionMock).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await pending;
+    }
+  });
+
   it('destroy：基座失效（并发清空）→ 不提交、不销毁，applied=false', async () => {
     const destroy = vi.fn();
     const fakeAgent = { destroy, hasActiveAppAgentRequests: () => false };

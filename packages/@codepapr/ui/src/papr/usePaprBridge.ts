@@ -8,6 +8,8 @@ import { accessAllows, resolveEffectiveAccess } from './levelGrants';
 import { registerAppPoster, flushPendingAppEvents } from './appChannelHub';
 import { getWorkspaceSelectionRevision, useAgentStore } from '../store/agentStore';
 import { useAppRuntimeStore } from '../store/appRuntimeStore';
+import { getCharacterById, useCharactersStore } from '../store/charactersStore';
+import { createAppProjectMemoryReader } from '../store/internals/sessionProjectMemory';
 import {
   clampOverlayRect,
   defaultOverlayOrigin,
@@ -26,6 +28,7 @@ import { pushDebugLog } from '../store/debugLogStore';
 import { platformSandboxWarning } from '../utils/platformSandbox';
 import { acquireSleepPrevention, releaseSleepPrevention } from '../utils/sleepPrevention';
 import { appOriginFor } from './appIframe';
+import { resolveCharacterInteractionMode } from '../utils/characterTypes';
 
 function postToIframe(
   iframeRef: React.RefObject<HTMLIFrameElement | null>,
@@ -33,6 +36,16 @@ function postToIframe(
   targetOrigin: string,
 ) {
   iframeRef.current?.contentWindow?.postMessage(message, targetOrigin);
+}
+
+function appProjectMemoryAllowed(): boolean {
+  const { settings, sessions, activeSessionId } = useAgentStore.getState();
+  if (settings.agentToolProfile === 'minimal') return false;
+  if (!settings.experimentalCharacters || !activeSessionId) return true;
+  const characterId = sessions.find((session) => session.id === activeSessionId)?.activeCharacterId;
+  if (!characterId) return true;
+  const character = useCharactersStore.getState().loaded ? getCharacterById(characterId) : null;
+  return character !== null && resolveCharacterInteractionMode(character) !== 'roleplay';
 }
 
 interface UsePaprBridgeOptions {
@@ -397,7 +410,22 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
         const runId = data.reqId;
         const requestedWorkspace = useAgentStore.getState().workspacePath;
         const requestedWorkspaceRevision = getWorkspaceSelectionRevision();
+        const requestedMemoryAllowed = agentDef.inheritContext?.projectMemory === true && appProjectMemoryAllowed();
         const requestingFrame = iframeRef.current;
+        if (!requestingFrame || activeAgentRuns.current.has(runId)) return;
+        const isSameFrame = () => iframeRef.current === requestingFrame;
+        let cancelled = false;
+        let cancelWorker: (() => void) | undefined;
+        const run = {
+          agentName,
+          cancel: () => {
+            if (cancelled) return;
+            cancelled = true;
+            if (cancelWorker) cancelWorker();
+            else if (isSameFrame()) respond(undefined, { code: 'CANCELLED', message: 'App Agent startup was cancelled.' });
+          },
+        };
+        activeAgentRuns.current.set(runId, run);
 
         void (async () => {
           // 用户可能从未发过聊天消息（_agent 为空）：按需初始化 Agent，
@@ -406,7 +434,7 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
           try {
             agent = await useAgentStore.getState().ensureAgentForApp();
           } catch (err) {
-            if (iframeRef.current !== requestingFrame) return;
+            if (cancelled || !isSameFrame()) return;
             respond(undefined, {
               code: 'NO_AGENT',
               message: err instanceof Error ? err.message : String(err),
@@ -414,7 +442,7 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
             return;
           }
           // 初始化期间 App 可能已被关闭：避免启动无人消费的后台运行。
-          if (!requestingFrame || iframeRef.current !== requestingFrame) return;
+          if (cancelled || !isSameFrame()) return;
 
           const { workspacePath, _appAgent } = useAgentStore.getState();
           if (_appAgent !== agent || (requestedWorkspace && (
@@ -422,6 +450,27 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
           ))) {
             respond(undefined, { code: 'NO_AGENT', message: 'The workspace changed while the App Agent was starting.' });
             return;
+          }
+          const workspaceRevision = getWorkspaceSelectionRevision();
+          const ownsWorkspace = () => {
+            const current = useAgentStore.getState();
+            return current.workspacePath === workspacePath && current._appAgent === agent
+              && getWorkspaceSelectionRevision() === workspaceRevision;
+          };
+          const allowsMemory = () => {
+            const currentManifest = manifestRef.current ?? usePermissionStore.getState().manifests[appId];
+            return currentManifest?.agents?.some((definition) => definition.name === agentName
+              && definition.inheritContext?.projectMemory === true) && appProjectMemoryAllowed();
+          };
+          let projectMemorySection: string | null = null;
+          if (requestedMemoryAllowed && allowsMemory()) {
+            const memory = await createAppProjectMemoryReader(workspacePath, appId)();
+            if (cancelled || !isSameFrame()) return;
+            if (!ownsWorkspace()) {
+              respond(undefined, { code: 'NO_AGENT', message: 'The workspace changed while the App Agent was starting.' });
+              return;
+            }
+            if (allowsMemory()) projectMemorySection = memory ?? null;
           }
           const runAccess = resolveEffectiveAccess(
             resolvedManifest, usePermissionStore.getState().appSettings, appId, normalizeWorkspaceId(workspacePath),
@@ -452,8 +501,10 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
               local: runAccess.local,
               network: runAccess.network,
               inheritContext: agentDef.inheritContext,
+              projectMemorySection,
             },
             (event) => {
+              if (!isSameFrame() || !ownsWorkspace()) return;
               postToIframe(iframeRef, {
                 __papr: true,
                 reqId: data.reqId,
@@ -464,14 +515,19 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
             runId,
           );
 
-          activeAgentRuns.current.set(runId, {
-            cancel: () => agent.cancelAppAgent?.(runId),
-            agentName,
-          });
+          cancelWorker = () => agent.cancelAppAgent?.(runId);
 
-          runPromise
-            .then((result) => respond(result))
+          await runPromise
+            .then((result) => {
+              if (!isSameFrame()) return;
+              if (!ownsWorkspace()) {
+                respond(undefined, { code: 'NO_AGENT', message: 'The workspace changed while the App Agent was running.' });
+                return;
+              }
+              respond(result);
+            })
             .catch((err) => {
+              const failureFromCurrentWorkspace = ownsWorkspace();
               // Worker 崩溃时清空 store 中的 agent，避免后续聊天复用死 worker。
               // 仅当 store 仍持有本次运行使用的同一实例时才清理：运行期间
               // 聊天回合可能已销毁旧 agent 并重建了新实例，无条件置 null 会
@@ -487,6 +543,11 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
                   }
                   useAgentStore.setState({ _appAgent: null });
                 }
+              }
+              if (!isSameFrame()) return;
+              if (!failureFromCurrentWorkspace) {
+                respond(undefined, { code: 'NO_AGENT', message: 'The workspace changed while the App Agent was running.' });
+                return;
               }
               const errMsg = String(err);
               let code = 'AGENT_ERROR';
@@ -506,10 +567,11 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
               respond(undefined, { code, message: errMsg });
             })
             .finally(() => {
-              activeAgentRuns.current.delete(runId);
               void releaseSleepPrevention();
             });
-        })();
+        })().finally(() => {
+          if (activeAgentRuns.current.get(runId) === run) activeAgentRuns.current.delete(runId);
+        });
         return;
       }
 

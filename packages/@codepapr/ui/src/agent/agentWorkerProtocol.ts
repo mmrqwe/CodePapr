@@ -455,6 +455,8 @@ export interface AppAgentPayload {
   tools?: string[];
   maxToolRounds?: number;
   workspacePath?: string;
+  /** Complete project-memory snapshot for this opt-in run. Never taken from Worker warmup. */
+  projectMemorySection?: string | null;
   /** 两轴访问：本地（工作区）访问轴 */
   local?: 'none' | 'read' | 'write';
   /** 两轴访问：网络开关 */

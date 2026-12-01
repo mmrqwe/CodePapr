@@ -211,6 +211,8 @@ export interface RunMemoryCuratorParams {
   lang: MemoryMdLang;
   abortSignal?: AbortSignal;
   writeDeadlineMs?: number;
+  /** Pre-compaction must revoke a native write when its conversation owner changes. */
+  cancelableWrite?: boolean;
   /** 默认 update；consolidate 允许空素材（预算压力下的纯整理）。 */
   mode?: MemoryCuratorMode;
   /** Headless runs use the same validated write path through the CLI host. */
@@ -261,6 +263,7 @@ export async function runMemoryCurator(
       consolidate,
       abortSignal,
       writeDeadlineMs: params.writeDeadlineMs,
+      ...(params.cancelableWrite ? { cancelableWrite: true } : {}),
     });
     if (!written.ok) {
       return { kind: 'rejected', reasons: written.reasons, written: false };

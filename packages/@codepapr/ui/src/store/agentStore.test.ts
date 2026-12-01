@@ -3,6 +3,7 @@ import type { IChatStreamEvent, IContextSnapshot, IMessage } from '@codepapr/typ
 import type { ProjectStateSnapshot, ProjectSessionMeta, ProjectMessage } from '../utils/projectStorage';
 import type { Settings, UIMessage } from './agentStore';
 import { createMockAgent } from './__test-utils__/createMockAgent';
+import * as mcpTools from '../tools/mcpTools';
 
 const { invokeMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(async (command: string, _args?: Record<string, unknown>): Promise<unknown> => {
@@ -4811,6 +4812,47 @@ describe('N22 /compact 防重与进度反馈', () => {
     expect(useAgentStore.getState().isLoading).toBe(false);
   });
 
+  it('clearing the folded transcript abandons /compact while its memory read is pending', async () => {
+    const baseInvoke = invokeMock.getMockImplementation()!;
+    let failRead!: (error: Error) => void;
+    const pendingRead = new Promise<never>((_resolve, reject) => { failRead = reject; });
+    const readMemory = vi.fn(() => pendingRead);
+    invokeMock.mockImplementation((command, args) => command === 'read_memory_file' && args?.withRevision === true
+      ? readMemory()
+      : baseInvoke(command, args));
+    const transcript: UIMessage[] = [
+      { id: 'folded', role: 'user', content: '请记住这个临时示例', projectMemoryScope: 'project', timestamp: 1 },
+      { id: 'retained', role: 'user', content: '保留的对话', projectMemoryScope: 'project', timestamp: 2 },
+    ];
+    useAgentStore.setState({ messages: transcript, sessionMessages: { 'session-1': transcript } });
+    maybeGenerateContextCheckpointMock.mockResolvedValueOnce({
+      message: {
+        id: 'cancelled-checkpoint', role: 'assistant', content: '已清空对话的摘要', timestamp: 3,
+        contextCheckpoint: {
+          version: 1, summary: '已清空对话的摘要', sourceMessageCount: 1, sourceChars: 30,
+          model: 'local', createdAt: 3, language: 'zh-CN',
+        },
+      },
+      modelTier: 'local', insertIndex: 1,
+    });
+    let settled = false;
+    const compacting = useAgentStore.getState().sendMessage('/compact', '/compact', 'agent')
+      .finally(() => { settled = true; });
+    try {
+      await vi.waitFor(() => expect(readMemory).toHaveBeenCalledOnce());
+      useAgentStore.getState().clearMessages();
+      await waitForCondition(() => settled);
+      expect(settled).toBe(true);
+      expect(useAgentStore.getState().sessionMessages['session-1']).toEqual([]);
+    } finally {
+      failRead(new Error('Fixture released after clear'));
+      await pendingRead.catch(() => undefined);
+      await compacting;
+      invokeMock.mockImplementation(baseInvoke);
+    }
+    expect(useAgentStore.getState().sessionMessages['session-1']).toEqual([]);
+  });
+
   it('压缩提示消息落在发起时的会话，切换会话后不串台', async () => {
     let resolveCheckpoint!: (value: unknown) => void;
     maybeGenerateContextCheckpointMock.mockImplementationOnce(
@@ -6005,6 +6047,16 @@ describe('per-session execution and input state', () => {
 });
 
 describe('useAgentStore.ensureAgentForApp', () => {
+  function enableMcp() {
+    useAgentStore.setState((state) => ({ settings: {
+      ...state.settings, mcp: { ...state.settings.mcp, enabled: true, exposeTools: true },
+    } }));
+  }
+
+  function catalog(name: string): Awaited<ReturnType<typeof mcpTools.loadMcpToolDefinitions>> {
+    return { definitions: [{ name, description: '', parameters: { type: 'object', properties: {} } }], toolMappings: [], errors: [] };
+  }
+
   beforeEach(() => {
     useAgentStore.setState((state) => ({
       ...state,
@@ -6117,13 +6169,14 @@ describe('useAgentStore.ensureAgentForApp', () => {
     expect(createAgentMock).toHaveBeenCalledTimes(1);
   });
 
-  it('starts the new workspace App agent while the previous memory read is still pending', async () => {
+  it('starts the new workspace App agent while the previous MCP discovery is still pending', async () => {
     const baseInvoke = invokeMock.getMockImplementation()!;
     let finishOld!: (value: string) => void;
-    const oldRead = new Promise<string>((resolve) => { finishOld = resolve; });
-    const read = vi.fn((workspace: string) => workspace === '/tmp/codepapr-test' ? oldRead : Promise.resolve('Other workspace only.'));
+    const oldDiscovery = new Promise<string>((resolve) => { finishOld = resolve; });
+    const discover = vi.spyOn(mcpTools, 'loadMcpToolDefinitions')
+      .mockReturnValueOnce(oldDiscovery.then(catalog)).mockResolvedValue(catalog('current-workspace-tool'));
+    enableMcp();
     invokeMock.mockImplementation((command, args) => {
-      if (command === 'read_memory_file') return read(String(args?.workspacePath));
       if (command === 'grant_workspace_asset_scope') return Promise.resolve();
       return baseInvoke(command, args);
     });
@@ -6131,30 +6184,33 @@ describe('useAgentStore.ensureAgentForApp', () => {
     createAgentMock.mockReturnValue(other);
     const pending = useAgentStore.getState().ensureAgentForApp().catch((error: unknown) => error);
     try {
-      await vi.waitFor(() => expect(read).toHaveBeenCalledWith('/tmp/codepapr-test'));
+      await vi.waitFor(() => expect(discover).toHaveBeenCalledOnce());
       useAgentStore.getState().setWorkspacePath('/tmp/other-app-workspace');
       const next = useAgentStore.getState().ensureAgentForApp().catch((error: unknown) => error);
-      await vi.waitFor(() => expect(read).toHaveBeenCalledWith('/tmp/other-app-workspace'), { timeout: 400 });
+      await vi.waitFor(() => expect(discover).toHaveBeenCalledTimes(2), { timeout: 400 });
       expect(await next).toBe(other);
-      expect(createAgentMock.mock.calls[0]?.[5]).toMatchObject({ memorySection: 'Other workspace only.' });
-      finishOld('Old workspace only.');
+      expect(createAgentMock.mock.calls[0]?.[2]).toBe('/tmp/other-app-workspace');
+      expect(createAgentMock.mock.calls[0]?.[5]).toMatchObject({ mcpToolDefinitions: catalog('current-workspace-tool').definitions });
+      finishOld('old-workspace-tool');
       expect(await pending).toBeInstanceOf(Error);
       expect(useAgentStore.getState()._appAgent).toBe(other);
       expect(createAgentMock).toHaveBeenCalledOnce();
     } finally {
-      finishOld('Old workspace only.');
+      finishOld('old-workspace-tool');
       await pending;
+      discover.mockRestore();
       invokeMock.mockImplementation(baseInvoke);
     }
   });
 
-  it('discards a late App memory read after leaving and reopening the same workspace path', async () => {
+  it('discards late App readiness after leaving and reopening the same workspace path', async () => {
     const baseInvoke = invokeMock.getMockImplementation()!;
     let finishOld!: (value: string) => void;
-    const oldRead = new Promise<string>((resolve) => { finishOld = resolve; });
-    const read = vi.fn().mockReturnValueOnce(oldRead).mockResolvedValue('Current workspace lifetime.');
+    const oldDiscovery = new Promise<string>((resolve) => { finishOld = resolve; });
+    const discover = vi.spyOn(mcpTools, 'loadMcpToolDefinitions')
+      .mockReturnValueOnce(oldDiscovery.then(catalog)).mockResolvedValue(catalog('current-workspace-tool'));
+    enableMcp();
     invokeMock.mockImplementation((command, args) => {
-      if (command === 'read_memory_file') return read();
       if (command === 'grant_workspace_asset_scope') return Promise.resolve();
       return baseInvoke(command, args);
     });
@@ -6162,18 +6218,19 @@ describe('useAgentStore.ensureAgentForApp', () => {
     createAgentMock.mockReturnValue(app);
     const pending = useAgentStore.getState().ensureAgentForApp().catch((error: unknown) => error);
     try {
-      await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(discover).toHaveBeenCalledOnce());
       useAgentStore.getState().setWorkspacePath('/tmp/intermediate-app-workspace');
       useAgentStore.getState().setWorkspacePath('/tmp/codepapr-test');
-      finishOld('Previous workspace lifetime.');
+      finishOld('old-workspace-tool');
       expect(await pending).toBeInstanceOf(Error);
       expect(useAgentStore.getState()._appAgent).toBeNull();
       await expect(useAgentStore.getState().ensureAgentForApp()).resolves.toBe(app);
       expect(createAgentMock).toHaveBeenCalledOnce();
-      expect(createAgentMock.mock.calls[0]?.[5]).toMatchObject({ memorySection: 'Current workspace lifetime.' });
+      expect(createAgentMock.mock.calls[0]?.[5]).toMatchObject({ mcpToolDefinitions: catalog('current-workspace-tool').definitions });
     } finally {
-      finishOld('Previous workspace lifetime.');
+      finishOld('old-workspace-tool');
       await pending;
+      discover.mockRestore();
       invokeMock.mockImplementation(baseInvoke);
     }
   });
@@ -6209,7 +6266,6 @@ describe('useAgentStore.ensureAgentForApp', () => {
     invokeMock.mockImplementation((command, args) => {
       if (command === 'ensure_default_project') return ensureDefault();
       if (command === 'grant_workspace_asset_scope') return Promise.resolve(undefined);
-      if (command === 'read_memory_file') return Promise.resolve('Default workspace memory.');
       return baseInvoke(command, args);
     });
     const app = createMockAgent();
@@ -6223,7 +6279,7 @@ describe('useAgentStore.ensureAgentForApp', () => {
       await expect(Promise.all([first, second])).resolves.toEqual([app, app]);
       expect(createAgentMock).toHaveBeenCalledOnce();
       expect(createAgentMock.mock.calls[0]?.[2]).toBe(defaultPath);
-      expect(createAgentMock.mock.calls[0]?.[5]).toMatchObject({ memorySection: 'Default workspace memory.' });
+      expect(invokeMock.mock.calls.some(([command]) => command === 'read_memory_file')).toBe(false);
     } finally {
       openDefault?.({ path: defaultPath });
       await Promise.allSettled([first, second]);
@@ -6232,12 +6288,12 @@ describe('useAgentStore.ensureAgentForApp', () => {
   });
 
   it('keeps the new settings initialization shared after a superseded one settles', async () => {
-    const baseInvoke = invokeMock.getMockImplementation()!;
     let finishOld!: (content: string) => void;
     let finishNew!: (content: string) => void;
-    const read = vi.fn().mockReturnValueOnce(new Promise<string>((resolve) => { finishOld = resolve; }))
-      .mockReturnValueOnce(new Promise<string>((resolve) => { finishNew = resolve; }));
-    invokeMock.mockImplementation((command, args) => command === 'read_memory_file' ? read() : baseInvoke(command, args));
+    const discover = vi.spyOn(mcpTools, 'loadMcpToolDefinitions')
+      .mockReturnValueOnce(new Promise<string>((resolve) => { finishOld = resolve; }).then(catalog))
+      .mockReturnValueOnce(new Promise<string>((resolve) => { finishNew = resolve; }).then(catalog));
+    enableMcp();
     const app = createMockAgent();
     const destroyChat = vi.fn();
     const chat = createMockAgent({ destroy: destroyChat });
@@ -6246,29 +6302,29 @@ describe('useAgentStore.ensureAgentForApp', () => {
     const stale = useAgentStore.getState().ensureAgentForApp().catch((error: unknown) => error);
     let next: Promise<unknown> | undefined;
     try {
-      await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(discover).toHaveBeenCalledOnce());
       useAgentStore.getState().setSettings({ systemPrompt: 'Current runtime preference.' });
       const fresh = useAgentStore.getState().ensureAgentForApp();
       next = fresh.catch((error: unknown) => error);
-      await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
-      finishOld('Obsolete initialization.');
+      await vi.waitFor(() => expect(discover).toHaveBeenCalledTimes(2));
+      finishOld('old-settings-tool');
       expect(await stale).toBeInstanceOf(Error);
       expect(useAgentStore.getState().ensureAgentForApp()).toBe(fresh);
       expect(useAgentStore.getState()._appAgent).toBeNull();
-      finishNew('Current initialization.');
+      finishNew('current-settings-tool');
       expect(await next).toBe(app);
       expect(useAgentStore.getState()._agent).toBe(chat);
       expect(destroyChat).not.toHaveBeenCalled();
       expect(createAgentMock).toHaveBeenCalledOnce();
       expect(createAgentMock.mock.calls[0]?.[5]).toMatchObject({
-        memorySection: 'Current initialization.', customPrompt: 'Current runtime preference.',
+        mcpToolDefinitions: catalog('current-settings-tool').definitions, customPrompt: 'Current runtime preference.',
       });
     } finally {
-      finishOld('Obsolete initialization.');
-      finishNew('Current initialization.');
+      finishOld('old-settings-tool');
+      finishNew('current-settings-tool');
       await Promise.allSettled([stale, next]);
       useAgentStore.setState({ isLoading: false });
-      invokeMock.mockImplementation(baseInvoke);
+      discover.mockRestore();
     }
   });
 
@@ -6276,20 +6332,20 @@ describe('useAgentStore.ensureAgentForApp', () => {
     const character = { ...createEmptyCharacter(), name: 'First Draft', description: 'Outdated persona description' };
     const fresh = { ...character, name: 'Current Card', description: 'Current persona description' };
     const original = useCharactersStore.getState();
-    const baseInvoke = invokeMock.getMockImplementation()!;
     let finishCard!: () => void;
-    let finishMemory!: (content: string) => void;
+    let finishDiscovery!: (name: string) => void;
     const loadCharacters = vi.fn(async () => {
       await new Promise<void>((resolve) => { finishCard = resolve; });
       useCharactersStore.setState({ loaded: true, characters: [character] });
     });
-    const readMemory = vi.fn(() => new Promise<string>((resolve) => { finishMemory = resolve; }));
+    const discover = vi.spyOn(mcpTools, 'loadMcpToolDefinitions')
+      .mockReturnValueOnce(new Promise<string>((resolve) => { finishDiscovery = resolve; }).then(catalog));
+    enableMcp();
     useCharactersStore.setState({ loaded: false, characters: [], loadCharacters });
     useAgentStore.setState((state) => ({
       settings: { ...state.settings, experimentalCharacters: true },
       sessions: state.sessions.map((session) => ({ ...session, activeCharacterId: character.id })),
     }));
-    invokeMock.mockImplementation((command, args) => command === 'read_memory_file' ? readMemory() : baseInvoke(command, args));
     const app = createMockAgent();
     createAgentMock.mockReturnValue(app);
     const pending = useAgentStore.getState().ensureAgentForApp();
@@ -6297,27 +6353,27 @@ describe('useAgentStore.ensureAgentForApp', () => {
       await vi.waitFor(() => expect(loadCharacters).toHaveBeenCalledOnce());
       expect(createAgentMock).not.toHaveBeenCalled();
       finishCard();
-      await vi.waitFor(() => expect(readMemory).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(discover).toHaveBeenCalledOnce());
       useCharactersStore.setState({ characters: [fresh] });
-      finishMemory('Current workspace memory.');
+      finishDiscovery('current-role-tool');
       await expect(pending).resolves.toBe(app);
       const prompt = createAgentMock.mock.calls[0]?.[5]?.characterPrompt?.prompt;
       expect(prompt).toContain('Current persona description');
       expect(prompt).not.toContain('Outdated persona description');
     } finally {
       finishCard?.();
-      finishMemory?.('Current workspace memory.');
+      finishDiscovery?.('current-role-tool');
       await pending.catch(() => undefined);
       useCharactersStore.setState(original);
-      invokeMock.mockImplementation(baseInvoke);
+      discover.mockRestore();
     }
   });
 
   it('rejects displaced App setups when the selected session returns to the first session', async () => {
-    const baseInvoke = invokeMock.getMockImplementation()!;
-    const resolveReads: Array<(content: string) => void> = [];
-    const read = vi.fn(() => new Promise<string>((resolve) => resolveReads.push(resolve)));
-    invokeMock.mockImplementation((command, args) => command === 'read_memory_file' ? read() : baseInvoke(command, args));
+    const finishDiscoveries: Array<(content: string) => void> = [];
+    const discover = vi.spyOn(mcpTools, 'loadMcpToolDefinitions')
+      .mockImplementation(() => new Promise<string>((resolve) => finishDiscoveries.push(resolve)).then(catalog));
+    enableMcp();
     const original = useAgentStore.getState().sessions[0]!;
     const other = { ...original, id: 'session-2' };
     useAgentStore.setState({ sessions: [original, other] });
@@ -6332,27 +6388,27 @@ describe('useAgentStore.ensureAgentForApp', () => {
 
     try {
       const first = begin();
-      await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(discover).toHaveBeenCalledOnce());
       useAgentStore.getState().selectSession(other.id);
       const second = begin();
-      await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(discover).toHaveBeenCalledTimes(2));
       useAgentStore.getState().selectSession(original.id);
       const latest = begin();
-      await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+      await vi.waitFor(() => expect(discover).toHaveBeenCalledTimes(3));
 
-      resolveReads[0]!('Displaced snapshot');
-      resolveReads[1]!('Other session snapshot');
+      finishDiscoveries[0]!('displaced-tool');
+      finishDiscoveries[1]!('other-session-tool');
       expect(await first).toBeInstanceOf(Error);
       expect(await second).toBeInstanceOf(Error);
       expect(useAgentStore.getState()._appAgent).toBeNull();
-      resolveReads[2]!('Active scope snapshot');
+      finishDiscoveries[2]!('current-session-tool');
       expect(await latest).toBe(app);
       expect(createAgentMock).toHaveBeenCalledOnce();
-      expect(createAgentMock.mock.calls[0]?.[5]).toMatchObject({ memorySection: 'Active scope snapshot' });
+      expect(createAgentMock.mock.calls[0]?.[5]).toMatchObject({ mcpToolDefinitions: catalog('current-session-tool').definitions });
     } finally {
-      for (const finish of resolveReads) finish('Test finished');
+      for (const finish of finishDiscoveries) finish('test-finished');
       await Promise.allSettled(pending);
-      invokeMock.mockImplementation(baseInvoke);
+      discover.mockRestore();
     }
   });
 });

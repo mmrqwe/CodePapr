@@ -77,6 +77,7 @@ interface EpochCompactionCommon {
   workspacePath: string;
   settings: Settings;
   commit: EpochCommit;
+  abortSignal?: AbortSignal;
 }
 
 /** rebuild 策略独有的运行时上下文（Goal 循环重建后要接管新句柄）。 */
@@ -104,6 +105,8 @@ export interface EpochCompactionResult {
   rebuiltAgent: AgentRuntimeHandle | null;
 }
 
+const UNAPPLIED_EPOCH: EpochCompactionResult = { applied: false, committed: false, rebuiltAgent: null };
+
 export async function applyEpochCompaction(
   get: StoreGet,
   set: StoreSet,
@@ -117,21 +120,26 @@ export async function applyEpochCompaction(
     workspacePath,
     settings,
     commit,
+    abortSignal,
   } = params;
+  const ownerStillCurrent = () => !abortSignal?.aborted && get().workspacePath === workspacePath &&
+    isSafeCheckpointInsert(baseMessages, get().sessionMessages[sid] ?? [], checkpoint.insertIndex);
+  if (!ownerStillCurrent()) return UNAPPLIED_EPOCH;
   const strategy = params.strategy ?? 'rebuild';
   const rebuildContext = params.strategy === 'destroy' ? null : params.rebuild;
   const roleplay = params.strategy === 'destroy' ? params.roleplay : rebuildContext?.runtimeAgentConfig.characterPrompt?.roleplay;
   const readMemory = createSessionProjectMemoryReader(workspacePath, sid, rebuildContext?.runtimeAgentConfig.memorySection);
 
   // The checkpoint is still used for chat. For project memory, use the raw folded turns.
-  if (workspacePath.trim() && !roleplay && get().workspacePath === workspacePath &&
-      isSafeCheckpointInsert(baseMessages, get().sessionMessages[sid], checkpoint.insertIndex)) {
+  if (workspacePath.trim() && !roleplay) {
     await runPreCompactCurator({
       workspacePath,
       foldedMessages: baseMessages.slice(0, checkpoint.insertIndex),
       settings,
+      ...(abortSignal ? { abortSignal } : {}),
     });
   }
+  if (!ownerStillCurrent()) return UNAPPLIED_EPOCH;
 
   const prevAgent = get()._agent;
   const prevAgentOwner = get()._agentSessionId;
@@ -152,6 +160,7 @@ export async function applyEpochCompaction(
     let epochBootstrap = fallbackBootstrapPrompt;
     try {
       const epochMemorySection = settings.agentToolProfile === 'minimal' || roleplay ? undefined : await readMemory();
+      if (!ownerStillCurrent()) return UNAPPLIED_EPOCH;
       epochBootstrap = buildAgentSessionBootstrapPrompt(
         settings,
         workspacePath,
@@ -165,6 +174,7 @@ export async function applyEpochCompaction(
     } catch {
       // keep frozen turn-start bootstrap
     }
+    if (!ownerStillCurrent()) return UNAPPLIED_EPOCH;
     if (epochBootstrap && epochBootstrap !== runtimeAgentConfig.sessionBootstrapPrompt) {
       runtimeAgentConfig.sessionBootstrapPrompt = epochBootstrap;
     }
@@ -177,7 +187,7 @@ export async function applyEpochCompaction(
   let turnNextMessages: UIMessage[] | null = null;
   let rebuiltAgent: AgentRuntimeHandle | null = null;
   set((s) => {
-    if (s.workspacePath !== workspacePath) return {};
+    if (abortSignal?.aborted || s.workspacePath !== workspacePath) return {};
     const currentSessionMessages = s.sessionMessages[sid] ?? [];
     // 校验插入基座：reset/清空后旧 insertIndex 会把已删除内容以摘要形式
     // 插回末尾（复活）——整个 checkpoint 丢弃。
@@ -265,7 +275,7 @@ export async function applyEpochCompaction(
     };
   });
   if (!checkpointApplied || !turnNextMessages) {
-    return { applied: false, committed: false, rebuiltAgent: null };
+    return UNAPPLIED_EPOCH;
   }
   // 被替换/失效的旧 agent 已空闲（回合结束/迭代间隙），销毁以回收 worker；
   // 仅当它仍属于本会话时才销毁，避免误伤竞态下新建的 agent。app-agent

@@ -309,6 +309,7 @@ export async function requestMemoryMdWrite(
     consolidate?: boolean;
     abortSignal?: AbortSignal;
     writeDeadlineMs?: number;
+    cancelableWrite?: boolean;
   }
 ): Promise<MemoryMdWriteResult> {
   const workspace = workspacePath.trim();
@@ -344,7 +345,29 @@ export async function requestMemoryMdWrite(
     }
     let content = next.trim() ? next : '';
     if (content && !content.endsWith('\n')) content += '\n';
+    let lease: string | undefined;
+    const cancelLease = () => {
+      if (!lease) return;
+      const token = lease;
+      lease = undefined;
+      void invoke('cancel_memory_write', { lease: token }).catch(() => undefined);
+    };
     try {
+      if (options.cancelableWrite) {
+        if (!options.abortSignal || options.writeDeadlineMs === undefined || expectedRevision === undefined) {
+          throw new Error('A cancelable memory write requires an owner, revision, and deadline');
+        }
+        const reservation = await invoke<{ lease: string }>('begin_memory_write', {
+          workspacePath: workspace,
+          deadlineUnixMs: options.writeDeadlineMs,
+        });
+        if (typeof reservation?.lease !== 'string' || !/^[0-9a-f]{64}$/.test(reservation.lease)) {
+          throw new Error('Invalid project memory write lease');
+        }
+        lease = reservation.lease;
+        options.abortSignal.addEventListener('abort', cancelLease, { once: true });
+        options.abortSignal.throwIfAborted();
+      }
       const written = await invoke<{ writtenRevision?: unknown } | null>('write_text_file', {
         workspacePath: workspace,
         relativePath: MEMORY_MD_PATH,
@@ -353,17 +376,23 @@ export async function requestMemoryMdWrite(
           content: expected,
           deadlineUnixMs: options.writeDeadlineMs,
           ...(expectedRevision !== undefined ? { revision: expectedRevision } : {}),
+          ...(lease ? { lease } : {}),
         },
       });
+      lease = undefined;
       const writtenRevision = written?.writtenRevision;
       if (isMemoryRevision(writtenRevision)) return { ok: true, reasons: [], writtenContent: content, writtenRevision };
       if (expectedRevision !== undefined) throw new Error('Missing project memory write revision');
     } catch (err) {
+      options.abortSignal?.throwIfAborted();
       const message = err instanceof Error ? err.message : String(err);
       if (/^(?:RPC error \[-?\d+\]: )?memory-write-conflict$/.test(message)) {
         return { ok: false, reasons: ['concurrent-change'], stale: true };
       }
       return { ok: false, reasons: [`write-failed:${message}`] };
+    } finally {
+      options.abortSignal?.removeEventListener('abort', cancelLease);
+      cancelLease();
     }
     return { ok: true, reasons: [], writtenContent: content };
   };

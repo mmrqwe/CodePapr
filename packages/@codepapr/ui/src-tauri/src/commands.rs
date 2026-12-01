@@ -484,6 +484,22 @@ pub async fn read_memory_file(
 }
 
 #[tauri::command]
+pub async fn begin_memory_write(
+    app: AppHandle,
+    workspace_path: String,
+    deadline_unix_ms: i64,
+) -> Result<Value, String> {
+    rpc(&app, "fs/beginMemoryWrite", json!({
+        "workspacePath": workspace_path, "deadlineUnixMs": deadline_unix_ms,
+    })).await
+}
+
+#[tauri::command]
+pub async fn cancel_memory_write(app: AppHandle, lease: String) -> Result<Value, String> {
+    rpc(&app, "fs/cancelMemoryWrite", json!({"lease": lease})).await
+}
+
+#[tauri::command]
 pub async fn read_text_file(
     app: AppHandle,
     workspace_path: String,

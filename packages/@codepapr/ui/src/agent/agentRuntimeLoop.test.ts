@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SETTINGS } from '../store/internals/defaults';
 import { toWorkerAgentSettings } from '../store/internals/workerSettings';
 import { startAgentRuntime } from './agentRuntimeLoop';
-import type { AgentWorkerToMainMessage, MainToAgentWorkerMessage } from './agentWorkerProtocol';
+import type { AgentWorkerToMainMessage, AppAgentPayload, MainToAgentWorkerMessage } from './agentWorkerProtocol';
 
 function stream(delta: unknown, finishReason: 'tool_calls' | 'stop'): Response {
   const chunk = {
@@ -87,5 +87,57 @@ describe('agent runtime tool IPC', () => {
       toolRequestId: toolRequest?.toolRequestId,
     }]);
     await vi.waitFor(() => expect(messages.some((message) => message.type === 'app-agent-result')).toBe(true));
+  });
+});
+
+describe('App Agent project memory', () => {
+  it('uses an opted-in run snapshot even when the same Worker has older warmup memory', async () => {
+    vi.resetModules();
+    const { startAgentRuntime: startAppRuntime } = await import('./agentRuntimeLoop');
+    const messages: AgentWorkerToMainMessage[] = [];
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockImplementation(async () => stream({ content: 'Done' }, 'stop'));
+    let deliver!: (message: MainToAgentWorkerMessage) => void;
+    startAppRuntime({ fetch, subscribe: (handler) => { deliver = handler; }, postMessage: (message) => messages.push(message) });
+    const init = (agentToolProfile: 'default' | 'minimal') => deliver({
+      type: 'init',
+      payload: {
+        settings: toWorkerAgentSettings({
+          ...DEFAULT_SETTINGS, apiMode: 'custom', apiFormat: 'openai', apiKey: 'test-key',
+          baseURL: 'https://test.invalid', model: 'gpt-4o', agentToolProfile,
+        }),
+        workspacePath: '/test-workspace',
+        runtime: { memorySection: 'Previous workspace project fact.' },
+        toolDefinitions: [],
+      },
+    });
+    init('default');
+
+    const run = async (requestId: string, projectMemorySection: string | null, projectMemory = true) => {
+      const payload: AppAgentPayload = {
+        appId: 'test-app', agentName: 'reader', task: 'Explain the current project',
+        inheritContext: { projectMemory }, projectMemorySection,
+      };
+      deliver({ type: 'run-app-agent', requestId, payload });
+      await vi.waitFor(() => expect(messages.some((message) =>
+        message.type === 'app-agent-result' && message.requestId === requestId)).toBe(true));
+      return JSON.parse(String(fetch.mock.calls.at(-1)?.[1]?.body)).messages;
+    };
+
+    const first = await run('memory-first', 'Previous workspace project fact.');
+    const second = await run('memory-second', 'Updated workspace project fact.');
+    const cleared = await run('memory-cleared', null);
+    const optedOut = await run('memory-opted-out', 'Updated workspace project fact.', false);
+    init('minimal');
+    const minimal = await run('memory-minimal', 'Updated workspace project fact.');
+    expect(JSON.stringify(first)).toContain('Previous workspace project fact.');
+    expect(JSON.stringify(second)).toContain('Updated workspace project fact.');
+    expect(JSON.stringify(second)).not.toContain('Previous workspace project fact.');
+    expect(JSON.stringify(cleared)).not.toContain('workspace project fact.');
+    expect(JSON.stringify(optedOut)).not.toContain('workspace project fact.');
+    expect(JSON.stringify(minimal)).not.toContain('workspace project fact.');
+    expect(first[0]).toEqual(second[0]);
+    expect(second[0]).toEqual(cleared[0]);
+    expect(fetch).toHaveBeenCalledTimes(5);
   });
 });

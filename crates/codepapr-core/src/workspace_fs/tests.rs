@@ -749,6 +749,72 @@ async fn conditional_memory_write_expires_while_waiting_for_the_native_lock() {
 }
 
 #[tokio::test]
+async fn cancelled_compaction_write_exits_while_the_native_memory_lock_is_held() {
+    use super::memory_write_lease::MemoryWriteLease;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let workspace = TestWorkspace::new("cancelled-compaction-memory");
+    let root = workspace.workspace_arg();
+    let relative = ".CodePapr/MEMORY.md";
+    let original = "# Memory\n- Current entry\n";
+    write::write_text_file_impl(root.clone(), relative.into(), original.into()).unwrap();
+    let before = read::read_memory_file_snapshot_impl(&root, false).unwrap();
+    let canonical = fs::canonicalize(&root).unwrap();
+    let lock = write::lock_memory_directory(&canonical, &canonical.join(".CodePapr")).unwrap();
+    let deadline = crate::shared::unix_millis().unwrap() + 30_000;
+    let lease = Arc::new(MemoryWriteLease::new(&root, deadline).unwrap());
+    let pending = tokio::spawn(write::write_text_file_with_memory_lease(
+        root.clone(), relative.into(), "# Stale compaction output\n".into(),
+        before.content.clone(), Some(before.revision.clone()), Some(deadline), Some(Arc::clone(&lease)),
+    ));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !lease.is_writing() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.expect("native write must start before owner loss");
+    assert!(lease.cancel());
+    let result = tokio::time::timeout(Duration::from_secs(2), pending)
+        .await.expect("cancelled write must leave the lock wait").unwrap();
+    assert_eq!(result.unwrap_err(), "memory-write-cancelled");
+    drop(lock);
+    let after = read::read_memory_file_snapshot_impl(&root, false).unwrap();
+    assert_eq!(after.content, before.content);
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(fs::read(workspace.file_path(relative)).unwrap(), original.as_bytes());
+    write::write_text_file_if_memory_version_matches(
+        root, relative.into(), "# Delivery still writes\n".into(), after.content, Some(after.revision), None,
+    ).await.expect("unleased delivery write must remain independent");
+}
+
+#[tokio::test]
+async fn compaction_write_lease_is_one_shot_and_commit_claim_cannot_be_cancelled() {
+    use super::memory_write_lease::MemoryWriteLease;
+    use std::sync::Arc;
+
+    let workspace = TestWorkspace::new("compaction-memory-claim");
+    let other = TestWorkspace::new("compaction-memory-wrong-workspace");
+    let root = workspace.workspace_arg();
+    let relative = ".CodePapr/MEMORY.md";
+    let before = read::read_memory_file_snapshot_impl(&root, false).unwrap();
+    let deadline = crate::shared::unix_millis().unwrap() + 30_000;
+    let lease = Arc::new(MemoryWriteLease::new(&root, deadline).unwrap());
+    let commit = |workspace, baseline, revision, deadline| write::write_text_file_with_memory_lease(
+        workspace, relative.into(), "# Claimed compaction\n".into(), baseline,
+        Some(revision), Some(deadline), Some(Arc::clone(&lease)),
+    );
+    let wrong = read::read_memory_file_snapshot_impl(&other.workspace_arg(), false).unwrap();
+    assert_eq!(commit(other.workspace_arg(), wrong.content, wrong.revision, deadline).await.unwrap_err(), "memory-write-cancelled");
+    assert!(!other.file_path(".CodePapr").exists());
+    assert_eq!(commit(root.clone(), before.content.clone(), before.revision.clone(), deadline + 1).await.unwrap_err(), "memory-write-cancelled");
+    let result = commit(root.clone(), before.content, before.revision, deadline).await.unwrap();
+    assert!(!lease.cancel(), "once claimed, cancellation reports too-late");
+    let after = read::read_memory_file_snapshot_impl(&root, false).unwrap();
+    assert_eq!(result.written_revision.as_deref(), Some(after.revision.as_str()));
+    assert_eq!(commit(root, after.content, after.revision, deadline).await.unwrap_err(), "memory-write-cancelled");
+}
+
+#[tokio::test]
 async fn project_memory_write_enforces_both_size_limits_before_replacing_the_file() {
     use super::MAX_PROJECT_MEMORY_BYTES;
 

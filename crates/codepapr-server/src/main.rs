@@ -1,4 +1,5 @@
 mod handler;
+mod memory_write;
 mod rpc;
 mod tasks;
 

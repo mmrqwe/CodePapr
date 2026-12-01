@@ -177,23 +177,35 @@ function trackPending(queue: Map<string, Promise<void>>, key: string, pending: P
   });
 }
 
-function withTimeout<T>(task: Promise<T>, ms: number, onTimeout: () => T): Promise<T> {
+function withTimeout<T>(
+  task: Promise<T>,
+  ms: number,
+  onTimeout: () => T,
+  owner?: { signal: AbortSignal; onCancel: () => T },
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => resolve(onTimeout()), ms);
-    task.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
-      }
-    );
+    const finish = (value: T) => {
+      cleanup();
+      resolve(value);
+    };
+    const cancel = () => {
+      if (owner) finish(owner.onCancel());
+    };
+    const timer = setTimeout(() => finish(onTimeout()), ms);
+    const cleanup = () => {
+      clearTimeout(timer);
+      owner?.signal.removeEventListener('abort', cancel);
+    };
+    owner?.signal.addEventListener('abort', cancel, { once: true });
+    if (owner?.signal.aborted) cancel();
+    task.then(finish, (err) => {
+      cleanup();
+      reject(err);
+    });
   });
 }
 
-type RunOutcome = CuratorOutcome | { kind: 'timeout' } | { kind: 'skipped' };
+type RunOutcome = CuratorOutcome | { kind: 'timeout' } | { kind: 'skipped' } | { kind: 'cancelled' };
 
 function isTransientOutcome(outcome: RunOutcome): boolean {
   return outcome.kind === 'failed' || outcome.kind === 'timeout' ||
@@ -208,8 +220,10 @@ async function runCuratorSafe(params: {
   settings: CompactionSettings;
   trigger: 'turn' | 'compact';
   signals?: ReturnType<typeof detectTurnMemorySignals>;
+  abortSignal?: AbortSignal;
 }): Promise<void> {
-  const { material, settings, trigger, signals } = params;
+  const { material, settings, trigger, signals, abortSignal } = params;
+  if (abortSignal?.aborted) return;
   const workspacePath = params.workspacePath.trim();
   const previous = curatorQueue.get(workspacePath) ?? Promise.resolve();
   const controller = new AbortController();
@@ -283,6 +297,7 @@ async function runCuratorSafe(params: {
       lang: settings.lang === 'en' ? 'en' : settings.lang === 'zh-TW' ? 'zh-TW' : 'zh-CN',
       abortSignal: controller.signal,
       writeDeadlineMs: deadline,
+      ...(abortSignal ? { cancelableWrite: true } : {}),
       mode,
     });
   }
@@ -295,7 +310,14 @@ async function runCuratorSafe(params: {
       if (!readComplete) deferCurrentMaterial(retryableMaterial);
       controller.abort();
       return { kind: 'timeout' };
-    }
+    },
+    abortSignal ? {
+      signal: abortSignal,
+      onCancel: (): RunOutcome => {
+        controller.abort();
+        return { kind: 'cancelled' };
+      },
+    } : undefined,
   );
   // 压缩的等待预算含排队时间。普通交付从真正轮到时开始计时。
   const result = trigger === 'compact' ? runWithTimeout() : previous.then(runWithTimeout);
@@ -306,6 +328,11 @@ async function runCuratorSafe(params: {
     }))
     .then((outcome) => {
       if (!outcome) return;
+      if (outcome.kind === 'cancelled') {
+        // Earlier valid turns remain eligible. A superseded compaction contributes no material.
+        if (usedDeferred.length) storeDeferred([...usedDeferred, ...(deferredMaterial.get(workspacePath) ?? [])]);
+        return;
+      }
       const reasons = outcome.kind === 'failed' ? [outcome.message] :
         outcome.kind === 'rejected' ? outcome.reasons : undefined;
       record(workspacePath, trigger, { kind: outcome.kind, reasons }, mode, pressure);
@@ -368,7 +395,9 @@ export async function runPreCompactCurator(params: {
   workspacePath: string;
   foldedMessages: readonly UIMessage[];
   settings: CompactionSettings;
+  abortSignal?: AbortSignal;
 }): Promise<void> {
+  if (params.abortSignal?.aborted) return;
   const material = buildProjectMemoryCompactionMaterial(params.foldedMessages);
   if (!material) return;
   await runCuratorSafe({
@@ -376,5 +405,6 @@ export async function runPreCompactCurator(params: {
     material,
     settings: params.settings,
     trigger: 'compact',
+    abortSignal: params.abortSignal,
   });
 }

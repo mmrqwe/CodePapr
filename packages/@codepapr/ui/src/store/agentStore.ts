@@ -105,7 +105,6 @@ import type { AgentRuntimeHandle } from '../agent/WorkerBackedAgent';
 import { handleWorkspaceMutation } from './internals/backgroundDiagnostics';
 import { createSendMessage, invalidateAgentHandle, isTurnInFlight, resetSendMessageWorkspaceGuards } from './internals/sendMessage';
 import { resetWorkspaceEphemeralState } from './internals/workspaceEphemeralReset';
-import { loadMemorySectionForPrompt } from '../utils/memoryFile';
 import { createSessionProjectMemoryReader } from './internals/sessionProjectMemory';
 import { finalizeCancelledToolInvocations } from './internals/messageMutators';
 import { useGoalStore } from './goalStore';
@@ -418,14 +417,6 @@ async function ensureAgentForAppInternal(
     ensureCurrent();
   }
 
-  let memorySection: string | undefined;
-  try {
-    memorySection = (await loadMemorySectionForPrompt(workspacePath)) ?? undefined;
-  } catch {
-    memorySection = undefined;
-  }
-  ensureCurrent();
-
   let mcpToolDefinitions: IToolDefinition[] = [];
   let mcpToolMappings: Array<{ serverId: string; toolName: string; displayName: string }> = [];
   if (normalizedSettings.mcp.enabled && normalizedSettings.mcp.exposeTools) {
@@ -447,7 +438,6 @@ async function ensureAgentForAppInternal(
     editHistory: state._editHistory,
     rulesSection: state._projectRulesSection,
     customPrompt: normalizedSettings.systemPrompt,
-    memorySection,
     characterPrompt,
     lang: normalizedSettings.lang,
     mode: 'app',
@@ -527,7 +517,7 @@ export function createWorkspaceResetPatch(path: string = '') {
   };
 }
 
-export const useAgentStore = create<AgentState & AgentActions>()((set, get) => ({
+export const useAgentStore = create<AgentState & AgentActions>()((set, get, store) => ({
       settings: DEFAULT_SETTINGS,
       workspacePath: '',
   workspaceMutationVersion: 0,
@@ -2080,7 +2070,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
         set({ _pendingSelectPath: trimmed });
       },
 
-      sendMessage: createSendMessage(set, get),
+      sendMessage: createSendMessage(set, get, store.subscribe, getWorkspaceSelectionRevision),
     }));
 
 // Wire the agent factory's lazy fallback resolver to the live store.

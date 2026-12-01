@@ -439,6 +439,86 @@ describe('预算压力整理（ADR-017：无信号也整理）', () => {
 });
 
 describe('pre-compact 卡点（无条件）', () => {
+  it('settles a cancelled queued compaction without running it or skipping the preceding curator', async () => {
+    vi.useFakeTimers();
+    try {
+      const workspacePath = '/cancel-queued-compaction';
+      const controller = new AbortController();
+      let finishEarlier!: (outcome: unknown) => void;
+      runMemoryCuratorMock.mockImplementationOnce(() => new Promise((resolve) => { finishEarlier = resolve; }));
+      const earlier = runDeliveryCuratorForTurn({
+        workspacePath, settings, turnMessages: [userMsg('u1', 'Please remember our current convention.')],
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const params = {
+        workspacePath, settings, abortSignal: controller.signal,
+        foldedMessages: foldedTurn('Abandoned workspace fact.', 'Old summary.'),
+      };
+      let settled = false;
+      const pending = runPreCompactCurator(params).finally(() => { settled = true; }).catch(() => undefined);
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      const settledBeforeEarlier = settled;
+      const readsWhileQueued = readMemoryMdMock.mock.calls.length;
+
+      finishEarlier({ kind: 'nochange' });
+      await Promise.all([earlier, pending]);
+      expect(settledBeforeEarlier).toBe(true);
+      expect(readsWhileQueued).toBe(1);
+      expect(runMemoryCuratorMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('aborts an in-flight pre-compact curator and only restores previously deferred material', async () => {
+    vi.useFakeTimers();
+    try {
+      const workspacePath = '/cancel-running-compaction';
+      const retained = 'Previous verified fixture preference.';
+      const abandoned = 'Abandoned current compaction fixture.';
+      runMemoryCuratorMock.mockResolvedValueOnce({ kind: 'failed', message: 'temporary provider failure' });
+      await runDeliveryCuratorForTurn({
+        workspacePath, settings, turnMessages: [userMsg('u1', `Please remember that ${retained}`)],
+      });
+
+      const controller = new AbortController();
+      let finishCancelled!: (outcome: unknown) => void;
+      runMemoryCuratorMock.mockImplementationOnce(() => new Promise((resolve) => { finishCancelled = resolve; }));
+      const params = {
+        workspacePath, settings, abortSignal: controller.signal,
+        foldedMessages: foldedTurn(abandoned, 'Cancelled summary.'),
+      };
+      let settled = false;
+      const pending = runPreCompactCurator(params).finally(() => { settled = true; }).catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      const model = runMemoryCuratorMock.mock.calls[1]?.[0] as { abortSignal: AbortSignal; material: string };
+      expect(model.material).toContain(retained);
+      expect(model.material).toContain(abandoned);
+
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      const settledBeforeProvider = settled;
+      const providerAborted = model.abortSignal.aborted;
+      finishCancelled({ kind: 'failed', message: 'late provider failure' });
+      await pending;
+      await vi.advanceTimersByTimeAsync(30_000);
+      await runDeliveryCuratorForTurn({
+        workspacePath, settings, turnMessages: [userMsg('u2', 'Check the button color.')],
+      });
+
+      expect(settledBeforeProvider).toBe(true);
+      expect(providerAborted).toBe(true);
+      expect(runMemoryCuratorMock).toHaveBeenCalledTimes(3);
+      const retried = (runMemoryCuratorMock.mock.calls[2]![0] as { material: string }).material;
+      expect(retried).toContain(retained);
+      expect(retried).not.toContain(abandoned);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     { kind: 'failed', message: 'temporary provider failure' },
     { kind: 'rejected', reasons: ['concurrent-change'] },
