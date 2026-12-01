@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { Lang } from '../../store/internals/types';
-import { setDesktopControlLease } from '../../tools/desktopTools';
+import { clearDesktopControlLease, desktopModelScope, ownsDesktopControlSession, setDesktopControlLease } from '../../tools/desktopTools';
+import { getWorkspaceSelectionRevision, useAgentStore } from '../../store/agentStore';
 
 interface WindowOption {
   id: string;
@@ -60,28 +61,60 @@ export function DesktopUseControl({ workspacePath, sessionId, lang, visionAvaila
   const lease = useRef<string>();
   const timer = useRef<number>();
   const cycle = useRef(0);
-  const invalidate = useCallback(() => { cycle.current++; }, []);
+  const pendingAuthorization = useRef<{ requestId?: string }>();
+  const invalidate = useCallback(() => {
+    cycle.current++;
+    const requestId = pendingAuthorization.current?.requestId;
+    pendingAuthorization.current = undefined;
+    if (requestId) revoke(requestId);
+  }, []);
 
   const clearLease = useCallback(() => {
     window.clearTimeout(timer.current);
-    if (!lease.current) return;
-    setDesktopControlLease(null);
-    revoke(lease.current);
+    const leaseId = lease.current;
     lease.current = undefined;
+    if (!leaseId) return;
+    clearDesktopControlLease(leaseId);
+    revoke(leaseId);
   }, []);
 
-  useEffect(() => {
+  const closeDialog = useCallback(() => {
+    invalidate();
+    setAuthorizing(false);
+    setLoading(false);
+    dialog.current?.close();
+    setChoosing(false);
+  }, [invalidate]);
+
+  useLayoutEffect(() => {
+    let revision = getWorkspaceSelectionRevision();
+    const unsubscribe = useAgentStore.subscribe((current, previous) => {
+      const nextRevision = getWorkspaceSelectionRevision();
+      const stopped = current._stopRequestedSeq !== previous._stopRequestedSeq
+        && (previous.loadingSessionId ?? previous.activeSessionId) === sessionId;
+      const modelChanged = current.settings !== previous.settings
+        && desktopModelScope(current.settings) !== desktopModelScope(previous.settings);
+      if (revision !== nextRevision || stopped || modelChanged
+        || !ownsDesktopControlSession(current, workspacePath, sessionId)) {
+        closeDialog();
+        clearLease();
+        setGrant(undefined);
+      }
+      revision = nextRevision;
+    });
     return () => {
+      unsubscribe();
       invalidate();
       clearLease();
     };
-  }, [clearLease, invalidate]);
+  }, [clearLease, closeDialog, invalidate, sessionId, workspacePath]);
 
   useEffect(() => {
     if (choosing) dialog.current?.showModal();
   }, [choosing]);
 
   async function refresh() {
+    if (pendingAuthorization.current || !ownsDesktopControlSession(useAgentStore.getState(), workspacePath, sessionId)) return;
     const request = ++cycle.current;
     setLoading(true);
     setError('');
@@ -100,27 +133,42 @@ export function DesktopUseControl({ workspacePath, sessionId, lang, visionAvaila
     }
   }
 
-  function closeDialog() {
-    invalidate();
-    setAuthorizing(false);
-    dialog.current?.close();
-    setChoosing(false);
-  }
-
   async function authorize() {
+    const owner = useAgentStore.getState();
+    if (pendingAuthorization.current || !ownsDesktopControlSession(owner, workspacePath, sessionId)) return;
     const request = ++cycle.current;
+    const scope = { workspaceRevision: getWorkspaceSelectionRevision(), modelScope: desktopModelScope(owner.settings) };
+    const authorization: { requestId?: string } = {};
+    pendingAuthorization.current = authorization;
+    const isCurrent = () => {
+      const current = useAgentStore.getState();
+      return cycle.current === request && pendingAuthorization.current === authorization
+        && getWorkspaceSelectionRevision() === scope.workspaceRevision && desktopModelScope(current.settings) === scope.modelScope
+        && ownsDesktopControlSession(current, workspacePath, sessionId);
+    };
     setAuthorizing(true);
     setError('');
     try {
-      const next = await invoke<Grant | null>('desktop_grant', { windowId: selected, lang: lang ?? 'zh-CN' });
-      if (!next) return;
-      if (cycle.current !== request) {
-        revoke(next.leaseId);
+      const requestId = await invoke<string>('desktop_begin_grant', { windowId: selected });
+      authorization.requestId = requestId;
+      if (!isCurrent()) {
+        revoke(requestId);
         return;
       }
+      const next = await invoke<Grant | null>('desktop_grant', { requestId, lang: lang ?? 'zh-CN' });
+      if (!isCurrent()) {
+        if (next) revoke(next.leaseId);
+        return;
+      }
+      if (!next) return;
+      if (next.leaseId !== requestId) {
+        revoke(next.leaseId);
+        throw new Error('Computer use approval did not match the selected request.');
+      }
+      pendingAuthorization.current = undefined;
       clearLease();
       lease.current = next.leaseId;
-      setDesktopControlLease(next.leaseId, workspacePath, sessionId);
+      setDesktopControlLease(next.leaseId, workspacePath, sessionId, scope);
       setGrant(next);
       timer.current = window.setTimeout(() => {
         clearLease();
@@ -128,8 +176,12 @@ export function DesktopUseControl({ workspacePath, sessionId, lang, visionAvaila
       }, next.durationMs);
       closeDialog();
     } catch (cause) {
-      if (cycle.current === request) setError(String(cause));
+      if (isCurrent()) {
+        if (authorization.requestId) revoke(authorization.requestId);
+        setError(String(cause));
+      }
     } finally {
+      if (pendingAuthorization.current === authorization) pendingAuthorization.current = undefined;
       if (cycle.current === request) setAuthorizing(false);
     }
   }
@@ -144,7 +196,7 @@ export function DesktopUseControl({ workspacePath, sessionId, lang, visionAvaila
           if (grant) {
             clearLease();
             setGrant(undefined);
-          } else {
+          } else if (ownsDesktopControlSession(useAgentStore.getState(), workspacePath, sessionId)) {
             setChoosing(true);
             void refresh();
           }
@@ -171,7 +223,7 @@ export function DesktopUseControl({ workspacePath, sessionId, lang, visionAvaila
           )}
         <div className="mt-4 flex justify-end gap-2">
           <button type="button" className={button} disabled={loading || authorizing} onClick={() => void refresh()}>{t.refresh}</button>
-          <button type="button" className={button} disabled={authorizing} onClick={closeDialog}>{t.cancel}</button>
+          <button type="button" className={button} onClick={closeDialog}>{t.cancel}</button>
           <button type="button" className={`${button} bg-accent-soft text-accent-text`}
             disabled={!selected || loading || authorizing || Boolean(error)} onClick={() => void authorize()}>{t.allow}</button>
         </div>

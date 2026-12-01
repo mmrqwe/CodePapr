@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { asString, DESKTOP_CONTROL_TOOL_NAME } from '@codepapr/core';
 import type { IToolDefinition } from '@codepapr/types';
+import type { AgentState, Settings } from '../store/internals/types';
 import type { WorkspaceToolContext } from './workspaceToolContext';
 
 interface DesktopObservation {
@@ -43,13 +44,42 @@ interface DesktopLease {
   id: string;
   workspacePath: string;
   sessionId: string;
+  workspaceRevision?: number;
+  modelScope?: string;
   observation?: Observation;
 }
 
 let desktopLease: DesktopLease | null = null;
 
-export function setDesktopControlLease(leaseId: string | null, workspacePath?: string, sessionId?: string): void {
-  desktopLease = leaseId && workspacePath && sessionId ? { id: leaseId, workspacePath, sessionId } : null;
+export function setDesktopControlLease(
+  leaseId: string | null,
+  workspacePath?: string,
+  sessionId?: string,
+  scope?: { workspaceRevision: number; modelScope: string },
+): void {
+  desktopLease = leaseId && workspacePath && sessionId ? { id: leaseId, workspacePath, sessionId, ...scope } : null;
+}
+
+export function clearDesktopControlLease(leaseId: string): void {
+  if (desktopLease?.id === leaseId) desktopLease = null;
+}
+
+export function desktopModelScope(settings: Settings): string {
+  return JSON.stringify([
+    settings.primaryProfileId, settings.model, settings.baseURL, settings.apiMode, settings.apiFormat,
+    settings.fastProfileId, settings.fastModel, settings.fastBaseURL, settings.fastApiMode, settings.fastApiFormat,
+    settings.fastModelEnabled, settings.multimodalEnabled, settings.multimodalModelTier,
+  ]);
+}
+
+export function ownsDesktopControlSession(
+  state: Pick<AgentState, 'workspacePath' | 'activeSessionId' | '_currentMode' | '_sessionInputState' | 'settings'>,
+  workspacePath: string,
+  sessionId: string,
+): boolean {
+  return Boolean(workspacePath) && state.workspacePath === workspacePath && state.activeSessionId === sessionId
+    && state._currentMode === 'agent' && (state._sessionInputState?.[sessionId]?.mode ?? 'agent') === 'agent'
+    && state.settings.agentToolProfile !== 'minimal';
 }
 
 export function getDesktopControlLease(workspacePath?: string, sessionId?: string): string | null {
@@ -102,13 +132,14 @@ export function registerDesktopTools({ registry, workspace, options }: Workspace
     if (!lease || getDesktopControlLease(workspacePath, sessionId) !== lease.id) {
       throw new Error('Ask the user to select a desktop window for this conversation first.');
     }
-    const { useAgentStore } = await import('../store/agentStore');
+    const { getWorkspaceSelectionRevision, useAgentStore } = await import('../store/agentStore');
     const checkActive = () => {
       checkSignal(signal);
       if (desktopLease !== lease) throw new Error('Desktop control ended. Ask the user to select a window again.');
       const current = useAgentStore.getState();
-      if (current.activeSessionId !== sessionId || current.workspacePath !== workspacePath
-        || current._currentMode !== 'agent' || current.settings.agentToolProfile === 'minimal') {
+      if (!ownsDesktopControlSession(current, workspacePath, sessionId)
+        || (lease.workspaceRevision !== undefined && getWorkspaceSelectionRevision() !== lease.workspaceRevision)
+        || (lease.modelScope !== undefined && desktopModelScope(current.settings) !== lease.modelScope)) {
         throw new Error('Desktop control requires the active conversation in Agent mode.');
       }
     };

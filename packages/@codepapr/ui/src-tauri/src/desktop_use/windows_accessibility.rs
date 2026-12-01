@@ -1,4 +1,4 @@
-use super::{platform, AccessibleControl, ControlAction, DesktopWindow};
+use super::{platform, AccessibleControl, ActionPermit, ControlAction, DesktopWindow};
 use std::{
     collections::HashSet,
     sync::{
@@ -50,13 +50,16 @@ pub(super) fn apply(
     window: &DesktopWindow,
     control: &AccessibleControl,
     action: ControlAction,
+    permit: &ActionPermit,
 ) -> Result<(), String> {
+    permit.ensure_active()?;
     let token = control.token.clone();
     let name = control.name.clone();
     let role = control.role.clone();
     if !control.actions.contains(&action) {
         return Err("此控件不支持请求的操作".into());
     }
+    let permit = permit.clone();
     run(window, move |tree| {
         let candidate = tree
             .scan(Some(&token))?
@@ -92,6 +95,7 @@ pub(super) fn apply(
         if Instant::now() + Duration::from_millis(u64::from(PROVIDER_TIMEOUT_MS)) >= tree.deadline {
             return Err("无障碍控件操作超时，请重新观察窗口".into());
         }
+        permit.ensure_active()?;
         unsafe {
             match action {
                 ControlAction::Press => live.press.ok_or("此控件不支持按下")?.press(),

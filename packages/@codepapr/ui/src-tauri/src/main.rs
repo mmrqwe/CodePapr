@@ -324,6 +324,7 @@ fn main() {
             file_export::export_text_file,
             file_export::export_media_file,
             desktop_use::desktop_list,
+            desktop_use::desktop_begin_grant,
             desktop_use::desktop_grant,
             desktop_use::desktop_revoke,
             desktop_use::desktop_observe,

@@ -11,7 +11,8 @@ use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSDictionary, NSError};
 
-use super::{CapturedWindow, DesktopInput, DesktopWindow};
+use super::accessibility::{keyboard_focus, KeyboardFocus};
+use super::{ActionPermit, CapturedWindow, DesktopInput, DesktopWindow};
 
 pub(super) type CfRef = *const c_void;
 const ONSCREEN_WINDOWS: u32 = (1 << 0) | (1 << 4);
@@ -428,24 +429,30 @@ fn require_focus(pid: u32) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn apply(window: &DesktopWindow, input: &DesktopInput) -> Result<(), String> {
+pub(super) fn apply(
+    window: &DesktopWindow,
+    input: &DesktopInput,
+    permit: &ActionPermit,
+) -> Result<(), String> {
+    permit.ensure_active()?;
     require_screen_recording()?;
     if !unsafe { AXIsProcessTrusted() && CGPreflightPostEventAccess() } {
         return Err(
             "Allow CodePapr under System Settings > Privacy & Security > Accessibility".into(),
         );
     }
-    require_focus(window.pid)?;
     let pid = libc::pid_t::try_from(window.pid).map_err(|_| "Invalid macOS application PID")?;
-    let windows = onscreen_windows()?;
-    let index = current_index(&windows, window)?;
-    let bounds = windows[index].bounds;
-    if windows[..index].iter().any(|item| item.layer == 0) {
-        return Err("Bring the approved window to the foreground before sending input".into());
-    }
 
     match input {
         DesktopInput::Click { x, y } | DesktopInput::Scroll { x, y, .. } => {
+            let windows = onscreen_windows()?;
+            let index = current_index(&windows, window)?;
+            let bounds = windows[index].bounds;
+            if windows[..index].iter().any(|item| item.layer == 0) {
+                return Err(
+                    "Bring the approved window to the foreground before sending input".into(),
+                );
+            }
             let point = Point {
                 x: bounds.origin.x + f64::from(*x),
                 y: bounds.origin.y + f64::from(*y),
@@ -468,6 +475,7 @@ pub(super) fn apply(window: &DesktopWindow, input: &DesktopInput) -> Result<(), 
                     "macOS could not create a scroll event",
                 )?;
                 unsafe { CGEventSetLocation(event.as_ptr(), point) };
+                permit.ensure_active()?;
                 post(pid, event);
             } else {
                 let down = OwnedCf::new(
@@ -478,30 +486,19 @@ pub(super) fn apply(window: &DesktopWindow, input: &DesktopInput) -> Result<(), 
                     unsafe { CGEventCreateMouseEvent(null(), 2, point, 0) },
                     "macOS could not create a mouse event",
                 )?;
+                permit.ensure_active()?;
                 post(pid, down);
                 post(pid, up);
             }
         }
         DesktopInput::Key { key } => {
-            if windows[..index]
-                .iter()
-                .any(|item| item.bounds.overlaps(bounds))
-            {
-                return Err("The approved window is covered by another window".into());
-            }
-            require_focus(window.pid)?;
-            send_key(pid, key_code(key)?, &[])?;
+            let focus = keyboard_focus(window)?;
+            send_key(pid, key_code(key)?, &[], &focus, permit)?;
         }
         DesktopInput::Type { text } => {
-            if windows[..index]
-                .iter()
-                .any(|item| item.bounds.overlaps(bounds))
-            {
-                return Err("The approved window is covered by another window".into());
-            }
+            let focus = keyboard_focus(window)?;
             for ch in text.chars() {
-                require_focus(window.pid)?;
-                send_key(pid, 0, ch.encode_utf16(&mut [0u16; 2]))?;
+                send_key(pid, 0, ch.encode_utf16(&mut [0u16; 2]), &focus, permit)?;
             }
         }
     }
@@ -513,7 +510,14 @@ fn post(pid: libc::pid_t, event: OwnedCf) {
     unsafe { CGEventPostToPid(pid, event.as_ptr()) };
 }
 
-fn send_key(pid: libc::pid_t, key: u16, unicode: &[u16]) -> Result<(), String> {
+fn send_key(
+    pid: libc::pid_t,
+    key: u16,
+    unicode: &[u16],
+    focus: &KeyboardFocus,
+    permit: &ActionPermit,
+) -> Result<(), String> {
+    permit.ensure_active()?;
     let down = OwnedCf::new(
         unsafe { CGEventCreateKeyboardEvent(null(), key, true) },
         "macOS could not create a keyboard event",
@@ -528,6 +532,9 @@ fn send_key(pid: libc::pid_t, key: u16, unicode: &[u16]) -> Result<(), String> {
             CGEventKeyboardSetUnicodeString(up.as_ptr(), unicode.len(), unicode.as_ptr());
         }
     }
+    focus.ensure_current()?;
+    permit.ensure_active()?;
+    // Keep each down/up pair together so revocation cannot leave a key held down.
     post(pid, down);
     post(pid, up);
     Ok(())

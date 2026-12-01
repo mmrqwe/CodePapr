@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, MutexGuard,
+};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -14,7 +17,7 @@ mod accessibility;
 mod accessibility;
 #[cfg(not(any(windows, target_os = "macos")))]
 mod accessibility {
-    use super::{AccessibleControl, ControlAction, DesktopWindow};
+    use super::{AccessibleControl, ActionPermit, ControlAction, DesktopWindow};
     pub(super) fn inspect(_: &DesktopWindow) -> Result<Vec<AccessibleControl>, String> {
         Err("Window controls are unavailable on this platform".into())
     }
@@ -22,6 +25,7 @@ mod accessibility {
         _: &DesktopWindow,
         _: &AccessibleControl,
         _: ControlAction,
+        _: &ActionPermit,
     ) -> Result<(), String> {
         Err("Window controls are unavailable on this platform".into())
     }
@@ -35,14 +39,18 @@ mod platform;
 mod platform;
 #[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
-    use super::{CapturedWindow, DesktopInput, DesktopWindow};
+    use super::{ActionPermit, CapturedWindow, DesktopInput, DesktopWindow};
     pub(super) fn list_windows() -> Result<Vec<DesktopWindow>, String> {
         Err("Computer use is supported on Windows and macOS".into())
     }
     pub(super) fn capture(_: &DesktopWindow) -> Result<CapturedWindow, String> {
         Err("Computer use is unavailable".into())
     }
-    pub(super) fn apply(_: &DesktopWindow, _: &DesktopInput) -> Result<(), String> {
+    pub(super) fn apply(
+        _: &DesktopWindow,
+        _: &DesktopInput,
+        _: &ActionPermit,
+    ) -> Result<(), String> {
         Err("Computer use is unavailable".into())
     }
 }
@@ -77,10 +85,13 @@ impl DesktopWindow {
     }
 
     fn same_surface(&self, other: &Self) -> bool {
-        self.same_window(other)
-            && self.title == other.title
+        self.same_named_window(other)
             && (self.x, self.y, self.width, self.height)
                 == (other.x, other.y, other.width, other.height)
+    }
+
+    fn same_named_window(&self, other: &Self) -> bool {
+        self.same_window(other) && self.title == other.title
     }
 }
 
@@ -172,10 +183,120 @@ struct Lease {
     snapshot: Option<Snapshot>,
     capturing: Option<String>,
     expires: Instant,
+    revoked: Arc<AtomicBool>,
+}
+
+struct PendingGrant {
+    id: String,
+    window: Option<DesktopWindow>,
+    expires: Instant,
+    confirming: bool,
 }
 
 #[derive(Default)]
-pub struct DesktopUseState(Arc<Mutex<Option<Lease>>>);
+struct DesktopSession {
+    pending: Option<PendingGrant>,
+    lease: Option<Lease>,
+}
+
+impl DesktopSession {
+    fn reserve_grant(&mut self, id: String) {
+        self.pending = Some(PendingGrant {
+            id,
+            window: None,
+            expires: Instant::now() + LEASE_DURATION,
+            confirming: false,
+        });
+    }
+
+    fn revoke(&mut self, id: &str) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.id == id)
+        {
+            self.pending = None;
+        }
+        if self.lease.as_ref().is_some_and(|lease| lease.id == id) {
+            self.clear_lease();
+        }
+    }
+
+    fn clear_lease(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            lease.revoked.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn pending_grant(&mut self, id: &str) -> Result<&mut PendingGrant, String> {
+        self.pending
+            .as_mut()
+            .filter(|pending| pending.id == id && pending.expires > Instant::now())
+            .ok_or_else(|| "This window approval is no longer active".into())
+    }
+
+    fn finish_grant(&mut self, id: String, target: DesktopWindow) -> Result<DesktopGrant, String> {
+        let pending = self.pending_grant(&id)?;
+        let confirmed = pending.confirming
+            && pending
+                .window
+                .as_ref()
+                .is_some_and(|window| window.same_named_window(&target));
+        self.pending = None;
+        if !confirmed {
+            return Err("The window changed during approval. Select it again.".into());
+        }
+        self.clear_lease();
+        let grant = DesktopGrant {
+            lease_id: id.clone(),
+            title: target.title.clone(),
+            app: target.app.clone(),
+            duration_ms: LEASE_DURATION.as_millis() as u64,
+        };
+        self.lease = Some(Lease {
+            id,
+            window: target,
+            snapshot: None,
+            capturing: None,
+            expires: Instant::now() + LEASE_DURATION,
+            revoked: Arc::new(AtomicBool::new(false)),
+        });
+        Ok(grant)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ActionPermit {
+    revoked: Arc<AtomicBool>,
+    expires: Instant,
+}
+
+impl ActionPermit {
+    pub(super) fn ensure_active(&self) -> Result<(), String> {
+        if Instant::now() >= self.expires || self.revoked.load(Ordering::SeqCst) {
+            return Err("Computer use authorization or observation is no longer active".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct DesktopUseInner {
+    session: Mutex<DesktopSession>,
+    // Serialize observations and native input without delaying revocation behind a platform call.
+    action: Mutex<()>,
+}
+
+impl DesktopUseInner {
+    fn lock_action(&self) -> Result<MutexGuard<'_, ()>, String> {
+        self.action
+            .try_lock()
+            .map_err(|_| "Another computer action is running".into())
+    }
+}
+
+#[derive(Default)]
+pub struct DesktopUseState(Arc<DesktopUseInner>);
 
 fn ensure_main_window(window: &WebviewWindow) -> Result<(), String> {
     if window.label() == "main" {
@@ -265,17 +386,67 @@ pub async fn desktop_list(window: WebviewWindow) -> Result<Vec<DesktopWindow>, S
 }
 
 #[tauri::command]
-pub async fn desktop_grant(
+pub async fn desktop_begin_grant(
     window: WebviewWindow,
     state: State<'_, DesktopUseState>,
     window_id: String,
+) -> Result<String, String> {
+    ensure_main_window(&window)?;
+    let id = random_id();
+    state
+        .0
+        .session
+        .lock()
+        .map_err(|_| "Computer use is unavailable")?
+        .reserve_grant(id.clone());
+    let target = platform::list_windows().and_then(|windows| {
+        windows
+            .into_iter()
+            .find(|target| target.id == window_id && eligible(target))
+            .ok_or_else(|| "That window is unavailable. Refresh the window list.".into())
+    });
+    let mut session = state
+        .0
+        .session
+        .lock()
+        .map_err(|_| "Computer use is unavailable")?;
+    match target {
+        Ok(target) => {
+            session.pending_grant(&id)?.window = Some(target);
+            Ok(id)
+        }
+        Err(error) => {
+            session.revoke(&id);
+            Err(error)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn desktop_grant(
+    window: WebviewWindow,
+    state: State<'_, DesktopUseState>,
+    request_id: String,
     lang: Option<String>,
 ) -> Result<Option<DesktopGrant>, String> {
     ensure_main_window(&window)?;
-    let target = platform::list_windows()?
-        .into_iter()
-        .find(|target| target.id == window_id && eligible(target))
-        .ok_or("That window is unavailable. Refresh the window list.")?;
+    let target = {
+        let mut session = state
+            .0
+            .session
+            .lock()
+            .map_err(|_| "Computer use is unavailable")?;
+        let pending = session.pending_grant(&request_id)?;
+        if pending.confirming {
+            return Err("This window approval is already open".into());
+        }
+        let target = pending
+            .window
+            .clone()
+            .ok_or("This window approval is still being prepared")?;
+        pending.confirming = true;
+        target
+    };
     let (title, message) = match lang.as_deref() {
         Some("en") => (
             "Allow computer use",
@@ -302,24 +473,27 @@ pub async fn desktop_grant(
             let _ = sender.send(approved);
         });
     if !receiver.await.unwrap_or(false) {
+        state
+            .0
+            .session
+            .lock()
+            .map_err(|_| "Computer use is unavailable")?
+            .revoke(&request_id);
         return Ok(None);
     }
-    let target = current_target(&target)?;
-    let lease_id = random_id();
-    let grant = DesktopGrant {
-        lease_id: lease_id.clone(),
-        title: target.title.clone(),
-        app: target.app.clone(),
-        duration_ms: LEASE_DURATION.as_millis() as u64,
-    };
-    *state.0.lock().map_err(|_| "Computer use is unavailable")? = Some(Lease {
-        id: lease_id,
-        window: target,
-        snapshot: None,
-        capturing: None,
-        expires: Instant::now() + LEASE_DURATION,
-    });
-    Ok(Some(grant))
+    let current = current_target(&target);
+    let mut session = state
+        .0
+        .session
+        .lock()
+        .map_err(|_| "Computer use is unavailable")?;
+    match current {
+        Ok(target) => session.finish_grant(request_id, target).map(Some),
+        Err(error) => {
+            session.revoke(&request_id);
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
@@ -329,10 +503,12 @@ pub async fn desktop_revoke(
     lease_id: String,
 ) -> Result<(), String> {
     ensure_main_window(&window)?;
-    let mut active = state.0.lock().map_err(|_| "Computer use is unavailable")?;
-    if active.as_ref().is_some_and(|lease| lease.id == lease_id) {
-        *active = None;
-    }
+    state
+        .0
+        .session
+        .lock()
+        .map_err(|_| "Computer use is unavailable")?
+        .revoke(&lease_id);
     Ok(())
 }
 
@@ -389,8 +565,13 @@ fn begin_observation(
     lease_id: &str,
     observation_id: &str,
 ) -> Result<DesktopWindow, String> {
-    let mut active = state.0.lock().map_err(|_| "Computer use is unavailable")?;
-    let lease = active_lease(&mut active, lease_id)?;
+    let _action = state.0.lock_action()?;
+    let mut session = state
+        .0
+        .session
+        .lock()
+        .map_err(|_| "Computer use is unavailable")?;
+    let lease = active_lease(&mut session.lease, lease_id)?;
     lease.snapshot = None;
     lease.capturing = Some(observation_id.to_owned());
     Ok(lease.window.clone())
@@ -403,8 +584,13 @@ fn finish_observation(
     target: &DesktopWindow,
     view: SnapshotView,
 ) -> Result<(), String> {
-    let mut active = state.0.lock().map_err(|_| "Computer use is unavailable")?;
-    let lease = active_lease(&mut active, lease_id)?;
+    let _action = state.0.lock_action()?;
+    let mut session = state
+        .0
+        .session
+        .lock()
+        .map_err(|_| "Computer use is unavailable")?;
+    let lease = active_lease(&mut session.lease, lease_id)?;
     if lease.capturing.as_deref() != Some(observation_id) {
         return Err("A more recent observation replaced this result".into());
     }
@@ -490,12 +676,12 @@ pub async fn desktop_control(
     ensure_main_window(&window)?;
     let state = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
-        let mut active = state.lock().map_err(|_| "Computer use is unavailable")?;
-        let lease = active_lease(&mut active, &lease_id)?;
-        let snapshot = take_snapshot(lease, &observation_id)?;
+        let _action = state.lock_action()?;
+        let (snapshot, permit) = begin_action(&state, &lease_id, &observation_id)?;
         let control = checked_control(&snapshot, control_id, action)?;
         let actual = checked_surface(&snapshot)?;
-        accessibility::apply(&actual, control, action)
+        permit.ensure_active()?;
+        accessibility::apply(&actual, control, action, &permit)
     })
     .await
     .map_err(|_| "Could not operate the approved control")?
@@ -527,9 +713,8 @@ pub async fn desktop_act(
     ensure_main_window(&window)?;
     let state = Arc::clone(&state.0);
     tauri::async_runtime::spawn_blocking(move || {
-        let mut active = state.lock().map_err(|_| "Computer use is unavailable")?;
-        let lease = active_lease(&mut active, &lease_id)?;
-        let snapshot = take_snapshot(lease, &observation_id)?;
+        let _action = state.lock_action()?;
+        let (snapshot, permit) = begin_action(&state, &lease_id, &observation_id)?;
         let actual = checked_surface(&snapshot)?;
         let input = checked_input(input, &snapshot)?;
         if let SnapshotView::Controls(controls) = &snapshot.view {
@@ -550,7 +735,8 @@ pub async fn desktop_act(
                 _ => {}
             }
         }
-        platform::apply(&actual, &input)
+        permit.ensure_active()?;
+        platform::apply(&actual, &input, &permit)
     })
     .await
     .map_err(|_| "Could not send input to the approved window")?
@@ -574,6 +760,24 @@ fn checked_surface(snapshot: &Snapshot) -> Result<DesktopWindow, String> {
     } else {
         Err("The window changed. Observe it again before acting.".into())
     }
+}
+
+fn begin_action(
+    state: &DesktopUseInner,
+    lease_id: &str,
+    observation_id: &str,
+) -> Result<(Snapshot, ActionPermit), String> {
+    let mut session = state
+        .session
+        .lock()
+        .map_err(|_| "Computer use is unavailable")?;
+    let lease = active_lease(&mut session.lease, lease_id)?;
+    let snapshot = take_snapshot(lease, observation_id)?;
+    let permit = ActionPermit {
+        revoked: Arc::clone(&lease.revoked),
+        expires: lease.expires.min(snapshot.expires),
+    };
+    Ok((snapshot, permit))
 }
 
 fn take_snapshot(lease: &mut Lease, id: &str) -> Result<Snapshot, String> {
@@ -806,9 +1010,122 @@ mod tests {
             snapshot: Some(snapshot),
             capturing: None,
             expires: Instant::now() + LEASE_DURATION,
+            revoked: Arc::new(AtomicBool::new(false)),
         };
         assert!(take_snapshot(&mut lease, "stale").is_err());
         assert!(take_snapshot(&mut lease, &id).is_ok());
         assert!(take_snapshot(&mut lease, &id).is_err());
+    }
+
+    fn pending(id: &str, target: &DesktopWindow) -> PendingGrant {
+        PendingGrant {
+            id: id.into(),
+            window: Some(target.clone()),
+            expires: Instant::now() + LEASE_DURATION,
+            confirming: true,
+        }
+    }
+
+    #[test]
+    fn a_cancelled_or_replaced_confirmation_cannot_install_a_lease() {
+        let target = sample().window;
+        let mut session = DesktopSession::default();
+        session.pending = Some(pending("cancelled", &target));
+        session.revoke("cancelled");
+        assert!(session
+            .finish_grant("cancelled".into(), target.clone())
+            .is_err());
+
+        session.pending = Some(pending("older", &target));
+        session.pending = Some(pending("current", &target));
+        assert!(session
+            .finish_grant("older".into(), target.clone())
+            .is_err());
+        session.revoke("older");
+        assert_eq!(
+            session
+                .finish_grant("current".into(), target)
+                .unwrap()
+                .lease_id,
+            "current"
+        );
+        session.revoke("older");
+        assert!(active_lease(&mut session.lease, "current").is_ok());
+    }
+
+    #[test]
+    fn slow_window_lookup_cannot_replace_a_newer_request() {
+        let mut session = DesktopSession::default();
+        session.reserve_grant("older".into());
+        session.reserve_grant("current".into());
+        assert!(session.pending_grant("older").is_err());
+        session.revoke("older");
+        assert!(session.pending_grant("current").is_ok());
+    }
+
+    #[test]
+    fn approval_is_bound_to_the_title_shown_in_the_dialog() {
+        let target = sample().window;
+        let mut session = DesktopSession::default();
+        session.pending = Some(pending("already-approved", &target));
+        session
+            .finish_grant("already-approved".into(), target.clone())
+            .unwrap();
+        session.pending = Some(pending("title-change", &target));
+        let mut changed = target.clone();
+        changed.title = "Different document".into();
+        assert!(session
+            .finish_grant("title-change".into(), changed)
+            .is_err());
+        assert!(active_lease(&mut session.lease, "already-approved").is_ok());
+
+        session.pending = Some(pending("moved", &target));
+        let mut moved = target;
+        moved.x += 100;
+        assert!(session.finish_grant("moved".into(), moved).is_ok());
+    }
+
+    #[test]
+    fn revocation_reaches_in_progress_preflight_before_dispatch() {
+        let state = DesktopUseInner::default();
+        let snapshot = sample();
+        {
+            let mut session = state.session.lock().unwrap();
+            session.pending = Some(pending("active", &snapshot.window));
+            session
+                .finish_grant("active".into(), snapshot.window.clone())
+                .unwrap();
+            session.lease.as_mut().unwrap().snapshot = Some(snapshot);
+        }
+        let _action = state.action.lock().unwrap();
+        let (_, permit) = begin_action(&state, "active", "sample").unwrap();
+        assert!(permit.ensure_active().is_ok());
+        state.session.lock().unwrap().revoke("active");
+        assert!(permit.ensure_active().is_err());
+    }
+
+    #[test]
+    fn dispatch_uses_the_earlier_lease_or_observation_deadline() {
+        let state = DesktopUseInner::default();
+        for (lease_secs, snapshot_secs) in [(20, 40), (40, 20)] {
+            let mut snapshot = sample();
+            let now = Instant::now();
+            snapshot.expires = now + Duration::from_secs(snapshot_secs);
+            {
+                let mut session = state.session.lock().unwrap();
+                session.pending = Some(pending("active", &snapshot.window));
+                session
+                    .finish_grant("active".into(), snapshot.window.clone())
+                    .unwrap();
+                let lease = session.lease.as_mut().unwrap();
+                lease.expires = now + Duration::from_secs(lease_secs);
+                lease.snapshot = Some(snapshot);
+            }
+            let (_, mut permit) = begin_action(&state, "active", "sample").unwrap();
+            assert_eq!(permit.expires, now + Duration::from_secs(20));
+            assert!(permit.ensure_active().is_ok());
+            permit.expires = Instant::now();
+            assert!(permit.ensure_active().is_err());
+        }
     }
 }

@@ -1,4 +1,4 @@
-use super::{CapturedWindow, DesktopInput, DesktopWindow};
+use super::{ActionPermit, CapturedWindow, DesktopInput, DesktopWindow};
 use std::{
     ffi::c_void,
     mem::{size_of, size_of_val},
@@ -822,7 +822,8 @@ pub(super) fn verify_accessibility_input(
     Ok(())
 }
 
-fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
+fn send_inputs(inputs: &[INPUT], permit: &ActionPermit) -> Result<(), String> {
+    permit.ensure_active()?;
     let count = unsafe {
         SendInput(
             inputs.len() as u32,
@@ -833,7 +834,8 @@ fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
     if count as usize == inputs.len() {
         return Ok(());
     }
-    // Best-effort release of inputs pressed by the accepted prefix of an interrupted batch.
+    // Release inputs accepted in the original batch even if authorization was
+    // revoked while SendInput ran, so the user is never left holding a key.
     let mut held = Vec::new();
     for input in inputs.iter().take(count as usize) {
         if input.r#type == INPUT_KEYBOARD {
@@ -861,7 +863,12 @@ fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
     Err("Windows 拒绝或只接收了部分输入，目标可能使用更高权限，请刷新截图确认".into())
 }
 
-pub(super) fn apply(window: &DesktopWindow, input: &DesktopInput) -> Result<(), String> {
+pub(super) fn apply(
+    window: &DesktopWindow,
+    input: &DesktopInput,
+    permit: &ActionPermit,
+) -> Result<(), String> {
+    permit.ensure_active()?;
     let _operation = DESKTOP_OPERATION
         .try_lock()
         .map_err(|_| "另一个 Windows 桌面操作正在运行")?;
@@ -913,6 +920,7 @@ pub(super) fn apply(window: &DesktopWindow, input: &DesktopInput) -> Result<(), 
     };
 
     if unsafe { GetForegroundWindow() } != hwnd {
+        permit.ensure_active()?;
         unsafe {
             SetForegroundWindow(hwnd);
         }
@@ -932,7 +940,7 @@ pub(super) fn apply(window: &DesktopWindow, input: &DesktopInput) -> Result<(), 
     if unsafe { GetForegroundWindow() } != hwnd {
         return Err("系统未将选定窗口置于前台，请手动切换后重试".into());
     }
-    send_inputs(&inputs)
+    send_inputs(&inputs, permit)
 }
 
 #[cfg(test)]

@@ -1,17 +1,21 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { applyMinimalToolProfile, DESKTOP_CONTROL_TOOL_NAME, ToolRegistry } from '@codepapr/core';
+import type { Settings } from '../store/internals/types';
 
 const { invoke, active } = vi.hoisted(() => ({
   invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
   active: {
-    workspacePath: '/workspace', activeSessionId: 'session-a', _currentMode: 'agent',
-    settings: { agentToolProfile: 'default' },
+    workspacePath: '/workspace', activeSessionId: 'session-a', _currentMode: 'agent', workspaceRevision: 0,
+    _sessionInputState: {} as Record<string, { mode: string }>, settings: { agentToolProfile: 'default', model: 'fixture' },
   },
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
-vi.mock('../store/agentStore', () => ({ useAgentStore: { getState: () => active } }));
+vi.mock('../store/agentStore', () => ({
+  useAgentStore: { getState: () => active },
+  getWorkspaceSelectionRevision: () => active.workspaceRevision,
+}));
 
-import { getDesktopControlLease, setDesktopControlLease } from './desktopTools';
+import { clearDesktopControlLease, desktopModelScope, getDesktopControlLease, setDesktopControlLease } from './desktopTools';
 import { registerWorkspaceTools, type RegisterWorkspaceToolsOptions } from './workspaceTools';
 
 const WORKSPACE = '/workspace';
@@ -43,11 +47,38 @@ describe('desktop computer_use', () => {
     active.workspacePath = WORKSPACE;
     active.activeSessionId = SESSION;
     active._currentMode = 'agent';
+    active._sessionInputState = {};
+    active.workspaceRevision = 0;
     active.settings.agentToolProfile = 'default';
+    active.settings.model = 'fixture';
     setDesktopControlLease(null);
     invoke.mockReset().mockImplementation(async (command) => (
       command === 'desktop_observe' ? FRAME : command === 'desktop_inspect' ? INSPECTION : undefined
     ));
+  });
+
+  it('rejects a stale workspace generation, model route, and persisted mode before native access', async () => {
+    const run = () => createRegistry().execute(DESKTOP_CONTROL_TOOL_NAME, { action: 'inspect' });
+    setDesktopControlLease(LEASE, WORKSPACE, SESSION, {
+      workspaceRevision: 0, modelScope: desktopModelScope(active.settings as Settings),
+    });
+    active.workspaceRevision = 1;
+    await expect(run()).rejects.toThrow('active conversation');
+    active.workspaceRevision = 0;
+    active.settings.model = 'other-model';
+    await expect(run()).rejects.toThrow('active conversation');
+    active.settings.model = 'fixture';
+    active._sessionInputState[SESSION] = { mode: 'ask' };
+    await expect(run()).rejects.toThrow('active conversation');
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('clears only the exact locally owned lease', () => {
+    setDesktopControlLease(LEASE, WORKSPACE, SESSION);
+    clearDesktopControlLease('previous-fixture-token');
+    expect(getDesktopControlLease(WORKSPACE, SESSION)).toBe(LEASE);
+    clearDesktopControlLease(LEASE);
+    expect(getDesktopControlLease(WORKSPACE, SESSION)).toBeNull();
   });
 
   it('is registered for the normal desktop Agent with or without a vision path', () => {

@@ -7,7 +7,7 @@ use std::ptr::null;
 use std::time::{Duration, Instant};
 
 use super::platform::{accessible_surface, CfRef, OwnedCf};
-use super::{AccessibleControl, ControlAction, DesktopWindow};
+use super::{AccessibleControl, ActionPermit, ControlAction, DesktopWindow};
 
 const MAX_DEPTH: usize = 12;
 const MAX_CHILDREN: usize = 24;
@@ -272,6 +272,61 @@ fn safe_roles(element: &OwnedCf, pid: u32) -> Option<(String, String)> {
     (!protected_role(&role) && !protected_role(&subrole)).then_some((role, subrole))
 }
 
+pub(super) struct KeyboardFocus {
+    system: OwnedCf,
+    window: OwnedCf,
+    element: OwnedCf,
+    pid: u32,
+}
+
+pub(super) fn keyboard_focus(window: &DesktopWindow) -> Result<KeyboardFocus, String> {
+    let (root, _) = focused_window(window)?;
+    let system = bounded_element(OwnedCf::new(
+        unsafe { AXUIElementCreateSystemWide() },
+        "macOS Accessibility is unavailable",
+    )?)?;
+    let element = focused_keyboard_element(&system, &root, window.pid)?;
+    Ok(KeyboardFocus {
+        system,
+        window: root,
+        element,
+        pid: window.pid,
+    })
+}
+
+impl KeyboardFocus {
+    pub(super) fn ensure_current(&self) -> Result<(), String> {
+        let current = focused_keyboard_element(&self.system, &self.window, self.pid)?;
+        if unsafe { CFEqual(self.element.as_ptr(), current.as_ptr()) == 0 } {
+            return Err("Keyboard focus changed. Observe the approved window again.".into());
+        }
+        Ok(())
+    }
+}
+
+fn focused_keyboard_element(system: &OwnedCf, root: &OwnedCf, pid: u32) -> Result<OwnedCf, String> {
+    let unavailable = "Keyboard focus could not be confirmed in the approved window";
+    let application = element_attribute(system, c"AXFocusedApplication")?;
+    if !pid_matches(&application, pid) {
+        return Err(unavailable.into());
+    }
+    let window = element_attribute(&application, c"AXFocusedWindow")?;
+    if unsafe { CFEqual(root.as_ptr(), window.as_ptr()) == 0 }
+        || bool_attribute(&window, c"AXProtectedContent")? == Some(true)
+    {
+        return Err(unavailable.into());
+    }
+    let element = element_attribute(&application, c"AXFocusedUIElement")?;
+    if safe_roles(&element, pid).is_none() {
+        return Err("The focused control is secure, hidden, or unavailable".into());
+    }
+    let container = element_attribute(&element, c"AXWindow")?;
+    if unsafe { CFEqual(root.as_ptr(), container.as_ptr()) == 0 } {
+        return Err(unavailable.into());
+    }
+    Ok(element)
+}
+
 fn press_supported(element: &OwnedCf) -> bool {
     let mut actions = null();
     let status = unsafe { AXUIElementCopyActionNames(element.as_ptr(), &mut actions) };
@@ -442,7 +497,9 @@ pub(super) fn apply(
     window: &DesktopWindow,
     control: &AccessibleControl,
     action: ControlAction,
+    permit: &ActionPermit,
 ) -> Result<(), String> {
+    permit.ensure_active()?;
     let stale = "The accessible control changed; observe the approved window again";
     if !control.actions.contains(&action) {
         return Err("The accessible control does not support the requested action".into());
@@ -483,14 +540,17 @@ pub(super) fn apply(
     {
         return Err(stale.into());
     }
-    let status = match action {
-        ControlAction::Press => {
-            let name = attribute_name(c"AXPress")?;
-            unsafe { AXUIElementPerformAction(target.as_ptr(), name.as_ptr()) }
-        }
-        ControlAction::Focus => {
-            let name = attribute_name(c"AXFocused")?;
-            unsafe { AXUIElementSetAttributeValue(target.as_ptr(), name.as_ptr(), kCFBooleanTrue) }
+    let name = attribute_name(match action {
+        ControlAction::Press => c"AXPress",
+        ControlAction::Focus => c"AXFocused",
+    })?;
+    permit.ensure_active()?;
+    let status = unsafe {
+        match action {
+            ControlAction::Press => AXUIElementPerformAction(target.as_ptr(), name.as_ptr()),
+            ControlAction::Focus => {
+                AXUIElementSetAttributeValue(target.as_ptr(), name.as_ptr(), kCFBooleanTrue)
+            }
         }
     };
     if status == 0 {

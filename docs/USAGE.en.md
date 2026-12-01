@@ -316,6 +316,10 @@ The curator only sees the turn's user text and the assistant's final text (for c
 
 **Panel**: Context inspector → Memory tab. Editor with line/token budget bar, save button, and curator status line (idle / updated / rejected / failed / timed out).
 
+## Computer Use
+
+In the Agent composer on Windows or macOS, select **Computer use**, choose a window, and confirm the native prompt. Access lasts up to 10 minutes. Switching conversations, projects, or modes revokes access. You can also select **Stop computer use**. Screenshots or control names may be sent to the selected model.
+
 ## Code Intelligence (lsp / list)
 
 LLM-facing code intelligence is provided by the `lsp` tool and `list` (directory tree + per-file lightweight symbols).

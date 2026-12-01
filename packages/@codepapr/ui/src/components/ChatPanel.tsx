@@ -1997,7 +1997,7 @@ export const ChatPanel = memo(function ChatPanel({ onOpenWorkspacePath, onOpenPr
                   >
                     {openAIMediaTitle(settings.lang)}
                   </button>
-                  {mode === 'agent' && activeSessionId && settings.agentToolProfile !== 'minimal' && (
+                  {mode === 'agent' && workspacePath && activeSessionId && settings.agentToolProfile !== 'minimal' && (
                     <DesktopUseControl
                       key={desktopContext}
                       workspacePath={workspacePath}
