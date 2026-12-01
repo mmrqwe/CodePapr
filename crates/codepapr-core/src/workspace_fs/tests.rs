@@ -4,6 +4,38 @@ use std::fs;
 use std::path::Path;
 
 #[test]
+fn project_memory_read_distinguishes_missing_empty_and_unreadable() {
+    let workspace = TestWorkspace::new("project-memory-read");
+    let root = workspace.workspace_arg();
+    let memory = workspace.file_path(".CodePapr/MEMORY.md");
+    assert_eq!(read::read_memory_file_impl(&root, false).unwrap(), None);
+    fs::create_dir_all(memory.parent().unwrap()).unwrap();
+    fs::write(&memory, "").unwrap();
+    assert_eq!(read::read_memory_file_impl(&root, false).unwrap(), Some(String::new()));
+    fs::write(&memory, "# 记忆\n- 中文 😀\n").unwrap();
+    assert_eq!(read::read_memory_file_impl(&root, false).unwrap().as_deref(), Some("# 记忆\n- 中文 😀\n"));
+    assert_eq!(read::read_memory_file_impl(&root, true).unwrap(), None);
+    let audit = workspace.file_path(".CodePapr/logs/memory-curator.log");
+    fs::create_dir_all(audit.parent().unwrap()).unwrap();
+    fs::write(audit, "{\"kind\":\"updated\"}\n").unwrap();
+    assert_eq!(read::read_memory_file_impl(&root, true).unwrap().as_deref(), Some("{\"kind\":\"updated\"}\n"));
+
+    fs::write(&memory, vec![b'x'; 64_001]).unwrap();
+    assert!(read::read_memory_file_impl(&root, false).unwrap_err().contains("exceeds"));
+    fs::remove_file(&memory).unwrap();
+    fs::create_dir(&memory).unwrap();
+    assert!(read::read_memory_file_impl(&root, false).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn project_memory_read_rejects_dangling_symlinks_as_failures() {
+    let workspace = TestWorkspace::new("project-memory-symlink");
+    std::os::unix::fs::symlink("missing-target", workspace.file_path(".CodePapr")).unwrap();
+    assert!(read::read_memory_file_impl(&workspace.workspace_arg(), false).is_err());
+}
+
+#[test]
 fn read_text_file_clamps_tiny_max_bytes_instead_of_failing() {
     let workspace = TestWorkspace::new("max-bytes");
     fs::write(workspace.file_path("note.txt"), b"hello world\n").expect("should write fixture");
@@ -544,6 +576,49 @@ fn write_text_file_preserves_utf16le_bom_encoding() {
     assert_eq!(result.encoding.as_deref(), Some("utf-16le"));
     let bytes = fs::read(workspace.file_path("utf16.txt")).expect("should read back");
     assert_eq!(bytes, [0xFF, 0xFE, b'w', 0, b'o', 0, b'r', 0, b'l', 0, b'd', 0, 0x0A, 0]);
+}
+
+#[tokio::test]
+async fn conditional_memory_write_rejects_missing_or_partial_expectations() {
+    let workspace = TestWorkspace::new("write-memory-condition");
+    let relative_path = ".CodePapr/MEMORY.md";
+    let original = "# Memory\n- Previous fact\n";
+    let update = "# Memory\n- Updated fact\n";
+    let write = |content: &str, expected: Option<&str>| {
+        write::write_text_file_if_memory_unchanged(
+            workspace.workspace_arg(),
+            relative_path.to_string(),
+            content.to_string(),
+            expected.map(str::to_string),
+        )
+    };
+    write(original, None).await.expect("new memory file");
+    for expected in [None, Some("# Memory\n")] {
+        assert_eq!(write(update, expected).await.unwrap_err(), "memory-write-conflict");
+        assert_eq!(fs::read_to_string(workspace.file_path(relative_path)).unwrap(), original);
+    }
+    write(update, Some(original)).await.expect("update expected version");
+    assert_eq!(fs::read_to_string(workspace.file_path(relative_path)).unwrap(), update);
+}
+
+#[tokio::test]
+async fn conditional_memory_writes_with_the_same_base_have_one_winner() {
+    let workspace = TestWorkspace::new("write-memory-concurrent");
+    let path = ".CodePapr/MEMORY.md";
+    let base = "# Memory\n- Original\n";
+    let write = |content: &str, expected: Option<&str>| {
+        write::write_text_file_if_memory_unchanged(
+            workspace.workspace_arg(),
+            path.to_owned(),
+            content.to_owned(),
+            expected.map(str::to_owned),
+        )
+    };
+    write(base, None).await.unwrap();
+    let (left, right) = tokio::join!(write("# Left\n", Some(base)), write("# Right\n", Some(base)));
+    let (winner, loser) = if left.is_ok() { ("# Left\n", right) } else { ("# Right\n", left) };
+    assert_eq!(loser.unwrap_err(), "memory-write-conflict");
+    assert_eq!(fs::read_to_string(workspace.file_path(path)).unwrap(), winner);
 }
 
 #[test]

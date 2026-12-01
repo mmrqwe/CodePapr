@@ -95,7 +95,17 @@ describe('decideContextBudgetAction（v4 单层触发线）', () => {
     });
     expect(decision.action).toBe('compact');
     expect(decision.estimateSource).toBe('provider');
-    expect(decision.overHardBy).toBe(10_000);
+    expect(decision.overHardBy).toBe(12_000);
+  });
+
+  it('keeps the output reserve and current suffix when using measured base input', () => {
+    const decision = decideContextBudgetAction({
+      breakdown: buildContextBudgetBreakdown({ ...stages, suffixTokens: 500 }, 2_000),
+      hardBudgetTokens: trigger,
+      providerMeasuredTotalTokens: 58_000,
+      estimateSource: 'heuristic',
+    });
+    expect(decision).toEqual({ action: 'compact', overHardBy: 500, estimateSource: 'provider' });
   });
 });
 

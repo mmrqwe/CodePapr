@@ -188,7 +188,9 @@ import { cancelExternalAccessRequests, usePermissionStore } from './permissionSt
 import { useMcpConfirmStore } from './mcpConfirmStore';
 import { usePreviewStore } from './previewStore';
 import { useBrowserViewStore } from './browserViewStore';
+import { useCharactersStore } from './charactersStore';
 import { buildEffectiveContextMessages } from '../utils/contextCompaction';
+import { createEmptyCharacter } from '../utils/characterTypes';
 import { MAX_QUEUED_TURNS } from './internals/types';
 import { AgentDestroyedError, WorkerCrashError } from '../agent/WorkerBackedAgent';
 import { SESSION_MESSAGE_CACHE_LIMIT } from './internals/defaults';
@@ -1036,15 +1038,14 @@ describe('useAgentStore.sendMessage', () => {
 
   it('v5：MEMORY.md 每回合读入并注入会话 Bootstrap（废账本与 Recall）', async () => {
     const invokeCalls: Array<{ command: string; args?: Record<string, unknown> }> = [];
+    const readMemory = vi.fn<() => Promise<string | null>>().mockResolvedValue('- 用户偏好中文回复');
     invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
       invokeCalls.push({ command, args });
       if (command === 'list_workspace_files') {
         return { root: '', entries: [], truncated: false };
       }
+      if (command === 'read_memory_file') return readMemory();
       if (command === 'read_text_file') {
-        if (args?.relativePath === '.CodePapr/MEMORY.md') {
-          return { path: '.CodePapr/MEMORY.md', content: '- 用户偏好中文回复', bytes: 24 };
-        }
         return { path: String(args?.relativePath), content: '', bytes: 0 };
       }
       return undefined;
@@ -1058,7 +1059,7 @@ describe('useAgentStore.sendMessage', () => {
     // 每回合直读文件（无冻结缓存、无 recall 检索 IPC）。
     expect(
       invokeCalls.some(
-        (c) => c.command === 'read_text_file' && c.args?.relativePath === '.CodePapr/MEMORY.md'
+        (c) => c.command === 'read_memory_file' && c.args?.workspacePath === '/tmp/memory-md-workspace'
       )
     ).toBe(true);
     expect(invokeCalls.some((c) => c.command === 'search_memory_for_recall')).toBe(false);
@@ -1068,6 +1069,16 @@ describe('useAgentStore.sendMessage', () => {
       | { sessionBootstrapPrompt?: string }
       | undefined;
     expect(runtimeArg?.sessionBootstrapPrompt).toContain('用户偏好中文回复');
+
+    readMemory.mockRejectedValue(new Error('temporary read failure'));
+    await useAgentStore.getState().sendMessage('继续', '继续', 'agent');
+    expect(chat).toHaveBeenCalledTimes(2);
+    expect(createAgentMock.mock.calls.at(-1)?.[5]?.sessionBootstrapPrompt).toContain('用户偏好中文回复');
+
+    readMemory.mockResolvedValue(null);
+    await useAgentStore.getState().sendMessage('再继续', '再继续', 'agent');
+    expect(chat).toHaveBeenCalledTimes(3);
+    expect(createAgentMock.mock.calls.at(-1)?.[5]?.sessionBootstrapPrompt).not.toContain('用户偏好中文回复');
   });
 
   it('persists the recent workspace path after opening a workspace', async () => {
@@ -2165,6 +2176,44 @@ describe('useAgentStore.sendMessage', () => {
     expect(snapshot!.messages.some((m) => m.stage === 'conversation' && m.content === '好的，我来看一下。')).toBe(true);
     expect(snapshot!.totalTokens).toBeGreaterThan(0);
     expect(snapshot!.tokensByStage['stable-prefix']).toBeGreaterThan(0);
+  });
+
+  it('keeps the known project memory in the context Inspector during a transient read error', async () => {
+    const baseInvoke = invokeMock.getMockImplementation()!;
+    const readMemory = vi.fn()
+      .mockResolvedValueOnce('Keep our local registry pinned.')
+      .mockRejectedValueOnce(new Error('file is busy'))
+      .mockResolvedValueOnce(null);
+    invokeMock.mockImplementation((command, args) => (
+      command === 'read_memory_file' ? readMemory() : baseInvoke(command, args)
+    ));
+    useAgentStore.setState({ workspacePath: '/tmp/inspector-memory-recovery' });
+    const rebuild = () => useAgentStore.getState().computeContextSnapshot();
+    const hasMemory = () => useAgentStore.getState()._latestContextSnapshot?.snapshot.messages.some(
+      (message) => message.content.includes('Keep our local registry pinned.')
+    );
+    await rebuild();
+    expect(hasMemory()).toBe(true);
+    await rebuild();
+    expect(hasMemory()).toBe(true);
+    await rebuild();
+    expect(hasMemory()).toBe(false);
+  });
+
+  it('drops an Inspector snapshot if the active workspace changes during its memory read', async () => {
+    const baseInvoke = invokeMock.getMockImplementation()!;
+    let finishRead: (result: string) => void = () => {};
+    const readMemory = vi.fn(() => new Promise<string>((resolve) => { finishRead = resolve; }));
+    invokeMock.mockImplementation((command, args) => (
+      command === 'read_memory_file' ? readMemory() : baseInvoke(command, args)
+    ));
+    useAgentStore.setState({ workspacePath: '/tmp/old-inspector-workspace', _latestContextSnapshot: null });
+    const rebuilding = useAgentStore.getState().computeContextSnapshot();
+    await vi.waitFor(() => expect(readMemory).toHaveBeenCalledOnce());
+    useAgentStore.setState({ workspacePath: '/tmp/new-inspector-workspace' });
+    finishRead('Old workspace memory');
+    await rebuilding;
+    expect(useAgentStore.getState()._latestContextSnapshot).toBeNull();
   });
 
   it('computeContextSnapshot includes the latest assistant summary even if the live snapshot was captured at request time', async () => {
@@ -3295,6 +3344,24 @@ describe('useAgentStore.sendMessage', () => {
       ).toHaveLength(0);
     });
 
+    it('retains the tool record without replaying a turn interrupted after tool start', async () => {
+      const agent = createMockAgent();
+      const crashingChat = vi.spyOn(agent, 'chat').mockImplementation(async (_, onEvent) => {
+        onEvent?.({ type: 'tool-call-start', toolCallId: 'tool-1', toolName: 'bash', arguments: {} });
+        throw new WorkerCrashError('Agent worker crashed: Simulated exit');
+      });
+      setCrashRecoveryState(agent);
+
+      await useAgentStore.getState().sendMessage('任务', '任务', 'agent');
+
+      expect(crashingChat).toHaveBeenCalledTimes(1);
+      expect(createAgentMock).not.toHaveBeenCalled();
+      expect(createMainThreadAgentMock).not.toHaveBeenCalled();
+      const messages = useAgentStore.getState().sessionMessages['session-1'] ?? [];
+      expect(messages.some((message) => message.toolInvocations?.some((tool) => tool.id === 'tool-1'))).toBe(true);
+      expect(messages.find((message) => message.role === 'error')?.content).toContain('已有工具开始执行');
+    });
+
     it('falls back to the main-thread agent when worker rebuilds keep crashing', async () => {
       const crashingChat = vi.fn(
         async (): Promise<never> => {
@@ -3571,6 +3638,56 @@ describe('useAgentStore.sendMessage', () => {
         resolveRead(null);
         vi.useRealTimers();
         invokeMock.mockImplementation(invoke);
+      }
+    });
+
+    it('starts a pending turn with its own character after another session is selected', async () => {
+      const first = { ...createEmptyCharacter(), name: 'Original Persona', postHistoryInstructions: 'Original note.' };
+      const second = { ...createEmptyCharacter(), name: 'Other Persona', postHistoryInstructions: 'Other note.' };
+      const characterState = useCharactersStore.getState();
+      useCharactersStore.setState({ characters: [first, second], activeCharacterId: first.id });
+      const active = useAgentStore.getState().sessions[0]!;
+      useAgentStore.setState((state) => ({
+        settings: { ...state.settings, experimentalCharacters: true },
+        sessions: [
+          { ...active, activeCharacterId: first.id },
+          { ...active, id: 'other-session', activeCharacterId: second.id },
+        ],
+        sessionMessages: { ...state.sessionMessages, 'other-session': [] },
+        _agent: null,
+      }));
+      let resolveRead!: (value: null) => void;
+      const stalledRead = new Promise<null>((resolve) => { resolveRead = resolve; });
+      const invoke = invokeMock.getMockImplementation()!;
+      let startedRead = false;
+      invokeMock.mockImplementation((command, args) => {
+        if (command === 'load_projectgraph_cache' && !startedRead) {
+          startedRead = true;
+          return stalledRead;
+        }
+        return invoke(command, args);
+      });
+      const chat = vi.fn(async (_input: string) => createAgentResponse('已回复'));
+      createAgentMock.mockReturnValue(createMockAgent({ chat }));
+      const sending = useAgentStore.getState().sendMessage('任务', '任务', 'agent');
+      try {
+        await waitForCondition(() => startedRead);
+        expect(startedRead).toBe(true);
+        useAgentStore.getState().selectSession('other-session');
+        expect(useCharactersStore.getState().activeCharacterId).toBe(second.id);
+        resolveRead(null);
+        await sending;
+        expect(createAgentMock.mock.calls[0]?.[1]).toBe(active.id);
+        const bootstrap = createAgentMock.mock.calls[0]?.[5]?.sessionBootstrapPrompt;
+        expect(bootstrap).toContain('Original Persona');
+        expect(bootstrap).not.toContain('Other Persona');
+        expect(chat.mock.calls[0]?.[0]).toContain('Original note.');
+        expect(chat.mock.calls[0]?.[0]).not.toContain('Other note.');
+      } finally {
+        resolveRead(null);
+        await sending;
+        invokeMock.mockImplementation(invoke);
+        useCharactersStore.setState(characterState);
       }
     });
 

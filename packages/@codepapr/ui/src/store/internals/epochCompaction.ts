@@ -20,10 +20,10 @@ import { insertCheckpointAtRetainedBoundary } from '../../utils/contextCompactio
 import type { ContextCheckpointPayload } from '../../utils/contextCompaction';
 import type { WorkMode } from '../../utils/agentPrompts';
 import type { TaskModelRoute } from '../../utils/modelRouting';
-import { loadMemorySectionForPrompt } from '../../utils/memoryFile';
 import { createAgent, type AgentRuntimeConfig } from './agentFactory';
 import { runPreCompactCurator } from './memoryTurnPipeline';
 import { buildAgentSessionBootstrapPrompt } from './promptBuilders';
+import { createSessionProjectMemoryReader } from './sessionProjectMemory';
 import { addConversationStats, getSessionConversationStats } from './stats';
 import type { Settings, StoreGet, StoreSet, UIMessage } from './types';
 
@@ -120,6 +120,7 @@ export async function applyEpochCompaction(
   } = params;
   const strategy = params.strategy ?? 'rebuild';
   const rebuildContext = params.strategy === 'destroy' ? null : params.rebuild;
+  const readMemory = createSessionProjectMemoryReader(workspacePath, sid, rebuildContext?.runtimeAgentConfig.memorySection);
 
   // 卡点 2（pre-compact）：素材=本次将折叠的骨架；写入发生在 epoch 重渲染
   // Bootstrap 之前 → 新记忆随本 epoch 立即生效。无工作区（如未打开项目时的
@@ -153,7 +154,7 @@ export async function applyEpochCompaction(
     // 旧快照。刷新失败非致命：沿用旧 Bootstrap。
     let epochBootstrap = fallbackBootstrapPrompt;
     try {
-      const epochMemorySection = (await loadMemorySectionForPrompt(workspacePath)) ?? undefined;
+      const epochMemorySection = settings.agentToolProfile === 'minimal' ? undefined : await readMemory();
       epochBootstrap = buildAgentSessionBootstrapPrompt(
         settings,
         workspacePath,
@@ -161,7 +162,9 @@ export async function applyEpochCompaction(
         epochMemorySection,
         pluginsSection,
         mode,
+        runtimeAgentConfig.characterPrompt ?? null,
       );
+      runtimeAgentConfig.memorySection = epochMemorySection;
     } catch {
       // keep frozen turn-start bootstrap
     }
@@ -177,6 +180,7 @@ export async function applyEpochCompaction(
   let turnNextMessages: UIMessage[] | null = null;
   let rebuiltAgent: AgentRuntimeHandle | null = null;
   set((s) => {
+    if (s.workspacePath !== workspacePath) return {};
     const currentSessionMessages = s.sessionMessages[sid] ?? [];
     // 校验插入基座：reset/清空后旧 insertIndex 会把已删除内容以摘要形式
     // 插回末尾（复活）——整个 checkpoint 丢弃。

@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * 评估引擎自身的确定性单测（离线、零真实调用）。
  * metrics/report 是"给 agent 打分的尺"——尺必须比被测量更可靠。
@@ -147,5 +146,14 @@ describe('report: L3 聚合与回归判定', () => {
       { count: 5, passed: 5 }, { count: 5, passed: 0 },
     ]);
     expect(rate).toBe(0.5);
+  });
+
+  it('全量比较会标出缺失的基线项且保持实际运行通过率，局部比较允许缺失', () => {
+    const current = aggregate([mkRow('s1', 'm1', true)]);
+    const baseline = { cells: aggregate([mkRow('s1', 'm1', true), mkRow('s2', 'm2', true)]) };
+    expect(diffAgainstBaseline(current, baseline)).toHaveLength(1);
+    const full = diffAgainstBaseline(current, baseline, { requireBaselineCoverage: true });
+    expect(full[1]).toMatchObject({ scenario: 's2', model: 'm2', verdict: 'MISSING', count: 0 });
+    expect(overallPassRate(full)).toBe(1);
   });
 });

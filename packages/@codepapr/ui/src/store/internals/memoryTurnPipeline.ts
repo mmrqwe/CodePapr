@@ -3,8 +3,8 @@
  *
  * - 卡点 1（交付）：回合结束处异步调 curator（fire-and-forget，不阻塞回合收尾）。
  *   双信号门命中走 update 模式；文件预算达压力线（≥90% 硬顶）时切 consolidate。
- *   整理未落盘且文件未变则节流：之后只有显式记住 / 持久禁令 / 记忆候选能再试，
- *   成功的测试命令不再每次冲破节流墙。素材 = 本轮用户原话 + 最终 assistant 文本
+ *   无变化或被校验拒绝且文件未变则节流。临时故障等待短暂冷却后可在下一回合重试。
+ *   素材 = 本轮用户原话 + 最终 assistant 文本
  *   （绝不含工具输出）。
  * - 卡点 2（pre-compact）：epoch 提交前，无条件、带超时 await curator；文件达
  *   压力线时同样切 consolidate 模式。素材 = 本次压缩将折叠的 v4 骨架
@@ -36,8 +36,12 @@ import {
 } from '../../utils/memoryCuratorRunner';
 
 const PRE_COMPACT_TIMEOUT_MS = 20_000;
+const DELIVERY_TIMEOUT_MS = 120_000;
 const CURATOR_LOG_PATH = '.CodePapr/logs/memory-curator.log';
 const CURATOR_LOG_MAX_ENTRIES = 20;
+const DEFERRED_MATERIAL_LIMIT = 3;
+const DEFERRED_MATERIAL_MAX_CHARS = 12_000;
+const TRANSIENT_RETRY_DELAY_MS = 30_000;
 
 export interface CuratorAuditEntry {
   kind: CuratorOutcome['kind'] | 'timeout' | 'skipped';
@@ -50,9 +54,13 @@ export interface CuratorAuditEntry {
 }
 
 const lastOutcome = new Map<string, CuratorAuditEntry>();
+const curatorQueue = new Map<string, Promise<void>>();
+const curatorLogQueue = new Map<string, Promise<void>>();
+const deferredMaterial = new Map<string, string[]>();
+const retryAfter = new Map<string, { currentMd: string | null; until: number }>();
 
 /**
- * 预算压力整理节流：记录上次「未落盘」整理尝试时的文件内容。文件未变时，
+ * 预算压力整理节流：记录上次无变化或被校验拒绝时的文件内容。文件未变时，
  * 无信号与「仅有成功测试/构建」都不再重试。显式记住、持久禁令、记忆候选
  * 可以破墙（新事实还得有机会写进去）。成功落盘后清墙；内容仍超线则下一回合
  * 再试一次，直到压到目标线或再次被拒绝。
@@ -67,6 +75,8 @@ export function getLastCuratorOutcome(workspacePath: string): CuratorAuditEntry 
 export function clearCuratorOutcomes(): void {
   lastOutcome.clear();
   consolidationWall.clear();
+  deferredMaterial.clear();
+  retryAfter.clear();
 }
 
 /** 追加审计行到 .CodePapr/logs/memory-curator.log（best-effort，不阻塞主流程）。 */
@@ -77,18 +87,11 @@ async function writeCuratorLog(
 ): Promise<void> {
   try {
     const { invoke } = await import('@tauri-apps/api/core');
-    let previous = '';
-    try {
-      const read = await invoke<{ content?: string } | null>('read_text_file', {
-        workspacePath: workspacePath.trim(),
-        relativePath: CURATOR_LOG_PATH,
-        maxBytes: 64_000,
-      });
-      previous = typeof read?.content === 'string' ? read.content : '';
-    } catch {
-      previous = '';
-    }
-    const lines = previous
+    const previous = await invoke<string | null>('read_memory_file', {
+      workspacePath: workspacePath.trim(),
+      auditLog: true,
+    });
+    const lines = (previous ?? '')
       .split('\n')
       .filter((line) => line.trim())
       .slice(-(CURATOR_LOG_MAX_ENTRIES - 1));
@@ -98,7 +101,7 @@ async function writeCuratorLog(
         trigger: entry.trigger,
         mode: entry.mode ?? 'update',
         kind: entry.kind,
-        reasons: entry.reasons ?? [],
+        reasons: entry.reasons?.slice(0, 3).map((reason) => reason.slice(0, 120)) ?? [],
         tokens: pressure?.tokens ?? null,
         lines: pressure?.lines ?? null,
       })
@@ -131,7 +134,9 @@ function noteConsolidationAttempt(
   if (mode !== 'consolidate' || currentMd == null) return;
   const key = workspacePath.trim();
   if (outcome.kind === 'updated') consolidationWall.delete(key);
-  else consolidationWall.set(key, currentMd);
+  else if (outcome.kind === 'nochange' || outcome.kind === 'rejected') {
+    consolidationWall.set(key, currentMd);
+  }
 }
 
 function record(
@@ -158,7 +163,18 @@ function record(
       outcome.reasons?.length ? ` (${outcome.reasons.join(',')})` : ''
     );
   }
-  void writeCuratorLog(workspacePath, entry, pressure);
+  const key = workspacePath.trim();
+  const write = (curatorLogQueue.get(key) ?? Promise.resolve()).then(() =>
+    writeCuratorLog(key, entry, pressure)
+  );
+  trackPending(curatorLogQueue, key, write);
+}
+
+function trackPending(queue: Map<string, Promise<void>>, key: string, pending: Promise<void>): void {
+  queue.set(key, pending);
+  void pending.then(() => {
+    if (queue.get(key) === pending) queue.delete(key);
+  });
 }
 
 function withTimeout<T>(task: Promise<T>, ms: number, onTimeout: () => T): Promise<T> {
@@ -179,62 +195,126 @@ function withTimeout<T>(task: Promise<T>, ms: number, onTimeout: () => T): Promi
 
 type RunOutcome = CuratorOutcome | { kind: 'timeout' } | { kind: 'skipped' };
 
+function isTransientOutcome(outcome: RunOutcome): boolean {
+  return outcome.kind === 'failed' || outcome.kind === 'timeout' ||
+    (outcome.kind === 'rejected' && outcome.reasons.some((reason) =>
+      reason === 'concurrent-change' || reason.startsWith('read-failed:') || reason.startsWith('write-failed:')
+    ));
+}
+
 async function runCuratorSafe(params: {
   workspacePath: string;
   material: string;
   settings: CompactionSettings;
   trigger: 'turn' | 'compact';
-  mode?: MemoryCuratorMode;
-  timeoutMs?: number;
-  /** 调用方已读过文件时带入，避免重复读；null=文件缺失。 */
-  currentMd?: string | null;
-}): Promise<{ outcome: RunOutcome; currentMd: string | null }> {
-  const { workspacePath, material, settings, trigger, timeoutMs } = params;
-  const mode: MemoryCuratorMode = params.mode ?? 'update';
-  const fallbackMd = params.currentMd ?? null;
-  // consolidate 模式允许空素材（预算整理不依赖新事实）；update 模式空素材无意义。
-  if (!material.trim() && mode !== 'consolidate') {
-    record(workspacePath, trigger, { kind: 'skipped' }, mode, null);
-    return { outcome: { kind: 'skipped' }, currentMd: fallbackMd };
+  signals?: ReturnType<typeof detectTurnMemorySignals>;
+}): Promise<void> {
+  const { material, settings, trigger, signals } = params;
+  const workspacePath = params.workspacePath.trim();
+  const previous = curatorQueue.get(workspacePath) ?? Promise.resolve();
+  const controller = new AbortController();
+  let readComplete = false;
+  let modelStarted = false;
+  let usedDeferred: string[] = [];
+  let currentMd: string | null = null;
+  let pressure: ReturnType<typeof getMemoryMdPressure> | null = null;
+  let mode: MemoryCuratorMode = 'update';
+
+  const explicitMaterial = signals && memorySignalBypassesWall(signals) ? material : '';
+
+  function storeDeferred(chunks: string[]): void {
+    const retained = [...new Set(chunks.map((chunk) => chunk.slice(0, DEFERRED_MATERIAL_MAX_CHARS))
+      .filter((chunk) => chunk.trim()))].slice(-DEFERRED_MATERIAL_LIMIT);
+    if (retained.length) deferredMaterial.set(workspacePath, retained);
   }
-  try {
-    const currentMd =
-      params.currentMd !== undefined ? params.currentMd : await readMemoryMd(workspacePath);
-    const pressure = getMemoryMdPressure(currentMd);
-    // 超时不只是「不再等待」：abort 在飞会话，防止它在压缩提交之后迟到写盘
-    // （记忆落后/领先一个 epoch 的时序必须可控）。runMemoryCurator 在写盘前
-    // 也会检查 aborted，provider 不响应取消时仍不会落盘。
-    const controller = new AbortController();
-    const task: Promise<RunOutcome> = runMemoryCurator({
+
+  function deferCurrentMaterial(candidate: string): void {
+    storeDeferred([...(deferredMaterial.get(workspacePath) ?? []), candidate]);
+  }
+
+  async function run(): Promise<RunOutcome | undefined> {
+    if (controller.signal.aborted) return;
+    try {
+      currentMd = await readMemoryMd(workspacePath);
+      readComplete = true;
+    } catch (err) {
+      if (!controller.signal.aborted) deferCurrentMaterial(signals ? explicitMaterial : material);
+      throw err;
+    }
+    if (controller.signal.aborted) return;
+
+    const retry = retryAfter.get(workspacePath);
+    if (retry && (retry.currentMd !== currentMd || Date.now() >= retry.until)) {
+      retryAfter.delete(workspacePath);
+    } else if (signals && retry) {
+      deferCurrentMaterial(explicitMaterial);
+      return;
+    }
+
+    const deferred = deferredMaterial.get(workspacePath) ?? [];
+    const hasDeferred = deferred.length > 0;
+    pressure = getMemoryMdPressure(currentMd);
+    if (pressure.overPressure) mode = 'consolidate';
+
+    if (!hasDeferred && signals && !pressure.overPressure && !shouldRunDeliveryCurator(signals)) return;
+    if (
+      !hasDeferred && signals && pressure.overPressure && currentMd !== null &&
+      consolidationWall.get(workspacePath) === currentMd && !memorySignalBypassesWall(signals)
+    ) return;
+    if (!hasDeferred && !material.trim() && mode === 'update') return { kind: 'skipped' };
+    const eligibleMaterial = !signals || pressure.overPressure || shouldRunDeliveryCurator(signals)
+      ? material
+      : '';
+    usedDeferred = deferred;
+    modelStarted = true;
+    deferredMaterial.delete(workspacePath);
+
+    return runMemoryCurator({
       workspacePath,
       currentMd,
-      material,
+      material: [...new Set([...deferred, eligibleMaterial])].filter(Boolean).join('\n\n'),
       settings,
       lang: settings.lang === 'en' ? 'en' : settings.lang === 'zh-TW' ? 'zh-TW' : 'zh-CN',
       abortSignal: controller.signal,
       mode,
     });
-    const outcome = timeoutMs
-      ? await withTimeout<RunOutcome>(task, timeoutMs, () => {
-          controller.abort();
-          return { kind: 'timeout' as const };
-        })
-      : await task;
-    record(
-      workspacePath,
-      trigger,
-      outcome.kind === 'updated'
-        ? { kind: 'updated' }
-        : { kind: outcome.kind, reasons: 'reasons' in outcome ? outcome.reasons : undefined },
-      mode,
-      pressure
-    );
-    return { outcome, currentMd };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    record(workspacePath, trigger, { kind: 'failed', reasons: [message] }, mode, null);
-    return { outcome: { kind: 'failed', message }, currentMd: fallbackMd };
   }
+
+  const task = previous.then(run);
+  const runWithTimeout = () => withTimeout(
+    task,
+    trigger === 'compact' ? PRE_COMPACT_TIMEOUT_MS : DELIVERY_TIMEOUT_MS,
+    (): RunOutcome => {
+      if (!readComplete) deferCurrentMaterial(signals ? explicitMaterial : material);
+      controller.abort();
+      return { kind: 'timeout' };
+    }
+  );
+  // 压缩的等待预算含排队时间。普通交付从真正轮到时开始计时。
+  const result = trigger === 'compact' ? runWithTimeout() : previous.then(runWithTimeout);
+  const finished = result
+    .catch((err): RunOutcome => ({
+      kind: 'failed',
+      message: err instanceof Error ? err.message : String(err),
+    }))
+    .then((outcome) => {
+      if (!outcome) return;
+      const reasons = outcome.kind === 'failed' ? [outcome.message] :
+        outcome.kind === 'rejected' ? outcome.reasons : undefined;
+      record(workspacePath, trigger, { kind: outcome.kind, reasons }, mode, pressure);
+      if (isTransientOutcome(outcome)) {
+        if (modelStarted) {
+          retryAfter.set(workspacePath, { currentMd, until: Date.now() + TRANSIENT_RETRY_DELAY_MS });
+          storeDeferred([...usedDeferred, explicitMaterial, ...(deferredMaterial.get(workspacePath) ?? [])]);
+        }
+      } else {
+        if (modelStarted) retryAfter.delete(workspacePath);
+        noteConsolidationAttempt(workspacePath, currentMd, mode, outcome);
+      }
+    });
+  // 即使排队中的压缩先超时，后续任务也必须等更早的交付结束。
+  trackPending(curatorQueue, workspacePath, previous.then(() => finished));
+  await finished;
 }
 
 /**
@@ -251,34 +331,13 @@ export async function runDeliveryCuratorForTurn(params: {
   if (params.workMode === 'ask') {
     return;
   }
-  const signals = detectTurnMemorySignals(params.turnMessages as never);
-  const key = params.workspacePath.trim();
-  const currentMd = await readMemoryMd(params.workspacePath);
-  const material = buildTurnMaterial(params.turnMessages as never);
-  // 达压力线时 update 也切 consolidate：新事实照常合并，同时把文件压回目标线
-  // （整理附录明确要求「有新事实一并合并，同时完成压缩」）。
-  const overPressure = currentMd ? getMemoryMdPressure(currentMd).overPressure : false;
-  const signaled = shouldRunDeliveryCurator(signals);
-  if (!signaled && !overPressure) return;
-  // 整理节流覆盖「无信号」和「只有成功测试/构建」。显式记住 / 禁令 / 记忆候选破墙。
-  if (
-    overPressure &&
-    currentMd &&
-    consolidationWall.get(key) === currentMd &&
-    !memorySignalBypassesWall(signals)
-  ) {
-    return;
-  }
-  const mode: MemoryCuratorMode = overPressure ? 'consolidate' : 'update';
-  const { outcome } = await runCuratorSafe({
+  await runCuratorSafe({
     workspacePath: params.workspacePath,
-    material,
+    material: buildTurnMaterial(params.turnMessages as never),
     settings: params.settings,
     trigger: 'turn',
-    mode,
-    currentMd,
+    signals: detectTurnMemorySignals(params.turnMessages as never),
   });
-  noteConsolidationAttempt(params.workspacePath, currentMd, mode, outcome);
 }
 
 /** 卡点 1 的 fire-and-forget 包装（sendMessage 收尾处调用，不 await）。 */
@@ -307,19 +366,10 @@ export async function runPreCompactCurator(params: {
     activityText: params.activityText,
     summaryBlock: params.summaryBlock,
   });
-  const currentMd = await readMemoryMd(params.workspacePath);
-  // 达压力线 → consolidate（折叠内容照常合并，同时把文件压回目标线）。
-  const mode: MemoryCuratorMode = getMemoryMdPressure(currentMd).overPressure
-    ? 'consolidate'
-    : 'update';
-  const { outcome } = await runCuratorSafe({
+  await runCuratorSafe({
     workspacePath: params.workspacePath,
     material,
     settings: params.settings,
     trigger: 'compact',
-    mode,
-    currentMd,
-    timeoutMs: PRE_COMPACT_TIMEOUT_MS,
   });
-  noteConsolidationAttempt(params.workspacePath, currentMd, mode, outcome);
 }

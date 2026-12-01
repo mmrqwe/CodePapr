@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WixLocalization xmlns="http://schemas.microsoft.com/wix/2006/localization" Culture="zh-CN" Codepage="936">
+  <String Id="TauriLanguage">2052</String>
+  <String Id="TauriCodepage">936</String>
+  <String Id="LaunchApp">完成后启动 CodePapr</String>
+  <String Id="DowngradeErrorMessage">已安装较新版本的 CodePapr。</String>
+  <String Id="PathEnvVarFeature">将 CodePapr 添加到系统 PATH，以便从任意目录运行。</String>
+  <String Id="InstallAppFeature">安装 CodePapr。</String>
+</WixLocalization>

@@ -396,8 +396,7 @@ export async function readSseStream(
   }
 }
 
-/** 历史默认值（6 次）。流层重试现已默认无限（见 withStreamIdleRetry），
- *  该常量仅保留给错误文案等展示用途。 */
+/** 流层重试次数上限，不含首次请求。 */
 export const DEFAULT_STREAM_MAX_RETRIES = 6;
 
 /** 每次重试前的等待时长（毫秒），按重试次序取值：5s → 10s → 15s → 20s → 25s → 30s。
@@ -412,11 +411,11 @@ export function defaultStreamRetryDelayMs(attempt: number): number {
 }
 
 async function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) {
-    return;
-  }
   if (signal?.aborted) {
     throw new DOMException('Stream was cancelled', 'AbortError');
+  }
+  if (ms <= 0) {
+    return;
   }
   await new Promise<void>((resolve, reject) => {
     const onAbort = (): void => {
@@ -432,21 +431,17 @@ async function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export interface StreamIdleRetryOptions {
-  /** 重试次数上限。缺省（undefined）= 无限重试：只要故障可重试且用户未取消，
-   *  就一直重连直到成功——网络波动/限流不应终止回合。测试可注入小值。
+  /** 重试次数上限，必须为非负安全整数，0 禁止重试。缺省或无效时用默认值。
    *  已输出内容后同样允许重试：provider 通过 onRetry 发 stream-restart 事件，
    *  由消费方丢弃死掉的尝试产生的部分输出（见 isRetriableStreamError 注释）。 */
   maxRetries?: number;
   signal?: AbortSignal;
-  onRetry?: (attempt: number, error: Error) => void;
+  onRetry?: (attempt: number, error: Error, maxRetries: number) => void;
   /** 每次重试前的等待时长（毫秒），attempt 从 1 开始。默认 5s → 10s → 15s → 20s → 25s → 30s。 */
   retryDelayMs?: (attempt: number) => number;
 }
 
-/** 流内 error 事件的确定性错误类型（Claude error 事件 / OpenAI 兼容流内
- *  error 对象）：这些错误重试无意义（配置错误、鉴权失败、上下文超限、模型
- *  不存在等），必须抛 retriable=false 让回合终止，而不是被流层当作瞬态断流
- *  无限重连。 */
+/** 流内确定性错误（配置、鉴权、上下文超限等）应标记 retriable=false。 */
 export function isPersistentStreamErrorType(type: string | undefined): boolean {
   if (!type) return false;
   const normalized = type.trim().toLowerCase();
@@ -465,8 +460,7 @@ export function isPersistentStreamErrorType(type: string | undefined): boolean {
   ].includes(normalized);
 }
 
-/** 流内 error 事件里值得重试的类型（过载/限流），其余（含未知类型）一律不重试：
- *  确定性错误被误判为瞬态是「无限重连」的主要来源。 */
+/** 流内 error 事件里值得重试的类型（过载/限流）。 */
 export function isRetriableStreamErrorType(type: string | undefined): boolean {
   if (!type) return false;
   const normalized = type.trim().toLowerCase();
@@ -489,9 +483,10 @@ export async function withStreamIdleRetry<T>(
   runAttempt: () => Promise<T>,
   options: StreamIdleRetryOptions
 ): Promise<T> {
-  // undefined = 无限重试：可重试故障（网络波动/限流/流中断）绝不终止回合，
-  // 一直重连直到成功或用户取消。
-  const maxRetries = options.maxRetries;
+  const configuredMaxRetries = options.maxRetries ?? DEFAULT_STREAM_MAX_RETRIES;
+  const maxRetries = Number.isSafeInteger(configuredMaxRetries) && configuredMaxRetries >= 0
+    ? configuredMaxRetries
+    : DEFAULT_STREAM_MAX_RETRIES;
   const retryDelayMs = options.retryDelayMs ?? defaultStreamRetryDelayMs;
   let attempt = 0;
   for (;;) {
@@ -501,10 +496,10 @@ export async function withStreamIdleRetry<T>(
       if (
         isRetriableStreamError(err) &&
         !options.signal?.aborted &&
-        (maxRetries === undefined || attempt < maxRetries)
+        attempt < maxRetries
       ) {
         attempt += 1;
-        options.onRetry?.(attempt, err as Error);
+        options.onRetry?.(attempt, err as Error, maxRetries);
         await abortableDelay(retryDelayMs(attempt), options.signal);
         continue;
       }

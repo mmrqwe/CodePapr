@@ -5,14 +5,18 @@
 //! then start. UI talks NDJSON over stdin/stdout.
 //! P2: `tool-request` for fs/bash/git/lsp/images/web/skill/shell is executed here instead of WebView JS.
 
-use crate::agent_runtime_tools::{self, RuntimeSearxngSettings, RuntimeSkillEntry, RuntimeToolContext};
+use crate::agent_runtime_tools::{
+    self, HostedTools, RuntimeSearxngSettings, RuntimeSkillEntry, RuntimeToolContext,
+};
 use crate::lsp_managed_tools;
-use crate::shell::process_tree::{background_command, kill_process_tree, prepare_new_process_group};
+use crate::shell::process_tree::{
+    background_command, kill_process_tree, prepare_new_process_group, wait_for_child_exit,
+};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, ChildStdin, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -24,6 +28,8 @@ const EXIT_EVENT: &str = "agent-runtime://exit";
 struct RuntimeProcess {
     child: Child,
     stdin: ChildStdin,
+    hosted_tools: Arc<HostedTools>,
+    sink: SharedEventSink,
 }
 
 #[derive(Clone, Default)]
@@ -161,7 +167,12 @@ fn pipe_stderr(stderr: std::process::ChildStderr) {
     });
 }
 
-fn emit_frames(sink: SharedEventSink, runtime_id: String, stdout: std::process::ChildStdout) {
+fn emit_frames(
+    sink: SharedEventSink,
+    runtime_id: String,
+    stdout: std::process::ChildStdout,
+    hosted_tools: Arc<HostedTools>,
+) {
     let reader = BufReader::new(stdout);
     for line in reader.lines().map_while(Result::ok) {
         let trimmed = line.trim();
@@ -176,9 +187,10 @@ fn emit_frames(sink: SharedEventSink, runtime_id: String, stdout: std::process::
                 "detail": trimmed.chars().take(240).collect::<String>(),
             }),
         };
-        dispatch_sidecar_frame(&sink, &runtime_id, message);
+        dispatch_sidecar_frame(&sink, &runtime_id, &hosted_tools, message);
     }
 
+    hosted_tools.close();
     let child = {
         let mut map = match lock_runtimes() {
             Ok(map) => map,
@@ -187,43 +199,41 @@ fn emit_frames(sink: SharedEventSink, runtime_id: String, stdout: std::process::
         map.remove(&runtime_id)
     };
     clear_runtime_meta(&runtime_id);
-    let event = if let Some(mut runtime) = child {
+    if let Some(mut runtime) = child {
         drop(runtime.stdin);
-        match runtime.child.wait() {
-            Ok(status) => ExitEvent {
-                runtime_id: runtime_id.clone(),
-                code: status.code(),
-                signal: None,
-                error: None,
-            },
-            Err(err) => ExitEvent {
-                runtime_id: runtime_id.clone(),
-                code: None,
-                signal: None,
-                error: Some(err.to_string()),
-            },
-        }
-    } else {
-        return;
-    };
-    sink.emit(
-        EXIT_EVENT,
-        serde_json::to_value(event).unwrap_or_default(),
-    );
+        emit_runtime_exit(&runtime.sink, runtime_id, runtime.child.wait());
+    }
 }
 
-fn dispatch_sidecar_frame(sink: &SharedEventSink, runtime_id: &str, message: serde_json::Value) {
+fn emit_runtime_exit(sink: &SharedEventSink, runtime_id: String, status: std::io::Result<ExitStatus>) {
+    let (code, error) = match status {
+        Ok(status) => (status.code(), None),
+        Err(err) => (None, Some(err.to_string())),
+    };
+    let event = ExitEvent {
+        runtime_id,
+        code,
+        signal: None,
+        error,
+    };
+    sink.emit(EXIT_EVENT, serde_json::to_value(event).unwrap_or_default());
+}
+
+fn dispatch_sidecar_frame(
+    sink: &SharedEventSink,
+    runtime_id: &str,
+    hosted_tools: &Arc<HostedTools>,
+    message: serde_json::Value,
+) {
     let ty = message.get("type").and_then(|value| value.as_str()).unwrap_or("");
     if ty == "tool-request" && agent_runtime_tools::should_host_in_rust(&message) {
-        let sink = Arc::clone(sink);
-        let runtime_id = runtime_id.to_string();
-        std::thread::spawn(move || {
-            agent_runtime_tools::handle_hosted_tool_request(sink, runtime_id, message);
-        });
+        agent_runtime_tools::spawn_hosted_tool_request(
+            hosted_tools, Arc::clone(sink), runtime_id.to_string(), message,
+        );
         return;
     }
     if ty == "cancel-tool-request" {
-        agent_runtime_tools::cancel_hosted_tool(&message);
+        hosted_tools.cancel(&message);
     }
     sink.emit(
         FRAME_EVENT,
@@ -323,7 +333,10 @@ fn note_outbound_message(runtime_id: &str, line: &str) {
         return;
     }
     if let Ok(mut map) = runtime_meta().lock() {
-        let meta = map.entry(runtime_id.to_string()).or_default();
+        // Frames submitted after shutdown must not recreate a stopped runtime.
+        let Some(meta) = map.get_mut(runtime_id) else {
+            return;
+        };
         if let Some(workspace) = workspace {
             meta.workspace_path = Some(workspace);
         }
@@ -445,15 +458,29 @@ fn live_runtime_id() -> Result<Option<String>, String> {
                 live = Some(id.clone());
                 break;
             }
-            _ => dead.push(id.clone()),
+            Ok(Some(status)) => dead.push((id.clone(), Ok(status))),
+            Err(err) => dead.push((id.clone(), Err(err))),
         }
     }
-    for id in dead {
-        if let Some(mut runtime) = map.remove(&id) {
+    let finished: Vec<_> = dead
+        .into_iter()
+        .filter_map(|(id, status)| {
+            let runtime = map.remove(&id)?;
+            Some((id, runtime, status))
+        })
+        .collect();
+    drop(map);
+    for (id, mut runtime, status) in finished {
+        runtime.hosted_tools.close();
+        clear_runtime_meta(&id);
+        if status.is_err() {
             drop(runtime.stdin);
             let _ = kill_process_tree(&mut runtime.child);
+            wait_for_child_exit(&mut runtime.child, crate::shared::child_reap_timeout());
         }
-        clear_runtime_meta(&id);
+        // The stdout reader can race startup after a crash. The side that
+        // removes the runtime owns its single exit notification.
+        emit_runtime_exit(&runtime.sink, id, status);
     }
     Ok(live)
 }
@@ -497,16 +524,25 @@ pub fn agent_runtime_start(
         pipe_stderr(stderr);
     }
     let runtime_id = format!("rt-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
+    let hosted_tools = Arc::new(HostedTools::new());
     {
         let mut map = lock_runtimes()?;
-        map.insert(runtime_id.clone(), RuntimeProcess { child, stdin });
+        map.insert(
+            runtime_id.clone(),
+            RuntimeProcess {
+                child,
+                stdin,
+                hosted_tools: hosted_tools.clone(),
+                sink: Arc::clone(&sink),
+            },
+        );
     }
     if let Ok(mut map) = runtime_meta().lock() {
         map.insert(runtime_id.clone(), RuntimeMeta::default());
     }
     let sink_frames = Arc::clone(&sink);
     let id_frames = runtime_id.clone();
-    thread::spawn(move || emit_frames(sink_frames, id_frames, stdout));
+    thread::spawn(move || emit_frames(sink_frames, id_frames, stdout, hosted_tools));
     Ok(runtime_id)
 }
 
@@ -526,9 +562,11 @@ pub fn agent_runtime_stop(runtime_id: String) -> Result<(), String> {
     let Some(mut runtime) = runtime else {
         return Ok(());
     };
+    runtime.hosted_tools.close();
+    clear_runtime_meta(&runtime_id);
     drop(runtime.stdin);
     let _ = kill_process_tree(&mut runtime.child);
-    clear_runtime_meta(&runtime_id);
+    wait_for_child_exit(&mut runtime.child, crate::shared::child_reap_timeout());
     Ok(())
 }
 
@@ -544,10 +582,48 @@ pub fn stop_all() {
 
 #[cfg(test)]
 mod tests {
-    use super::find_path_node;
+    use super::*;
 
     #[test]
     fn path_node_search_does_not_panic() {
         let _ = find_path_node();
+    }
+
+    #[test]
+    fn startup_reaping_emits_exit_once_when_stdout_cleanup_runs_later() {
+        let _guard = start_lock().lock().unwrap();
+        let mut command = if cfg!(windows) {
+            let mut command = std::process::Command::new("cmd.exe");
+            command.args(["/C", "exit 7"]);
+            command
+        } else {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", "exit 7"]);
+            command
+        };
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        child.wait().unwrap();
+        let hosted_tools = Arc::new(HostedTools::new());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let sink: SharedEventSink = Arc::new(crate::events::FnEventSink(move |event: &str, payload| {
+            if event == EXIT_EVENT {
+                sender.send(payload).unwrap();
+            }
+        }));
+        let id = "test-startup-exit".to_string();
+        lock_runtimes().unwrap().insert(
+            id.clone(),
+            RuntimeProcess { child, stdin, hosted_tools: hosted_tools.clone(), sink: sink.clone() },
+        );
+
+        live_runtime_id().unwrap();
+        emit_frames(sink, id.clone(), stdout, hosted_tools);
+
+        let exit = receiver.try_recv().unwrap();
+        assert_eq!(exit["runtimeId"], id);
+        assert_eq!(exit["code"], 7);
+        assert!(receiver.try_recv().is_err());
     }
 }

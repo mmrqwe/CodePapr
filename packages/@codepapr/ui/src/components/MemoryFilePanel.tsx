@@ -29,6 +29,7 @@ function describeReason(
   if (reason.startsWith('mass-drop:')) return t.memoryFileRejectMassDrop;
   if (reason.startsWith('over-target')) return t.memoryFileRejectOverTarget;
   if (reason.startsWith('consolidate-wash:')) return t.memoryFileRejectConsolidateWash;
+  if (reason.startsWith('read-failed:')) return reason.slice('read-failed:'.length);
   if (reason.startsWith('write-failed:')) return reason.slice('write-failed:'.length);
   return reason;
 }
@@ -40,10 +41,14 @@ function describeReason(
  * 直接编辑、保存（过同一道机械门：密钥/风险/尺寸/丢行守卫）、冲突检测
  * （后台或外部已改动 → 拒绝保存并提示重新加载）。保存后下一回合生效。
  */
-export function MemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps) {
+export function MemoryFilePanel(props: MemoryFilePanelProps) {
+  return <WorkspaceMemoryFilePanel key={props.workspacePath} {...props} />;
+}
+
+function WorkspaceMemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps) {
   const t = getTranslation(lang);
   const mdLang = toMemoryMdLang(lang);
-  const [saved, setSaved] = useState<string | null>(null);
+  const [saved, setSaved] = useState<string | null>();
   const [draft, setDraft] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -75,6 +80,7 @@ export function MemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps) {
   }, [workspacePath]);
 
   const save = async () => {
+    if (saved === undefined) return;
     setSaving(true);
     setError(null);
     setNotice(null);
@@ -92,7 +98,11 @@ export function MemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps) {
         setError(`${t.memoryFileSaveRejected}：${result.reasons.map((r) => describeReason(r, t)).join('；')}`);
         return;
       }
-      setSaved(draft);
+      const { writtenContent } = result;
+      if (writtenContent !== undefined) {
+        setSaved(writtenContent);
+        setDraft((current) => (current === draft ? writtenContent : current));
+      }
       setNotice(t.memoryFileSaved);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -109,7 +119,7 @@ export function MemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps) {
     [workspacePath, curatorTick]
   );
 
-  const dirty = saved === null ? draft.trim().length > 0 : draft !== saved;
+  const dirty = saved !== undefined && (saved === null ? draft.trim().length > 0 : draft !== saved);
   const lineCount = draft.split(/\r?\n/).length;
   const tokenCount = estimateTokens(draft);
   const overBudget = lineCount > MEMORY_MD_MAX_LINES || tokenCount > MEMORY_MD_MAX_TOKENS;
@@ -190,6 +200,7 @@ export function MemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps) {
 
           <textarea
             value={draft}
+            readOnly={saved === undefined}
             onChange={(event) => setDraft(event.target.value)}
             spellCheck={false}
             rows={16}

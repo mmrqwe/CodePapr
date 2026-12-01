@@ -1,5 +1,6 @@
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::shared::{
@@ -14,6 +15,8 @@ use super::types::WriteFileResult;
 use super::MAX_WRITE_BYTES;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+const MEMORY_WRITE_CONFLICT: &str = "memory-write-conflict";
+const MEMORY_PATH: &str = ".CodePapr/MEMORY.md";
 
 fn is_memory_md_path(relative_path: &str) -> bool {
     let normalized = relative_path
@@ -49,30 +52,71 @@ fn random_tmp_suffix() -> String {
 /// 写入临时文件且绝不同时打开符号链接（O_EXCL）：tmp 路径若已被预置为
 /// symlink 或任意文件（预测性攻击），创建直接失败，不会写穿到其它路径。
 pub(crate) fn write_tmp_file_exclusive(tmp: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    open_tmp_file_exclusive(tmp)?
+        .write_all(bytes)
+        .map_err(|err| format!("写入临时文件 {} 失败: {err}", tmp.display()))
+}
+
+fn open_tmp_file_exclusive(tmp: &Path) -> Result<fs::File, String> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(tmp)
-            .map_err(|err| format!("写入临时文件 {} 失败: {err}", tmp.display()))?;
-        file.write_all(bytes)
-            .map_err(|err| format!("写入临时文件 {} 失败: {err}", tmp.display()))
+        options.custom_flags(libc::O_NOFOLLOW);
     }
-    #[cfg(not(unix))]
+    options
+        .open(tmp)
+        .map_err(|err| format!("写入临时文件 {} 失败: {err}", tmp.display()))
+}
+
+fn lock_memory_directory(workspace: &Path, directory: &Path) -> Result<fs::File, String> {
+    match fs::create_dir(directory) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(format!("Could not create project memory directory: {err}")),
+    }
+    let metadata = fs::symlink_metadata(directory).map_err(|err| err.to_string())?;
+    if !metadata.is_dir() {
+        return Err("Invalid project memory directory".into());
+    }
+    let resolved = fs::canonicalize(directory).map_err(|err| err.to_string())?;
+    if !crate::shared::path_is_same_or_child(&resolved, workspace) {
+        return Err("Project memory directory is outside the workspace".into());
+    }
+    // A stable sibling lock serializes compare-and-replace across desktop and CLI hosts.
+    // Locking MEMORY.md itself would stop coordinating as soon as it was replaced.
+    let lock_path = resolved.join("memory-write.lock");
+    match fs::symlink_metadata(&lock_path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err("Invalid project memory lock file".into());
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("Could not access project memory lock: {err}")),
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
     {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(tmp)
-            .map_err(|err| format!("写入临时文件 {} 失败: {err}", tmp.display()))?;
-        file.write_all(bytes)
-            .map_err(|err| format!("写入临时文件 {} 失败: {err}", tmp.display()))
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let lock = options
+        .open(lock_path)
+        .map_err(|err| format!("Could not open project memory lock: {err}"))?;
+    let metadata = lock.metadata().map_err(|err| err.to_string())?;
+    if !metadata.is_file() {
+        return Err("Invalid project memory lock file".into());
+    }
+    lock.lock().map_err(|err| format!("Could not lock project memory: {err}"))?;
+    Ok(lock)
 }
 
 pub async fn write_text_file(
@@ -86,10 +130,40 @@ pub async fn write_text_file(
     .await
 }
 
+pub async fn write_text_file_if_memory_unchanged(
+    workspace_path: String,
+    relative_path: String,
+    content: String,
+    expected_memory: Option<String>,
+) -> Result<WriteFileResult, String> {
+    run_blocking_workspace_task(move || {
+        write_text_file_checked(workspace_path, relative_path, content, Some(expected_memory))
+    })
+    .await
+}
+
 pub(crate) fn write_text_file_impl(
     workspace_path: String,
     relative_path: String,
     content: String,
+) -> Result<WriteFileResult, String> {
+    write_text_file_checked(workspace_path, relative_path, content, None)
+}
+
+pub(crate) fn seed_absent_project_memory(workspace: &Path, content: String) -> Result<(), String> {
+    let workspace = workspace.to_str().ok_or("Invalid project memory path")?;
+    match write_text_file_checked(workspace.into(), MEMORY_PATH.into(), content, Some(None)) {
+        Ok(_) => Ok(()),
+        Err(err) if err == MEMORY_WRITE_CONFLICT => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn write_text_file_checked(
+    workspace_path: String,
+    relative_path: String,
+    content: String,
+    expected_memory: Option<Option<String>>,
 ) -> Result<WriteFileResult, String> {
     if content.len() > MAX_WRITE_BYTES {
         return Err(format!("写入内容超过上限 {MAX_WRITE_BYTES} bytes"));
@@ -109,29 +183,72 @@ pub(crate) fn write_text_file_impl(
             workspace.join(normalize_relative_path(Some(&raw))?)
         }
     };
-    ensure_write_path_accessible(&workspace, &target)?;
-    let existed_before = target.exists();
-    // 原文件内容与编码：变更摘要需要解码后的文本；编码用于按原编码回写，
-    // 避免编辑 GBK/UTF-16/BOM 文件时静默转码
-    let (previous_content, original_encoding) = match fs::read(&target) {
-        Ok(bytes) => {
-            let encoding = detect_text_encoding(&bytes);
-            (decode_text_bytes(bytes).ok(), encoding)
-        }
-        Err(_) => (None, None),
-    };
+    let rel = relative_string(&workspace, &target);
+    let is_memory = is_memory_md_path(&rel);
     let parent = target
         .parent()
         .ok_or_else(|| "无法确定目标文件目录".to_string())?;
+    let _memory_lock = if is_memory {
+        let lock = lock_memory_directory(&workspace, parent)?;
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if !meta.is_file() => {
+                return Err("Invalid project memory file".into());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("Could not access project memory file: {err}")),
+        }
+        Some(lock)
+    } else if expected_memory.is_some() {
+        return Err("Conditional memory write requires .CodePapr/MEMORY.md".to_string());
+    } else {
+        ensure_write_path_accessible(&workspace, &target)?;
+        None
+    };
+    let existed_before = target.exists();
+    // 原文件内容与编码：变更摘要需要解码后的文本；编码用于按原编码回写，
+    // 避免编辑 GBK/UTF-16/BOM 文件时静默转码
+    let mut expected_bytes = None;
+    let (previous_content, original_encoding) = match fs::read(&target) {
+        Ok(bytes) => {
+            let encoding = detect_text_encoding(&bytes);
+            if expected_memory.is_some() {
+                expected_bytes = Some(bytes.clone());
+            }
+            let decoded = decode_text_bytes(bytes);
+            if let Some(expected) = &expected_memory {
+                if decoded.as_ref().ok() != expected.as_ref() || decoded.is_err() {
+                    return Err(MEMORY_WRITE_CONFLICT.to_string());
+                }
+            }
+            (decoded.ok(), encoding)
+        }
+        Err(err) => {
+            if let Some(expected) = &expected_memory {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("Could not read existing project memory: {err}"));
+                }
+                if expected.is_some() {
+                    return Err(MEMORY_WRITE_CONFLICT.to_string());
+                }
+            }
+            (None, None)
+        }
+    };
     fs::create_dir_all(parent).map_err(|err| format!("创建目录失败: {err}"))?;
     let canonical_parent =
         fs::canonicalize(parent).map_err(|err| format!("无法访问目标目录: {err}"))?;
-    if target.exists() {
-        let canonical_target =
-            fs::canonicalize(&target).map_err(|err| format!("无法访问目标文件: {err}"))?;
-        ensure_path_accessible(&workspace, &canonical_target)?;
+    let canonical_destination = if target.exists() {
+        fs::canonicalize(&target).map_err(|err| format!("无法访问目标文件: {err}"))?
     } else {
-        ensure_path_accessible(&workspace, &canonical_parent)?;
+        canonical_parent
+    };
+    if is_memory {
+        if !crate::shared::path_is_same_or_child(&canonical_destination, &workspace) {
+            return Err("Project memory is outside the workspace".into());
+        }
+    } else {
+        ensure_path_accessible(&workspace, &canonical_destination)?;
     }
 
     let (bytes_to_write, encoding_label) = match original_encoding {
@@ -157,17 +274,39 @@ pub(crate) fn write_text_file_impl(
     // pid+自增计数）——工作区内的其它进程可预置 symlink 让写入写穿到任意
     // 文件。改 O_EXCL + O_NOFOLLOW + 随机后缀（与 download/截图/papr_fs_write
     // 的 write_file_rejecting_symlink 同思路）。
-    if let Err(err) = write_tmp_file_exclusive(&tmp, &bytes_to_write) {
+    let mut staged = open_tmp_file_exclusive(&tmp)?;
+    let written = staged.write_all(&bytes_to_write).and_then(|()| {
+        if is_memory {
+            staged.sync_all()
+        } else {
+            Ok(())
+        }
+    });
+    drop(staged);
+    if let Err(err) = written {
         let _ = fs::remove_file(&tmp);
-        return Err(err);
+        return Err(format!("写入临时文件 {} 失败: {err}", tmp.display()));
+    }
+    if expected_memory.is_some() {
+        let result = match (expected_bytes, fs::read(&target)) {
+            (Some(before), Ok(after)) if before == after => Ok(()),
+            (None, Err(after)) if after.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            (_, Err(err)) if err.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("Could not recheck project memory: {err}"))
+            }
+            _ => Err(MEMORY_WRITE_CONFLICT.to_string()),
+        };
+        if let Err(err) = result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
     }
     fs::rename(&tmp, &target).map_err(|err| {
         let _ = fs::remove_file(&tmp);
         format!("写入文件 {} 失败: {err}", target.display())
     })?;
 
-    let rel = relative_string(&workspace, &target);
-    if is_memory_md_path(&rel) {
+    if is_memory {
         crate::memory_write_seq::note_trusted_memory_write(&workspace);
     }
 

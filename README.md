@@ -19,6 +19,7 @@ CodePapr is a local coding agent system built around LLM prefix-cache efficiency
 | **Ask / Plan / Agent / App modes** | Single runtime for explanation, execution, and interactive app generation |
 | **Host-client split** | Desktop, CLI, and future clients all speak JSON-RPC to the same local `codepapr-server` host |
 | **Multi-agent collaboration** | Main agent dispatches Explore/Scout/Mentor and custom sub-agents via the `task` tool |
+| **Character background activity** | Opt in from a character's **Background activity** tab. Scheduled runs use the configured model while CodePapr is open, with optional public web search, an activity journal, and an editable daily token limit of 10,000,000 by default. [Usage](docs/USAGE.en.md#character-roleplay) |
 | **TodoList task planning** | Agents auto-create and track task lists with progress reporting and re-planning |
 | **Project memory (auto-maintained)** | Preferences, constraints, and verified facts are curated into `.CodePapr/MEMORY.md`. It is readable, editable, and diffable; the panel is the file's editor, and saves take effect next turn. |
 | **Code intelligence (LSP + AST)** | `lsp` tool with 9 navigation actions (go-to-definition, references, hover, document/workspace symbols, implementations, call hierarchy) — LSP-first with automatic AST project-graph fallback tagged by source/confidence; `list` shows the directory tree with per-file lightweight symbols. The ProjectGraph (UI-facing) further supports dead code detection, circular dependency checks, and refactoring suggestions |

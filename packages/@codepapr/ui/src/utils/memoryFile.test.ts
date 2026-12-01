@@ -27,10 +27,6 @@ import {
   validateMemoryMdContent,
 } from './memoryFile';
 
-function fileContent(content: string | null): { content: string | null } {
-  return { content };
-}
-
 beforeEach(() => {
   invokeMock.mockReset();
   invokeMock.mockResolvedValue({});
@@ -193,7 +189,7 @@ describe('requestMemoryMdWrite', () => {
 
   it('守卫命中（读到的内容与期望不一致）→ 拒写并标 stale', async () => {
     invokeMock.mockImplementation(async (cmd) => {
-      if (cmd === 'read_text_file') return fileContent('外部已经改过的内容\n- 别的条目\n');
+      if (cmd === 'read_memory_file') return '外部已经改过的内容\n- 别的条目\n';
       return {};
     });
     const result = await requestMemoryMdWrite('/ws', good, {
@@ -205,18 +201,27 @@ describe('requestMemoryMdWrite', () => {
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'write_text_file')).toBe(false);
   });
 
+  it.each([`    ${good}`, good.trimEnd()])('外部空白修改也会保留并报冲突', async (current) => {
+    invokeMock.mockResolvedValue(current);
+    await expect(requestMemoryMdWrite('/ws', `${good}- 保存外部编辑\n`, {
+      expectedContent: good,
+      origin: 'panel',
+    })).resolves.toEqual({ ok: false, reasons: ['concurrent-change'], stale: true });
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith('read_memory_file', { workspacePath: '/ws' });
+  });
+
   it('正常写入：补尾换行 + 目标路径正确', async () => {
-    invokeMock.mockImplementation(async (cmd) => (cmd === 'read_text_file' ? fileContent(null) : {}));
-    const result = await requestMemoryMdWrite('/ws', good, { expectedContent: null, origin: 'panel' });
-    expect(result.ok).toBe(true);
+    invokeMock.mockImplementation(async (cmd) => (cmd === 'read_memory_file' ? null : {}));
+    const result = await requestMemoryMdWrite('/ws', good.trimEnd(), { expectedContent: null, origin: 'panel' });
+    expect(result).toEqual({ ok: true, reasons: [], writtenContent: good });
     const write = invokeMock.mock.calls.find(([cmd]) => cmd === 'write_text_file');
-    expect(write?.[1]).toMatchObject({ relativePath: MEMORY_MD_PATH });
+    expect(write?.[1]).toMatchObject({ relativePath: MEMORY_MD_PATH, expectedMemory: { content: null } });
     expect(String(write?.[1]?.content).endsWith('\n')).toBe(true);
   });
 
   it('迁移种子：文件已存在时跳过（skipIfExists）', async () => {
     invokeMock.mockImplementation(async (cmd) =>
-      cmd === 'read_text_file' ? fileContent('# 用户先建的文件\n') : {}
+      cmd === 'read_memory_file' ? '# 用户先建的文件\n' : {}
     );
     const result = await requestMemoryMdWrite('/ws', good, {
       expectedContent: null,
@@ -230,7 +235,7 @@ describe('requestMemoryMdWrite', () => {
   it('写队列串行化：并发请求按提交顺序执行，后到的 stale 守卫生效', async () => {
     let current: string | null = null;
     invokeMock.mockImplementation(async (cmd, args) => {
-      if (cmd === 'read_text_file') return fileContent(current);
+      if (cmd === 'read_memory_file') return current;
       if (cmd === 'write_text_file') {
         current = String(args?.content ?? '');
         return {};
@@ -245,16 +250,50 @@ describe('requestMemoryMdWrite', () => {
     expect(rb.ok).toBe(false);
     expect(rb.stale).toBe(true);
   });
+
+  it('读取途中取消后不发起宿主写入', async () => {
+    const controller = new AbortController();
+    invokeMock.mockImplementation(async () => {
+      controller.abort();
+      return null;
+    });
+    await expect(requestMemoryMdWrite('/ws', good, {
+      expectedContent: null,
+      origin: 'memory-curator',
+      abortSignal: controller.signal,
+    })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'write_text_file')).toBe(false);
+  });
+
+  it('宿主发现新版本时向面板返回并发冲突', async () => {
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'read_memory_file') return null;
+      throw 'memory-write-conflict';
+    });
+    await expect(requestMemoryMdWrite('/ws', good, {
+      expectedContent: null,
+      origin: 'panel',
+    })).resolves.toEqual({ ok: false, reasons: ['concurrent-change'], stale: true });
+  });
+
+  it('读失败不会被当作不存在，也不会提交覆盖', async () => {
+    invokeMock.mockRejectedValue(new Error('I/O unavailable'));
+    await expect(requestMemoryMdWrite('/ws', good, {
+      expectedContent: null,
+      origin: 'panel',
+    })).resolves.toEqual({ ok: false, reasons: ['read-failed:I/O unavailable'] });
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith('read_memory_file', { workspacePath: '/ws' });
+  });
 });
 
 describe('loadMemorySectionForPrompt（纯文件；账本 seed 已由 Rust v9 迁移承担）', () => {
   it('文件存在 → 直接返回全文（trim）', async () => {
-    invokeMock.mockImplementation(async (cmd) => (cmd === 'read_text_file' ? fileContent('# 记忆\n- a\n') : {}));
+    invokeMock.mockImplementation(async (cmd) => (cmd === 'read_memory_file' ? '# 记忆\n- a\n' : {}));
     expect(await loadMemorySectionForPrompt('/ws')).toBe('# 记忆\n- a');
   });
 
   it('文件缺失 → null，且不写盘（不读账本）', async () => {
-    invokeMock.mockImplementation(async (cmd) => (cmd === 'read_text_file' ? fileContent(null) : {}));
+    invokeMock.mockImplementation(async (cmd) => (cmd === 'read_memory_file' ? null : {}));
     expect(await loadMemorySectionForPrompt('/ws-empty')).toBeNull();
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'write_text_file')).toBe(false);
     expect(loadMemoryEntriesMock).not.toHaveBeenCalled();

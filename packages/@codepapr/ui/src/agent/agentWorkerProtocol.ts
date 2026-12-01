@@ -217,6 +217,10 @@ export interface HarnessInitPayload {
   /** 覆盖自定义系统提示词段（bootstrap 的 customPromptSection）。 */
   systemPromptOverride?: string;
   rulesSection?: string;
+  /** Host-read project memory. Null confirms absence, omission indicates no successful read. */
+  memorySection?: string | null;
+  /** The caller can service bounded, workspace-local memory requests. */
+  memoryMaintenance?: boolean;
   policy?: {
     question?: HeadlessQuestionPolicy;
   };
@@ -232,6 +236,14 @@ export interface HarnessRunPayload {
    *  mirror only when it is still empty. */
   history?: IMessage[];
 }
+
+export type HarnessMemoryOperation =
+  | { kind: 'read' }
+  | { kind: 'write'; content: string; expectedContent: string | null };
+
+export type HarnessMemoryReply =
+  | { ok: true; content?: string | null }
+  | { ok: false; reason: 'conflict' | 'unavailable' };
 
 export type HarnessEventName =
   | 'run.ready'
@@ -318,6 +330,7 @@ export type MainToAgentWorkerMessage =
   | {
       type: 'permission-wait';
       waiting: boolean;
+      requestId?: string;
     }
   | {
       type: 'proxy-chat-response';
@@ -384,6 +397,12 @@ export type MainToAgentWorkerMessage =
   | {
       type: 'harness/run';
       payload: HarnessRunPayload;
+    }
+  | {
+      type: 'harness/memory-response';
+      requestId: string;
+      operationId: string;
+      reply: HarnessMemoryReply;
     }
   | {
       type: 'run-app-agent';
@@ -461,6 +480,18 @@ export type AgentWorkerToMainMessage =
       protocolVersion: typeof HARNESS_PROTOCOL_VERSION;
       mode: 'ask' | 'plan' | 'agent';
       toolNames: string[];
+      memoryMaintenance?: boolean;
+    }
+  | {
+      type: 'harness-memory-request';
+      requestId: string;
+      operationId: string;
+      operation: HarnessMemoryOperation;
+    }
+  | {
+      type: 'harness-memory-finished';
+      requestId: string;
+      outcome: 'updated' | 'nochange' | 'rejected' | 'failed' | 'timeout' | 'skipped';
     }
   | HarnessEventFrame
   | {

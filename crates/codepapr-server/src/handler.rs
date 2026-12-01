@@ -52,6 +52,10 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
         }
 
         // ── FS ────────────────────────────────────────────────────────────
+        "fs/readMemoryFile" => json_ok(codepapr_core::workspace_fs::read::read_memory_file(
+            require_workspace(ctx, &params)?,
+            opt_bool(&params, "auditLog").unwrap_or(false),
+        ).await?),
         "fs/readTextFile" => json_ok(codepapr_core::workspace_fs::read::read_text_file(
             require_workspace(ctx, &params)?,
             require_path(&params)?,
@@ -77,11 +81,22 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
             opt_usize(&params, "offsetChars"),
             opt_usize(&params, "limitChars"),
         ).await?),
-        "fs/writeTextFile" => json_ok(codepapr_core::workspace_fs::write::write_text_file(
-            require_workspace(ctx, &params)?,
-            require_path(&params)?,
-            require_string(&params, "content")?,
-        ).await?),
+        "fs/writeTextFile" => {
+            use codepapr_core::workspace_fs::write::{write_text_file, write_text_file_if_memory_unchanged};
+            let workspace = require_workspace(ctx, &params)?;
+            let path = require_path(&params)?;
+            let content = require_string(&params, "content")?;
+            if let Some(expectation) = params.get("expectedMemory").filter(|value| !value.is_null()) {
+                let expected = match expectation.get("content") {
+                    Some(Value::Null) => None,
+                    Some(Value::String(expected)) => Some(expected.clone()),
+                    _ => return Err("expectedMemory.content must be a string or null".to_string()),
+                };
+                json_ok(write_text_file_if_memory_unchanged(workspace, path, content, expected).await?)
+            } else {
+                json_ok(write_text_file(workspace, path, content).await?)
+            }
+        }
         "fs/deleteFile" => json_ok(codepapr_core::workspace_fs::write::delete_workspace_file(
             require_workspace(ctx, &params)?,
             require_path(&params)?,
@@ -348,15 +363,31 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
         }
 
         // ── DB ────────────────────────────────────────────────────────────
-        "db/loadSettings" => json_ok(codepapr_core::db::load_app_settings(Some(&*ctx.secrets))?),
+        "db/loadSettings" => {
+            let fallback = Arc::clone(&ctx.secrets);
+            let settings = tokio::task::spawn_blocking(move || {
+                use codepapr_core::settings_vault::SettingsSecrets;
+                let vault = SettingsSecrets::open()?;
+                codepapr_core::db::load_app_settings(Some(&vault), Some(&*fallback))
+            }).await.map_err(|err| format!("读取设置任务失败: {err}"))??;
+            json_ok(settings)
+        }
         "db/saveSettings" => json_ok(codepapr_core::db::save_app_settings(
-            Some(Arc::clone(&ctx.secrets) as Arc<dyn codepapr_core::db::SecretStorage>),
             require_string(&params, "settingsJson")?,
         ).await?),
         "db/noteRecentWorkspace" => json_ok(codepapr_core::db::note_recent_workspace(require_string(&params, "path")?)?),
         "db/setRecentWorkspaces" => json_ok(codepapr_core::db::set_recent_workspaces(require_string(&params, "workspacesJson")?)?),
         "db/loadCharacters" => json_ok(codepapr_core::db::load_app_characters()?),
         "db/saveCharacters" => json_ok(codepapr_core::db::save_app_characters(require_string(&params, "charactersJson")?)?),
+        "db/loadCharacterActivity" => json_ok(codepapr_core::db::load_character_activity().await?),
+        "db/saveCharacterActivity" => {
+            let expected_revision = opt_i64(&params, "expectedRevision")
+                .ok_or("expectedRevision must be an integer")?;
+            let revision = codepapr_core::db::save_character_activity(
+                require_string(&params, "activityJson")?, expected_revision,
+            ).await?;
+            Ok(json!({ "revision": revision }))
+        }
         "db/loadProjectState" => json_ok(codepapr_core::db::load_project_state(require_workspace(ctx, &params)?)?),
         "db/saveProjectState" => json_ok(codepapr_core::db::save_project_state(
             require_workspace(ctx, &params)?,

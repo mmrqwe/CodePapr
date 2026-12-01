@@ -14,7 +14,6 @@ import type { IAgentResponse, IChatRequest, IChatStreamEvent, IImageContent, IMe
 import { OpenAIProvider, ClaudeProvider, ProviderRequestError, getGlobalFetchFn } from '@codepapr/api';
 import { createId } from '../utils/createId';
 import {
-  cancelExternalAccessRequests,
   isPermissionWaitActive,
   subscribePermissionWait,
 } from '../store/permissionStore';
@@ -341,7 +340,10 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
    *  cancel-tool-request / 会话取消 / agent 销毁时 abort 其 controller，
    *  使工具实现（bash 等）收到 signal 后停止执行——否则工具会在取消后
    *  继续在后台跑完并滞后落地副作用。 */
-  private readonly inflightToolExecutions = new Map<string, AbortController>();
+  private readonly inflightToolExecutions = new Map<string, {
+    requestId: string;
+    controller: AbortController;
+  }>();
   private unsubscribePermissionWait: (() => void) | null = null;
   private permissionWaitActive = false;
   private activeRequestId: string | null = null;
@@ -570,28 +572,15 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
     };
   }
 
-  /** 完整取消：会话 + 全部在飞的 app-agent。destroy() 使用；停止按钮请用 cancelSession()。 */
+  /** 取消当前回合和本实例的 app-agent 请求。 */
   cancel(): void {
-    cancelExternalAccessRequests();
-    const requestId = this.activeRequestId;
-    if (!requestId) return;
-
-    const pending = this.pendingRequests.get(requestId);
-    if (!pending) {
-      this.activeRequestId = null;
-      return;
-    }
-
-    this.cancelSessionCore(requestId, pending);
-
+    this.cancelSession();
     this.cancelAllAppAgents();
   }
 
-  /** 仅取消当前会话回合：停止按钮不能连带杀掉 papr app-agent 的独立运行。
-   *  权限请求同理：只回收无 signal 绑定的排队请求；绑定了工具 AbortSignal
-   *  的请求（可能属于并发的 app-agent 运行）由各自 signal abort 精确回收。 */
+  /** 停止按钮只取消当前回合及其工具和权限请求。 */
   cancelSession(): void {
-    cancelExternalAccessRequests(undefined, { onlyUntracked: true });
+    if (this.destroyed || this.crashed) return;
     const requestId = this.activeRequestId;
     if (!requestId) return;
 
@@ -611,11 +600,7 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
     this.clearCancelTimer();
     this.clearSnapshotTimer();
 
-    // 会话取消同样中止主线程在飞的工具执行（bash 等），旧实现只 cancel
-    // worker 侧的 chat promise，工具继续在后台跑完。
-    // skipAppAgentTools：会话取消不得中止 papr app-agent 运行的工具
-    // （与 cancelSession「不连带杀掉 app-agent」的语义一致）。
-    this.abortInflightTools(undefined, { skipAppAgentTools: true });
+    this.abortInflightTools(requestId);
 
     this.postToWorker({
       type: 'cancel-session',
@@ -695,29 +680,31 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
 
   destroy(): void {
     if (this.destroyed) return;
+    // The sidecar survives a detach. Send cancellation before closing this
+    // transport, using only requests owned by this agent.
+    for (const requestId of this.pendingRequests.keys()) {
+      this.postToWorker({ type: 'cancel-session', requestId });
+    }
+    for (const requestId of this.appAgentRequests.keys()) {
+      this.postToWorker({ type: 'cancel-app-agent', requestId });
+    }
     this.destroyed = true;
-    this.cancel();
     this.clearCancelTimer();
     this.clearHeartbeat();
     this.clearSnapshotTimer();
+    this.abortInflightTools();
     this.abortAllPendingFetches();
     this.unsubscribePermissionWait?.();
     this.unsubscribePermissionWait = null;
     this.rejectAllAppAgentRequests(new Error('Agent was destroyed'));
-    // worker 被直接 terminate 后 cancel ACK 永远不会到达（cancel() 的兜底
-    // 定时器也已被清除）：必须主动 reject 所有 pending chat 请求，否则调用
-    // 方 await 永久挂起。旧实现复用 WorkerCrashError 让崩溃恢复链「重建并
-    // 重跑整个回合」——销毁是用户主动中断（切会话/新建/改设置），重跑会
-    // 重复执行 bash/git commit 等非幂等副作用且用户不可见，必须用独立的
-    // AgentDestroyedError 区分开。
+    // 销毁是用户主动中断，立即结束调用方等待，并阻止崩溃恢复自动重跑。
     const destroyError = new AgentDestroyedError('Agent was destroyed');
     for (const [requestId, pending] of this.pendingRequests) {
       this.flushDeltas(pending);
       pending.reject(destroyError);
       this.pendingRequests.delete(requestId);
+      finalizeSubagentRunsForRequest(requestId);
     }
-    // transport 即将 terminate：该会话在飞的子代理进度帧就此绝迹，清掉残留。
-    finalizeSubagentRunsForSession(this.config.sessionId);
     this.activeRequestId = null;
     this.crashed = true;
     if (typeof document !== 'undefined') {
@@ -877,48 +864,23 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
   }
 
   cancelAppAgent(requestId: string): void {
-    // 只回收无 signal 绑定的排队请求；本次运行自己的权限请求由其工具
-    // signal（下方 abortInflightTools）精确拒绝，其它运行（聊天回合/
-    // 其它 app-agent）的请求不受影响。
-    cancelExternalAccessRequests(undefined, { onlyUntracked: true });
-    this.abortInflightTools(requestId);
-    this.postToWorker({
-      type: 'cancel-app-agent',
-      requestId,
-    } satisfies MainToAgentWorkerMessage);
     const entry = this.appAgentRequests.get(requestId);
-    if (entry) {
-      this.flushAppAgentDeltas(entry);
-      if (entry.timeoutTimer !== null) clearTimeout(entry.timeoutTimer);
-      this.appAgentRequests.delete(requestId);
-      entry.reject(new DOMException('App agent was cancelled', 'AbortError'));
-      this.maybeCleanupDetached();
-    }
+    if (!entry) return;
+    this.abortInflightTools(requestId);
+    this.postToWorker({ type: 'cancel-app-agent', requestId });
+    this.flushAppAgentDeltas(entry);
+    if (entry.timeoutTimer !== null) clearTimeout(entry.timeoutTimer);
+    this.appAgentRequests.delete(requestId);
+    entry.reject(new DOMException('App agent was cancelled', 'AbortError'));
+    this.maybeCleanupDetached();
   }
 
-  /** 中止主线程在飞的工具执行。appAgentRequestId 提供时只中止该 app-agent
-   *  run 发起的工具（toolRequestId 以 `${requestId}:` 开头）。 */
-  private abortInflightTools(
-    appAgentRequestId?: string,
-    options?: { skipAppAgentTools?: boolean },
-  ): void {
-    for (const [toolRequestId, controller] of this.inflightToolExecutions) {
-      if (appAgentRequestId && !toolRequestId.startsWith(`${appAgentRequestId}:`)) {
-        continue;
-      }
-      // app-agent 的工具请求 id 形如 `${appAgentRequestId}:${toolRequestId}`：
-      // 会话取消（skipAppAgentTools）不得中止属于任一 app-agent 运行的工具。
-      if (
-        !appAgentRequestId &&
-        options?.skipAppAgentTools &&
-        [...this.appAgentRequests.keys()].some((reqId) =>
-          toolRequestId.startsWith(`${reqId}:`),
-        )
-      ) {
-        continue;
-      }
+  /** 主线程工具执行及其权限询问随所属请求一起取消。 */
+  private abortInflightTools(requestId?: string): void {
+    for (const [toolRequestId, execution] of this.inflightToolExecutions) {
+      if (requestId !== undefined && execution.requestId !== requestId) continue;
       try {
-        controller.abort();
+        execution.controller.abort();
       } catch {
         // already aborted
       }
@@ -953,6 +915,8 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
       message.type === 'harness-pong'
       || message.type === 'harness-ready'
       || message.type === 'harness-event'
+      || message.type === 'harness-memory-request'
+      || message.type === 'harness-memory-finished'
     ) {
       return;
     }
@@ -1076,7 +1040,10 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
         this.armAppAgentIdleTimer(message.requestId);
       }
       if (message.phase === 'start') {
-        this.inflightToolExecutions.set(message.toolRequestId, new AbortController());
+        this.inflightToolExecutions.set(message.toolRequestId, {
+          requestId: message.requestId,
+          controller: new AbortController(),
+        });
       } else {
         this.inflightToolExecutions.delete(message.toolRequestId);
       }
@@ -1084,10 +1051,10 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
     }
 
     if (message.type === 'cancel-tool-request') {
-      const controller = this.inflightToolExecutions.get(message.toolRequestId);
-      if (controller) {
+      const execution = this.inflightToolExecutions.get(message.toolRequestId);
+      if (execution?.requestId === message.requestId) {
         try {
-          controller.abort();
+          execution.controller.abort();
         } catch {
           // already aborted
         }
@@ -1181,7 +1148,10 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
       }
 
       const toolController = new AbortController();
-      this.inflightToolExecutions.set(message.toolRequestId, toolController);
+      this.inflightToolExecutions.set(message.toolRequestId, {
+        requestId: message.requestId,
+        controller: toolController,
+      });
 
       // Prefer matching by tool-call id (robust even for concurrent identical
       // calls); fall back to name+arguments for older paths without an id.

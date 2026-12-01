@@ -85,7 +85,7 @@ import {
 } from './contextSurfaceStore';
 import { runPreCompactCurator, scheduleDeliveryCuratorForTurn } from './memoryTurnPipeline';
 import { applyEpochCompaction } from './epochCompaction';
-import { loadMemorySectionForPrompt } from '../../utils/memoryFile';
+import { createSessionProjectMemoryReader, resetSessionProjectMemory } from './sessionProjectMemory';
 import type { MidLoopCompactionCommit } from '../../agent/agentWorkerProtocol';
 import { loadSessionMessages, waitForPendingProjectStateSave } from '../../utils/projectStorage';
 import { runVerifierSubagent } from '../../utils/verifierRunner';
@@ -125,6 +125,7 @@ import {
   buildAgentRuntimeUserPrompt,
   buildAgentSessionBootstrapPrompt,
   buildProjectGraphBootstrapSummary,
+  captureSessionCharacterPrompt,
 } from './promptBuilders';
 import { useAppRuntimeStore } from '../appRuntimeStore';
 import {
@@ -155,7 +156,7 @@ const CRASH_RECOVERY_MAX_WORKER_RETRIES = 3;
 const CRASH_RECOVERY_RETRY_DELAYS_MS = [200, 500, 1000];
 const CRASH_RECOVERY_VISIBLE_WAIT_MS = 30_000;
 
-/** 重试状态里的次数展示：流层默认无限重试时 maxRetries 缺省，只显示已试次数。 */
+/** 未上报重试上限时，只显示已试次数。 */
 function formatRetryCounter(attempt: number, maxRetries?: number): string {
   return maxRetries === undefined ? `${attempt}` : `${attempt}/${maxRetries}`;
 }
@@ -194,6 +195,7 @@ function currentTodoDigest(sessionId: string | null): string | undefined {
 /** 切工作区：放下在飞守卫。旧回合的 finally 也会再清一次，幂等。 */
 export function resetSendMessageWorkspaceGuards(): void {
   compactCheckpointInFlight = false;
+  resetSessionProjectMemory();
 }
 
 function extractFilePathsFromToolInvocations(
@@ -980,7 +982,8 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
           // 在此阶段没有在飞的 agent 请求可取消，只能递增 _stopRequestedSeq；
           // 本回合在每次前置 await 之后检查序号变化即抛 AbortError 终止。
           const ensureNotStopped = () => {
-            if (get()._stopRequestedSeq !== stopSeqAtStart) {
+            const current = get();
+            if (current._stopRequestedSeq !== stopSeqAtStart || current.workspacePath !== workspacePath) {
               throw new DOMException('Turn was cancelled', 'AbortError');
             }
           };
@@ -1046,6 +1049,9 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             optimisticSid = get().activeSessionId!;
           }
           turnSessionId = optimisticSid;
+          const characterPrompt = captureSessionCharacterPrompt(
+            normalizedSettings, get().sessions, optimisticSid, mode,
+          );
           const _userMsgId = createId();
           userMsg = {
             id: _userMsgId,
@@ -1112,8 +1118,8 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             if (err instanceof DOMException && err.name === 'AbortError') throw err;
             // Cache not available - proceed without
           }
-          const memorySection = workspacePath
-            ? (await waitForStartupRead(loadMemorySectionForPrompt(workspacePath))) ?? undefined
+          const memorySection = workspacePath && normalizedSettings.agentToolProfile !== 'minimal'
+            ? await waitForStartupRead(createSessionProjectMemoryReader(workspacePath, optimisticSid)())
             : undefined;
           ensureNotStopped();
           let mcpToolDefinitions: IToolDefinition[] = [];
@@ -1224,6 +1230,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             mcpToolMappings,
             rulesSection,
             memorySection,
+            characterPrompt,
             projectGraphSummary: subagentProjectGraphSummary,
             customPrompt: normalizedSettings.systemPrompt,
             lang: normalizedSettings.lang,
@@ -1293,6 +1300,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             memorySection,
             pluginsSection,
             mode,
+            characterPrompt,
           );
           // Inject the per-turn (memory-containing) bootstrap so the main agent's
           // log[0] actually carries the current MEMORY.md. The factory prefers
@@ -1312,6 +1320,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             workspacePath,
             input: effectiveInput,
             todoDigest: currentTodoDigest(optimisticSid),
+            characterPrompt,
           });
           // 创建是回合级事件：这条用户消息开启一次 `todo` 工具的 tasks 创建
           // 窗口（首次成功创建即消耗）。追加消息同样各有一次窗口；是否使用
@@ -1594,6 +1603,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
           armStoreIdle();
           await yieldBeforeAgentPass();
 
+          let passStartedTools = false;
           const runAgentPass = async (
             passInput: string,
             passImages?: import('@codepapr/types').IImageContent[],
@@ -1601,6 +1611,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
           ) => {
             ensureNotStopped();
             agentPassStarted = true;
+            passStartedTools = false;
             armStoreIdle();
             // 本次 pass 的耗时累加器：崩溃恢复会重跑整个 pass，事件也会重新
             // 发射，因此按 pass 重置、按回合（turn）累加，避免重试路径重复计数。
@@ -1608,6 +1619,9 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             passToolRuntimeMs = 0;
             const response = await agent!.chat(passInput, (event) => {
               armStoreIdle();
+              if (event.type === 'tool-call-start' || event.type === 'tool-call-end') {
+                passStartedTools = true;
+              }
               if (event.type === 'assistant-round-start') {
                 if (!assistantMessageId) return;
 
@@ -1763,7 +1777,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
                 if (event.type === 'stream-restart') {
                   // 流中断后整段重试：上一轮已推送的增量作废，必须先清空，
                   // 否则新一轮增量会与之重复拼接（LLM 流无法断点续传）。
-                  // maxRetries 缺省 = 无限重试，状态只显示已重试次数。
+                  // 未上报上限时，状态只显示已重试次数。
                   return {
                     ...message,
                     content: '',
@@ -1910,10 +1924,8 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
           };
 
           /**
-           * 崩溃恢复执行器：运行时崩溃绝不向用户表现为「报错停止」。
-           * 链：重建 sidecar/Worker 重试（≤3 次；Worker 回退才等页面可见）→
-           * 仍崩则降级主线程 Agent 跑完本回合 → 仅当主线程也失败才向上抛。
-           * AbortError（用户取消）立即终止。
+           * 工具启动前可以重建并重试。工具一旦启动，运行时崩溃后不能确认
+           * 其副作用是否已经完成，保留记录并停止本次执行。
            */
           const runWithCrashRecovery = async (
             passInput: string,
@@ -1930,11 +1942,22 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
               }
               return runAgentPass(passInput, passImages, passUserMessageId);
             };
+            const requireReplayableCrash = (error: unknown): void => {
+              if (!(error instanceof WorkerCrashError)) throw error;
+              if (passStartedTools) {
+                const message = normalizedSettings.lang === 'en'
+                  ? 'A tool had already started. Check its result before continuing.'
+                  : normalizedSettings.lang === 'zh-TW'
+                    ? '已有工具開始執行，請確認執行結果後繼續。'
+                    : '已有工具开始执行，请确认执行结果后继续。';
+                throw new WorkerCrashError(message, error.detail ?? error.message);
+              }
+            };
 
             try {
               return await runPass();
             } catch (error) {
-              if (!(error instanceof WorkerCrashError)) throw error;
+              requireReplayableCrash(error);
             }
 
             for (let attempt = 1; attempt <= CRASH_RECOVERY_MAX_WORKER_RETRIES; attempt++) {
@@ -1949,7 +1972,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
               try {
                 return await runPass();
               } catch (retryError) {
-                if (!(retryError instanceof WorkerCrashError)) throw retryError;
+                requireReplayableCrash(retryError);
               }
             }
 
@@ -2329,7 +2352,7 @@ export function createSendMessage(set: StoreSet, get: StoreGet): AgentActions['s
             if (error instanceof DOMException && error.name === 'AbortError') {
               throw error;
             }
-            if (!shouldFallbackToPrimaryModel(error, route, normalizedSettings)) {
+            if (passStartedTools || !shouldFallbackToPrimaryModel(error, route, normalizedSettings)) {
               throw error;
             }
 

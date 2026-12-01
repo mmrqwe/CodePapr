@@ -13,13 +13,14 @@ import type { WorkMode } from '../../utils/agentPrompts';
 import { buildEffectiveContextMessages } from '../../utils/contextCompaction';
 import { SESSION_BOOTSTRAP_MESSAGE_ID } from '../../utils/contextSurface';
 export { buildAgentRuntimeSystemPrompt } from '../../utils/runtimeSystemPrompt';
-import type { Lang, Settings, UIMessage } from './types';
-import { getActiveCharacter } from '../charactersStore';
+import type { Lang, SessionMeta, Settings, UIMessage } from './types';
+import { getActiveCharacter, getCharacterById } from '../charactersStore';
 import {
   buildCharacterSystemPrompt,
   effectiveCharacterInteractionMode,
   expandCharacterMacros,
   sanitizeCachePrompt,
+  type CharacterProfile,
 } from '../../utils/characterTypes';
 import { useAppRuntimeStore } from '../appRuntimeStore';
 import {
@@ -170,6 +171,43 @@ export function buildProjectGraphBootstrapSummary(
   return lines.join('\n');
 }
 
+export interface CharacterPromptSnapshot {
+  readonly prompt: string;
+  readonly roleplay: boolean;
+  readonly postHistory: string;
+}
+
+function renderCharacterPrompt(character: CharacterProfile | null, mode: WorkMode): CharacterPromptSnapshot | null {
+  if (!character) return null;
+  return {
+    prompt: buildCharacterSystemPrompt(character, mode),
+    roleplay: effectiveCharacterInteractionMode(character, mode) === 'roleplay',
+    postHistory: sanitizeCachePrompt(expandCharacterMacros(character.postHistoryInstructions.trim(), {
+      char: character.name,
+    })),
+  };
+}
+
+export function captureSessionCharacterPrompt(
+  settings: Settings,
+  sessions: readonly SessionMeta[],
+  sessionId: string,
+  mode: WorkMode,
+): CharacterPromptSnapshot | null {
+  if (!settings.experimentalCharacters) return null;
+  const characterId = sessions.find((session) => session.id === sessionId)?.activeCharacterId;
+  return renderCharacterPrompt(getCharacterById(characterId), mode);
+}
+
+function resolveCharacterPrompt(
+  settings: Settings,
+  mode: WorkMode,
+  snapshot: CharacterPromptSnapshot | null | undefined,
+): CharacterPromptSnapshot | null {
+  if (!settings.experimentalCharacters) return null;
+  return snapshot === undefined ? renderCharacterPrompt(getActiveCharacter(), mode) : snapshot;
+}
+
 export function buildAgentSessionBootstrapPrompt(
   settings: Settings,
   workspacePath: string,
@@ -177,6 +215,7 @@ export function buildAgentSessionBootstrapPrompt(
   memorySection?: string,
   pluginsSection?: string,
   workMode: WorkMode = 'agent',
+  characterPrompt?: CharacterPromptSnapshot | null,
 ): string {
   const lang = settings.lang ?? 'zh-CN';
   const customPromptSection = (settings.systemPrompt ?? '').trim();
@@ -200,14 +239,11 @@ export function buildAgentSessionBootstrapPrompt(
     customPromptSection: customPromptSection || undefined,
     toolSurfaceSection: minimalSurface ? buildMinimalToolSurfaceSection(lang) : undefined,
   });
-  const activeCharacter = settings.experimentalCharacters ? getActiveCharacter() : null;
-  if (!activeCharacter) return bootstrap;
-  const characterPrompt = buildCharacterSystemPrompt(activeCharacter, workMode);
-  if (!characterPrompt) return bootstrap;
+  const character = resolveCharacterPrompt(settings, workMode, characterPrompt);
+  if (!character?.prompt) return bootstrap;
 
-  const isRoleplay = effectiveCharacterInteractionMode(activeCharacter, workMode) === 'roleplay';
   const heading = lang === 'en' ? '## Character' : lang === 'zh-TW' ? '## 角色人設' : '## 角色人设';
-  const hint = isRoleplay
+  const hint = character.roleplay
     ? lang === 'en'
       ? 'The following character is enabled in roleplay format for this Agent session: replies follow its Roleplay Format convention (stage directions in *asterisks*, spoken lines as plain text). Code fences, tools, and engineering duties are unchanged.'
       : lang === 'zh-TW'
@@ -218,7 +254,7 @@ export function buildAgentSessionBootstrapPrompt(
       : lang === 'zh-TW'
         ? '以下為回覆使用者時的人設疊加，不改變工具與工程職責。'
         : '以下为回复用户时的人设叠加，不改变工具与工程职责。';
-  return [bootstrap, '', heading, hint, '', characterPrompt].join('\n');
+  return [bootstrap, '', heading, hint, '', character.prompt].join('\n');
 }
 
 export function buildAgentRuntimeUserPrompt(params: {
@@ -227,6 +263,7 @@ export function buildAgentRuntimeUserPrompt(params: {
   workspacePath: string;
   input: string;
   todoDigest?: string;
+  characterPrompt?: CharacterPromptSnapshot | null;
 }): string {
   // 项目结构概览与项目诊断不再注入每轮 user prompt（大项目下每轮数万 token
   // 且位于请求尾部无法命中前缀缓存）；由 agent 通过 graph / diagnostics 工具按需获取。
@@ -237,12 +274,7 @@ export function buildAgentRuntimeUserPrompt(params: {
     lang: params.settings.lang ?? 'zh-CN',
     todoDigest: params.todoDigest,
   });
-  const character = params.settings.experimentalCharacters ? getActiveCharacter() : null;
-  const postHistory = character?.postHistoryInstructions.trim() ?? '';
-  if (!character || !postHistory) return userPrompt;
-  const expanded = sanitizeCachePrompt(
-    expandCharacterMacros(postHistory, { char: character.name })
-  );
-  if (!expanded) return userPrompt;
-  return `${userPrompt}\n\n## Post-History Instructions\n${expanded}`;
+  const character = resolveCharacterPrompt(params.settings, params.mode, params.characterPrompt);
+  if (!character?.postHistory) return userPrompt;
+  return `${userPrompt}\n\n## Post-History Instructions\n${character.postHistory}`;
 }

@@ -2,7 +2,9 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use codepapr_core::shared::home_dir;
+use tauri_plugin_dialog::DialogExt;
 
 /// 把文本内容写入用户在保存对话框中选择的路径（主题 JSON 等导出用途）。
 ///
@@ -23,6 +25,56 @@ pub fn export_text_file(
     let policy = codepapr_core::db::load_external_access_policy().unwrap_or_default();
     validate_export_target_with_policy(&target, workspace_path.as_deref(), &policy)?;
     write_export_target(&target, content.as_bytes())
+}
+
+#[tauri::command]
+pub async fn export_media_file(
+    window: tauri::WebviewWindow,
+    kind: String,
+    content: String,
+    title: String,
+) -> Result<bool, String> {
+    if content.len() > 28_000_000 {
+        return Err("Media file is too large".into());
+    }
+    let bytes = STANDARD.decode(content).map_err(|_| "Invalid media data")?;
+    let (extension, file_name) = match kind.as_str() {
+        "image" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => ("png", "openai-image.png"),
+        "speech"
+            if bytes.starts_with(b"ID3")
+                || matches!(bytes.as_slice(), [0xff, second, ..] if second & 0xe0 == 0xe0) =>
+        {
+            ("mp3", "openai-speech.mp3")
+        }
+        _ => return Err("Invalid media format".into()),
+    };
+
+    // Resolve the path in the native dialog. The renderer cannot supply a destination.
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title(title)
+        .set_file_name(file_name)
+        .add_filter(extension.to_ascii_uppercase(), &[extension])
+        .save_file(move |path| {
+            let _ = sender.send(path);
+        });
+    let Some(path) = receiver.await.map_err(|_| "Save dialog closed")? else {
+        return Ok(false);
+    };
+    let target = path.into_path().map_err(|e| e.to_string())?;
+    if !target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+    {
+        return Err("The file extension does not match the media format".into());
+    }
+    reject_dangerous_segments(&target)?;
+    write_export_target(&target, &bytes)?;
+    Ok(true)
 }
 
 /// 静态拒绝危险段：空路径、`..`、任意隐藏目录/隐藏文件。
@@ -48,9 +100,7 @@ fn reject_dangerous_segments(target: &Path) -> Result<(), String> {
 /// 规范化目录（目标父目录可能尚不存在：向上找最近已存在祖先再拼回）。
 fn resolve_dir(dir: &Path) -> Result<PathBuf, String> {
     if dir.exists() {
-        return dir
-            .canonicalize()
-            .map_err(|e| format!("导出目录无效: {e}"));
+        return dir.canonicalize().map_err(|e| format!("导出目录无效: {e}"));
     }
     let mut existing = dir.to_path_buf();
     let mut suffix: Vec<std::ffi::OsString> = Vec::new();
@@ -123,8 +173,8 @@ fn validate_export_target_with_policy(
 
     // 目标已存在：按规范化路径复核（防符号链接指向白名单外）。
     if target.exists() {
-        let canon_target = std::fs::canonicalize(target)
-            .map_err(|e| format!("导出目标无效: {e}"))?;
+        let canon_target =
+            std::fs::canonicalize(target).map_err(|e| format!("导出目标无效: {e}"))?;
         let still_inside = allowed_roots.iter().any(|root| {
             let canon_root = match root.canonicalize() {
                 Ok(c) => c,
@@ -143,7 +193,9 @@ fn validate_export_target_with_policy(
 fn write_export_target(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = target.parent().unwrap_or(Path::new(""));
     let base = if parent.exists() {
-        parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf())
+        parent
+            .canonicalize()
+            .unwrap_or_else(|_| parent.to_path_buf())
     } else {
         resolve_dir(parent)?
     };
@@ -172,9 +224,11 @@ mod tests {
     fn rejects_hidden_paths() {
         assert!(check(&home().join(".zshrc"), None).is_err());
         assert!(check(&home().join(".ssh").join("config.txt"), None).is_err());
-        assert!(
-            check(&home().join("Desktop").join(".hidden-dir").join("a.json"), None).is_err()
-        );
+        assert!(check(
+            &home().join("Desktop").join(".hidden-dir").join("a.json"),
+            None
+        )
+        .is_err());
     }
 
     #[test]

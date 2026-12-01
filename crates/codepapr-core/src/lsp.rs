@@ -26,6 +26,7 @@ use crate::lsp_managed_tools::{
 use crate::shared::{child_reap_timeout, read, run_blocking_workspace_task, write};
 
 const LSP_STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
+const JAVA_LSP_STARTUP_TIMEOUT: Duration = Duration::from_secs(25);
 // 常规语义请求（hover/definition/references/rename/...）单独用更长的超时：大型项目里
 // rust-analyzer/clangd/JDTLS 首次索引期间响应经常超过 8 秒，复用启动超时会把"健康但繁忙"
 // 的 server 误判为无响应。
@@ -1471,7 +1472,12 @@ fn spawn_server_candidate(
     if let Some(opts) = initialization_options {
         init_params["initializationOptions"] = opts.clone();
     }
-    send_request(&mut server, "initialize", init_params, LSP_STARTUP_TIMEOUT)?;
+    let startup_timeout = if server_family == "java" {
+        JAVA_LSP_STARTUP_TIMEOUT
+    } else {
+        LSP_STARTUP_TIMEOUT
+    };
+    send_request(&mut server, "initialize", init_params, startup_timeout)?;
     send_notification(&server, "initialized", json!({}))?;
     if let Some(opts) = initialization_options {
         // workspace/didChangeConfiguration 的 params 必须是 { settings: ... } 形式，

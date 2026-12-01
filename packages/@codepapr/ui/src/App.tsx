@@ -8,6 +8,7 @@ import { useAppRuntimeStore } from './store/appRuntimeStore';
 import { usePermissionStore as usePaprPermissionStore } from './papr/permissionStore';
 import { selectDockedPluginId } from './papr/pluginSurface';
 import { useCharactersStore } from './store/charactersStore';
+import { startCharacterActivityScheduler, useCharacterActivityStore } from './store/characterActivityStore';
 import { pushDebugLog } from './store/debugLogStore';
 import { registerSettingsFlushListener } from './utils/settingsFlush';
 import {
@@ -53,6 +54,22 @@ function basename(path: string): string {
 
 type MainTab = 'chat' | 'code';
 
+// A held Web Lock keeps Chromium from suspending a hidden document with work
+// scheduled. The SQLite claim still owns dispatch across windows and processes.
+function keepCharacterActivityClock(): (() => void) | undefined {
+  if (!navigator.locks) return;
+  const controller = new AbortController();
+  const release = new Promise<void>((resolve) => {
+    controller.signal.addEventListener('abort', () => resolve(), { once: true });
+  });
+  void navigator.locks.request(
+    'codepapr-character-activity',
+    { mode: 'shared', signal: controller.signal },
+    () => release,
+  ).catch(() => undefined);
+  return () => controller.abort();
+}
+
 export default function App() {
   const {
     loadSettings,
@@ -81,6 +98,9 @@ export default function App() {
   const openBrowserPanel = useBrowserViewStore((state) => state.openPanel);
   const openedAppId = useAppRuntimeStore((state) => state.openedAppId);
   const pendingPermission = usePermissionStore((state) => state.pendingRequest);
+  const hasEnabledCharacterActivity = useCharacterActivityStore((state) =>
+    Object.values(state.activities).some((activity) => activity.enabled),
+  );
   const pendingMcpConfirm = useMcpConfirmStore((state) => state.pendingConfirm);
   const dockedPluginId = useAppRuntimeStore((state) =>
     selectDockedPluginId({
@@ -142,6 +162,18 @@ export default function App() {
       void disposeMcpConfirmListener();
     };
   }, [loadSettings]);
+
+  useEffect(() => {
+    if (settingsLoaded && settings.experimentalCharacters) {
+      return startCharacterActivityScheduler();
+    }
+  }, [settingsLoaded, settings.experimentalCharacters]);
+
+  useEffect(() => {
+    if (settings.experimentalCharacters && hasEnabledCharacterActivity) {
+      return keepCharacterActivityClock();
+    }
+  }, [settings.experimentalCharacters, hasEnabledCharacterActivity]);
 
   useAppThemeBoot(settingsLoaded);
 

@@ -12,6 +12,7 @@ import {
   resolveToolContextOverrides,
   runSubagentSession,
   ToolRegistry,
+  DESKTOP_CONTROL_TOOL_NAME,
   filterToolsForAgent,
   buildTaskToolDefinition,
   MERGE_TOOL_DEFINITIONS,
@@ -91,7 +92,7 @@ interface ToolResponseWaiter {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer?: ReturnType<typeof setTimeout>;
-  timeoutMs: number;
+  armTimer: () => void;
 }
 
 const toolResponseWaiters = new Map<string, ToolResponseWaiter>();
@@ -161,6 +162,7 @@ let nextCompactionRequestId = 0;
 // 子代理预算；放宽到 20 分钟，避免「重连中」的子代理被墙钟误杀。
 const SUBAGENT_WALL_CLOCK_TIMEOUT_MS = 1_200_000;
 let permissionWaitActive = false;
+const permissionWaitRequests = new Set<string | undefined>();
 
 let cachedSettings: WorkerAgentSettings | null = null;
 let cachedToolDefinitions: IToolDefinition[] = [];
@@ -698,25 +700,22 @@ async function requestToolExecution(
         if (waiter.timer !== undefined) clearTimeout(waiter.timer);
         reject(error);
       },
-      timeoutMs,
-    };
-    const armTimer = () => {
-      if (permissionWaitActive) return;
-      waiter.timer = setTimeout(() => {
-        toolResponseWaiters.delete(toolRequestId);
-        // IPC 超时同样通知主线程中止工具执行（杀 bash 进程等）——旧实现
-        // 只 reject 本地 waiter，主线程的工具会继续跑完、副作用滞后落地。
-        postMessageToMain({
-          type: 'cancel-tool-request',
-          requestId,
-          toolRequestId,
-        } satisfies AgentWorkerToMainMessage);
-        reject(new Error(`工具 IPC 超时: ${toolName} (${timeoutMs / 1000}s)`));
-      }, timeoutMs);
+      armTimer: () => {
+        if (permissionWaitActive || waiter.timer !== undefined) return;
+        waiter.timer = setTimeout(() => {
+          toolResponseWaiters.delete(toolRequestId);
+          postMessageToMain({
+            type: 'cancel-tool-request',
+            requestId,
+            toolRequestId,
+          } satisfies AgentWorkerToMainMessage);
+          reject(new Error(`工具 IPC 超时: ${toolName} (${timeoutMs / 1000}s)`));
+        }, timeoutMs);
+      },
     };
 
     toolResponseWaiters.set(toolRequestId, waiter);
-    armTimer();
+    waiter.armTimer();
   });
 
   try {
@@ -748,9 +747,16 @@ async function requestToolExecution(
   }
 }
 
-function setPermissionWaitActive(waiting: boolean): void {
-  permissionWaitActive = waiting;
-  if (waiting) {
+function setPermissionWaitActive(waiting: boolean, requestId?: string): void {
+  // Desktop WebView permission state has no ID. Hosted tools signal each
+  // independent permission request and may have several pending at once.
+  if (waiting) permissionWaitRequests.add(requestId);
+  else permissionWaitRequests.delete(requestId);
+  const next = permissionWaitRequests.size > 0;
+  if (permissionWaitActive === next) return;
+
+  permissionWaitActive = next;
+  if (next) {
     for (const waiter of toolResponseWaiters.values()) {
       if (waiter.timer !== undefined) {
         clearTimeout(waiter.timer);
@@ -758,13 +764,7 @@ function setPermissionWaitActive(waiting: boolean): void {
       }
     }
   } else {
-    for (const [toolRequestId, waiter] of toolResponseWaiters) {
-      if (waiter.timer !== undefined) continue;
-      waiter.timer = setTimeout(() => {
-        toolResponseWaiters.delete(toolRequestId);
-        waiter.reject(new Error(`工具 IPC 超时 (${waiter.timeoutMs / 1000}s)`));
-      }, waiter.timeoutMs);
-    }
+    for (const waiter of toolResponseWaiters.values()) waiter.armTimer();
   }
 }
 
@@ -920,6 +920,7 @@ async function runSubagent(
   abortSignal?: AbortSignal
 ): Promise<SubagentSessionResult> {
   const registry = createRegistry(requestId, payload, false, currentDepth);
+  registry.unregister(DESKTOP_CONTROL_TOOL_NAME);
   const tools = filterToolsForAgent(registry.getAll(), definition.tools);
   const s = payload.settings;
 
@@ -1849,6 +1850,7 @@ function dispatchWorkerMessage(message: MainToAgentWorkerMessage): void {
     message.type === 'harness/ping'
     || message.type === 'harness/init'
     || message.type === 'harness/run'
+    || message.type === 'harness/memory-response'
   ) {
     return;
   }
@@ -1859,7 +1861,7 @@ function dispatchWorkerMessage(message: MainToAgentWorkerMessage): void {
   }
 
   if (message.type === 'permission-wait') {
-    setPermissionWaitActive(message.waiting);
+    setPermissionWaitActive(message.waiting, message.requestId);
     return;
   }
 

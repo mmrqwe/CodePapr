@@ -382,6 +382,8 @@ In `tauri.conf.json`, `codepapr-server` is an `externalBin` and `agent-runtime.m
 
 Desktop packaging now auto-cleans leftover `.dmg` / `rw.*.dmg` artifacts in `target/*/bundle/macos` and `target/*/bundle/dmg` before `tauri build`, preventing contamination from previous failed or interrupted builds. After a successful build, the final runtime files and installers are synced from Tauri's default target directory to the repo root `Release/` directory as the unified output directory.
 
+The Windows MSI includes language tools and downloads WebView2 only when needed. For a fully offline package, pass the [Windows offline configuration](../packages/@codepapr/ui/src-tauri/tauri.windows-offline.conf.json) to `--config`.
+
 ### 7.4 Pre-Release Manual Check Suggestions
 
 Before releasing, confirm:

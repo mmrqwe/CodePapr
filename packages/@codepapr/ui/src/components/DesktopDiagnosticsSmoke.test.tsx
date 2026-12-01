@@ -221,10 +221,15 @@ async function runWorkspaceCommand(params: {
       timedOut: false,
     };
   }
-  const command = process.platform === 'win32' && params.command === 'npm' ? 'npm.cmd' : params.command;
+  const npmOnWindows = process.platform === 'win32' && params.command === 'npm';
+  const npmCli = process.env.npm_execpath ?? path.join(
+    path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'
+  );
+  const command = npmOnWindows ? process.execPath : params.command;
+  const args = npmOnWindows ? [npmCli, ...params.args] : params.args;
 
   return await new Promise<ProjectDiagnosticsCommandResult>((resolve, reject) => {
-    const child = spawn(command, params.args, {
+    const child = spawn(command, args, {
       cwd: params.workspacePath,
       env: process.env,
       stdio: ['ignore', 'pipe', 'pipe'],

@@ -5,8 +5,8 @@ use base64::Engine;
 use serde::Serialize;
 
 use crate::shared::{
-    parse_workspace_path_input, relative_string, resolve_existing_path,
-    run_blocking_workspace_task, PathLocationInput,
+    canonical_workspace, parse_workspace_path_input, path_is_same_or_child, relative_string,
+    resolve_existing_path, run_blocking_workspace_task, PathLocationInput,
 };
 
 use super::types::{ReadFileResult, ReadImageFileResult, ReadWindow};
@@ -14,6 +14,71 @@ use super::{
     DEFAULT_ANCHORED_CONTEXT_LINES, DEFAULT_MAX_READ_BYTES, MAX_RANGE_SOURCE_BYTES, MAX_READ_BYTES,
     MAX_READ_CONTEXT_LINES,
 };
+
+/// Read a full project memory document, returning None only for a missing path.
+/// A partial read must never be used as the base for prompts or conditional writes.
+pub async fn read_memory_file(
+    workspace_path: String,
+    audit_log: bool,
+) -> Result<Option<String>, String> {
+    run_blocking_workspace_task(move || read_memory_file_impl(&workspace_path, audit_log)).await
+}
+
+pub(crate) fn read_memory_file_impl(
+    workspace_path: &str,
+    audit_log: bool,
+) -> Result<Option<String>, String> {
+    const MAX_BYTES: usize = 64_000;
+    let workspace = canonical_workspace(workspace_path)?;
+    let (directories, name): (&[&str], _) = if audit_log {
+        (&[".CodePapr", "logs"], "memory-curator.log")
+    } else {
+        (&[".CodePapr"], "MEMORY.md")
+    };
+    let mut target = workspace.clone();
+    for part in directories {
+        target.push(part);
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err("Invalid project memory directory".into()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(format!("Could not access project memory directory: {err}")),
+        }
+    }
+    target.push(name);
+    let mut metadata = fs::symlink_metadata(&target);
+    if !audit_log
+        && matches!(&metadata, Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+        && crate::db::migrate_existing_legacy_project_memory(&workspace)?
+    {
+        metadata = fs::symlink_metadata(&target);
+    }
+    match metadata {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err("Invalid project memory file".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("Could not access project memory file: {err}")),
+    }
+    let target = fs::canonicalize(target)
+        .map_err(|err| format!("Could not resolve project memory file: {err}"))?;
+    if !path_is_same_or_child(&target, &workspace) {
+        return Err("Project memory is outside the workspace".into());
+    }
+    let file =
+        fs::File::open(&target).map_err(|err| format!("Could not open project memory file: {err}"))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("Could not read project memory file: {err}"))?;
+    if bytes.len() > MAX_BYTES {
+        return Err(format!("Project memory exceeds {MAX_BYTES} bytes"));
+    }
+    let text = decode_text_bytes(bytes)?;
+    if text.len() > MAX_BYTES {
+        return Err(format!("Decoded project memory exceeds {MAX_BYTES} bytes"));
+    }
+    Ok(Some(text))
+}
 
 pub async fn read_text_file(
     workspace_path: String,

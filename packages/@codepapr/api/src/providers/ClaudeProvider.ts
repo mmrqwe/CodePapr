@@ -497,14 +497,10 @@ export class ClaudeProvider extends BaseLLMProvider {
       },
       {
         signal,
-        // undefined = 无限重试：可重试故障不终止回合。
         maxRetries: this.config.streamMaxRetries,
         retryDelayMs: this.config.streamRetryDelayMs,
-        onRetry: (attempt, err) => {
-          // 无论是否已有输出都发 stream-restart：让 UI 状态可见，也让上层
-          // idle 看门狗看到活动。无输出时清空操作是幂等的。maxRetries 缺省
-          // （无限重试）——可重试故障不终止回合。
-          onEvent({ type: 'stream-restart', attempt, maxRetries: this.config.streamMaxRetries });
+        onRetry: (attempt, err, maxRetries) => {
+          onEvent({ type: 'stream-restart', attempt, maxRetries });
           log.warn('LLM stream interrupted, retrying', {
             model: payload.model,
             attempt,

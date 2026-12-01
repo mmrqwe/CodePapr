@@ -246,13 +246,26 @@ describe('Agent round-start context budget decision (PR2)', () => {
     expect((handler.mock.calls[0] as unknown[])[1]).toBe('token-limit');
   });
 
-  it('v4：provider 实测对账——续写前实测超触发线也不换 epoch（保住已合并的部分输出），续写照常发出', async () => {
+  it('没有有效 usage 时仍按本地历史与工具结果估算压缩预算', async () => {
+    const handler = vi.fn(async () => COMPACTION_RESULT);
+    const chat = vi.fn<ILLMProvider['chat']>()
+      .mockResolvedValueOnce({ ...bigOutputToolResponse('t0'), usage: { input_tokens: 0, output_tokens: 10 } })
+      .mockResolvedValueOnce(okResponse('compacted'));
+    const { agent } = buildAgent({
+      provider: buildProvider(chat),
+      compactionHandler: handler,
+      tools: [{ def: makeToolDefinition('read'), handler: () => 'x'.repeat(3_200) }],
+    });
+
+    await expect(agent.chat('x'.repeat(1_200))).resolves.toMatchObject({ content: 'compacted' });
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('续写前实测超触发线时保留已合并的输出，照常续写', async () => {
     const handler = vi.fn(async () => COMPACTION_RESULT);
     const big = 'x'.repeat(500);
     // 两轮工具调用后第三轮 finishReason=length 触发续写，usage 实测 900 >
-    // 触发线 800：mid-loop 压缩会毁掉内存里已合并的 partial，续写路径只做
-    // reject 判断（未超硬上限不 reject），照常发续写请求；真超限由 provider
-    // overflow 的 emergency-compact 恢复兜底。
+    // 触发线 800。续写保留内存里已合并的输出，真超限由 provider 回复触发恢复。
     const chat = vi.fn<ILLMProvider['chat']>()
       .mockResolvedValueOnce(bigOutputToolResponse('t0'))
       .mockResolvedValueOnce(bigOutputToolResponse('t1'))

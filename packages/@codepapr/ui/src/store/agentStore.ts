@@ -89,6 +89,7 @@ import {
   buildAgentRuntimeSystemPrompt,
   buildAgentSessionBootstrapPrompt,
   buildProjectGraphBootstrapSummary,
+  captureSessionCharacterPrompt,
 } from './internals/promptBuilders';
 import {
   buildAgentSessionParts,
@@ -101,6 +102,7 @@ import { handleWorkspaceMutation } from './internals/backgroundDiagnostics';
 import { createSendMessage, invalidateAgentHandle, isTurnInFlight, resetSendMessageWorkspaceGuards } from './internals/sendMessage';
 import { resetWorkspaceEphemeralState } from './internals/workspaceEphemeralReset';
 import { loadMemorySectionForPrompt } from '../utils/memoryFile';
+import { createSessionProjectMemoryReader } from './internals/sessionProjectMemory';
 import { finalizeCancelledToolInvocations } from './internals/messageMutators';
 import { useGoalStore } from './goalStore';
 import { upsertRecentWorkspace, sortRecentWorkspaces } from './internals/recentWorkspaces';
@@ -364,6 +366,7 @@ async function ensureAgentForAppInternal(
   if (!sessionId) {
     throw new Error('无法初始化会话');
   }
+  const characterPrompt = captureSessionCharacterPrompt(normalizedSettings, get().sessions, sessionId, 'app');
 
   let memorySection: string | undefined;
   try {
@@ -394,6 +397,7 @@ async function ensureAgentForAppInternal(
     rulesSection: get()._projectRulesSection,
     customPrompt: normalizedSettings.systemPrompt,
     memorySection,
+    characterPrompt,
     lang: normalizedSettings.lang,
     mode: 'app',
     skillDefinitions: get()._skillDefinitions,
@@ -1095,17 +1099,18 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
       },
 
       computeContextSnapshot: async () => {
-        const { workspacePath, activeSessionId, sessionMessages, settings } = get();
+        const { workspacePath, activeSessionId, sessionMessages, sessions, settings, _currentMode: mode } = get();
         if (!activeSessionId || !workspacePath) return;
+        const readMemory = createSessionProjectMemoryReader(workspacePath, activeSessionId);
+        const normalizedSettings = normalizeSettings(settings);
+        const characterPrompt = captureSessionCharacterPrompt(normalizedSettings, sessions, activeSessionId, mode);
         // 读前排空挂起保存：surface 缓存由保存流程（maintainContextSurface）
         // 维护，未落库时水合会拿到过期节点，Inspector 与实际重建上下文不一致。
         await waitForPendingProjectStateSave(workspacePath);
-        const normalizedSettings = normalizeSettings(settings);
         const messages = sessionMessages[activeSessionId] ?? [];
         const rulesSection = get()._projectRulesSection;
         const skillDefinitions = get()._skillDefinitions;
         const agentDefinitions = get()._agentDefinitions;
-        const mode = get()._currentMode;
 
         let projectGraphSummary: string | undefined;
         try {
@@ -1125,12 +1130,9 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
           // 无 ProjectGraph 缓存：跳过
         }
 
-        let memorySection: string | undefined;
-        try {
-          memorySection = (await loadMemorySectionForPrompt(workspacePath)) ?? undefined;
-        } catch {
-          memorySection = undefined;
-        }
+        const memorySection = normalizedSettings.agentToolProfile === 'minimal'
+          ? undefined
+          : await readMemory();
 
         let mcpToolDefinitions: IToolDefinition[] = [];
         let mcpToolMappings: Array<{ serverId: string; toolName: string; displayName: string }> = [];
@@ -1157,7 +1159,8 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
           skillDefinitions,
           memorySection,
           undefined,
-          mode
+          mode,
+          characterPrompt,
         );
 
         // 与真实 agent 重建对齐：surface 节点水合 + 冻结 prune 参数，
@@ -1247,7 +1250,10 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get) => (
           // surface 观测失败不阻塞上下文快照
         }
 
-        set({ _latestContextSnapshot: { sessionId: activeSessionId, snapshot } });
+        const current = get();
+        if (current.workspacePath === workspacePath && current.activeSessionId === activeSessionId) {
+          set({ _latestContextSnapshot: { sessionId: activeSessionId, snapshot } });
+        }
       },
 
       ensureAgentForApp: () => {

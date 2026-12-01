@@ -16,7 +16,6 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -58,6 +57,12 @@ function newestSourceMtime(dir) {
     }
   }
 }
+
+// System temp can be a protected directory on Windows. Keep the fixture
+// workspaces and their external-access test files in an isolated build directory.
+const fixtureParent = path.join(repoRoot, 'target');
+fs.mkdirSync(fixtureParent, { recursive: true });
+const fixtureRoot = fs.mkdtempSync(path.join(fixtureParent, 'harness-smoke-'));
 
 let failures = 0;
 const check = (label, ok, detail = '') => {
@@ -124,15 +129,18 @@ function startMockProvider(turns, delayMs = 0) {
 }
 
 function makeWorkspace(files) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codepapr-harness-'));
+  const dir = fs.mkdtempSync(path.join(fixtureRoot, 'workspace-'));
   for (const [name, content] of Object.entries(files)) {
-    fs.writeFileSync(path.join(dir, name), content);
+    const filePath = path.join(dir, name);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, content);
   }
   return dir;
 }
 
-function runCli(workspace, extraArgs) {
+function runCli(workspace, extraArgs, envOverrides = {}) {
   return new Promise((resolve) => {
+    const fixtureHome = process.env.HOME_FAKE ?? fs.mkdtempSync(path.join(fixtureRoot, 'home-'));
     const child = spawn(cliPath, ['-C', workspace, ...extraArgs], {
       cwd: repoRoot,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -140,10 +148,12 @@ function runCli(workspace, extraArgs) {
         ...process.env,
         // Isolate the app db (external-access policy, settings) from the real
         // user profile so denial/timeout scenarios stay deterministic.
-        HOME: process.env.HOME_FAKE ?? fs.mkdtempSync(path.join(os.tmpdir(), 'codepapr-home-')),
-        USERPROFILE: undefined,
+        HOME: fixtureHome,
+        USERPROFILE: fixtureHome,
+        CODEPAPR_SETTINGS_VAULT_DIR: path.join(fixtureHome, 'vault'),
         CODEPAPR_SERVER_BIN: process.env.CODEPAPR_SERVER_BIN
           ?? path.join(repoRoot, 'target', 'debug', process.platform === 'win32' ? 'codepapr-server.exe' : 'codepapr-server'),
+        ...envOverrides,
       },
     });
     let stdout = '';
@@ -378,11 +388,11 @@ async function scenarioTimeout() {
 }
 
 async function scenarioTimeoutDuringTool() {
-  const ws = makeWorkspace({ 'a.txt': 'x' });
-  // bash sleep starts executing, then the deadline hits mid-tool. The v1
+  const ws = makeWorkspace({ 'slow.cjs': 'setTimeout(() => {}, 8000);\n' });
+  // A timer starts executing, then the deadline hits mid-tool. The v1
   // protocol promises every started tool still gets an end/cancel line.
   const provider = await startMockProvider([
-    sseToolCall('bash', { action: 'run', command: 'sleep 8' }),
+    sseToolCall('bash', { action: 'run', command: 'node slow.cjs' }),
     sseContent('never reached'),
   ]);
   const events = path.join(ws, 'run.jsonl');
@@ -403,6 +413,30 @@ async function scenarioTimeoutDuringTool() {
     JSON.stringify({ starts, ends: [...ends] }));
   check('timeout mid-tool: tool.start lines are unique per toolCallId',
     new Set(starts).size === starts.length);
+}
+
+async function scenarioQuotedShellCommand() {
+  const ws = makeWorkspace({});
+  const provider = await startMockProvider([
+    sseToolCall('bash', { action: 'run', command: `node -e "console.log('quoted value')" && echo chain finished` }),
+    sseContent('done'),
+  ]);
+  const events = path.join(ws, 'run.jsonl');
+  const shell = await runCli(ws, [
+    'run', '-p', 'openai', '-m', 'mock-model', '--api-key', 'k', '--base-url', provider.url,
+    '--timeout-ms', '10000', '--events-jsonl', events, 'run the command',
+  ]);
+  provider.close();
+  const toolEnd = readJsonl(events).find((line) => line.type === 'tool.end' && line.toolName === 'bash');
+  const result = toolEnd?.outputPreview ? JSON.parse(toolEnd.outputPreview) : undefined;
+  check('shell preserves quoted arguments and command chaining',
+    shell.code === 0 && result?.status === 0 && result.stdout.trim().split(/\r?\n/).join('\n') === 'quoted value\nchain finished',
+    String(result?.stderr ?? shell.stderr).slice(0, 200));
+
+  const node = process.platform === 'win32' ? 'node.exe' : 'node';
+  const direct = await runCli(ws, ['shell', node, '-e', "console.log('direct value')"]);
+  check('direct executable launch preserves argument boundaries',
+    direct.code === 0 && direct.stdout.trim() === 'direct value', direct.stderr.slice(0, 200));
 }
 
 async function scenarioToolsPresetMinimal() {
@@ -504,6 +538,107 @@ async function scenarioDefaultPromptUnchanged() {
     body.includes('[git]') && body.includes('`todo`') && body.includes('委派 **Explore**'));
 }
 
+async function scenarioSidecarExit() {
+  const ws = makeWorkspace({
+    'exit-sidecar.mjs': `
+import { createInterface } from 'node:readline';
+const input = createInterface({ input: process.stdin });
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.type === 'harness/ping') console.log(JSON.stringify({ type: 'harness-pong' }));
+  if (frame.type === 'harness/init') console.log(JSON.stringify({ type: 'harness-ready', toolNames: [] }));
+  if (frame.type === 'harness/run') process.exit(7);
+}
+`,
+  });
+  const events = path.join(ws, 'run.jsonl');
+  const { code, stderr } = await runCli(ws, [
+    'run', '--yolo', '-p', 'openai', '-m', 'mock-model', '--api-key', 'k',
+    '--base-url', 'http://127.0.0.1:1/v1', '--timeout-ms', '5000', '--events-jsonl', events,
+    'noop',
+  ], { CODEPAPR_AGENT_SIDECAR_SCRIPT: path.join(ws, 'exit-sidecar.mjs') });
+  const lines = readJsonl(events);
+  check('unexpected sidecar exit returns runtime error', code === 1, `code=${code} ${stderr.slice(0, 200)}`);
+  check('unexpected sidecar exit records details',
+    lines.some((line) => line.type === 'error' && line.error?.includes('exit 7')));
+  check('unexpected sidecar exit records run.end(error)',
+    lines.some((line) => line.type === 'run.end' && line.exitReason === 'error'));
+}
+
+async function scenarioProjectMemory() {
+  const memory = '# Local project memory\n- project-memory-marker';
+  const ws = makeWorkspace({ '.CodePapr/MEMORY.md': memory });
+  const memoryPath = path.join(ws, '.CodePapr', 'MEMORY.md');
+  const provider = await startMockProvider([sseContent('done')]);
+  const args = [
+    '-p', 'openai', '-m', 'mock-model', '--api-key', 'k', '--base-url', provider.url,
+    '--timeout-ms', '10000', 'noop',
+  ];
+  const regular = await runCli(ws, ['run', '--tools-preset', 'default', ...args]);
+  const minimal = await runCli(ws, ['run', '--tools-preset', 'minimal', ...args]);
+  fs.writeFileSync(memoryPath, `${memory}\n${'x'.repeat(64_000)}`);
+  const oversized = await runCli(ws, ['run', '--tools-preset', 'default', ...args]);
+  fs.unlinkSync(memoryPath);
+  const absent = await runCli(ws, ['run', '--tools-preset', 'default', ...args]);
+  fs.mkdirSync(memoryPath);
+  const malformed = await runCli(ws, ['run', '--tools-preset', 'default', ...args]);
+  provider.close();
+
+  check('project memory is included in default bootstrap',
+    regular.code === 0 && JSON.stringify(provider.requests[0] ?? {}).includes(JSON.stringify(memory).slice(1, -1)),
+    `code=${regular.code}`);
+  check('minimal bootstrap omits project memory',
+    minimal.code === 0 && provider.requests[1] && !JSON.stringify(provider.requests[1]).includes('project-memory-marker'),
+    `code=${minimal.code}`);
+  const warned = ({ stderr }) => stderr.includes('project memory could not be read');
+  check('oversized project memory is omitted as a whole',
+    oversized.code === 0 && warned(oversized) && provider.requests[2] && !JSON.stringify(provider.requests[2]).includes('project-memory-marker'),
+    `code=${oversized.code}`);
+  check('confirmed missing project memory starts without a warning',
+    absent.code === 0 && !warned(absent) && provider.requests[3] && !JSON.stringify(provider.requests[3]).includes('project-memory-marker'),
+    `code=${absent.code}`);
+  check('invalid memory file warns and the request still runs',
+    malformed.code === 0 && warned(malformed) && provider.requests[4] && !JSON.stringify(provider.requests[4]).includes('project-memory-marker'),
+    `code=${malformed.code}`);
+}
+
+async function scenarioDurableMemory() {
+  const marker = 'fixture-priority-saffron';
+  const oldMemory = '# Project memory\n- Preserve the existing fixture fact.\n';
+  const newMemory = `${oldMemory}- Preferred marker is ${marker}.\n`;
+  const ws = makeWorkspace({ '.CodePapr/MEMORY.md': oldMemory });
+  const memoryPath = path.join(ws, '.CodePapr', 'MEMORY.md');
+  const events = path.join(ws, 'memory.ndjson');
+  const provider = await startMockProvider([
+    sseContent('I have noted the preference.'),
+    sseContent(newMemory),
+    sseContent('Fresh process completed.'),
+  ]);
+  try {
+    const args = [
+      '-p', 'openai', '-m', 'mock-model', '--api-key', 'k', '--base-url', provider.url,
+      '--timeout-ms', '30000', '--tools-preset', 'default',
+    ];
+    const first = await runCli(ws, [
+      'run', ...args, '--events-jsonl', events, `Please remember that my preferred marker is ${marker}.`,
+    ]);
+    check('CLI persists validated memory before exiting', first.code === 0
+      && fs.readFileSync(memoryPath, 'utf8') === newMemory
+      && readJsonl(events).some((event) => event.type === 'memory.maintenance' && event.outcome === 'updated'),
+    `code=${first.code} ${first.stderr.slice(0, 200)}`);
+    check('CLI used a separate zero-tool curator', provider.requests.length === 2
+      && !(provider.requests[1].tools?.length > 0)
+      && JSON.stringify(provider.requests[1]).includes('<current_memory>'));
+    const restarted = await runCli(ws, ['run', ...args, '--mode', 'ask', 'Which marker is preferred?']);
+    check('fresh CLI and sidecar load the durable note', restarted.code === 0
+      && provider.requests.length === 3
+      && JSON.stringify(provider.requests[2]).includes(marker),
+    `code=${restarted.code}`);
+  } finally {
+    provider.close();
+  }
+}
+
 const scenarios = [
   ['completed run', scenarioCompletedRun],
   ['ask cannot write', scenarioAskCannotWrite],
@@ -519,6 +654,10 @@ const scenarios = [
   ['provider 4xx', scenarioProvider4xx],
   ['timeout', scenarioTimeout],
   ['timeout mid-tool', scenarioTimeoutDuringTool],
+  ['quoted shell command', scenarioQuotedShellCommand],
+  ['unexpected sidecar exit', scenarioSidecarExit],
+  ['project memory', scenarioProjectMemory],
+  ['durable CLI memory', scenarioDurableMemory],
 ];
 
 for (const [label, scenario] of scenarios) {

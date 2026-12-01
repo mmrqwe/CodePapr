@@ -33,29 +33,11 @@ import {
   isOpencodeGatewayBase,
   resolveOpencodeSessionId,
 } from './opencodeGateway';
+import { normalizeOpenAICompatibleUsage, type OpenAICompatibleUsage } from './openAIUsage';
 
 const log = new Logger('ResponseProvider');
 
 export { CODEPAPR_OPENCODE_USER_AGENT } from './opencodeGateway';
-
-interface ResponseUsage {
-  input_tokens?: number;
-  output_tokens?: number;
-  total_tokens?: number;
-  prompt_tokens?: number;
-  completion_tokens?: number;
-  input_tokens_details?: {
-    cached_tokens?: number;
-  };
-  output_tokens_details?: {
-    reasoning_tokens?: number;
-  };
-  prompt_tokens_details?: {
-    cached_tokens?: number;
-  };
-  cache_read_input_tokens?: number;
-  cache_creation_input_tokens?: number;
-}
 
 interface ResponseOutputMessagePart {
   type?: 'output_text' | 'text' | 'reasoning_text' | 'reasoning' | 'summary_text' | string;
@@ -106,7 +88,7 @@ interface ResponseObject {
     };
     finish_reason: string;
   }>;
-  usage?: ResponseUsage;
+  usage?: OpenAICompatibleUsage;
   system_fingerprint?: string;
   error?: ResponseError | null;
   incomplete_details?: { reason?: string } | null;
@@ -140,7 +122,7 @@ interface ResponseStreamChunk extends ResponseError {
     };
     finish_reason?: string | null;
   }>;
-  usage?: ResponseUsage;
+  usage?: OpenAICompatibleUsage;
   error?: ResponseError | null;
 }
 
@@ -163,50 +145,6 @@ const REASONING_DONE_EVENT_TYPES = new Set([
   'response.reasoning_text.done',
   'response.reasoning_summary_text.done',
 ]);
-
-function getResponseCachedTokens(usage: ResponseUsage | undefined): number {
-  return (
-    usage?.cache_read_input_tokens ??
-    usage?.input_tokens_details?.cached_tokens ??
-    usage?.prompt_tokens_details?.cached_tokens ??
-    0
-  );
-}
-
-function getResponseCreationTokens(usage: ResponseUsage | undefined): number {
-  return usage?.cache_creation_input_tokens ?? 0;
-}
-
-function hasNestedCachedTokenDetails(usage: ResponseUsage | undefined): boolean {
-  return (
-    typeof usage?.input_tokens_details?.cached_tokens === 'number' ||
-    typeof usage?.prompt_tokens_details?.cached_tokens === 'number'
-  );
-}
-
-/**
- * CacheValidator treats `input_tokens` as uncached new input, then adds
- * cache_read + cache_creation. OpenAI Responses / Chat Completions report
- * `input_tokens` / `prompt_tokens` as the inclusive prompt total and put
- * hits in nested `*_details.cached_tokens`. Subtract those hits so the
- * dashboard does not double-count. Claude-style payloads (top-level
- * cache_read_input_tokens, no nested details) already send uncached
- * input_tokens — leave them alone.
- */
-function getResponseInputTokens(usage: ResponseUsage | undefined): number {
-  if (typeof usage?.input_tokens === 'number') {
-    if (hasNestedCachedTokenDetails(usage)) {
-      return Math.max(0, usage.input_tokens - getResponseCachedTokens(usage));
-    }
-    return usage.input_tokens;
-  }
-  const totalPromptTokens = usage?.prompt_tokens ?? 0;
-  return Math.max(0, totalPromptTokens - getResponseCachedTokens(usage));
-}
-
-function getResponseOutputTokens(usage: ResponseUsage | undefined): number {
-  return usage?.output_tokens ?? usage?.completion_tokens ?? 0;
-}
 
 /**
  * Responses reasoning.effort：用户选什么/填什么就发什么。
@@ -492,7 +430,7 @@ export class ResponseProvider extends BaseLLMProvider {
         let content = '';
         let reasoningContent = '';
         let finishReason = 'stop';
-        let usage: ResponseUsage | undefined;
+        let usage: OpenAICompatibleUsage | undefined;
         let sawDone = false;
         let sawFinishReason = false;
         // 终止事件携带的最终状态；兼容端点也可能只发 [DONE]。
@@ -750,7 +688,8 @@ export class ResponseProvider extends BaseLLMProvider {
           });
         }
 
-        const outputTokensSeen = getResponseOutputTokens(usage);
+        const normalizedUsage = normalizeOpenAICompatibleUsage(usage);
+        const outputTokensSeen = normalizedUsage.output_tokens;
         const reachedLimitWithoutStatus = !responseStatus && !sawFinishReason
           && reachedRequestOutputLimit(body, outputTokensSeen);
         const truncated = responseStatus === 'incomplete' || finishReason === 'length' || reachedLimitWithoutStatus;
@@ -793,12 +732,7 @@ export class ResponseProvider extends BaseLLMProvider {
               } : {}),
             },
           ],
-          usage: {
-            cache_read_input_tokens: getResponseCachedTokens(usage),
-            cache_creation_input_tokens: getResponseCreationTokens(usage),
-            input_tokens: getResponseInputTokens(usage),
-            output_tokens: getResponseOutputTokens(usage),
-          },
+          usage: normalizedUsage,
         };
 
         log.info('LLM Responses API request completed', {
@@ -815,8 +749,8 @@ export class ResponseProvider extends BaseLLMProvider {
         signal,
         maxRetries: this.config.streamMaxRetries,
         retryDelayMs: this.config.streamRetryDelayMs,
-        onRetry: (attempt, err) => {
-          onEvent({ type: 'stream-restart', attempt, maxRetries: this.config.streamMaxRetries });
+        onRetry: (attempt, err, maxRetries) => {
+          onEvent({ type: 'stream-restart', attempt, maxRetries });
           log.warn('LLM Responses stream interrupted, retrying', {
             model: payload.model,
             attempt,
@@ -958,12 +892,7 @@ export class ResponseProvider extends BaseLLMProvider {
           } : {}),
         },
       ],
-      usage: {
-        cache_read_input_tokens: getResponseCachedTokens(data.usage),
-        cache_creation_input_tokens: getResponseCreationTokens(data.usage),
-        input_tokens: getResponseInputTokens(data.usage),
-        output_tokens: getResponseOutputTokens(data.usage),
-      },
+      usage: normalizeOpenAICompatibleUsage(data.usage),
       system_fingerprint: data.system_fingerprint,
     };
   }

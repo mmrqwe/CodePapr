@@ -8,6 +8,8 @@ export { isRequestBodyOverrideField, normalizeRequestBodyOverrides } from './pro
 export type { ProviderConfig } from './providers/ILLMProvider';
 export { DeepSeekProvider } from './providers/DeepSeekProvider';
 export { OpenAIProvider } from './providers/OpenAIProvider';
+export { OpenAIMediaClient, OPENAI_MEDIA_MODELS } from './media/OpenAIMediaClient';
+export type { OpenAIMediaClientOptions } from './media/OpenAIMediaClient';
 export { ResponseProvider } from './providers/ResponseProvider';
 export {
   CODEPAPR_OPENCODE_USER_AGENT,

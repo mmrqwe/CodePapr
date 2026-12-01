@@ -58,9 +58,14 @@ function gitSha() {
 }
 
 async function main() {
-  const models = argv.model === 'first' ? loadEvalModels({ all: false }) : loadEvalModels({ all: true });
   const sel = selectScenarios();
   const runs = Number(argv.runs ?? (argv.nightly ? 5 : 1));
+  const fullNightly = argv.nightly === true && !argv.pr && !argv.scenario && !argv.model;
+  if (!Number.isInteger(runs) || runs < 1) throw new Error('--runs 必须是正整数');
+  if (argv['update-baseline'] && (!fullNightly || runs < 5)) {
+    throw new Error('更新基线需要 --nightly 全量评估，且每项至少运行 5 次');
+  }
+  const models = argv.model === 'first' ? loadEvalModels({ all: false }) : loadEvalModels({ all: true });
   const timeoutMs = Number(argv.timeoutMs ?? 300_000);
   const rows = [];
   const startedAt = new Date().toISOString();
@@ -113,7 +118,7 @@ async function main() {
 
   const cells = aggregate(rows);
   const baseline = fs.existsSync(baselinePath) ? JSON.parse(fs.readFileSync(baselinePath, 'utf8')) : null;
-  const diffed = diffAgainstBaseline(cells, baseline);
+  const diffed = diffAgainstBaseline(cells, baseline, { requireBaselineCoverage: fullNightly });
   const overall = overallPassRate(cells);
   const report = {
     meta: { date: startedAt, gitSha: gitSha(), runs, models: models.map((m) => m.label), nightly: !!argv.nightly, pr: !!argv.pr },
@@ -129,19 +134,25 @@ async function main() {
   fs.writeFileSync(path.join(resultsDir, `${stamp}.md`), markdown);
   console.log('\n' + markdown + '\n');
 
-  if (argv['update-baseline']) {
-    fs.mkdirSync(path.dirname(baselinePath), { recursive: true });
-    fs.writeFileSync(baselinePath, JSON.stringify({ meta: report.meta, cells }, null, 2));
-    console.log(`[eval] baseline 已更新: ${baselinePath}`);
-  }
-
   const regressions = diffed.filter((c) => c.verdict === 'REGRESSION');
   if (regressions.length) {
     console.error(`[eval] 检出 ${regressions.length} 项相对 baseline 的回归：${regressions.map((c) => c.scenario + '/' + c.model).join(', ')}`);
   }
-  // --gate：PR 模式下通过率 < 60% 或有回归即非零退出（供 CI 用）
-  if (argv.gate && (overall < 0.6 || regressions.length)) {
-    process.exit(1);
+  const missing = diffed.some((cell) => cell.verdict === 'MISSING');
+  if ((argv.gate || argv['update-baseline']) && (overall < 0.6 || regressions.length || missing)) {
+    throw new Error('评估未通过门槛');
+  }
+
+  if (argv['update-baseline']) {
+    fs.mkdirSync(path.dirname(baselinePath), { recursive: true });
+    const temporaryPath = `${baselinePath}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(temporaryPath, JSON.stringify({ meta: report.meta, cells }, null, 2));
+      fs.renameSync(temporaryPath, baselinePath);
+    } finally {
+      fs.rmSync(temporaryPath, { force: true });
+    }
+    console.log(`[eval] baseline 已更新: ${baselinePath}`);
   }
 }
 

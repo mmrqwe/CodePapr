@@ -2,8 +2,9 @@ import { spawn } from 'node:child_process';
 
 const cargoArgs = [
   'test',
-  '--manifest-path',
-  'packages/@codepapr/ui/src-tauri/Cargo.toml',
+  '-p',
+  'codepapr-core',
+  '--locked',
   'lsp_smoke_',
   '--',
   '--nocapture',

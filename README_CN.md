@@ -19,6 +19,7 @@ CodePapr 是一个围绕 LLM 前缀缓存效率设计的本地编码 Agent 系�
 | **Ask / Plan / Agent / App 四种模式** | 同一个 Runtime，从解释到执行再到交互式应用生成 |
 | **宿主 / 客户端拆分** | 桌面端、CLI 以及未来的客户端都通过 JSON-RPC 连同一个本地 `codepapr-server` |
 | **多 Agent 协作** | 主 Agent 通过 `task` 工具把任务分派给 Explore/Scout/Mentor 及自定义子代理 |
+| **角色后台活动** | 在角色页的「后台活动」中单独开启。CodePapr 打开时，角色按设定间隔使用已配置的模型，可选搜索公开网页，并保留活动日志。每个角色的每日令牌上限可调整，默认 10,000,000。[使用说明](docs/USAGE.md#角色扮演) |
 | **TodoList 任务规划** | Agent 自动创建并跟踪任务清单，支持进度汇报与重规划 |
 | **项目记忆（自动维护）** | 偏好、约束和验证过的事实由记忆管家整理进 `.CodePapr/MEMORY.md`；可读、可改、可 diff，面板就是它的编辑器，保存后下一回合生效。 |
 | **代码智能（LSP + AST）** | `lsp` 工具 9 个导航 action（跳转定义、引用、hover、文件/工作区符号、实现、调用层级），LSP 优先并自动降级 AST 项目图（结果带 source/confidence）；`list` 浏览目录树并附带逐文件轻量符号。ProjectGraph（UI 侧）另支持死代码检测、循环依赖、重构建议等 |

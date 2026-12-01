@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   parseAgentMarkdown,
+  DESKTOP_CONTROL_TOOL_NAME,
   filterToolsForAgent,
   filterToolsForMode,
   filterToolsForProfile,
@@ -135,6 +136,13 @@ describe('agentConfig - filterToolsForAgent', () => {
 
   it('空对象 {} 返回空列表', () => {
     expect(filterToolsForAgent(all, {})).toEqual([]);
+  });
+
+  it('excludes desktop control from inherited and explicitly listed subagent tools', () => {
+    const withDesktop = [...all, tool(DESKTOP_CONTROL_TOOL_NAME)];
+    expect(filterToolsForAgent(withDesktop)).toEqual(all);
+    expect(filterToolsForAgent(withDesktop, { read: true, [DESKTOP_CONTROL_TOOL_NAME]: true }))
+      .toEqual([tool('read')]);
   });
 });
 

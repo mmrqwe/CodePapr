@@ -2,6 +2,7 @@ import { listen } from '@tauri-apps/api/event';
 import { flushAppSettingsSaves, queueAppSettingsSave } from './appSettingsStorage';
 import { useAgentStore } from '../store/agentStore';
 import { flushCharactersState } from '../store/charactersStore';
+import { flushCharacterActivity } from '../store/characterActivityStore';
 
 // 退出前的最后持久化保障：Rust 在 CloseRequested 时发出
 // "codepapr:flush-settings" 事件并等待设置保存完成，这里负责：
@@ -15,6 +16,7 @@ export function registerSettingsFlushListener(): void {
   if (registered) return;
   registered = true;
   void listen('codepapr:flush-settings', () => {
+    const activity = flushCharacterActivity().catch(() => undefined);
     void (async () => {
       try {
         await flushAppSettingsSaves();
@@ -26,6 +28,7 @@ export function registerSettingsFlushListener(): void {
         // 设置保存失败由调用方提示；退出流程有超时兜底，绝不阻塞关闭。
       }
       await flushCharactersState().catch(() => undefined);
+      await activity;
     })();
   }).catch(() => undefined);
 }

@@ -1,0 +1,102 @@
+// @vitest-environment jsdom
+
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getTranslation } from '../utils/i18n';
+import { MemoryFilePanel } from './MemoryFilePanel';
+
+const { invokeMock } = vi.hoisted(() => ({
+  invokeMock: vi.fn(async (_method: string, _args: unknown): Promise<unknown> => null),
+}));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
+vi.mock('../store/internals/memoryTurnPipeline', () => ({ getLastCuratorOutcome: () => undefined }));
+
+Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
+
+describe('MemoryFilePanel workspace reads', () => {
+  const text = getTranslation('en');
+  let root: Root;
+  let container: HTMLDivElement;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    invokeMock.mockReset();
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  function button(label: string): HTMLButtonElement {
+    return [...container.querySelectorAll('button')].find((candidate) => candidate.textContent === label)!;
+  }
+
+  async function editDraft(draft: string): Promise<void> {
+    const input = container.querySelector('textarea')!;
+    await act(async () => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      setValue.call(input, draft);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+
+  it('keeps a same-workspace draft after a failed reload', async () => {
+    invokeMock.mockResolvedValueOnce('# Project A\n- Existing entry').mockRejectedValueOnce(Error('read failed'));
+    await act(async () => root.render(<MemoryFilePanel workspacePath="/a" lang="en" />));
+    await editDraft('# Project A\n- Unsaved edit');
+    expect(button(text.memoryFileSave).disabled).toBe(false);
+    await act(async () => button(text.memoryFileReload).click());
+    expect(container.querySelector('textarea')?.value).toBe('# Project A\n- Unsaved edit');
+    expect(container.textContent).toContain('read failed');
+  });
+
+  it('uses the persisted baseline for subsequent saves and preserves edits during an in-flight save', async () => {
+    let disk = '# Project A\n- Existing entry\n';
+    let writeCount = 0;
+    let finishFirstWrite!: () => void;
+    const firstWrite = new Promise<void>((resolve) => { finishFirstWrite = resolve; });
+    invokeMock.mockImplementation(async (method, args) => {
+      if (method === 'read_memory_file') return disk;
+      if (writeCount++ === 0) await firstWrite;
+      disk = (args as { content: string }).content;
+      return {};
+    });
+    await act(async () => root.render(<MemoryFilePanel workspacePath="/a" lang="en" />));
+    const first = '# Project A\n- First edit';
+    const second = `${first}\n- Second edit`;
+    await editDraft(first);
+    await act(async () => button(text.memoryFileSave).click());
+    expect(button(text.memoryFileSave).disabled).toBe(true);
+    await editDraft(second);
+    await act(async () => finishFirstWrite());
+    expect(container.querySelector('textarea')?.value).toBe(second);
+    expect(button(text.memoryFileSave).disabled).toBe(false);
+
+    await act(async () => button(text.memoryFileSave).click());
+    const writes = invokeMock.mock.calls.filter(([method]) => method === 'write_text_file');
+    expect(writes[1]?.[1]).toMatchObject({
+      expectedMemory: { content: `${first}\n` },
+      content: `${second}\n`,
+    });
+    expect(container.querySelector('textarea')?.value).toBe(`${second}\n`);
+    expect(button(text.memoryFileSave).disabled).toBe(true);
+  });
+
+  it('clears the old workspace content and disables save if the new read fails', async () => {
+    invokeMock.mockResolvedValueOnce('# Project A\n- Private entry').mockRejectedValueOnce(Error('read failed'));
+    await act(async () => root.render(<MemoryFilePanel workspacePath="/a" lang="en" />));
+    expect(container.querySelector('textarea')?.value).toContain('Private entry');
+    await act(async () => root.render(<MemoryFilePanel workspacePath="/b" lang="en" />));
+    expect(container.querySelector('textarea')?.value).toBe('');
+    expect(container.querySelector('textarea')?.readOnly).toBe(true);
+    expect(button(text.memoryFileSave).disabled).toBe(true);
+    expect(invokeMock.mock.calls).toEqual([
+      ['read_memory_file', { workspacePath: '/a' }],
+      ['read_memory_file', { workspacePath: '/b' }],
+    ]);
+  });
+});

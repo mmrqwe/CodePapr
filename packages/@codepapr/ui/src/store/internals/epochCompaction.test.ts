@@ -25,6 +25,7 @@ vi.mock('./promptBuilders', () => ({
 }));
 
 import { applyEpochCompaction, isSafeCheckpointInsert } from './epochCompaction';
+import { resetSessionProjectMemory } from './sessionProjectMemory';
 
 function zeroStats() {
   return {
@@ -78,6 +79,7 @@ function makeStore(
   messages: UIMessage[] = [message('u1', 1), message('u2', 2)]
 ) {
   const state: Record<string, unknown> = {
+    workspacePath: '/ws',
     sessionMessages: { s1: messages },
     activeSessionId: 's1',
     _agent: null,
@@ -100,6 +102,7 @@ function makeStore(
 }
 
 beforeEach(() => {
+  resetSessionProjectMemory();
   runPreCompactCuratorMock.mockClear();
   loadMemorySectionMock.mockClear();
   loadMemorySectionMock.mockResolvedValue('## 项目记忆\n- 新条目');
@@ -259,7 +262,7 @@ describe('applyEpochCompaction', () => {
   });
 
   it('无工作区 → 跳过 curator（旧 /compact 无项目行为）', async () => {
-    const { set, get, messages: baseMessages } = makeStore();
+    const { set, get, messages: baseMessages } = makeStore({ workspacePath: '  ' });
     const commit = vi.fn(async () => true);
 
     const result = await applyEpochCompaction(get, set, {
@@ -276,6 +279,34 @@ describe('applyEpochCompaction', () => {
     expect(runPreCompactCuratorMock).not.toHaveBeenCalled();
     expect(result.applied).toBe(true);
     expect(commit).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not attach a checkpoint to another workspace after curator returns', async () => {
+    const { state, set, get, messages: baseMessages } = makeStore();
+    const otherAgent = { destroy: vi.fn() };
+    runPreCompactCuratorMock.mockImplementationOnce(async () => {
+      state.workspacePath = '/other';
+      state._agent = otherAgent;
+      state._agentSessionId = 's1';
+    });
+    const commit = vi.fn(async () => true);
+
+    const result = await applyEpochCompaction(get, set, {
+      checkpoint: checkpoint(),
+      baseMessages,
+      trigger: 'manual',
+      sessionId: 's1',
+      strategy: 'destroy',
+      settings: {} as never,
+      workspacePath: '/ws',
+      commit,
+    });
+
+    expect(result).toEqual({ applied: false, committed: false, rebuiltAgent: null });
+    expect(state.sessionMessages).toEqual({ s1: baseMessages });
+    expect(state._agent).toBe(otherAgent);
+    expect(otherAgent.destroy).not.toHaveBeenCalled();
+    expect(commit).not.toHaveBeenCalled();
   });
 });
 

@@ -1011,28 +1011,6 @@ export class Agent {
               ]
             : undefined;
 
-        // PR2：provider 实测对账——续写请求的 log 与上次测量时完全一致
-        // （suffix 是临时消息），用 usage.input_tokens 决策；只做
-        // reject-request（compact 会替换 log，使已合并的部分输出相对新
-        // epoch 失效）。
-        if (continuationAttempt > 0 && this.contextCompaction) {
-          const measured = this.currentProviderMeasuredTokens();
-          if (measured !== undefined) {
-            const decision = decideContextBudgetAction({
-              breakdown: this.computeBudgetBreakdown(0),
-              hardBudgetTokens: this.contextCompaction.maxContextTokens,
-              providerMeasuredTotalTokens: measured,
-              estimateSource: 'heuristic',
-            });
-            if (decision.action === 'reject-request') {
-              throw new ContextBudgetRejectedError(
-                decision.overHardBy,
-                decision.estimateSource
-              );
-            }
-          }
-        }
-
         const requestLogLength = this.session.logStore.length();
         request = this.requestBuilder.build({
           prefix: this.session.prefix,
@@ -1065,12 +1043,13 @@ export class Agent {
           // cache creation；各家 provider 的 input_tokens 只报未命中缓存的新输入）
           // + 测量时 log 长度，供后续请求对账覆盖 heuristic 估算。
           const usage = response.usage;
-          if (typeof usage?.input_tokens === 'number') {
+          const measuredInput = (usage?.input_tokens ?? 0) +
+            (usage?.cache_read_input_tokens ?? 0) +
+            (usage?.cache_creation_input_tokens ?? 0);
+          // 部分中转在没有 usage 时返回全 0。续写的临时消息也不属于 log。
+          if (!suffixMessages?.length && Number.isFinite(measuredInput) && measuredInput > 0) {
             this.lastProviderUsage = {
-              measuredTotalTokens:
-                usage.input_tokens +
-                (usage.cache_read_input_tokens ?? 0) +
-                (usage.cache_creation_input_tokens ?? 0),
+              measuredTotalTokens: measuredInput,
               logLength: requestLogLength,
             };
           }

@@ -25,6 +25,7 @@ import { registerWorkspaceBrowserTools } from './workspaceBrowserTools';
 import { registerWorkspaceGraphLspTools } from './workspaceGraphLspTools';
 import { registerWorkspaceGitTools } from './workspaceGitTools';
 import { registerWorkspaceMiscTools } from './workspaceMiscTools';
+import { registerDesktopTools } from './desktopTools';
 import {
   type WorkspaceMutationListener,
   type RegisterWorkspaceToolsOptions,
@@ -65,6 +66,7 @@ export function registerWorkspaceTools(
   registerWorkspaceGraphLspTools(ctx);
   registerWorkspaceGitTools(ctx);
   registerWorkspaceMiscTools(ctx);
+  registerDesktopTools(ctx);
 
   const { buildIntelligenceProjectGraph } = ctx;
 

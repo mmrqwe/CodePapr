@@ -13,6 +13,7 @@
 import {
   buildTodoToolDefinition,
   DEFAULT_PROMPT_TOOL_NAMES,
+  DESKTOP_CONTROL_TOOL_NAME,
   isMinimalAgentToolName,
   isPromptToolVisible,
   type AgentToolProfile,
@@ -29,6 +30,7 @@ import { toolByName } from '../tools/workspaceToolDefinitions';
  */
 export const HEADLESS_UI_BOUND_EXCLUDED: ReadonlySet<string> = new Set([
   'browser',
+  DESKTOP_CONTROL_TOOL_NAME,
   'app_render',
   'app_list',
   'app_start',
@@ -40,7 +42,6 @@ export const HEADLESS_UI_BOUND_EXCLUDED: ReadonlySet<string> = new Set([
 export interface HeadlessToolCatalogOptions {
   mode: PromptMode;
   multimodalEnabled: boolean;
-  mcpSearchEnabled: boolean;
   /** task 工具依赖子代理定义；P0 harness 不加载自定义 agents，缺省不暴露。 */
   agentDefinitionsCount?: number;
   /** 工具面档位：与桌面共用 MINIMAL_AGENT_TOOLS 单源（mode ∩ profile）。 */
@@ -50,16 +51,13 @@ export interface HeadlessToolCatalogOptions {
 export function buildHeadlessToolDefinitions(
   options: HeadlessToolCatalogOptions
 ): IToolDefinition[] {
-  const { mode, multimodalEnabled, mcpSearchEnabled, agentDefinitionsCount = 0, toolProfile = 'default' } = options;
+  const { mode, multimodalEnabled, agentDefinitionsCount = 0, toolProfile = 'default' } = options;
   const minimal = toolProfile === 'minimal';
-  // N1：极简档不加载 MCP 工具，「MCP 搜索替代原生 web」的前提不成立——
-  // 若照旧隐藏 websearch/webfetch，极简+MCP 搜索开启会出现零搜索能力。
-  const webHidden = mcpSearchEnabled && !minimal;
   const definitions: IToolDefinition[] = [];
   for (const name of DEFAULT_PROMPT_TOOL_NAMES) {
     if (HEADLESS_UI_BOUND_EXCLUDED.has(name)) continue;
     if (name === 'task' && agentDefinitionsCount === 0) continue;
-    if (!isPromptToolVisible(name, mode, { multimodalEnabled, mcpSearchEnabled: webHidden })) continue;
+    if (!isPromptToolVisible(name, mode, { multimodalEnabled, mcpSearchEnabled: false })) continue;
     if (minimal && !isMinimalAgentToolName(name)) continue;
     definitions.push(resolveToolDefinition(name));
   }

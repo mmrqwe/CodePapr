@@ -20,7 +20,8 @@
         "minHeight": 680,
         "resizable": true,
         "fullscreen": false,
-        "devtools": false
+        "devtools": false,
+        "backgroundThrottling": "throttle"
       }
     ],
     "security": {
@@ -50,7 +51,13 @@
     ],
     "windows": {
       "wix": {
-        "language": "zh-CN",
+        "language": {
+          "zh-CN": {
+            "localePath": "wix/zh-CN.wxl"
+          }
+        },
+        "bannerPath": "wix/banner.bmp",
+        "dialogImagePath": "wix/dialog.bmp",
         "fragmentPaths": ["wix/custom.wxs"]
       }
     }

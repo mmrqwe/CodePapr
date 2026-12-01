@@ -337,6 +337,62 @@ describe('ResponseProvider', () => {
     expect(res.usage?.input_tokens).toBe(50);
   });
 
+  it.each([
+    {
+      name: 'cache write with the top-level relay alias and TTL breakdown',
+      details: {
+        cached_tokens: 0,
+        cache_write_tokens: 1136,
+        cache_write_tokens_details: { ttl_30m_tokens: 1136, ttl_12h_tokens: 0 },
+      },
+      relayAlias: { cache_creation_input_tokens: 1136 },
+      cacheRead: 0,
+      cacheWrite: 1136,
+    },
+    {
+      name: 'cache read',
+      details: { cached_tokens: 1136, cache_write_tokens: 0 },
+      relayAlias: {},
+      cacheRead: 1136,
+      cacheWrite: 0,
+    },
+    {
+      name: 'cache write reported only as a TTL breakdown',
+      details: { cached_tokens: 0, cache_write_tokens_details: { ttl_30m_tokens: 1000, ttl_12h_tokens: 136 } },
+      relayAlias: {},
+      cacheRead: 0,
+      cacheWrite: 1136,
+    },
+  ])('normalizes streamed Responses usage for $name without double counting', async ({
+    details, relayAlias, cacheRead, cacheWrite,
+  }) => {
+    const provider = new ResponseProvider({
+      apiKey: 'test-key',
+      fetchFn: vi.fn<typeof fetch>().mockResolvedValue(sseResponse({
+        type: 'response.completed',
+        response: {
+          id: 'test-usage',
+          status: 'completed',
+          usage: {
+            input_tokens: 1139,
+            output_tokens: 5,
+            total_tokens: 1144,
+            input_tokens_details: details,
+            ...relayAlias,
+          },
+        },
+      })),
+    });
+    const response = await provider.streamChat({ model: 'gpt-6-luna', messages: [] }, () => undefined);
+
+    expect(response.usage).toEqual({
+      input_tokens: 3,
+      output_tokens: 5,
+      cache_read_input_tokens: cacheRead,
+      cache_creation_input_tokens: cacheWrite,
+    });
+  });
+
   it('handles streaming SSE events with text, reasoning, and function call arguments', async () => {
     const sseChunks = [
       'data: {"type":"response.created","response":{"id":"resp_stream_001"}}\n\n',

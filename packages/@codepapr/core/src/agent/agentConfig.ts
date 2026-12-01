@@ -185,9 +185,11 @@ export function parseAgentMarkdown(name: string, raw: string): AgentDefinition {
   };
 }
 
+export const DESKTOP_CONTROL_TOOL_NAME = 'computer_use';
+
 /**
  * 根据 agent 的工具开关过滤可用工具集合。
- * - 未声明 tools (undefined)：返回全部工具
+ * - 未声明 tools (undefined)：继承所有可委派的工具
  * - 声明了 tools 为空对象 {}：返回空工具列表（显式禁用）
  * - 声明了 tools 且有键值：仅保留显式置为 true 的工具（白名单模式）
  */
@@ -195,16 +197,16 @@ export function filterToolsForAgent(
   all: IToolDefinition[],
   tools?: Record<string, boolean>
 ): IToolDefinition[] {
-  // undefined = 未声明，继承全部工具
+  // 桌面控制授权仅用于当前主会话。
   if (tools === undefined) {
-    return [...all];
+    return all.filter((tool) => tool.name !== DESKTOP_CONTROL_TOOL_NAME);
   }
   // 空对象 {} = 显式声明无工具
   if (Object.keys(tools).length === 0) {
     return [];
   }
   // 有键值 = 白名单模式
-  return all.filter((tool) => tools[tool.name] === true);
+  return all.filter((tool) => tool.name !== DESKTOP_CONTROL_TOOL_NAME && tools[tool.name] === true);
 }
 
 export const MAX_CUSTOM_PROMPT_LENGTH = 32000;
@@ -280,6 +282,7 @@ export const MUTATING_TOOL_NAMES: ReadonlySet<string> = new Set([
   'lsp_edit',
   'bash',
   'git',
+  DESKTOP_CONTROL_TOOL_NAME,
   // webfetch(save:true) 经分发器落到 web_download_file：写盘操作，ask 只读必须硬拦。
   'web_download_file',
   'app_render',

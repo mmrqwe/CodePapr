@@ -38,6 +38,7 @@ import {
   applyOpencodeGatewayHeaders,
   resolveOpencodeSessionId,
 } from './opencodeGateway';
+import { normalizeOpenAICompatibleUsage, type OpenAICompatibleUsage } from './openAIUsage';
 
 const log = new Logger('OpenAIProvider');
 
@@ -56,21 +57,7 @@ interface OpenAIResponse {
     };
     finish_reason: string;
   }>;
-  usage?: {
-    prompt_tokens: number;
-    completion_tokens: number;
-    total_tokens: number;
-    prompt_tokens_details?: {
-      cached_tokens?: number;
-    };
-    input_tokens_details?: {
-      cached_tokens?: number;
-    };
-    input_tokens?: number;
-    output_tokens?: number;
-    cache_creation_input_tokens?: number;
-    cache_read_input_tokens?: number;
-  };
+  usage?: OpenAICompatibleUsage;
   system_fingerprint?: string;
 }
 
@@ -103,43 +90,6 @@ interface OpenAIStreamChunk {
     message?: string;
     type?: string;
   };
-}
-
-function getOpenAICachedTokens(usage: OpenAIResponse['usage'] | undefined): number {
-  return (
-    usage?.cache_read_input_tokens ??
-    usage?.input_tokens_details?.cached_tokens ??
-    usage?.prompt_tokens_details?.cached_tokens ??
-    0
-  );
-}
-
-function getOpenAICreationTokens(usage: OpenAIResponse['usage'] | undefined): number {
-  return usage?.cache_creation_input_tokens ?? 0;
-}
-
-function hasNestedCachedTokenDetails(usage: OpenAIResponse['usage'] | undefined): boolean {
-  return (
-    typeof usage?.input_tokens_details?.cached_tokens === 'number' ||
-    typeof usage?.prompt_tokens_details?.cached_tokens === 'number'
-  );
-}
-
-/** See getResponseInputTokens: nested cached_tokens ⇒ inclusive prompt total. */
-function getOpenAIInputTokens(usage: OpenAIResponse['usage'] | undefined): number {
-  if (typeof usage?.input_tokens === 'number') {
-    if (hasNestedCachedTokenDetails(usage)) {
-      return Math.max(0, usage.input_tokens - getOpenAICachedTokens(usage));
-    }
-    return usage.input_tokens;
-  }
-
-  const totalPromptTokens = usage?.prompt_tokens ?? 0;
-  return Math.max(0, totalPromptTokens - getOpenAICachedTokens(usage));
-}
-
-function getOpenAIOutputTokens(usage: OpenAIResponse['usage'] | undefined): number {
-  return usage?.output_tokens ?? usage?.completion_tokens ?? 0;
 }
 
 function normalizeOpenAIContent(
@@ -372,7 +322,8 @@ export class OpenAIProvider extends BaseLLMProvider {
         // 无 finish_reason 时以输出 token 达到 max_tokens 作为截断证据降级为
         // 'length'；否则显式标记 'unknown'（Agent 按正常结束处理，但语义不再
         // 被伪装成模型主动停止）。
-        const outputTokensSeen = getOpenAIOutputTokens(usage);
+        const normalizedUsage = normalizeOpenAICompatibleUsage(usage);
+        const outputTokensSeen = normalizedUsage.output_tokens;
         const effectiveFinishReason = sawFinishReason
           ? finishReason
           : reachedRequestOutputLimit(body, outputTokensSeen)
@@ -398,12 +349,7 @@ export class OpenAIProvider extends BaseLLMProvider {
               } : {}),
             },
           ],
-          usage: {
-            cache_read_input_tokens: getOpenAICachedTokens(usage),
-            cache_creation_input_tokens: getOpenAICreationTokens(usage),
-            input_tokens: getOpenAIInputTokens(usage),
-            output_tokens: getOpenAIOutputTokens(usage),
-          },
+          usage: normalizedUsage,
           system_fingerprint: systemFingerprint,
         };
 
@@ -419,14 +365,10 @@ export class OpenAIProvider extends BaseLLMProvider {
       },
       {
         signal,
-        // undefined = 无限重试：可重试故障不终止回合。
         maxRetries: this.config.streamMaxRetries,
         retryDelayMs: this.config.streamRetryDelayMs,
-        onRetry: (attempt, err) => {
-          // 无论是否已有输出都发 stream-restart：让 UI 状态可见，也让上层
-          // idle 看门狗看到活动。无输出时清空操作是幂等的。maxRetries 缺省
-          // （无限重试）——可重试故障不终止回合。
-          onEvent({ type: 'stream-restart', attempt, maxRetries: this.config.streamMaxRetries });
+        onRetry: (attempt, err, maxRetries) => {
+          onEvent({ type: 'stream-restart', attempt, maxRetries });
           log.warn('LLM stream interrupted, retrying', {
             model: payload.model,
             attempt,
@@ -572,12 +514,7 @@ export class OpenAIProvider extends BaseLLMProvider {
         },
         finishReason: c.finish_reason,
       })),
-      usage: {
-        cache_read_input_tokens: getOpenAICachedTokens(data.usage),
-        cache_creation_input_tokens: getOpenAICreationTokens(data.usage),
-        input_tokens: getOpenAIInputTokens(data.usage),
-        output_tokens: getOpenAIOutputTokens(data.usage),
-      },
+      usage: normalizeOpenAICompatibleUsage(data.usage),
       system_fingerprint: data.system_fingerprint,
     };
   }

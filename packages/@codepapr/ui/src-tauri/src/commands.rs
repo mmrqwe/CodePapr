@@ -6,8 +6,6 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use crate::host;
-use crate::secrets::{FAST_KEY_ACCOUNT, MENTOR_KEY_ACCOUNT, PRIMARY_KEY_ACCOUNT};
-use crate::vault::AppSecrets;
 
 async fn rpc(app: &AppHandle, method: &str, params: Value) -> Result<Value, String> {
     host::call(app, method, params).await
@@ -16,44 +14,6 @@ async fn rpc(app: &AppHandle, method: &str, params: Value) -> Result<Value, Stri
 async fn rpc_ok(app: &AppHandle, method: &str, params: Value) -> Result<(), String> {
     let _ = rpc(app, method, params).await?;
     Ok(())
-}
-
-fn persist_vault_from_settings(app: &AppHandle, settings_json: &str) {
-    if !crate::secrets::secrets_ready() {
-        return;
-    }
-    let Ok(value) = serde_json::from_str::<Value>(settings_json) else {
-        return;
-    };
-    let Some(obj) = value.as_object() else {
-        return;
-    };
-    let secrets = app.state::<AppSecrets>();
-    let mut changed = false;
-    for (field, account) in [
-        ("apiKey", PRIMARY_KEY_ACCOUNT),
-        ("mentorApiKey", MENTOR_KEY_ACCOUNT),
-        ("fastApiKey", FAST_KEY_ACCOUNT),
-    ] {
-        let Some(secret) = obj.get(field).and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let current = secrets.get_secret(account).unwrap_or_default();
-        if current == secret {
-            continue;
-        }
-        let stored = if secret.is_empty() {
-            secrets.delete_secret(account)
-        } else {
-            secrets.set_secret(account, secret)
-        };
-        if stored.is_ok() {
-            changed = true;
-        }
-    }
-    if changed {
-        let _ = secrets.save();
-    }
 }
 
 // ── DB ────────────────────────────────────────────────────────────────
@@ -65,7 +25,6 @@ pub async fn load_app_settings(app: AppHandle) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn save_app_settings(app: AppHandle, settings_json: String) -> Result<Value, String> {
-    persist_vault_from_settings(&app, &settings_json);
     rpc(&app, "db/saveSettings", json!({ "settingsJson": settings_json })).await
 }
 
@@ -87,6 +46,23 @@ pub async fn load_app_characters(app: AppHandle) -> Result<Value, String> {
 #[tauri::command]
 pub async fn save_app_characters(app: AppHandle, characters_json: String) -> Result<Value, String> {
     rpc(&app, "db/saveCharacters", json!({ "charactersJson": characters_json })).await
+}
+
+#[tauri::command]
+pub async fn load_character_activity(app: AppHandle) -> Result<Value, String> {
+    rpc(&app, "db/loadCharacterActivity", json!({})).await
+}
+
+#[tauri::command]
+pub async fn save_character_activity(
+    app: AppHandle,
+    activity_json: String,
+    expected_revision: i64,
+) -> Result<Value, String> {
+    rpc(&app, "db/saveCharacterActivity", json!({
+        "activityJson": activity_json,
+        "expectedRevision": expected_revision,
+    })).await
 }
 
 #[tauri::command]
@@ -455,6 +431,18 @@ pub async fn cancel_project_stats(app: AppHandle, workspace_path: String) -> Res
 }
 
 #[tauri::command]
+pub async fn read_memory_file(
+    app: AppHandle,
+    workspace_path: String,
+    audit_log: Option<bool>,
+) -> Result<Value, String> {
+    rpc(&app, "fs/readMemoryFile", json!({
+        "workspacePath": workspace_path,
+        "auditLog": audit_log,
+    })).await
+}
+
+#[tauri::command]
 pub async fn read_text_file(
     app: AppHandle,
     workspace_path: String,
@@ -522,9 +510,11 @@ pub async fn write_text_file(
     workspace_path: String,
     relative_path: String,
     content: String,
+    expected_memory: Option<Value>,
 ) -> Result<Value, String> {
     rpc(&app, "fs/writeTextFile", json!({
         "workspacePath": workspace_path, "relativePath": relative_path, "content": content,
+        "expectedMemory": expected_memory,
     })).await
 }
 

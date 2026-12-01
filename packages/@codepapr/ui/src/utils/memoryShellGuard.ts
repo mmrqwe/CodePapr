@@ -28,6 +28,15 @@ export interface MemoryShellGuardResult<T> {
   intercepted: boolean;
 }
 
+async function readForShellGuard(workspace: string): Promise<string | null | undefined> {
+  try {
+    return await readMemoryMd(workspace);
+  } catch {
+    // A failed read provides no baseline for undoing a change.
+    return undefined;
+  }
+}
+
 /**
  * 包住一次前台命令执行。命令抛错时不做事后比对（没有成功返回=没有可归因的
  * 写入窗口）；平台沙箱已强制或工作区为空时零额外 IPC。
@@ -41,19 +50,18 @@ export async function runWithMemoryShellGuard<T>(
   if (!workspace || sandboxEnforcedOnThisPlatform(platform)) {
     return { result: await run(), intercepted: false };
   }
-  const seqBefore = getMemoryMdWriteSeq();
-  const before = await readMemoryMd(workspace);
+  const seqBefore = getMemoryMdWriteSeq(workspace);
+  const before = await readForShellGuard(workspace);
   const result = await run();
-  if (getMemoryMdWriteSeq() !== seqBefore) {
+  if (before === undefined || getMemoryMdWriteSeq(workspace) !== seqBefore) {
     return { result, intercepted: false };
   }
-  const after = await readMemoryMd(workspace);
-  if (after === before) {
+  const after = await readForShellGuard(workspace);
+  if (after === undefined || after === before) {
     return { result, intercepted: false };
   }
   if (before === null) {
-    // 命令新建了文件。before===null 既可能是「本就不存在」也可能是瞬时读取
-    // 失败，无法安全判定来源；回滚意味着删除，误判会丢用户数据——只告警。
+    // 删除新建文件可能影响同时进行的外部编辑，只告警。
     if (after !== null) {
       console.warn(
         '[memory-shell-guard] shell 命令新建了 .CodePapr/MEMORY.md；非 macOS 平台无进程级沙箱，未回滚（请检查该文件内容）'

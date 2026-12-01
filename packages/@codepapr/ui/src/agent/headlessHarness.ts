@@ -31,7 +31,7 @@ import {
   TODO_CREATE_REJECTED_NOTICE,
 } from '@codepapr/core';
 import type { IToolDefinition, IMessage, TodoListContext } from '@codepapr/types';
-import { hasEnabledMcpSearch, parseMcpToolName } from '../utils/mcpTypes';
+import { parseMcpToolName } from '../utils/mcpTypes';
 import { shouldExposeReadImage } from '../utils/visionRouting';
 import { SESSION_BOOTSTRAP_MESSAGE_ID } from '../utils/contextSurface';
 import {
@@ -44,6 +44,8 @@ import {
 } from '../store/internals/workerSettings';
 import type { Settings } from '../store/internals/types';
 import { buildAgentRuntimeSystemPrompt } from '../utils/runtimeSystemPrompt';
+import { buildSkeletonMaterial } from '../utils/memoryGate';
+import { createHeadlessMemoryMaintenance, getHeadlessTurnMemory } from './headlessMemoryMaintenance';
 import {
   buildHeadlessToolDefinitions,
   HEADLESS_UI_BOUND_EXCLUDED,
@@ -79,7 +81,8 @@ interface AssembledHarness {
   toolDefinitions: IToolDefinition[];
   workspacePath: string;
   systemPrompt: string;
-  bootstrapPrompt: string;
+  memorySection?: string | null;
+  maintainMemory: boolean;
   rulesSection?: string;
   questionPolicy: NonNullable<NonNullable<HarnessInitPayload['policy']>['question']>;
 }
@@ -87,6 +90,7 @@ interface AssembledHarness {
 interface SessionMirror {
   /** canonical 历史（不含 bootstrap；由 result.deltaMessages 累积）。 */
   messages: IMessage[];
+  memorySection?: string;
   todo: TodoListContext | null;
   /** 本 run（= 一次用户回合）的 tasks 创建窗口是否尚未被消耗。 */
   creationOpen: boolean;
@@ -104,7 +108,8 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
   let assembled: AssembledHarness | null = null;
   const sessions = new Map<string, SessionMirror>();
   /** harness/run 登记的 requestId→session，供本地应答与历史回写查找。 */
-  const requestSessions = new Map<string, string>();
+  const requestSessions = new Map<string, HarnessRunPayload>();
+  const memory = createHeadlessMemoryMaintenance(deps.emit);
 
   function requireAssembled(): AssembledHarness {
     if (!assembled) {
@@ -123,13 +128,34 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
   }
 
   function sessionIdForRequest(requestId: string): string {
-    return requestSessions.get(requestId) ?? '';
+    return requestSessions.get(requestId)?.sessionId ?? '';
+  }
+
+  function remember(harness: AssembledHarness, mirror: SessionMirror, content: string | null): void {
+    harness.memorySection = content;
+    mirror.memorySection = content?.trim() || undefined;
+  }
+
+  function buildBootstrap(harness: AssembledHarness, memorySection?: string): string {
+    const lang = harness.settings.lang ?? 'zh-CN';
+    return buildSessionBootstrapPrompt({
+      workspacePath: harness.workspacePath,
+      lang,
+      skillsSection: buildSkillsSection([], lang),
+      memorySection,
+      customPromptSection: (harness.settings.systemPrompt ?? '').trim() || undefined,
+      toolSurfaceSection: harness.settings.agentToolProfile === 'minimal'
+        ? buildMinimalToolSurfaceSection(lang) : undefined,
+    });
   }
 
   function handleInit(payload: HarnessInitPayload): void {
     const mode = payload.mode;
     if (mode !== 'ask' && mode !== 'plan' && mode !== 'agent') {
       throw new Error(`harness mode 非法: ${String(mode)}（仅 ask/plan/agent）`);
+    }
+    if (requestSessions.size > 0) {
+      throw new Error('Wait for the active harness run to finish before reinitializing.');
     }
     const settings: Settings = {
       ...DEFAULT_SETTINGS,
@@ -139,6 +165,8 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
         (payload.settingsOverride as { systemPrompt?: string } | undefined)?.systemPrompt ??
         DEFAULT_SETTINGS.systemPrompt
       ),
+      // The CLI does not register MCP tools. Keep the native web tools available.
+      mcp: DEFAULT_SETTINGS.mcp,
       experimentalCharacters: false,
     };
     const workerSettings = toWorkerAgentSettings(settings);
@@ -148,7 +176,6 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
       multimodalEnabled:
         resolveWorkerMultimodalEnabled(workerSettings, workerSettings.model)
         || shouldExposeReadImage(settings, settings.model),
-      mcpSearchEnabled: hasEnabledMcpSearch(settings.mcp),
       toolProfile: settings.agentToolProfile ?? 'default',
     });
     const systemPrompt = buildAgentRuntimeSystemPrompt(
@@ -157,16 +184,12 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
       payload.workspacePath,
       payload.rulesSection
     );
-    const bootstrapPrompt = buildSessionBootstrapPrompt({
-      workspacePath: payload.workspacePath,
-      lang,
-      skillsSection: buildSkillsSection([], lang),
-      customPromptSection: (settings.systemPrompt ?? '').trim() || undefined,
-      toolSurfaceSection: settings.agentToolProfile === 'minimal'
-        ? buildMinimalToolSurfaceSection(lang)
-        : undefined,
-    });
-
+    if (assembled?.workspacePath !== payload.workspacePath) sessions.clear();
+    if (payload.memorySection !== undefined && !payload.memorySection?.trim()) {
+      for (const mirror of sessions.values()) mirror.memorySection = undefined;
+    }
+    const maintainMemory = payload.memoryMaintenance === true && mode !== 'ask'
+      && settings.agentToolProfile !== 'minimal';
     assembled = {
       mode,
       settings,
@@ -174,7 +197,8 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
       toolDefinitions,
       workspacePath: payload.workspacePath,
       systemPrompt,
-      bootstrapPrompt,
+      memorySection: payload.memorySection,
+      maintainMemory,
       rulesSection: payload.rulesSection,
       questionPolicy: payload.policy?.question ?? { mode: 'skip' },
     };
@@ -199,6 +223,7 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
       protocolVersion: HARNESS_PROTOCOL_VERSION,
       mode,
       toolNames: toolDefinitions.map((tool) => tool.name),
+      ...(maintainMemory ? { memoryMaintenance: true } : {}),
     });
   }
 
@@ -214,15 +239,20 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
         (item) => item.id !== SESSION_BOOTSTRAP_MESSAGE_ID
       );
     }
+    const lang = harness.settings.lang ?? 'zh-CN';
+    const customPrompt = (harness.settings.systemPrompt ?? '').trim() || undefined;
+    const minimal = harness.settings.agentToolProfile === 'minimal';
+    if (!minimal && harness.memorySection !== undefined) {
+      mirror.memorySection = harness.memorySection?.trim() || undefined;
+    }
+    const memorySection = minimal ? undefined : mirror.memorySection;
     const bootstrapMessage: IMessage = {
       id: SESSION_BOOTSTRAP_MESSAGE_ID,
       role: 'assistant',
-      content: harness.bootstrapPrompt,
+      content: buildBootstrap(harness, memorySection),
       timestamp: 1,
       metadata: { sessionBootstrap: true, isPrefixSystem: true },
     };
-    const lang = harness.settings.lang ?? 'zh-CN';
-    const customPrompt = (harness.settings.systemPrompt ?? '').trim() || undefined;
     deps.deliverToLoop({
       type: 'chat',
       payload: {
@@ -252,6 +282,7 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
           lang,
           rulesSection: harness.rulesSection,
           customPrompt,
+          memorySection,
         },
       },
     });
@@ -434,7 +465,7 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
       }
       if (message.type === 'harness/run') {
         const payload = message.payload;
-        requestSessions.set(payload.requestId, payload.sessionId);
+        requestSessions.set(payload.requestId, payload);
         try {
           handleRun(payload);
         } catch (error) {
@@ -447,6 +478,11 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
         }
         return true;
       }
+      if (message.type === 'harness/memory-response') {
+        memory.respond(message);
+        return true;
+      }
+      if (message.type === 'cancel-session') memory.cancel(message.requestId);
       return false;
     },
 
@@ -458,33 +494,74 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
       }
       if (message.type === 'result') {
         updateHistoryOnResult(message);
-        requestSessions.delete(message.requestId);
+        const { requestId } = message;
+        const harness = assembled;
+        const turn = requestSessions.get(requestId);
+        if (harness.maintainMemory && turn) {
+          // Emit the primary result before starting best-effort memory work.
+          void Promise.resolve().then(async () => {
+            const mirror = getSession(turn.sessionId);
+            const outcome = await memory.run({
+              requestId,
+              workspacePath: harness.workspacePath,
+              settings: harness.settings,
+              ...getHeadlessTurnMemory(turn.prompt, message.response, message.deltaMessages),
+              refresh: (content) => remember(harness, mirror, content),
+            });
+            deps.emit({ type: 'harness-memory-finished', requestId, outcome });
+          }).catch(() => {
+            deps.emit({ type: 'harness-memory-finished', requestId, outcome: 'failed' });
+          }).finally(() => requestSessions.delete(requestId));
+        } else {
+          requestSessions.delete(requestId);
+        }
         return [message];
       }
       if (message.type === 'error' || message.type === 'cancelled') {
+        memory.cancel(message.requestId);
         requestSessions.delete(message.requestId);
         return [message];
       }
       if (message.type === 'refresh-bootstrap-request') {
+        const sessionId = sessionIdForRequest(message.requestId);
         deps.deliverToLoop({
           type: 'refresh-bootstrap-response',
           bootstrapRequestId: message.bootstrapRequestId,
           success: true,
-          bootstrap: null,
+          bootstrap: assembled.maintainMemory && sessionId
+            ? buildBootstrap(assembled, getSession(sessionId).memorySection) : null,
         });
         return [];
       }
       if (message.type === 'commit-context-compaction') {
         const sessionId = message.request.intent.sessionId || sessionIdForRequest(message.chatRequestId);
         const mirror = getSession(sessionId);
-        mirror.compactionGeneration += 1;
-        deps.deliverToLoop({
-          type: 'commit-context-compaction-response',
-          requestId: message.request.requestId,
-          success: true,
-          generation: mirror.compactionGeneration,
-          compactionId: `harness-compaction-${mirror.compactionGeneration}`,
-        });
+        const acknowledge = () => {
+          mirror.compactionGeneration += 1;
+          deps.deliverToLoop({
+            type: 'commit-context-compaction-response',
+            requestId: message.request.requestId,
+            success: true,
+            generation: mirror.compactionGeneration,
+            compactionId: `harness-compaction-${mirror.compactionGeneration}`,
+          });
+        };
+        const harness = assembled;
+        if (harness.maintainMemory && requestSessions.has(message.chatRequestId)) {
+          const checkpoint = message.request.commit.checkpointMessage.contextCheckpoint;
+          void memory.run({
+            requestId: message.chatRequestId,
+            workspacePath: harness.workspacePath,
+            settings: harness.settings,
+            material: buildSkeletonMaterial(checkpoint?.skeleton ?? [], {
+              activityText: checkpoint?.activityText,
+              summaryBlock: checkpoint?.summaryBlock,
+            }),
+            refresh: (content) => remember(harness, mirror, content),
+          }).then(acknowledge, acknowledge);
+        } else {
+          acknowledge();
+        }
         return [];
       }
       return [message];

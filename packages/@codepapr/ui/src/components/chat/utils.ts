@@ -153,6 +153,18 @@ export function truncateText(value: string, maxLength: number = 120): string {
   return value.length > maxLength ? `${value.slice(0, maxLength - 1)}…` : value;
 }
 
+export function imagePreviewFromDataUri(dataUri: string, mediaType: ImagePreview['mediaType']): ImagePreview | null {
+  const commaIndex = dataUri.indexOf(',');
+  const data = commaIndex >= 0 ? dataUri.slice(commaIndex + 1) : '';
+  if (!data) return null;
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    mediaType,
+    data,
+    dataUri: dataUri.startsWith('data:') ? dataUri : `data:${mediaType};base64,${data}`,
+  };
+}
+
 /** 把 File 读取为 base64 图片内容（剥离 data URI 前缀）。 */
 export function readFileAsImagePreview(file: File): Promise<ImagePreview | null> {
   return new Promise((resolve) => {
@@ -164,21 +176,7 @@ export function readFileAsImagePreview(file: File): Promise<ImagePreview | null>
     const reader = new FileReader();
     reader.onerror = () => resolve(null);
     reader.onload = () => {
-      const dataUri = typeof reader.result === 'string' ? reader.result : '';
-      const commaIndex = dataUri.indexOf(',');
-      const data = commaIndex >= 0 ? dataUri.slice(commaIndex + 1) : '';
-      if (!data) {
-        resolve(null);
-        return;
-      }
-      resolve({
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        mediaType,
-        data,
-        dataUri: dataUri.startsWith('data:')
-          ? dataUri
-          : `data:${mediaType};base64,${data}`,
-      });
+      resolve(imagePreviewFromDataUri(typeof reader.result === 'string' ? reader.result : '', mediaType));
     };
     reader.readAsDataURL(file);
   });

@@ -888,7 +888,8 @@ describe('WorkerBackedAgent', () => {
     expect(agent.isCrashed()).toBe(true);
   });
 
-  it('destroy() rejects in-flight chat with AgentDestroyedError, not WorkerCrashError', async () => {    const agent = createAgent();
+  it('destroy() sends chat cancellation and rejects with AgentDestroyedError', async () => {
+    const agent = createAgent();
     const chatPromise = agent.chat('hello');
     const worker = MockWorker.instances[0];
     const chatMessage = chatMessages(worker)[0];
@@ -902,8 +903,12 @@ describe('WorkerBackedAgent', () => {
 
     await rejection;
     await expect(chatPromise).rejects.toMatchObject({ name: 'AgentDestroyedError' });
+    expect(worker.messages.at(-1)).toEqual({
+      type: 'cancel-session',
+      requestId: chatMessage.payload.requestId,
+    });
     expect(agent.isCrashed()).toBe(true);
-    expect(worker?.terminated).toBe(true);
+    expect(worker.terminated).toBe(true);
   });
 
   it('chat() on a destroyed agent throws AgentDestroyedError (no crash-recovery reuse)', async () => {
@@ -1168,7 +1173,55 @@ describe('WorkerBackedAgent', () => {
     expect(agent.hasActiveAppAgentRequests()).toBe(true);
   });
 
-  it('cancel（销毁路径）仍会连带取消所有在飞的 app-agent', async () => {
+  it('destroy() cancels an App-only agent and leaves another transport running', async () => {
+    const transport = new MockSidecarTransport();
+    const otherTransport = new MockSidecarTransport();
+    const agent = createAgent([], { transport });
+    const otherAgent = createAgent([], { transport: otherTransport });
+    const payload = { appId: 'app-1', agentName: 'assistant', task: 'run task' };
+    const ownRun = agent.runAppAgent(payload, undefined, 'own-run');
+    const otherRun = otherAgent.runAppAgent(payload, undefined, 'other-run');
+    const ownRejection = expect(ownRun).rejects.toThrow('Agent was destroyed');
+
+    agent.destroy();
+
+    await ownRejection;
+    expect(transport.messages.at(-1)).toEqual({ type: 'cancel-app-agent', requestId: 'own-run' });
+    expect(transport.terminated).toBe(true);
+    expect(transport.killed).toBe(false);
+    expect(otherTransport.messages.some((message) => message.type === 'cancel-app-agent')).toBe(false);
+    expect(otherTransport.terminated).toBe(false);
+    otherTransport.emit({ type: 'app-agent-result', requestId: 'other-run', content: 'done' });
+    await expect(otherRun).resolves.toMatchObject({ content: 'done' });
+    otherAgent.destroy();
+  });
+
+  it('cancels only the tool owner when App request IDs share a prefix', async () => {
+    const transport = new MockSidecarTransport();
+    const agent = createAgent([], { transport });
+    const payload = { appId: 'app-1', agentName: 'assistant', task: 'run task' };
+    const first = agent.runAppAgent(payload, undefined, 'run');
+    const other = agent.runAppAgent(payload, undefined, 'run:other');
+    const firstRejection = expect(first).rejects.toMatchObject({ name: 'AbortError' });
+    const otherRejection = expect(other).rejects.toMatchObject({ name: 'AbortError' });
+    transport.emit({
+      type: 'tool-host-activity',
+      requestId: 'run:other',
+      toolRequestId: 'run:other:1',
+      phase: 'start',
+    });
+
+    agent.cancelAppAgent('run');
+
+    await firstRejection;
+    expect(agent.hasInflightToolExecutions()).toBe(true);
+    agent.cancel();
+    await otherRejection;
+    expect(agent.hasInflightToolExecutions()).toBe(false);
+    agent.destroy();
+  });
+
+  it('cancel 同时取消本实例的聊天和 App 请求', async () => {
     const agent = createAgent();
     agent.chat('hello').catch(() => undefined);
     agent

@@ -79,6 +79,15 @@ describe('listingToServerConfig（P0 安装默认）', () => {
     expect(config.category).toBe('custom');
   });
 
+  it('does not enable a remote before required configuration is completed', () => {
+    const config = listingToServerConfig(mcpListing({
+      transport: { type: 'streamable-http' },
+      url: 'https://example.com/mcp',
+      needsManualConfig: true,
+    }));
+    expect(config.enabled).toBe(false);
+  });
+
   it('搜索类即使是远程也不自动启用，避免关掉内置 websearch', () => {
     const config = listingToServerConfig(mcpListing({
       transport: { type: 'streamable-http' },

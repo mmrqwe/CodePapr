@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OpenAIProvider } from '../src/providers/OpenAIProvider';
 import { ProviderRequestError } from '../src/providers/ILLMProvider';
-import { safeParseToolArguments } from '../src/providers/streaming';
+import { DEFAULT_STREAM_MAX_RETRIES, safeParseToolArguments } from '../src/providers/streaming';
 
 function jsonResponse(payload: unknown): Response {
   return new Response(JSON.stringify(payload), {
@@ -65,6 +65,7 @@ describe('OpenAIProvider', () => {
           completion_tokens: 12,
           cache_read_input_tokens: 8,
           cache_creation_input_tokens: 3,
+          prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
           input_tokens: 19,
           output_tokens: 12,
         },
@@ -266,7 +267,7 @@ describe('OpenAIProvider', () => {
     const chunks = [
       'data: {"id":"resp-stream","choices":[{"index":0,"delta":{"reasoning_content":"先想"},"finish_reason":null}]}\n\n',
       'data: {"id":"resp-stream","choices":[{"index":0,"delta":{"content":"答"},"finish_reason":null}]}\n\n',
-      'data: {"id":"resp-stream","choices":[{"index":0,"delta":{"content":"案"},"finish_reason":"stop"}],"usage":{"prompt_tokens":15,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":5}}}\n\n',
+      'data: {"id":"resp-stream","choices":[{"index":0,"delta":{"content":"案"},"finish_reason":"stop"}],"usage":{"prompt_tokens":15,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":5,"cache_write_tokens":3}}}\n\n',
       'data: [DONE]\n\n',
     ].join('');
     const fetchMock = vi.fn().mockResolvedValue(
@@ -300,7 +301,8 @@ describe('OpenAIProvider', () => {
     expect(response?.choices[0]?.message.reasoningContent).toBe('先想');
     expect(response?.choices[0]?.message.content).toBe('答案');
     expect(response?.usage?.cache_read_input_tokens).toBe(5);
-    expect(response?.usage?.input_tokens).toBe(10);
+    expect(response?.usage?.cache_creation_input_tokens).toBe(3);
+    expect(response?.usage?.input_tokens).toBe(7);
   });
 
   it('retries a mid-stream break after content was emitted, emitting stream-restart so the caller can reset', async () => {
@@ -326,7 +328,6 @@ describe('OpenAIProvider', () => {
     const provider = new OpenAIProvider({
       apiKey: 'test-key',
       streamRetryDelayMs: () => 0,
-      streamMaxRetries: 6,
     });
     const events: string[] = [];
     const response = await provider.streamChat(
@@ -345,7 +346,7 @@ describe('OpenAIProvider', () => {
     );
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(events).toEqual(['content:半', 'restart:1/6', 'content:完整']);
+    expect(events).toEqual(['content:半', `restart:1/${DEFAULT_STREAM_MAX_RETRIES}`, 'content:完整']);
     expect(response?.choices[0]?.message.content).toBe('完整');
   });
 

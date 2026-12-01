@@ -1,12 +1,6 @@
-//! 内置浏览器截图：macOS WKWebView.takeSnapshot + NSBitmapImageRep 编码。
-//!
-//! CodePaprMac 仅支持 macOS；其他平台返回明确错误，不做 WebView2/webkit2gtk 移植。
-
-use std::time::Duration;
+//! Capture the selected browser's visible viewport with its native WebView.
 
 use crate::browser::types::BrowserScreenshotFormat;
-
-const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "macos")]
 pub(crate) async fn capture_webview_screenshot(
@@ -21,6 +15,9 @@ pub(crate) async fn capture_webview_screenshot(
             use objc2::MainThreadMarker;
             use objc2_web_kit::{WKSnapshotConfiguration, WKWebView};
 
+            if tx.is_closed() {
+                return;
+            }
             let view = unsafe {
                 // SAFETY: `ptr` comes from `platform_webview.inner()`, is
                 // null-checked below, and the underlying WKWebView outlives
@@ -48,7 +45,9 @@ pub(crate) async fn capture_webview_screenshot(
             let block = RcBlock::new(
                 move |image: *mut objc2_app_kit::NSImage, error: *mut objc2_foundation::NSError| {
                     if let Some(tx) = tx_clone.lock().ok().and_then(|mut guard| guard.take()) {
-                        let _ = tx.send(encode_snapshot(image, error, format));
+                        if !tx.is_closed() {
+                            let _ = tx.send(encode_snapshot(image, error, format));
+                        }
                     }
                 },
             );
@@ -61,10 +60,15 @@ pub(crate) async fn capture_webview_screenshot(
         })
         .map_err(|err| format!("访问平台 WebView 失败: {err}"))?;
 
-    tokio::time::timeout(SCREENSHOT_TIMEOUT, rx)
-        .await
-        .map_err(|_| "截图超时".to_string())?
-        .map_err(|_| "截图通道已关闭".to_string())?
+    await_screenshot(rx).await
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+async fn await_screenshot(
+    rx: tokio::sync::oneshot::Receiver<Result<Vec<u8>, String>>,
+) -> Result<Vec<u8>, String> {
+    // The screenshot command applies one deadline to selector scroll and capture.
+    rx.await.map_err(|_| "截图通道已关闭".to_string())?
 }
 
 #[cfg(target_os = "macos")]
@@ -114,10 +118,130 @@ fn encode_snapshot(
     Ok(data.to_vec())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub(crate) async fn capture_webview_screenshot(
+    webview: tauri::Webview<tauri::Wry>,
+    format: BrowserScreenshotFormat,
+) -> Result<Vec<u8>, String> {
+    use std::{cell::RefCell, rc::Rc};
+    use webview2_com::{
+        CapturePreviewCompletedHandler,
+        Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
+            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+        },
+    };
+    use windows::Win32::{
+        Foundation::{HGLOBAL, RECT},
+        System::Com::StructuredStorage::CreateStreamOnHGlobal,
+    };
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<Vec<u8>, String>>();
+    webview
+        .with_webview(move |platform_webview| {
+            if tx.is_closed() {
+                return;
+            }
+            let tx = Rc::new(RefCell::new(Some(tx)));
+            let begin = || -> Result<(), String> {
+                let controller = platform_webview.controller();
+                let mut bounds = RECT::default();
+                // Tauri runs this closure on the WebView2 controller's UI thread.
+                unsafe { controller.Bounds(&mut bounds) }
+                    .map_err(|error| format!("无法获取 WebView2 视口大小: {error}"))?;
+                let width = i64::from(bounds.right) - i64::from(bounds.left);
+                let height = i64::from(bounds.bottom) - i64::from(bounds.top);
+                if width <= 0 || height <= 0 {
+                    return Err("WebView2 视口为空，请先打开内置浏览器页面".into());
+                }
+                if (width as u64).saturating_mul(height as u64) > MAX_VIEWPORT_PIXELS {
+                    return Err("WebView2 视口过大，请缩小浏览器面板后重试".into());
+                }
+
+                let core = unsafe { controller.CoreWebView2() }
+                    .map_err(|error| format!("无法获取 WebView2 实例: {error}"))?;
+                // COM owns the HGLOBAL until the last stream reference drops.
+                let stream = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }
+                    .map_err(|error| format!("无法分配截图内存流: {error}"))?;
+
+                let callback_tx = Rc::clone(&tx);
+                let callback_stream = stream.clone();
+                let callback = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+                    if let Some(tx) = callback_tx.borrow_mut().take() {
+                        if !tx.is_closed() {
+                            let image = result
+                                .map_err(|error| format!("WebView2 页面截图失败: {error}"))
+                                .and_then(|()| read_preview_stream(&callback_stream, format));
+                            let _ = tx.send(image);
+                        }
+                    }
+                    Ok(())
+                }));
+                let image_format = match format {
+                    BrowserScreenshotFormat::Png => COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                    BrowserScreenshotFormat::Jpeg => COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
+                };
+                // WebView2 retains the stream and handler for the asynchronous operation.
+                unsafe { core.CapturePreview(image_format, &stream, &callback) }
+                    .map_err(|error| format!("无法启动 WebView2 截图，请确认页面已加载: {error}"))
+            };
+            if let Err(error) = begin() {
+                if let Some(tx) = tx.borrow_mut().take() {
+                    let _ = tx.send(Err(error));
+                }
+            }
+        })
+        .map_err(|err| format!("访问平台 WebView 失败: {err}"))?;
+
+    await_screenshot(rx).await
+}
+
+#[cfg(windows)]
+const MAX_VIEWPORT_PIXELS: u64 = 16 * 1024 * 1024;
+#[cfg(windows)]
+const MAX_SCREENSHOT_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(windows)]
+fn read_preview_stream(
+    stream: &windows::Win32::System::Com::IStream,
+    format: BrowserScreenshotFormat,
+) -> Result<Vec<u8>, String> {
+    use windows::Win32::System::Com::{STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
+
+    let mut stat = STATSTG::default();
+    // The completion callback runs on the owning thread after the stream is written.
+    unsafe { stream.Stat(&mut stat, STATFLAG_NONAME) }
+        .map_err(|error| format!("无法检查 WebView2 截图大小: {error}"))?;
+    if stat.cbSize == 0 || stat.cbSize > MAX_SCREENSHOT_BYTES {
+        return Err("WebView2 截图为空或超过大小上限".into());
+    }
+    unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }
+        .map_err(|error| format!("无法定位 WebView2 截图数据: {error}"))?;
+    let mut bytes = vec![0u8; stat.cbSize as usize];
+    let mut read = 0u32;
+    unsafe {
+        stream.Read(
+            bytes.as_mut_ptr().cast(),
+            bytes.len() as u32,
+            Some(&mut read),
+        )
+    }
+    .ok()
+    .map_err(|error| format!("无法读取 WebView2 截图: {error}"))?;
+    let signature: &[u8] = match format {
+        BrowserScreenshotFormat::Png => &[137, 80, 78, 71, 13, 10, 26, 10],
+        BrowserScreenshotFormat::Jpeg => &[255, 216, 255],
+    };
+    if read as usize != bytes.len() || !bytes.starts_with(signature) {
+        return Err("WebView2 返回了不完整或格式错误的截图".into());
+    }
+    Ok(bytes)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) async fn capture_webview_screenshot(
     _webview: tauri::Webview<tauri::Wry>,
     _format: BrowserScreenshotFormat,
 ) -> Result<Vec<u8>, String> {
-    Err("当前平台暂不支持内置浏览器截图（仅 macOS）".to_string())
+    Err("内置浏览器截图目前支持 Windows 和 macOS".to_string())
 }

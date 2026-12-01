@@ -1,5 +1,5 @@
 use crate::rpc_client::RpcClient;
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[derive(clap::Subcommand, Debug)]
 pub enum LspSubcommand {
@@ -54,17 +54,54 @@ pub async fn run(
 
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&res)?);
-            } else if let Some(items) = res.get("diagnostics").and_then(|v| v.as_array()) {
-                println!("Diagnostics ({}):", items.len());
-                for item in items {
-                    let severity = item.get("severity").and_then(|v| v.as_str()).unwrap_or("info");
-                    let msg = item.get("message").and_then(|v| v.as_str()).unwrap_or("");
-                    let file = item.get("file").and_then(|v| v.as_str()).unwrap_or("");
-                    let line = item.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
-                    println!("  [{severity}] {file}:{line}: {msg}");
-                }
+            } else {
+                print!("{}", render_diagnostics(&res));
             }
         }
     }
     Ok(())
+}
+
+fn render_diagnostics(result: &Value) -> String {
+    let mut details = String::new();
+    let mut count = 0;
+    for (uri, report) in result["diagnostics"].as_object().into_iter().flatten() {
+        for item in report["diagnostics"].as_array().into_iter().flatten() {
+            let severity = match item["severity"].as_u64() {
+                Some(1) => "error",
+                Some(2) => "warning",
+                Some(4) => "hint",
+                _ => "info",
+            };
+            let message = item["message"].as_str().unwrap_or_default();
+            let line = item.pointer("/range/start/line").and_then(Value::as_u64);
+            let position = line.map(|line| format!(":{}", line.saturating_add(1))).unwrap_or_default();
+            details.push_str(&format!("  [{severity}] {uri}{position}: {message}\n"));
+            count += 1;
+        }
+    }
+    format!("Diagnostics ({count}):\n{details}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_text_uses_the_file_map_and_lsp_severity() {
+        let response = json!({
+            "diagnostics": {
+                "file:///project/first.ts": { "diagnostics": [
+                    { "severity": 1, "range": { "start": { "line": 2 } }, "message": "Type mismatch" }
+                ] },
+                "file:///project/second.ts": { "diagnostics": [
+                    { "severity": 2, "range": { "start": { "line": 0 } }, "message": "Unused value" }
+                ] }
+            }
+        });
+        let output = render_diagnostics(&response);
+        assert!(output.starts_with("Diagnostics (2):"));
+        assert!(output.contains("[error] file:///project/first.ts:3: Type mismatch"));
+        assert!(output.contains("[warning] file:///project/second.ts:1: Unused value"));
+    }
 }

@@ -10,6 +10,10 @@ import type {
   MainToAgentWorkerMessage,
 } from './agentWorkerProtocol';
 import { SESSION_BOOTSTRAP_MESSAGE_ID } from '../utils/contextSurface';
+import { createDefaultMcpSettings } from '../utils/mcpTypes';
+import * as memoryCurator from '../utils/memoryCuratorRunner';
+import { DEFAULT_SETTINGS } from '../store/internals/defaults';
+import { resolveHeadlessCuratorSettings } from './headlessMemoryMaintenance';
 
 interface Harness {
   mediator: HarnessMediator;
@@ -108,6 +112,27 @@ describe('harness mediator handshake', () => {
     harness.init({ ...BASE_INIT, mode: 'app' });
     expect(harness.emitted.some((m) => m.type === 'error' && /mode/.test(String((m as { error?: string }).error)))).toBe(true);
   });
+
+  it.each(['ask', 'plan', 'agent'] as const)('retains native web tools in %s when desktop MCP search is enabled', (mode) => {
+    const defaults = createDefaultMcpSettings();
+    const mcp = {
+      ...defaults,
+      enabled: true,
+      servers: defaults.servers.map((server) => ({ ...server, enabled: server.category === 'search' })),
+    };
+    const harness = createHarness();
+    harness.init({ ...BASE_INIT, mode, settingsOverride: { ...BASE_INIT.settingsOverride, mcp } });
+    harness.run({ requestId: 'r1', sessionId: 's1', prompt: 'Search the web' });
+
+    const chat = harness.toLoop.find((message) => message.type === 'chat');
+    if (chat?.type !== 'chat') throw new Error('no chat frame');
+    const toolNames = chat.payload.toolDefinitions.map((tool) => tool.name);
+    expect(toolNames).toEqual(expect.arrayContaining(['websearch', 'webfetch']));
+    expect(toolNames.some((name) => name.startsWith('mcp__'))).toBe(false);
+    expect(chat.payload.systemPrompt).toContain('`websearch`');
+    const request = toolRequest({ toolName: 'websearch', arguments: { query: 'example' } });
+    expect(harness.mediator.handleOutgoing(request)).toEqual([request]);
+  });
 });
 
 describe('harness tool profile (default | minimal)', () => {
@@ -179,6 +204,140 @@ describe('harness tool profile (default | minimal)', () => {
 });
 
 describe('harness run frame assembly', () => {
+  it('only inherits a CLI credential on the same fast profile endpoint', () => {
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      apiMode: 'custom' as const,
+      apiFormat: 'openai' as const,
+      apiKey: 'primary-fixture',
+      baseURL: 'http://127.0.0.1:9080/v1',
+      compactionModel: 'fast' as const,
+      fastModelEnabled: true,
+      fastModel: 'fast-model',
+      fastApiKey: '',
+      fastApiMode: 'deepseek' as const,
+      fastApiFormat: 'openai' as const,
+    };
+    expect(resolveHeadlessCuratorSettings(settings).compactionModel).toBe('primary');
+    const sameVendor = { ...settings, fastApiMode: settings.apiMode, fastApiFormat: settings.apiFormat };
+    expect(resolveHeadlessCuratorSettings({ ...sameVendor, fastBaseURL: '' }).compactionModel).toBe('fast');
+    expect(resolveHeadlessCuratorSettings({
+      ...sameVendor, fastBaseURL: `${settings.baseURL}/`,
+    }).compactionModel).toBe('fast');
+    expect(resolveHeadlessCuratorSettings({
+      ...sameVendor, fastBaseURL: 'https://fast.example/v1',
+    }).compactionModel).toBe('primary');
+    expect(resolveHeadlessCuratorSettings({
+      ...settings, fastApiKey: 'distinct-fixture',
+    }).compactionModel).toBe('fast');
+  });
+
+  it('confirms a headless compaction only after guarded memory persistence', async () => {
+    const oldMemory = '# Memory\n- Existing fact\n';
+    const newMemory = '# Memory\n- Existing fact\n- New fact';
+    const curate = vi.spyOn(memoryCurator, 'runMemoryCurator').mockImplementation(async (params) => {
+      expect(params.material).toContain('Older verified decision');
+      const result = await params.writeMemory!(params.workspacePath, newMemory, {
+        expectedContent: params.currentMd,
+        origin: 'memory-curator',
+      });
+      expect(result.ok).toBe(true);
+      return { kind: 'updated', content: newMemory, written: true };
+    });
+    try {
+      const harness = createHarness();
+      harness.init({ ...BASE_INIT, mode: 'agent', memoryMaintenance: true, memorySection: oldMemory });
+      harness.run({ requestId: 'r1', sessionId: 's1', prompt: 'current turn' });
+      const forwarded = harness.mediator.handleOutgoing({
+        type: 'commit-context-compaction',
+        chatRequestId: 'r1',
+        request: {
+          requestId: 'compact-1',
+          intent: { sessionId: 's1' },
+          commit: {
+            checkpointMessage: {
+              contextCheckpoint: {
+                skeleton: [{ userId: 'u1', q: 'Question', a: 'Older verified decision' }],
+              },
+            },
+          },
+        },
+      } as Extract<AgentWorkerToMainMessage, { type: 'commit-context-compaction' }>);
+      expect(forwarded).toEqual([]);
+      expect(harness.toLoop.some((frame) => frame.type === 'commit-context-compaction-response')).toBe(false);
+      const read = harness.emitted.at(-1);
+      if (read?.type !== 'harness-memory-request') throw new Error('missing memory read');
+      expect(read.operation).toEqual({ kind: 'read' });
+      harness.mediator.handleInbound({
+        type: 'harness/memory-response',
+        requestId: 'r1',
+        operationId: read.operationId,
+        reply: { ok: true, content: oldMemory },
+      });
+      const write = await vi.waitFor(() => {
+        const last = harness.emitted.at(-1);
+        if (last?.type !== 'harness-memory-request' || last.operation.kind !== 'write') {
+          throw new Error('missing conditional memory write');
+        }
+        return last;
+      });
+      expect(write.operation).toEqual({
+        kind: 'write', content: `${newMemory}\n`, expectedContent: oldMemory,
+      });
+      harness.mediator.handleInbound({
+        type: 'harness/memory-response',
+        requestId: 'r1',
+        operationId: write.operationId,
+        reply: { ok: true },
+      });
+      await vi.waitFor(() => expect(harness.toLoop.at(-1)).toMatchObject({
+        type: 'commit-context-compaction-response', requestId: 'compact-1', success: true,
+      }));
+      harness.mediator.handleOutgoing({
+        type: 'refresh-bootstrap-request', requestId: 'r1', bootstrapRequestId: 'bootstrap-1',
+      });
+      expect(harness.toLoop.at(-1)).toMatchObject({
+        type: 'refresh-bootstrap-response', bootstrap: expect.stringContaining('New fact'),
+      });
+    } finally {
+      curate.mockRestore();
+    }
+  });
+
+  it('keeps known memory only in the same session after an unavailable read', () => {
+    const harness = createHarness();
+    const init = { ...BASE_INIT, mode: 'agent' };
+    const run = (requestId: string, sessionId = 's1') => {
+      harness.run({ requestId, sessionId, prompt: 'follow-up' });
+      const chat = harness.toLoop.at(-1);
+      if (chat?.type !== 'chat') throw new Error('no chat frame');
+      harness.mediator.handleOutgoing({
+        type: 'result', requestId, response: { role: 'assistant', content: 'ok' },
+        deltaMessages: [{ id: requestId, role: 'user', content: 'previous turn', timestamp: 2 }],
+        logLength: 2,
+      } as Extract<AgentWorkerToMainMessage, { type: 'result' }>);
+      return chat.payload;
+    };
+
+    harness.init({ ...init, memorySection: 'workspace memory marker' });
+    expect(run('r1').messages[0]?.content).toContain('workspace memory marker');
+    harness.init(init);
+    expect(run('r2').messages[0]?.content).toContain('workspace memory marker');
+    expect(run('r3', 's2').messages[0]?.content).not.toContain('workspace memory marker');
+
+    harness.init({ ...init, memorySection: null });
+    expect(run('r4').messages[0]?.content).not.toContain('workspace memory marker');
+    harness.init(init);
+    expect(run('r5').messages[0]?.content).not.toContain('workspace memory marker');
+
+    harness.init({ ...init, memorySection: 'workspace memory marker' });
+    expect(run('r6').messages[0]?.content).toContain('workspace memory marker');
+    harness.init({ ...init, workspacePath: '/tmp/another' });
+    const other = run('r7');
+    expect(other.messages.map((message) => message.id)).toEqual([SESSION_BOOTSTRAP_MESSAGE_ID]);
+    expect(other.messages[0]?.content).not.toContain('workspace memory marker');
+  });
+
   it('run feeds the loop a chat frame with bootstrap + accumulated history', () => {
     const harness = createHarness();
     harness.init({ ...BASE_INIT, mode: 'agent' });

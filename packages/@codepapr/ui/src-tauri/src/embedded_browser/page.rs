@@ -561,20 +561,20 @@ pub(crate) async fn embedded_browser_screenshot(
     let selector_kind = parse_browser_selector_kind(selector_type.as_deref())?;
     let timeout = browser_action_timeout(timeout_seconds);
 
-    // 元素截图降级：滚动到视口中央后截整屏（WKWebView 无 CDP 元素截图能力）。
-    if let Some(sel) = selector.as_ref() {
-        let scroll_script = js::scroll_into_view_script(sel, selector_kind.label());
-        let scrolled = eval_json(&session.webview, &scroll_script, timeout.min(EVAL_TIMEOUT)).await;
-        if let Ok(value) = scrolled {
-            if value.get("ok").and_then(|item| item.as_bool()) != Some(true) {
-                return Err(extract_error(&value));
+    let bytes = tokio::time::timeout(timeout, async {
+        // 元素截图保留内置浏览器语义：滚动到视口中央，然后捕获可见视口。
+        if let Some(sel) = selector.as_ref() {
+            let scroll_script = js::scroll_into_view_script(sel, selector_kind.label());
+            let scrolled = eval_json(&session.webview, &scroll_script, timeout.min(EVAL_TIMEOUT)).await?;
+            if scrolled.get("ok").and_then(|item| item.as_bool()) != Some(true) {
+                return Err(extract_error(&scrolled));
             }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-
-    let bytes =
-        screenshot::capture_webview_screenshot(session.webview.clone(), screenshot_format).await?;
+        screenshot::capture_webview_screenshot(session.webview.clone(), screenshot_format).await
+    })
+    .await
+    .map_err(|_| "内置浏览器截图超时，请确认页面已加载并可见后重试".to_string())??;
 
     let workspace = codepapr_core::shared::canonical_workspace(&key)?;
     let path = write_browser_binary_file(
@@ -591,8 +591,8 @@ pub(crate) async fn embedded_browser_screenshot(
         path,
         bytes: bytes.len(),
         format: screenshot_format.label().to_string(),
+        selector_type: selector.as_ref().map(|_| selector_kind.label().to_string()),
         selector,
-        selector_type: None,
     })
 }
 

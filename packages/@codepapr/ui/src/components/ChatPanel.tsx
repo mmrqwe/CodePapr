@@ -65,10 +65,14 @@ import { buildExecutionProcessGroups } from './chat/ExecutionProcessPanel';
 import { MessageList } from './chat/MessageList';
 import { ModeSelector } from './chat/ModeSelector';
 import { ChatInputTextarea } from './chat/ChatInputTextarea';
+import { DesktopUseControl } from './chat/DesktopUseControl';
+import { OpenAIMediaModal, openAIMediaTitle } from './chat/OpenAIMediaModal';
+import { shouldExposeReadImage } from '../utils/visionRouting';
 import {
   buildUserPromptWithFiles,
   collectDataTransferFiles,
   formatBytesAsMbLabel,
+  imagePreviewFromDataUri,
   looksLikeBinaryText,
   partitionIncomingFiles,
   resolveComposerFilters,
@@ -210,6 +214,13 @@ export const ChatPanel = memo(function ChatPanel({ onOpenWorkspacePath, onOpenPr
 
   const [previewImage, setPreviewImage] = useState<string | null>(null);
   const onPreviewImage = useCallback((src: string) => setPreviewImage(src), []);
+  const [mediaOpenFor, setMediaOpenFor] = useState<string | null>(null);
+  const mediaContext = JSON.stringify([workspacePath, activeSessionId]);
+  const desktopVision = shouldExposeReadImage(settings, settings.model);
+  const desktopContext = JSON.stringify([
+    mediaContext, settings.primaryProfileId, settings.model, settings.baseURL,
+    settings.fastProfileId, settings.fastModel, settings.fastBaseURL, desktopVision,
+  ]);
 
   const sessionLock = useMemo<'app' | 'coding' | null>(() => {
     // 会话锁只取决于第一条可见用户消息：find 短路即可，无需全量 filter
@@ -1156,8 +1167,11 @@ export const ChatPanel = memo(function ChatPanel({ onOpenWorkspacePath, onOpenPr
     if (skipped > 0) {
       toast.warning(t.toastAttachmentImageSkipped.replace('{count}', String(skipped)));
     }
-    if (previews.length === 0) return;
+    appendImagePreviews(previews);
+  };
 
+  const appendImagePreviews = (previews: ImagePreview[]) => {
+    if (previews.length === 0) return;
     let droppedCount = 0;
     setPendingImages((current) => {
       const combined = [...current, ...previews];
@@ -1961,6 +1975,22 @@ export const ChatPanel = memo(function ChatPanel({ onOpenWorkspacePath, onOpenPr
                       <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
                     </svg>
                    </button>
+                  <button
+                    type="button"
+                    onClick={() => setMediaOpenFor(mediaContext)}
+                    className="rounded-lg px-2 py-1 text-xs text-fg-muted hover:bg-base hover:text-fg"
+                  >
+                    {openAIMediaTitle(settings.lang)}
+                  </button>
+                  {mode === 'agent' && activeSessionId && settings.agentToolProfile !== 'minimal' && (
+                    <DesktopUseControl
+                      key={desktopContext}
+                      workspacePath={workspacePath}
+                      sessionId={activeSessionId}
+                      lang={settings.lang}
+                      visionAvailable={desktopVision}
+                    />
+                  )}
                    {voiceUiEnabled && !activeCharacter && (
                     <button
                       type="button"
@@ -2202,6 +2232,26 @@ export const ChatPanel = memo(function ChatPanel({ onOpenWorkspacePath, onOpenPr
             </div>
           </div>
         </div>
+
+      {mediaOpenFor === mediaContext && (
+        <OpenAIMediaModal
+          settings={settings}
+          onClose={() => setMediaOpenFor(null)}
+          onOpenSettings={() => {
+            setMediaOpenFor(null);
+            setShowSettings(true);
+          }}
+          onInsertText={(text) => {
+            setInput((draft) => draft ? `${draft}\n\n${text}` : text);
+            setMediaOpenFor(null);
+          }}
+          onAttachImage={(url) => {
+            const image = imagePreviewFromDataUri(url, 'image/png');
+            if (image) appendImagePreviews([image]);
+            setMediaOpenFor(null);
+          }}
+        />
+      )}
 
       {/* 图片预览灯箱 */}
       {previewImage && (

@@ -48,11 +48,12 @@ import {
 import { resolveProviderName } from './settingsNormalizer';
 import { modelSupportsVision, shouldExposeReadImage } from '../../utils/visionRouting';
 import { replaceImagesInToolResult } from '../../utils/visionOffload';
-import { loadMemorySectionForPrompt } from '../../utils/memoryFile';
+import { createSessionProjectMemoryReader } from './sessionProjectMemory';
 import {
   buildAgentSessionBootstrapPrompt,
   createLogFromMessages,
   toCoreMessages,
+  type CharacterPromptSnapshot,
 } from './promptBuilders';
 import type { ApiFormat, Lang, Settings, UIMessage } from './types';
 
@@ -103,31 +104,33 @@ function buildToolContextConfig(settings: Settings): ToolContextConfig {
  * Used by mid-loop context compaction to refresh memory at epoch boundaries
  * (the epoch resets anyway, so no extra cache break). The fresh bootstrap is
  * used for the compacted epoch itself; the main-thread commit path also writes
- * the refreshed prompt back into the runtime config. On read failure it falls
- * back to the turn-start bootstrap — an epoch without a memory prefix must not
- * exist.
+ * the refreshed prompt back into the runtime config. Failed reads keep the most
+ * recent complete project memory known to this session.
  * Returns null when no bootstrap can be produced.
  */
 function buildBootstrapRefresher(
   settings: Settings,
   workspacePath: string,
+  sessionId: string,
   runtime: AgentRuntimeConfig
 ): () => Promise<string | null> {
+  const readMemory = createSessionProjectMemoryReader(workspacePath, sessionId, runtime.memorySection);
+  const characterPrompt = runtime.characterPrompt ?? null;
   return async () => {
     let bootstrap: string;
     try {
-      const memorySection = (await loadMemorySectionForPrompt(workspacePath)) ?? undefined;
+      const memorySection = settings.agentToolProfile === 'minimal' ? undefined : await readMemory();
       bootstrap = buildAgentSessionBootstrapPrompt(
         settings,
         workspacePath,
         runtime.skillDefinitions ?? [],
         memorySection,
         undefined,
-        runtime.mode ?? 'agent'
+        runtime.mode ?? 'agent',
+        characterPrompt,
       ).trim();
+      runtime.memorySection = memorySection;
     } catch (err) {
-      // MEMORY.md 暂时读不到：沿用本会话回合首的 Bootstrap（epoch 刷新只是
-      // 换内容，不是删前缀）。绝不产出无记忆段的 epoch。
       console.warn('[agent-factory] epoch Bootstrap 刷新失败，沿用旧版:', err);
       return runtime.sessionBootstrapPrompt?.trim() || null;
     }
@@ -141,6 +144,8 @@ export interface AgentRuntimeConfig {
   rulesSection?: string;
   customPrompt?: string;
   memorySection?: string;
+  /** Rendered from the owning session before any asynchronous turn preparation. */
+  characterPrompt?: CharacterPromptSnapshot | null;
   /** 仅供 explore/scout 子代理注入（主会话 Bootstrap 已不含 project-graph）。 */
   projectGraphSummary?: string;
   /** 本回合渲染的会话引导（含 skills/memory/character/custom），优先注入
@@ -448,7 +453,8 @@ export function buildAgentSessionParts(
       runtime.skillDefinitions ?? [],
       undefined,
       undefined,
-      runtime.mode ?? 'agent'
+      runtime.mode ?? 'agent',
+      runtime.characterPrompt ?? null,
     );
   const composedSystemPrompt = (overrides.systemPrompt ?? settings.systemPrompt).trim();
   const currentModel = (overrides.model ?? settings.model).trim();
@@ -566,7 +572,7 @@ function _createLocalAgent(
       settings,
       parts.providerName,
       sessionId,
-      buildBootstrapRefresher(settings, workspacePath, runtime),
+      buildBootstrapRefresher(settings, workspacePath, sessionId, runtime),
       undefined,
       runtime.onMidLoopCompactionCommit
     ),
@@ -594,7 +600,8 @@ export function createAgent(
       runtime.skillDefinitions ?? [],
       undefined,
       undefined,
-      runtime.mode ?? 'agent'
+      runtime.mode ?? 'agent',
+      runtime.characterPrompt ?? null,
     );
 
   try {
@@ -658,7 +665,7 @@ export function createAgent(
           onWorkspaceMutated,
         },
         onStreamSnapshot: runtime.onStreamSnapshot,
-        onRefreshBootstrap: buildBootstrapRefresher(settings, workspacePath, runtime),
+        onRefreshBootstrap: buildBootstrapRefresher(settings, workspacePath, sessionId, runtime),
         onMidLoopCompactionCommit: runtime.onMidLoopCompactionCommit,
         ...(shouldUseSidecarAgentRuntime()
           ? { transport: new SidecarTransport({ onWorkspaceMutated }) }

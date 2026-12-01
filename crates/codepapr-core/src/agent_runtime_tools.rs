@@ -15,9 +15,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 use crate::events::SharedEventSink;
 
 pub const PERMISSION_EVENT: &str = "agent-runtime://permission-request";
@@ -204,21 +203,116 @@ struct HostedOutcome {
 }
 
 static NEXT_PERMISSION_ID: AtomicU64 = AtomicU64::new(1);
-static PERMISSION_WAITERS: OnceLock<Mutex<HashMap<String, Sender<Result<PermissionDecision, String>>>>> =
+static PERMISSION_WAITERS: OnceLock<Mutex<HashMap<String, Sender<PermissionDecision>>>> =
     OnceLock::new();
-static TOOL_CANCELS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
-static TOOL_PERMISSION: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
-fn permission_waiters() -> &'static Mutex<HashMap<String, Sender<Result<PermissionDecision, String>>>> {
+fn permission_waiters() -> &'static Mutex<HashMap<String, Sender<PermissionDecision>>> {
     PERMISSION_WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn tool_cancels() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
-    TOOL_CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
+pub(crate) struct HostedTools {
+    requests: Mutex<Option<HashMap<String, Arc<HostedToolCancellation>>>>,
 }
 
-fn tool_permission() -> &'static Mutex<HashMap<String, String>> {
-    TOOL_PERMISSION.get_or_init(|| Mutex::new(HashMap::new()))
+impl HostedTools {
+    pub(crate) fn new() -> Self {
+        Self {
+            requests: Mutex::new(Some(HashMap::new())),
+        }
+    }
+
+    fn register(self: &Arc<Self>, id: &str) -> Option<HostedToolRegistration> {
+        let mut requests = self.requests.lock().unwrap_or_else(|err| err.into_inner());
+        let requests = requests.as_mut()?;
+        if requests.contains_key(id) {
+            return None;
+        }
+        let cancellation = Arc::new(HostedToolCancellation::default());
+        requests.insert(id.to_string(), cancellation.clone());
+        Some(HostedToolRegistration {
+            tools: self.clone(),
+            id: id.to_string(),
+            cancellation,
+        })
+    }
+
+    pub(crate) fn cancel(&self, message: &Value) {
+        let Some(id) = message.get("toolRequestId").and_then(Value::as_str) else {
+            return;
+        };
+        let requests = self.requests.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(request) = requests.as_ref().and_then(|requests| requests.get(id)) {
+            request.cancel();
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        let mut requests = self.requests.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(requests) = requests.take() {
+            for request in requests.into_values() {
+                request.cancel();
+            }
+        }
+    }
+}
+
+struct HostedToolRegistration {
+    tools: Arc<HostedTools>,
+    id: String,
+    cancellation: Arc<HostedToolCancellation>,
+}
+
+impl Drop for HostedToolRegistration {
+    fn drop(&mut self) {
+        let mut requests = self.tools.requests.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(requests) = requests.as_mut() {
+            requests.remove(&self.id);
+        }
+        self.cancellation.clear_permission();
+    }
+}
+
+#[derive(Default)]
+struct HostedToolCancellation {
+    flag: Arc<AtomicBool>,
+    permission: Mutex<Option<String>>,
+}
+
+impl HostedToolCancellation {
+    fn check(&self) -> Result<(), String> {
+        if self.flag.load(Ordering::SeqCst) {
+            return Err("已取消".to_string());
+        }
+        Ok(())
+    }
+
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.clear_permission();
+    }
+
+    fn begin_permission(&self) -> Result<(String, Receiver<PermissionDecision>), String> {
+        let mut permission = self.permission.lock().unwrap_or_else(|err| err.into_inner());
+        self.check()?;
+        let id = format!("perm-{}", NEXT_PERMISSION_ID.fetch_add(1, Ordering::Relaxed));
+        let (sender, receiver) = mpsc::channel();
+        permission_waiters()
+            .lock()
+            .map_err(|_| "permission lock poisoned".to_string())?
+            .insert(id.clone(), sender);
+        *permission = Some(id.clone());
+        Ok((id, receiver))
+    }
+
+    fn clear_permission(&self) {
+        let mut permission = self.permission.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(id) = permission.take() {
+            permission_waiters()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&id);
+        }
+    }
 }
 
 pub fn should_host_in_rust(message: &Value) -> bool {
@@ -235,32 +329,6 @@ pub fn should_host_in_rust(message: &Value) -> bool {
     !touches_memory_file(name, &args)
 }
 
-pub fn cancel_hosted_tool(message: &Value) {
-    let Some(tool_request_id) = message
-        .get("toolRequestId")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-    else {
-        return;
-    };
-    if let Some(flag) = tool_cancels()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .get(&tool_request_id)
-        .cloned()
-    {
-        flag.store(true, Ordering::SeqCst);
-    }
-    let _ = background::cancel_running_command(tool_request_id.clone());
-    if let Some(permission_id) = tool_permission()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .remove(&tool_request_id)
-    {
-        reject_permission(&permission_id, "已取消".to_string());
-    }
-}
-
 pub fn agent_runtime_permission_respond(
     request_id: String,
     approved: bool,
@@ -271,12 +339,17 @@ pub fn agent_runtime_permission_respond(
         .map_err(|_| "permission lock poisoned".to_string())?
         .remove(&request_id);
     if let Some(sender) = sender {
-        let _ = sender.send(Ok(PermissionDecision { approved, scope }));
+        let _ = sender.send(PermissionDecision { approved, scope });
     }
     Ok(())
 }
 
-pub fn handle_hosted_tool_request(sink: SharedEventSink, runtime_id: String, message: Value) {
+pub(crate) fn spawn_hosted_tool_request(
+    tools: &Arc<HostedTools>,
+    sink: SharedEventSink,
+    runtime_id: String,
+    message: Value,
+) {
     let parsed: ToolRequest = match serde_json::from_value(message) {
         Ok(value) => value,
         Err(err) => {
@@ -284,12 +357,23 @@ pub fn handle_hosted_tool_request(sink: SharedEventSink, runtime_id: String, mes
             return;
         }
     };
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    tool_cancels()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .insert(parsed.tool_request_id.clone(), cancel_flag.clone());
+    // Register on the stdout reader before it can observe a cancellation frame.
+    let Some(registration) = tools.register(&parsed.tool_request_id) else {
+        return;
+    };
+    let context = crate::agent_runtime::runtime_tool_context(&runtime_id);
+    std::thread::spawn(move || {
+        handle_hosted_tool_request(sink, runtime_id, parsed, context, &registration.cancellation);
+    });
+}
 
+fn handle_hosted_tool_request(
+    sink: SharedEventSink,
+    runtime_id: String,
+    parsed: ToolRequest,
+    context: Option<RuntimeToolContext>,
+    cancellation: &HostedToolCancellation,
+) {
     let activity_start = json!({
         "type": "tool-host-activity",
         "requestId": parsed.request_id,
@@ -304,7 +388,7 @@ pub fn handle_hosted_tool_request(sink: SharedEventSink, runtime_id: String, mes
         }),
     );
 
-    let ctx = match crate::agent_runtime::runtime_tool_context(&runtime_id) {
+    let ctx = match context {
         Some(ctx) if !ctx.workspace_path.is_empty() => ctx,
         _ => {
             finish_hosted_tool(
@@ -321,7 +405,7 @@ pub fn handle_hosted_tool_request(sink: SharedEventSink, runtime_id: String, mes
     // "once" grants are scoped to a single tool request; worker threads are
     // reused, so scrub both ends defensively.
     crate::shared::clear_once_grants();
-    let outcome = dispatch_tool(&sink, &runtime_id, &ctx, &parsed, &cancel_flag);
+    let outcome = dispatch_tool(&sink, &runtime_id, &ctx, &parsed, cancellation);
     crate::shared::clear_once_grants();
     finish_hosted_tool(
         &sink,
@@ -339,15 +423,6 @@ fn finish_hosted_tool(
     result: Result<Value, String>,
     mutated: Vec<String>,
 ) {
-    tool_cancels()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .remove(&parsed.tool_request_id);
-    tool_permission()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .remove(&parsed.tool_request_id);
-
     let response = match result {
         Ok(value) => json!({
             "type": "tool-response",
@@ -403,7 +478,7 @@ fn dispatch_tool(
     runtime_id: &str,
     ctx: &RuntimeToolContext,
     req: &ToolRequest,
-    cancel: &Arc<AtomicBool>,
+    cancel: &HostedToolCancellation,
 ) -> HostedOutcome {
     match dispatch_tool_inner(sink, runtime_id, ctx, req, cancel) {
         Ok(outcome) => outcome,
@@ -419,15 +494,13 @@ fn dispatch_tool_inner(
     runtime_id: &str,
     ctx: &RuntimeToolContext,
     req: &ToolRequest,
-    cancel: &Arc<AtomicBool>,
+    cancel: &HostedToolCancellation,
 ) -> Result<HostedOutcome, String> {
     let name = req.tool_name.as_str();
     let args = &req.arguments;
     let include_apps = allow_codepapr_apps(ctx, req);
 
-    if cancel.load(Ordering::SeqCst) {
-        return Err("已取消".to_string());
-    }
+    cancel.check()?;
 
     match name {
         "read" | "workspace_read_file" => {
@@ -485,6 +558,7 @@ fn dispatch_tool_inner(
             if let Some(ast_note) = ast_note {
                 notes.push(ast_note);
             }
+            cancel.check()?;
             let result = workspace_fs::write::write_text_file_impl(
                 ctx.workspace_path.clone(),
                 path.clone(),
@@ -534,6 +608,7 @@ fn dispatch_tool_inner(
             if let Some(ast_note) = ast_note {
                 notes.push(ast_note);
             }
+            cancel.check()?;
             let result = workspace_fs::write::write_text_file_impl(
                 ctx.workspace_path.clone(),
                 path.clone(),
@@ -677,6 +752,7 @@ fn dispatch_tool_inner(
                 ensure_codepapr_access(&path, "read", &ctx.mode, include_apps)?;
                 ensure_external_allowed(sink, runtime_id, ctx, req, &path, "read", cancel)?;
             }
+            cancel.check()?;
             let (value, mutated) =
                 crate::agent_runtime_lsp::dispatch(Some(&**sink), &ctx.workspace_path, name, args)?;
             Ok(HostedOutcome {
@@ -685,7 +761,7 @@ fn dispatch_tool_inner(
             })
         }
         "webfetch" | "web_fetch_url" | "web_download_file" => {
-            dispatch_webfetch(name, ctx, args)
+            dispatch_webfetch(ctx, req)
         }
         "websearch" => dispatch_websearch(ctx, args),
         "skill" | "skill_load" => dispatch_skill(ctx, args),
@@ -888,7 +964,7 @@ fn apply_multi_patch(
     runtime_id: &str,
     ctx: &RuntimeToolContext,
     req: &ToolRequest,
-    cancel: &Arc<AtomicBool>,
+    cancel: &HostedToolCancellation,
 ) -> Result<HostedOutcome, String> {
     let patches = req
         .arguments
@@ -938,6 +1014,7 @@ fn apply_multi_patch(
             notes.push(format!("{}: {note}", entry.path));
         }
     }
+    cancel.check()?;
     let results = commit_planned_patch_writes(&ctx.workspace_path, &planned)?;
     let mut files: Vec<Value> = Vec::new();
     let mut mutated: Vec<String> = Vec::new();
@@ -1117,7 +1194,7 @@ fn dispatch_bash(
     runtime_id: &str,
     ctx: &RuntimeToolContext,
     req: &ToolRequest,
-    cancel: &Arc<AtomicBool>,
+    cancel: &HostedToolCancellation,
 ) -> Result<HostedOutcome, String> {
     let args = &req.arguments;
     let action = arg_string(args, &["action"]).unwrap_or_else(|| "run".to_string());
@@ -1161,6 +1238,7 @@ fn dispatch_bash(
         || req.tool_name == "workspace_start_background_command"
         || req.tool_name == "workspace_start_preview_session";
 
+    cancel.check()?;
     if background_run {
         let result = if req.tool_name == "workspace_start_background_command"
             || req.tool_name == "workspace_start_preview_session"
@@ -1193,7 +1271,7 @@ fn dispatch_bash(
             arg_string_vec(args, "args"),
             timeout,
             workdir,
-            Some(req.tool_request_id.clone()),
+            Some(cancel.flag.clone()),
         )?;
         return Ok(ok_result(result, Vec::new()));
     }
@@ -1204,7 +1282,7 @@ fn dispatch_bash(
         workdir,
         timeout,
         Some(sandbox),
-        Some(req.tool_request_id.clone()),
+        Some(cancel.flag.clone()),
     )?;
     Ok(ok_result(result, Vec::new()))
 }
@@ -1386,7 +1464,7 @@ fn dispatch_read_image(
     runtime_id: &str,
     ctx: &RuntimeToolContext,
     req: &ToolRequest,
-    cancel: &Arc<AtomicBool>,
+    cancel: &HostedToolCancellation,
 ) -> Result<HostedOutcome, String> {
     let path = require_path(&req.arguments)?;
     ensure_codepapr_access(&path, "read", &ctx.mode, allow_codepapr_apps(ctx, req))?;
@@ -1483,19 +1561,23 @@ fn local_civil_clock() -> (i32, i32, i32, i32, i32, i32, i32, i32, String) {
     }
 }
 
-fn dispatch_webfetch(
-    name: &str,
-    ctx: &RuntimeToolContext,
-    args: &Value,
-) -> Result<HostedOutcome, String> {
+fn dispatch_webfetch(ctx: &RuntimeToolContext, req: &ToolRequest) -> Result<HostedOutcome, String> {
+    let args = &req.arguments;
+    let access = req.app_access.as_ref();
+    if access.is_some_and(|access| access.network != Some(true)) {
+        return Err("当前 App 无网络权限，不能调用 webfetch。".to_string());
+    }
     let url = arg_string_req(args, &["url"])?;
-    let save = name == "web_download_file" || arg_bool(args, "save") == Some(true);
+    let save = req.tool_name == "web_download_file" || arg_bool(args, "save") == Some(true);
     if save {
-        let result = web_fetch::download_web_file_impl(
-            ctx.workspace_path.clone(),
-            url,
-            arg_string(args, &["relativePath"]),
-        )?;
+        if ctx.mode == "ask" || access.is_some_and(|access| access.workspace_write != Some(true)) {
+            return Err("当前为只读模式，webfetch 不能保存文件（save 不可用）。".to_string());
+        }
+        let path = arg_string(args, &["relativePath"]);
+        if let Some(path) = &path {
+            ensure_codepapr_access(path, "write", &ctx.mode, allow_codepapr_apps(ctx, req))?;
+        }
+        let result = web_fetch::download_web_file_impl(ctx.workspace_path.clone(), url, path)?;
         let mutated = vec![result.path.clone()];
         return Ok(ok_result(result, mutated));
     }
@@ -1589,7 +1671,7 @@ fn dispatch_shell(
     runtime_id: &str,
     ctx: &RuntimeToolContext,
     req: &ToolRequest,
-    cancel: &Arc<AtomicBool>,
+    cancel: &HostedToolCancellation,
 ) -> Result<HostedOutcome, String> {
     let args = &req.arguments;
     match req.tool_name.as_str() {
@@ -1632,6 +1714,7 @@ fn dispatch_shell(
                     ensure_external_allowed(sink, runtime_id, ctx, req, &candidate, "execute", cancel)?;
                 }
                 ensure_dangerous_command_allowed(sink, runtime_id, ctx, req, &joined, cancel)?;
+                cancel.check()?;
                 let result = session::send_shell_command(session_id, command, Some(command_args))?;
                 return Ok(ok_result(result, Vec::new()));
             }
@@ -1641,6 +1724,7 @@ fn dispatch_shell(
                 ensure_external_allowed(sink, runtime_id, ctx, req, &candidate, "execute", cancel)?;
             }
             ensure_dangerous_command_allowed(sink, runtime_id, ctx, req, &input, cancel)?;
+            cancel.check()?;
             let result = session::send_shell_input(session_id, input)?;
             Ok(ok_result(result, Vec::new()))
         }
@@ -1854,7 +1938,7 @@ fn ensure_external_allowed(
     req: &ToolRequest,
     path: &str,
     operation: &str,
-    cancel: &Arc<AtomicBool>,
+    cancel: &HostedToolCancellation,
 ) -> Result<(), String> {
     if !is_absolute_path(path) {
         return Ok(());
@@ -1869,11 +1953,7 @@ fn ensure_external_allowed(
             check.canonical_path
         ));
     }
-    if cancel.load(Ordering::SeqCst) {
-        return Err("已取消".to_string());
-    }
-
-    let decision = request_permission_blocking(sink, runtime_id, &req.tool_request_id, cancel, |id| {
+    let decision = request_permission_blocking(sink, runtime_id, cancel, |id| {
         serde_json::to_value(PermissionRequestEvent {
             runtime_id: runtime_id.to_string(),
             request_id: id.to_string(),
@@ -1896,6 +1976,7 @@ fn ensure_external_allowed(
     if !decision.approved {
         return Err(format!("用户拒绝访问外部路径：{}", check.canonical_path));
     }
+    cancel.check()?;
     // "once" = approve this call only, no persisted grant
     // (harness/CLI allowlist semantics). directory|file persist.
     if decision.scope == "once" {
@@ -1917,59 +1998,41 @@ fn ensure_external_allowed(
 fn request_permission_blocking(
     sink: &SharedEventSink,
     runtime_id: &str,
-    tool_request_id: &str,
-    cancel: &Arc<AtomicBool>,
+    cancel: &HostedToolCancellation,
     payload_for: impl Fn(&str) -> Value,
 ) -> Result<PermissionDecision, String> {
-    let permission_id = format!(
-        "perm-{}",
-        NEXT_PERMISSION_ID.fetch_add(1, Ordering::Relaxed)
-    );
-    let (tx, rx) = mpsc::channel();
-    permission_waiters()
-        .lock()
-        .map_err(|_| "permission lock poisoned".to_string())?
-        .insert(permission_id.clone(), tx);
-    tool_permission()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .insert(tool_request_id.to_string(), permission_id.clone());
-
+    let (permission_id, rx) = cancel.begin_permission()?;
     let set_wait_flag = |waiting: bool| {
-        let _ = crate::agent_runtime::write_sidecar_stdin(
-            runtime_id,
-            &format!("{}\n", json!({ "type": "permission-wait", "waiting": waiting })),
-        );
+        let message = json!({
+            "type": "permission-wait",
+            "requestId": permission_id,
+            "waiting": waiting,
+        });
+        crate::agent_runtime::write_sidecar_stdin(runtime_id, &format!("{message}\n"))
     };
-    set_wait_flag(true);
-    sink.emit(PERMISSION_EVENT, payload_for(&permission_id));
-
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            sink.emit(
-                PERMISSION_CANCEL_EVENT,
-                json!({ "runtimeId": runtime_id, "requestId": permission_id }),
-            );
-            reject_permission(&permission_id, "已取消".to_string());
-            set_wait_flag(false);
-            return Err("已取消".to_string());
-        }
-        match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(Ok(decision)) => {
-                set_wait_flag(false);
-                return Ok(decision);
-            }
-            Ok(Err(err)) => {
-                set_wait_flag(false);
-                return Err(err);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                set_wait_flag(false);
-                return Err("权限请求已取消".to_string());
-            }
-        }
+    if let Err(err) = set_wait_flag(true) {
+        cancel.clear_permission();
+        return Err(err);
     }
+    if let Err(err) = cancel.check() {
+        cancel.clear_permission();
+        let _ = set_wait_flag(false);
+        return Err(err);
+    }
+    sink.emit(PERMISSION_EVENT, payload_for(&permission_id));
+    let decision = rx.recv();
+    cancel.clear_permission();
+    let resumed = set_wait_flag(false);
+    let active = cancel.check();
+    if decision.is_err() || resumed.is_err() || active.is_err() {
+        sink.emit(
+            PERMISSION_CANCEL_EVENT,
+            json!({ "runtimeId": runtime_id, "requestId": permission_id }),
+        );
+    }
+    active?;
+    resumed?;
+    decision.map_err(|_| "权限请求已取消".to_string())
 }
 
 /// 高危命令 Confirm 闸门（sidecar 宿主入口）：Block 交给执行层的统一兜底文案，
@@ -1982,14 +2045,14 @@ fn ensure_dangerous_command_allowed(
     ctx: &RuntimeToolContext,
     req: &ToolRequest,
     command_line: &str,
-    cancel: &Arc<AtomicBool>,
+    cancel: &HostedToolCancellation,
 ) -> Result<(), String> {
     let reason = match crate::shell::dangerous::classify_dangerous_command(command_line) {
         crate::shell::dangerous::DangerVerdict::Confirm(reason) => reason,
         _ => return Ok(()),
     };
     let command_line = command_line.to_string();
-    let decision = request_permission_blocking(sink, runtime_id, &req.tool_request_id, cancel, |id| {
+    let decision = request_permission_blocking(sink, runtime_id, cancel, |id| {
         serde_json::to_value(PermissionRequestEvent {
             runtime_id: runtime_id.to_string(),
             request_id: id.to_string(),
@@ -2010,6 +2073,7 @@ fn ensure_dangerous_command_allowed(
             "用户拒绝执行高危命令：{reason}。请勿改写命令绕过确认；如确有必要，用 question 工具向用户说明理由请求授权，或由用户在终端手动运行。"
         ));
     }
+    cancel.check()?;
     let short: String = command_line.chars().take(80).collect();
     let label = format!("before-bash: {short}");
     match crate::snapshot::snapshot_create_blocking(&ctx.workspace_path, &label) {
@@ -2017,16 +2081,6 @@ fn ensure_dangerous_command_allowed(
         Err(err) => Err(format!(
             "已获用户批准，但执行前检查点创建失败（{err}）：高危命令必须有回滚兜底，拒绝执行。请先修复工作区 Git 快照仓（或改用内置检查点回滚验证其可用）后重试。"
         )),
-    }
-}
-
-fn reject_permission(request_id: &str, error: String) {
-    if let Some(sender) = permission_waiters()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .remove(request_id)
-    {
-        let _ = sender.send(Err(error));
     }
 }
 
@@ -2490,6 +2544,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancellation_reaches_a_registered_tool_before_its_worker_starts() {
+        let tools = Arc::new(HostedTools::new());
+        let other_runtime = Arc::new(HostedTools::new());
+        let registration = tools.register("chat:1").unwrap();
+        let other = other_runtime.register("chat:1").unwrap();
+
+        tools.cancel(&json!({ "toolRequestId": "chat:1" }));
+
+        assert!(registration.cancellation.check().is_err());
+        assert!(registration.cancellation.begin_permission().is_err());
+        assert!(other.cancellation.check().is_ok());
+    }
+
+    #[test]
+    fn closing_runtime_disconnects_permission_waiters_and_rejects_late_tools() {
+        let tools = Arc::new(HostedTools::new());
+        let active = tools.register("chat:1").unwrap();
+        let queued = tools.register("chat:2").unwrap();
+        let (id, receiver) = active.cancellation.begin_permission().unwrap();
+
+        tools.close();
+
+        assert!(active.cancellation.check().is_err());
+        assert!(queued.cancellation.check().is_err());
+        assert!(tools.register("chat:3").is_none());
+        assert!(!permission_waiters().lock().unwrap().contains_key(&id));
+        agent_runtime_permission_respond(id, true, "once".to_string()).unwrap();
+        assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    }
+
+    #[test]
     fn rust_hosted_allowlist_covers_hot_path() {
         let read = json!({ "toolName": "read", "arguments": { "relativePath": "src/a.ts" } });
         assert!(should_host_in_rust(&read));
@@ -2668,7 +2753,7 @@ mod tests {
             "test",
             &test_tool_ctx(workspace),
             &request,
-            &Arc::new(AtomicBool::new(false)),
+            &HostedToolCancellation::default(),
         )
     }
 
@@ -2748,6 +2833,45 @@ mod tests {
         assert!(ensure_codepapr_access(".CodePapr/browser/shot.png", "read", "agent", false).is_err());
         assert!(ensure_shell_codepapr("node server.js", Some(".CodePapr/apps/x"), "agent", true).is_ok());
         assert!(ensure_shell_codepapr("node server.js", Some(".CodePapr/apps/x"), "agent", false).is_err());
+    }
+
+    #[test]
+    fn hosted_webfetch_checks_download_permissions_and_paths_before_dispatch() {
+        let mut context = test_tool_ctx("");
+        let mut request = ToolRequest {
+            request_id: "chat".to_string(),
+            tool_request_id: "tool".to_string(),
+            tool_name: "webfetch".to_string(),
+            arguments: json!({ "url": "http://[", "save": true }),
+            app_access: None,
+        };
+        let dispatch_error = |context: &RuntimeToolContext, request: &ToolRequest| {
+            dispatch_webfetch(context, request).err().expect("expected a rejection")
+        };
+
+        context.mode = "ask".to_string();
+        assert!(dispatch_error(&context, &request).contains("只读"));
+
+        context.mode = "app".to_string();
+        request.app_access = Some(AppAccess {
+            network: Some(true),
+            workspace_write: Some(false),
+            allow_codepapr_apps: Some(true),
+        });
+        assert!(dispatch_error(&context, &request).contains("只读"));
+        request.tool_name = "web_download_file".to_string();
+        request.arguments["save"] = json!(false);
+        assert!(dispatch_error(&context, &request).contains("只读"));
+
+        request.app_access.as_mut().unwrap().network = Some(false);
+        request.tool_name = "webfetch".to_string();
+        assert!(dispatch_error(&context, &request).contains("无网络权限"));
+
+        context.mode = "agent".to_string();
+        request.app_access = None;
+        request.arguments["save"] = json!(true);
+        request.arguments["relativePath"] = json!(".CodePapr/AGENTS.md");
+        assert!(dispatch_error(&context, &request).contains("运行时管理"));
     }
 
     #[test]

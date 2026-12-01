@@ -10,7 +10,7 @@
 use crate::commands::chat::{load_saved_settings, resolve_llm_config, ResolvedLlmConfig};
 use crate::harness::allowlist::Allowlist;
 use crate::harness::events::{frame_to_lines, EventWriter, ToolEventDeduper, PROTOCOL_VERSION};
-use crate::rpc_client::{JsonRpcNotification, RpcClient};
+use crate::rpc_client::{JsonRpcError, JsonRpcNotification, RpcClient};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -25,6 +25,9 @@ pub const EXIT_DENIED: i32 = 3;
 pub const EXIT_INTERRUPTED: i32 = 130;
 
 const HARNESS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MEMORY_FINALIZE_TIMEOUT: Duration = Duration::from_secs(22);
+const MEMORY_RPC_TIMEOUT: Duration = Duration::from_secs(3);
+const RUNTIME_EXIT_EVENT: &str = "agent-runtime://exit";
 /// After a local cancel we let in-flight tool-host activity settle so every
 /// tool.start gets an end/cancel line before we give up on the runtime.
 const CANCEL_GRACE: Duration = Duration::from_secs(10);
@@ -287,26 +290,27 @@ async fn drive(
         }
         policy["question"] = question;
     }
-    send_frame(
-        client,
-        &runtime_id,
-        &json!({
-            "type": "harness/init",
-            "payload": {
-                "requestId": init_request_id,
-                "workspacePath": workspace,
-                "mode": args.mode,
-                "settingsOverride": settings_override,
-                "systemPromptOverride": args.system_prompt,
-                "policy": policy,
-            }
-        }),
-    )
-    .await?;
+    let mut init_payload = json!({
+        "requestId": init_request_id,
+        "workspacePath": workspace,
+        "mode": args.mode,
+        "settingsOverride": settings_override,
+        "systemPromptOverride": args.system_prompt,
+        "policy": policy,
+    });
+    if init_payload["settingsOverride"]["agentToolProfile"].as_str() != Some("minimal") {
+        match load_project_memory(client, workspace).await {
+            Ok(content) => init_payload["memorySection"] = json!(content),
+            Err(_) => eprintln!("warning: project memory could not be read; continuing with the available context"),
+        }
+    }
+    init_payload["memoryMaintenance"] = json!(true);
+    send_frame(client, &runtime_id, &json!({ "type": "harness/init", "payload": init_payload })).await?;
     // harness-ready carries the effective LLM tool surface; record it in
     // run.start so evaluation tooling can verify profile/mode filtering
     // end-to-end (e.g. --tools-preset minimal => exactly the 7 allowlist ids).
     let mut harness_tool_names: Vec<String> = Vec::new();
+    let mut memory_maintenance = false;
     if let Err(err) = wait_for_frames(event_rx, HARNESS_HANDSHAKE_TIMEOUT, &runtime_id, &mut |message| {
         if message.get("type").and_then(Value::as_str) != Some("harness-ready") {
             return false;
@@ -314,6 +318,7 @@ async fn drive(
         if let Some(names) = message.get("toolNames").and_then(Value::as_array) {
             harness_tool_names = names.iter().filter_map(Value::as_str).map(str::to_string).collect();
         }
+        memory_maintenance = message.get("memoryMaintenance").and_then(Value::as_bool) == Some(true);
         true
     })
     .await
@@ -373,20 +378,22 @@ async fn drive(
     let mut denied = false;
     let mut timed_out = false;
     let mut interrupted = false;
+    let mut memory_deadline: Option<Instant> = None;
 
     loop {
-        let recv_budget = match deadline {
+        let active_deadline = memory_deadline.or(deadline);
+        let recv_budget = match active_deadline {
             Some(at) => at.saturating_duration_since(Instant::now()),
             None => Duration::from_secs(3600 * 24),
         };
-        if deadline.is_some() && recv_budget.is_zero() {
-            timed_out = true;
+        if active_deadline.is_some() && recv_budget.is_zero() {
+            timed_out = memory_deadline.is_none();
             break;
         }
         let notified = tokio::select! {
             result = tokio::time::timeout(recv_budget, event_rx.recv()) => result,
             _ = tokio::signal::ctrl_c() => {
-                interrupted = true;
+                interrupted = memory_deadline.is_none();
                 break;
             }
         };
@@ -398,7 +405,7 @@ async fn drive(
                 break;
             }
             Err(_elapsed) => {
-                timed_out = true;
+                timed_out = memory_deadline.is_none();
                 break;
             }
         };
@@ -410,6 +417,15 @@ async fn drive(
         let frame_runtime = payload.get("runtimeId").and_then(Value::as_str).unwrap_or("");
         if !frame_runtime.is_empty() && frame_runtime != runtime_id {
             continue;
+        }
+
+        if let Some(error) = runtime_exit_error(event_name, &payload, &runtime_id) {
+            if memory_deadline.is_some() {
+                break;
+            }
+            eprintln!("{error}");
+            events.line(json!({ "type": "error", "error": error }));
+            break;
         }
 
         if event_name == "agent-runtime://permission-request" {
@@ -459,6 +475,38 @@ async fn drive(
         let Some(message) = payload.get("message") else { continue };
         let frame_type = message.get("type").and_then(Value::as_str).unwrap_or("");
 
+        if memory_maintenance && frame_runtime == runtime_id {
+            let own_memory_frame = message.get("requestId").and_then(Value::as_str)
+                == Some(run_request_id.as_str());
+            if own_memory_frame && frame_type == "harness-memory-request" {
+                let remaining = active_deadline
+                    .map(|at| at.saturating_duration_since(Instant::now()))
+                    .unwrap_or(MEMORY_RPC_TIMEOUT);
+                let _ = tokio::time::timeout(
+                    remaining.min(MEMORY_RPC_TIMEOUT),
+                    answer_memory_request(client, &runtime_id, workspace, &run_request_id, message),
+                )
+                .await;
+                continue;
+            }
+            if own_memory_frame && frame_type == "harness-memory-finished" && memory_deadline.is_some() {
+                let outcome = message.get("outcome").and_then(Value::as_str).unwrap_or("failed");
+                let outcome = match outcome {
+                    "updated" | "nochange" | "rejected" | "timeout" | "skipped" => outcome,
+                    _ => "failed",
+                };
+                events.line(json!({ "type": "memory.maintenance", "outcome": outcome }));
+                if matches!(outcome, "failed" | "rejected" | "timeout") {
+                    eprintln!("warning: project memory maintenance ended with {outcome}");
+                }
+                memory_deadline = None;
+                break;
+            }
+        }
+        if memory_deadline.is_some() {
+            continue;
+        }
+
         if frame_type == "stream" {
             if let Some(event) = message.get("event") {
                 state.track_stream_event(event);
@@ -480,6 +528,11 @@ async fn drive(
                 state.absorb_result_messages(message);
                 exit_reason = "completed";
                 exit_code = EXIT_OK;
+                if memory_maintenance {
+                    let at = Instant::now() + MEMORY_FINALIZE_TIMEOUT;
+                    memory_deadline = Some(deadline.map_or(at, |run_at| at.min(run_at)));
+                    continue;
+                }
                 break;
             }
             "error" => {
@@ -503,6 +556,10 @@ async fn drive(
             "harness-pong" | "harness-ready" => {}
             _ => {}
         }
+    }
+    if memory_deadline.is_some() {
+        events.line(json!({ "type": "memory.maintenance", "outcome": "unconfirmed" }));
+        eprintln!("warning: project memory maintenance did not confirm completion");
     }
 
     // Normalize exit state after the loop: cancel/timeout/deny override the
@@ -538,7 +595,15 @@ async fn drive(
                 continue;
             }
             let payload = notif.params.get("payload").cloned().unwrap_or(Value::Null);
-            if notif.params.get("event").and_then(Value::as_str) == Some("agent-runtime://frame") {
+            let event_name = notif.params.get("event").and_then(Value::as_str).unwrap_or("");
+            let frame_runtime = payload.get("runtimeId").and_then(Value::as_str).unwrap_or("");
+            if !frame_runtime.is_empty() && frame_runtime != runtime_id {
+                continue;
+            }
+            if event_name == RUNTIME_EXIT_EVENT && frame_runtime == runtime_id {
+                break;
+            }
+            if event_name == "agent-runtime://frame" {
                 if let Some(message) = payload.get("message") {
                     let frame_type = message.get("type").and_then(Value::as_str).unwrap_or("");
                     if frame_type == "stream" {
@@ -636,6 +701,68 @@ fn apply_tools_preset(mut override_: Value, preset: Option<&str>) -> Value {
         override_["agentToolProfile"] = json!(preset);
     }
     override_
+}
+
+/// Read complete project memory through the host for the session bootstrap.
+async fn load_project_memory(
+    client: &RpcClient,
+    workspace: &str,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let result = client
+        .call("fs/readMemoryFile", json!({ "workspacePath": workspace }))
+        .await?;
+    match result {
+        Value::Null => Ok(None),
+        Value::String(content) => Ok(Some(content)),
+        _ => Err("Invalid project memory response".into()),
+    }
+}
+
+async fn answer_memory_request(
+    client: &RpcClient,
+    runtime_id: &str,
+    workspace: &str,
+    request_id: &str,
+    frame: &Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let operation_id = frame.get("operationId").and_then(Value::as_str).ok_or("missing memory operation id")?;
+    let operation = &frame["operation"];
+    let reply = match operation["kind"].as_str() {
+        Some("read") => match load_project_memory(client, workspace).await {
+            Ok(content) => json!({ "ok": true, "content": content }),
+            Err(_) => json!({ "ok": false, "reason": "unavailable" }),
+        },
+        Some("write") => {
+            let content = operation["content"].as_str().filter(|text| text.len() <= 64_000);
+            let expected = operation.get("expectedContent").filter(|value| {
+                value.is_null() || value.as_str().is_some_and(|text| text.len() <= 64_000)
+            });
+            if let (Some(content), Some(expected)) = (content, expected) {
+                match client.call("fs/writeTextFile", json!({
+                    "workspacePath": workspace,
+                    "relativePath": ".CodePapr/MEMORY.md",
+                    "content": content,
+                    "expectedMemory": { "content": expected },
+                })).await {
+                    Ok(_) => json!({ "ok": true }),
+                    Err(error) if error.downcast_ref::<JsonRpcError>()
+                        .is_some_and(|rpc| rpc.message == "memory-write-conflict") => {
+                        json!({ "ok": false, "reason": "conflict" })
+                    }
+                    Err(_) => json!({ "ok": false, "reason": "unavailable" }),
+                }
+            } else {
+                json!({ "ok": false, "reason": "unavailable" })
+            }
+        }
+        _ => json!({ "ok": false, "reason": "unavailable" }),
+    };
+    send_frame(client, runtime_id, &json!({
+        "type": "harness/memory-response",
+        "requestId": request_id,
+        "operationId": operation_id,
+        "reply": reply,
+    })).await
 }
 
 /// Canonical history persisted by an earlier `run --session-id` invocation
@@ -742,20 +869,40 @@ async fn send_frame(client: &RpcClient, runtime_id: &str, frame: &Value) -> Resu
     Ok(())
 }
 
+fn runtime_exit_error(event_name: &str, payload: &Value, runtime_id: &str) -> Option<String> {
+    if event_name != RUNTIME_EXIT_EVENT
+        || payload.get("runtimeId").and_then(Value::as_str) != Some(runtime_id)
+    {
+        return None;
+    }
+    let detail = if let Some(error) = payload.get("error").and_then(Value::as_str) {
+        error.to_string()
+    } else if let Some(signal) = payload.get("signal").and_then(Value::as_str) {
+        format!("signal {signal}")
+    } else if let Some(code) = payload.get("code").and_then(Value::as_i64) {
+        format!("exit {code}")
+    } else {
+        "exit status unknown".to_string()
+    };
+    Some(format!("Agent sidecar exited ({detail})"))
+}
+
 async fn wait_for_frames(
     event_rx: &mut mpsc::UnboundedReceiver<JsonRpcNotification>,
     timeout: Duration,
     runtime_id: &str,
     predicate: &mut dyn FnMut(&Value) -> bool,
-) -> Result<(), &'static str> {
+) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     loop {
         let budget = deadline.saturating_duration_since(Instant::now());
         if budget.is_zero() {
-            return Err("timed out waiting for harness handshake frame");
+            return Err("timed out waiting for harness handshake frame".to_string());
         }
-        let Ok(Some(notif)) = tokio::time::timeout(budget, event_rx.recv()).await else {
-            return Err("timed out waiting for harness handshake frame");
+        let notif = match tokio::time::timeout(budget, event_rx.recv()).await {
+            Ok(Some(notif)) => notif,
+            Ok(None) => return Err("server disconnected during harness handshake".to_string()),
+            Err(_) => return Err("timed out waiting for harness handshake frame".to_string()),
         };
         if notif.method != "event" {
             continue;
@@ -765,7 +912,11 @@ async fn wait_for_frames(
         if !frame_runtime.is_empty() && frame_runtime != runtime_id {
             continue;
         }
-        if notif.params.get("event").and_then(Value::as_str) != Some("agent-runtime://frame") {
+        let event_name = notif.params.get("event").and_then(Value::as_str).unwrap_or("");
+        if let Some(error) = runtime_exit_error(event_name, &payload, runtime_id) {
+            return Err(error);
+        }
+        if event_name != "agent-runtime://frame" {
             continue;
         }
         if let Some(message) = payload.get("message") {
@@ -774,7 +925,7 @@ async fn wait_for_frames(
             }
             if message.get("type").and_then(Value::as_str) == Some("error") {
                 let err = message.get("error").and_then(Value::as_str).unwrap_or("unknown");
-                return Err(Box::leak(format!("sidecar error during handshake: {err}").into_boxed_str()) as &'static str);
+                return Err(format!("sidecar error during handshake: {err}"));
             }
         }
     }
@@ -811,6 +962,29 @@ fn build_result_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn handshake_stops_only_for_its_own_runtime_exit() {
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        for payload in [
+            json!({ "runtimeId": "other", "code": 1 }),
+            json!({ "code": 2 }),
+            json!({ "runtimeId": "active", "code": 7 }),
+        ] {
+            events
+                .send(JsonRpcNotification {
+                    jsonrpc: "2.0".to_string(),
+                    method: "event".to_string(),
+                    params: json!({ "event": RUNTIME_EXIT_EVENT, "payload": payload }),
+                })
+                .unwrap();
+        }
+
+        let error = wait_for_frames(&mut receiver, Duration::from_secs(1), "active", &mut |_| false)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "Agent sidecar exited (exit 7)");
+    }
 
     #[test]
     fn settings_override_maps_deepseek_to_its_api_mode() {

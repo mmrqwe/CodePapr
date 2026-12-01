@@ -15,6 +15,7 @@ pub mod lsp_managed_tools;
 pub mod mcp_host;
 pub mod mcp_sse;
 pub mod memory_write_seq;
+pub mod settings_vault;
 pub mod shared;
 pub mod shell;
 pub mod snapshot;

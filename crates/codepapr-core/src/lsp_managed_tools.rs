@@ -8,7 +8,7 @@ use std::{
     env, fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command, Stdio},
     sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
@@ -120,7 +120,7 @@ pub fn managed_lsp_commands(workspace: &Path, language_id: &str) -> Vec<ManagedL
         "csharp" => managed_csharp_commands(),
         "java" => managed_java_commands(workspace),
         "c" | "cpp" => managed_clangd_commands(),
-        "rust" => managed_rust_commands(),
+        "rust" => managed_rust_commands(workspace),
         "go" => managed_go_commands(),
         "swift" => managed_swift_commands(),
         "sql" => managed_sql_commands(),
@@ -187,7 +187,7 @@ pub fn ensure_managed_language_server(
         }
         "java" => ensure_java_support(reporter),
         "c" | "cpp" => ensure_clangd_support(reporter),
-        "rust" => ensure_rust_support(reporter),
+        "rust" => ensure_rust_support(workspace, reporter),
         "go" => ensure_go_support(reporter),
         "swift" => ensure_swift_support(reporter),
         "sql" => ensure_sql_support(reporter),
@@ -318,7 +318,7 @@ fn managed_node_package_command_for_root(
     }]
 }
 
-fn managed_rust_commands() -> Vec<ManagedLspCommand> {
+fn managed_rust_commands(workspace: &Path) -> Vec<ManagedLspCommand> {
     let executable = executable_name("rust-analyzer");
     let mut commands = managed_binary_commands_no_args(
         &[
@@ -332,7 +332,7 @@ fn managed_rust_commands() -> Vec<ManagedLspCommand> {
         "rust-analyzer",
     );
 
-    if let Some(rust_analyzer) = rustup_which_rust_analyzer() {
+    if let Some(rust_analyzer) = rustup_which_rust_analyzer(workspace) {
         commands.push(ManagedLspCommand {
             command: rust_analyzer.to_string_lossy().to_string(),
             args: Vec::new(),
@@ -368,8 +368,22 @@ fn managed_rust_commands() -> Vec<ManagedLspCommand> {
             });
         }
     }
+    if let Some(path) = resolve_command_path("rust-analyzer") {
+        commands.push(ManagedLspCommand {
+            command: path.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            tool_origin: "external".to_string(),
+            tool_source: "system-path".to_string(),
+            tool_label: "rust-analyzer".to_string(),
+            managed_cache_path: None,
+        });
+    }
 
-    dedupe(commands)
+    let mut commands = dedupe(commands);
+    // Rustup creates the Cargo proxy even when the actual component is absent.
+    // Older bundles may also contain a copy of that proxy under a managed path.
+    commands.retain(|candidate| rust_analyzer_command_works(&candidate.command, workspace));
+    commands
 }
 
 fn managed_go_commands() -> Vec<ManagedLspCommand> {
@@ -396,15 +410,16 @@ fn managed_go_commands() -> Vec<ManagedLspCommand> {
         }
     }
 
-    // go install 的 gopls 位于 $GOPATH/bin/，GOPATH 默认为 ~/go。
-    // home 目录用 HOME → USERPROFILE 回退（Windows 上通常没有 HOME）。
-    // GOPATH 本身就是工作区根（默认 ~/go），其下直接是 bin/，不能再拼 go/bin。
     let mut go_bin_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(gobin) = env::var_os("GOBIN").map(PathBuf::from).filter(|path| path.is_absolute()) {
+        go_bin_candidates.push(gobin.join(&executable));
+    }
+    if let Some(gopath) = env::var_os("GOPATH") {
+        go_bin_candidates.extend(env::split_paths(&gopath).filter(|path| path.is_absolute())
+            .map(|path| path.join("bin").join(&executable)));
+    }
     if let Ok(home) = crate::shared::paths::home_dir() {
         go_bin_candidates.push(home.join("go").join("bin").join(&executable));
-    }
-    if let Ok(gopath) = env::var("GOPATH") {
-        go_bin_candidates.push(PathBuf::from(gopath).join("bin").join(&executable));
     }
     for go_bin in go_bin_candidates {
         if go_bin.is_file() {
@@ -423,44 +438,40 @@ fn managed_go_commands() -> Vec<ManagedLspCommand> {
 }
 
 fn managed_swift_commands() -> Vec<ManagedLspCommand> {
-    let mut commands = Vec::new();
-
-    if cfg!(target_os = "macos") {
-        if let Some(path) = resolve_command_path("sourcekit-lsp") {
-            commands.push(ManagedLspCommand {
-                command: path.to_string_lossy().to_string(),
-                args: vec!["--stdio".to_string()],
-                tool_origin: "managed".to_string(),
-                tool_source: "system-path".to_string(),
-                tool_label: "sourcekit-lsp".to_string(),
-                managed_cache_path: None,
-            });
-        }
-
-        if commands.is_empty() {
-            // xcrun 可能卡在 Xcode 许可协议 / CLI tools 安装弹窗，必须有超时。
-            if let Ok(output) = run_command_with_timeout(
-                "xcrun",
-                &["-f", "sourcekit-lsp"],
-                &env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-                Duration::from_secs(30),
-            ) {
-                let path = output.stdout.trim().to_string();
-                if !path.is_empty() && !output.timed_out {
-                    commands.push(ManagedLspCommand {
-                        command: path,
-                        args: vec!["--stdio".to_string()],
-                        tool_origin: "managed".to_string(),
-                        tool_source: "xcode-toolchain".to_string(),
-                        tool_label: "sourcekit-lsp".to_string(),
-                        managed_cache_path: None,
-                    });
-                }
+    let mut paths = Vec::new();
+    if let Some(path) = resolve_command_path("sourcekit-lsp") {
+        paths.push((path, "system-path"));
+    }
+    if let Some(path) = resolve_command_path("swift").and_then(|path| sourcekit_beside_swift(&path)) {
+        paths.push((path, "swift-toolchain"));
+    }
+    if cfg!(target_os = "macos") && paths.is_empty() {
+        // Bound lookup in case Xcode needs first-run setup or license acceptance.
+        if let Ok(output) = run_command_with_timeout(
+            "xcrun",
+            &["-f", "sourcekit-lsp"],
+            &env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            Duration::from_secs(10),
+        ) {
+            let path = PathBuf::from(output.stdout.trim());
+            if output.status_code == Some(0) && path.is_file() {
+                paths.push((path, "xcode-toolchain"));
             }
         }
     }
+    dedupe(paths.into_iter().map(|(path, source)| ManagedLspCommand {
+        command: path.to_string_lossy().into_owned(),
+        args: Vec::new(),
+        tool_origin: "external".to_string(),
+        tool_source: source.to_string(),
+        tool_label: "sourcekit-lsp".to_string(),
+        managed_cache_path: None,
+    }).collect())
+}
 
-    commands
+fn sourcekit_beside_swift(swift: &Path) -> Option<PathBuf> {
+    let candidate = swift.with_file_name(executable_name("sourcekit-lsp"));
+    candidate.is_file().then_some(candidate)
 }
 
 fn managed_sql_commands() -> Vec<ManagedLspCommand> {
@@ -639,8 +650,31 @@ fn managed_java_commands(workspace: &Path) -> Vec<ManagedLspCommand> {
             continue;
         };
 
-        let workspace_data = java_root.join("workspaces").join(workspace_hash(workspace));
-        let _ = fs::create_dir_all(&workspace_data);
+        let Ok(install_root) = managed_install_root() else {
+            continue;
+        };
+        let runtime_root = install_root
+            .join("java-workspaces")
+            .join(workspace_hash(&launcher_jar))
+            .join(workspace_hash(workspace));
+        let workspace_data = runtime_root.join("data");
+        let runtime_config = runtime_root.join("configuration");
+        if fs::create_dir_all(&workspace_data).is_err()
+            || fs::create_dir_all(&runtime_config).is_err()
+        {
+            continue;
+        }
+        // Equinox generates runtime state beside config.ini. Keep it in the
+        // user cache so the packaged Java and JDTLS resources stay read-only.
+        let Ok(config_ini) = fs::read(configuration_dir.join("config.ini")) else {
+            continue;
+        };
+        let local_config_ini = runtime_config.join("config.ini");
+        if fs::read(&local_config_ini).ok().as_ref() != Some(&config_ini)
+            && fs::write(&local_config_ini, config_ini).is_err()
+        {
+            continue;
+        }
         commands.push(ManagedLspCommand {
             command: java_command,
             args: vec![
@@ -659,7 +693,7 @@ fn managed_java_commands(workspace: &Path) -> Vec<ManagedLspCommand> {
                 "-jar".to_string(),
                 launcher_jar.to_string_lossy().to_string(),
                 "-configuration".to_string(),
-                configuration_dir.to_string_lossy().to_string(),
+                runtime_config.to_string_lossy().to_string(),
                 "-data".to_string(),
                 workspace_data.to_string_lossy().to_string(),
             ],
@@ -675,7 +709,7 @@ fn managed_java_commands(workspace: &Path) -> Vec<ManagedLspCommand> {
 
 fn managed_clangd_commands() -> Vec<ManagedLspCommand> {
     let executable = executable_name("clangd");
-    managed_binary_commands(
+    managed_binary_commands_no_args(
         &[
             vec!["clangd".to_string(), executable.clone()],
             vec!["clangd".to_string(), "bin".to_string(), executable],
@@ -1152,7 +1186,7 @@ fn ensure_swift_support(reporter: Option<&dyn Fn(ManagedLspProgress)>) -> Result
     if !managed_swift_commands().is_empty() {
         return Ok(());
     }
-    Err("sourcekit-lsp 不可用。macOS 用户请安装 Xcode，Linux 用户请安装 Swift 工具链。".to_string())
+    Err("sourcekit-lsp 不可用。macOS 请安装 Xcode，Windows 或 Linux 请安装 Swift 工具链并将其 bin 目录加入 PATH。".to_string())
 }
 
 fn ensure_sql_support(reporter: Option<&dyn Fn(ManagedLspProgress)>) -> Result<(), String> {
@@ -1517,14 +1551,12 @@ fn ensure_managed_node_runtime(
     result
 }
 
-fn ensure_rust_support(reporter: Option<&dyn Fn(ManagedLspProgress)>) -> Result<(), String> {
+fn ensure_rust_support(workspace: &Path, reporter: Option<&dyn Fn(ManagedLspProgress)>) -> Result<(), String> {
     let result: Result<(), String> = (|| {
-        let cache_path = managed_rust_commands()
+        let commands = managed_rust_commands(workspace);
+        let cache_path = commands
             .first()
             .and_then(|command| command.managed_cache_path.as_ref().map(PathBuf::from))
-            .or_else(|| {
-                rustup_which_rust_analyzer().and_then(|path| path.parent().map(Path::to_path_buf))
-            })
             .or_else(app_data_root);
         emit_progress(
             reporter,
@@ -1534,7 +1566,7 @@ fn ensure_rust_support(reporter: Option<&dyn Fn(ManagedLspProgress)>) -> Result<
             cache_path.as_deref(),
         );
 
-        if rust_analyzer_command_works() || !managed_rust_commands().is_empty() {
+        if !commands.is_empty() {
             return Ok(());
         }
 
@@ -1563,7 +1595,7 @@ fn ensure_rust_support(reporter: Option<&dyn Fn(ManagedLspProgress)>) -> Result<
         }
         crate::lsp::refresh_expanded_path();
 
-        if rust_analyzer_command_works() || !managed_rust_commands().is_empty() {
+        if !managed_rust_commands(workspace).is_empty() {
             emit_progress(
                 reporter,
                 "ready",
@@ -1608,64 +1640,42 @@ fn ensure_go_support(reporter: Option<&dyn Fn(ManagedLspProgress)>) -> Result<()
             return Ok(());
         }
 
-        if command_exists("go") {
+        if let Some(go_path) = resolve_command_path("go") {
+            let dest_dir = managed_install_root()?.join("gopls").join("bin");
+            fs::create_dir_all(&dest_dir)
+                .map_err(|err| format!("创建 gopls 托管目录失败: {err}"))?;
             emit_progress(
                 reporter,
                 "downloading",
                 "gopls",
                 "正在通过 go install 安装 gopls".to_string(),
-                cache_path.as_deref(),
+                Some(&dest_dir),
             );
-            let go_path_output = run_command_with_timeout(
-                "go",
-                &["env", "GOPATH"],
-                &env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-                Duration::from_secs(10),
-            )?;
-            let go_path = go_path_output.stdout.trim();
-            let gopls_bin = if go_path.is_empty() {
-                None
-            } else {
-                let candidate = PathBuf::from(go_path)
-                    .join("bin")
-                    .join(executable_name("gopls"));
-                candidate.is_file().then_some(candidate)
-            };
-
-            let install_output = run_command_with_timeout(
-                "go",
+            let go_path = go_path.to_string_lossy();
+            let mut go = background_command(go_path.as_ref());
+            go.env("GOBIN", &dest_dir);
+            let install_output = run_prepared_command_with_timeout(
+                go,
+                go_path.as_ref(),
                 &["install", "golang.org/x/tools/gopls@latest"],
-                &env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                &dest_dir,
                 MANAGED_COMMAND_TIMEOUT,
             )?;
             if install_output.status_code != Some(0) {
                 return Err(format_command_failure("go install gopls", &install_output));
             }
 
-            let resolved_gopls = resolve_command_path("gopls");
-            if let Some(gopls_path) = gopls_bin.as_ref().or(resolved_gopls.as_ref()) {
-                let install_root = managed_install_root()?;
-                let dest_dir = install_root.join("gopls").join("bin");
-                fs::create_dir_all(&dest_dir)
-                    .map_err(|err| format!("创建 gopls 托管目录失败: {err}"))?;
-                let dest = dest_dir.join(executable_name("gopls"));
-                if !dest.is_file() {
-                    fs::copy(gopls_path, &dest)
-                        .map_err(|err| format!("复制 gopls 到托管目录失败: {err}"))?;
-                    ensure_executable(&dest)?;
-                }
-            }
-
-            if gopls_command_works() || !managed_go_commands().is_empty() {
+            if dest_dir.join(executable_name("gopls")).is_file() {
                 emit_progress(
                     reporter,
                     "ready",
                     "gopls",
                     String::new(),
-                    cache_path.as_deref(),
+                    Some(&dest_dir),
                 );
                 return Ok(());
             }
+            return Err("gopls 安装完成，但托管目录中找不到可执行文件".to_string());
         }
 
         Err(
@@ -2260,18 +2270,19 @@ fn find_jdtls_launcher(jdtls_root: &Path) -> Option<PathBuf> {
 }
 
 fn jdtls_configuration_dir(jdtls_root: &Path) -> Option<PathBuf> {
-    let config_name = if cfg!(target_os = "macos") {
-        "config_mac"
-    } else if cfg!(target_os = "windows") {
-        "config_win"
-    } else if cfg!(target_os = "linux") {
-        "config_linux"
-    } else {
-        return None;
-    };
-
+    let config_name = jdtls_configuration_name(env::consts::OS, env::consts::ARCH)?;
     let path = jdtls_root.join(config_name);
     path.is_dir().then_some(path)
+}
+
+fn jdtls_configuration_name(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("macos", "aarch64") => Some("config_mac_arm"),
+        ("macos", _) => Some("config_mac"),
+        ("windows", _) => Some("config_win"),
+        ("linux", _) => Some("config_linux"),
+        _ => None,
+    }
 }
 
 fn workspace_hash(workspace: &Path) -> String {
@@ -2332,7 +2343,16 @@ fn run_command_with_timeout(
     cwd: &Path,
     timeout: Duration,
 ) -> Result<ManagedCommandOutput, String> {
-    let mut cmd = background_command(command);
+    run_prepared_command_with_timeout(background_command(command), command, args, cwd, timeout)
+}
+
+fn run_prepared_command_with_timeout(
+    mut cmd: Command,
+    command: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<ManagedCommandOutput, String> {
     cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -2436,7 +2456,7 @@ fn recv_reader_result(
     }
 }
 
-fn rustup_which_rust_analyzer() -> Option<PathBuf> {
+fn rustup_which_rust_analyzer(workspace: &Path) -> Option<PathBuf> {
     if !command_exists("rustup") {
         return None;
     }
@@ -2444,7 +2464,7 @@ fn rustup_which_rust_analyzer() -> Option<PathBuf> {
     let output = run_command_with_timeout(
         "rustup",
         &["which", "rust-analyzer"],
-        &env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        workspace,
         Duration::from_secs(10),
     )
     .ok()?;
@@ -2456,15 +2476,11 @@ fn rustup_which_rust_analyzer() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn rust_analyzer_command_works() -> bool {
-    if !command_exists("rust-analyzer") {
-        return false;
-    }
-
+fn rust_analyzer_command_works(command: &str, workspace: &Path) -> bool {
     run_command_with_timeout(
-        "rust-analyzer",
+        command,
         &["--version"],
-        &env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        workspace,
         Duration::from_secs(10),
     )
     .map(|output| output.status_code == Some(0))
@@ -3277,6 +3293,18 @@ mod tests {
     }
 
     #[test]
+    fn jdtls_configuration_matches_macos_architecture() {
+        use super::jdtls_configuration_name;
+
+        assert_eq!(
+            jdtls_configuration_name("macos", "aarch64"),
+            Some("config_mac_arm")
+        );
+        assert_eq!(jdtls_configuration_name("macos", "x86_64"), Some("config_mac"));
+        assert_eq!(jdtls_configuration_name("windows", "x86_64"), Some("config_win"));
+    }
+
+    #[test]
     fn collect_lsp_inventory_lists_known_families_without_starting_servers() {
         let inventory = collect_lsp_inventory();
         let ids: Vec<_> = inventory.families.iter().map(|f| f.family_id.as_str()).collect();
@@ -3287,6 +3315,19 @@ mod tests {
         assert_eq!(inventory.families.len(), 15);
         assert!(inventory.runtimes.iter().any(|runtime| runtime.id == "node-runtime"));
         assert!(inventory.runtimes.iter().any(|runtime| runtime.id == "dotnet-sdk"));
+    }
+
+    #[test]
+    fn sourcekit_can_be_found_beside_swift_in_a_separate_toolchain() {
+        let bin = std::env::temp_dir().join(format!("codepapr-swift-bin-{}-{}", std::process::id(), super::monotonic_nanos()));
+        fs::create_dir(&bin).unwrap();
+        let swift = bin.join(super::executable_name("swift"));
+        let sourcekit = bin.join(super::executable_name("sourcekit-lsp"));
+        assert_eq!(super::sourcekit_beside_swift(&swift), None);
+        fs::write(&sourcekit, b"toolchain fixture").unwrap();
+        assert_eq!(super::sourcekit_beside_swift(&swift), Some(sourcekit.clone()));
+        fs::remove_file(sourcekit).unwrap();
+        fs::remove_dir(bin).unwrap();
     }
 
     #[test]

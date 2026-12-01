@@ -2,7 +2,8 @@
 mod tests {
     use crate::shell::background::{
         cancel_running_command, drain_capped_output, run_workspace_command_impl,
-        run_workspace_shell_command_impl, scan_script_for_version_constraint, MAX_OUTPUT_BYTES,
+        run_workspace_shell_command, run_workspace_shell_command_impl,
+        scan_script_for_version_constraint, MAX_OUTPUT_BYTES,
     };
     use crate::shell::guard::find_unquoted_shell_version_constraint;
     use crate::shell::session::{
@@ -10,7 +11,7 @@ mod tests {
         send_shell_input,
     };
     use crate::test_helpers::TestWorkspace;
-    use std::{fs, path::PathBuf, thread, time::Duration};
+    use std::{fs, path::PathBuf, time::Duration};
 
     #[test]
     fn find_unquoted_shell_version_constraint_detects_unquoted_package_specs() {
@@ -245,8 +246,8 @@ mod tests {
 
     /// 取消通道：cancel_running_command 必须在命令结束前杀进程树并提前返回。
     /// 旧实现没有取消通道，工具超时/会话取消后 bash 仍在后台跑完。
-    #[test]
-    fn cancellable_shell_command_terminates_early() {
+    #[tokio::test]
+    async fn cancellable_shell_command_terminates_early() {
         let workspace = TestWorkspace::new("cancellable-shell-cmd");
         let token = format!("cancel-shell-{}", std::process::id());
         let token_for_runner = token.clone();
@@ -257,26 +258,20 @@ mod tests {
         } else {
             "sleep 30".to_string()
         };
-        let handle = thread::spawn(move || {
-            run_workspace_shell_command_impl(
-                ws_arg,
-                long_running,
-                None,
-                Some(30),
-                None,
-                Some(token_for_runner),
-            )
-        });
+        let handle = tokio::spawn(run_workspace_shell_command(
+            ws_arg, long_running, None, Some(30), None, Some(token_for_runner),
+        ));
 
         // 等命令真正启动（注册取消标志）后再取消
-        thread::sleep(Duration::from_millis(800));
+        tokio::time::sleep(Duration::from_millis(800)).await;
         let cancelled = cancel_running_command(token)
             .expect("cancel_running_command should not fail");
         assert!(cancelled, "in-flight command should be cancellable");
 
-        let result = handle
-            .join()
-            .expect("command thread should join within the test window");
+        let result = tokio::time::timeout(Duration::from_secs(8), handle)
+            .await
+            .expect("command should end within the test window")
+            .expect("command task should not panic");
         let res = result.expect("cancelled command should return Ok");
         assert!(
             res.timed_out,
@@ -289,6 +284,20 @@ mod tests {
             "unexpected stderr: {:?}",
             res.stderr
         );
+    }
+
+    #[test]
+    fn foreground_commands_check_shared_cancellation_before_starting() {
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let error = run_workspace_shell_command_impl(
+            String::new(), "echo test".to_string(), None, None, None, Some(cancelled.clone()),
+        ).err().expect("cancelled shell command should not start");
+        assert_eq!(error, "命令已取消");
+
+        let error = run_workspace_command_impl(
+            String::new(), "echo".to_string(), None, None, None, Some(cancelled),
+        ).err().expect("cancelled direct command should not start");
+        assert_eq!(error, "命令已取消");
     }
 
     /// 取消已结束的命令应返回 false（不误报成功，也不残留表项）。

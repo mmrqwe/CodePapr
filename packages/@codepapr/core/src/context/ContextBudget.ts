@@ -99,9 +99,8 @@ export interface ContextBudgetDecisionInput {
   providerOverflowDetected?: boolean;
   /** 本次溢出已尝试过 emergency-compact（PR3：至多一次重试）。 */
   emergencyAlreadyAttempted?: boolean;
-  /** provider 实测输入 token（上一次请求的 usage.input_tokens，且当前 log
-   *  状态与测量时一致才可传入）——对账覆盖 heuristic 估算，
-   *  estimateSource 取 'provider'。 */
+  /** provider 实测的基础输入 token，可加本轮追加历史的估算。
+   *  本次请求的临时 suffix 与输出预留仍由 breakdown 提供。 */
   providerMeasuredTotalTokens?: number;
   estimateSource: ContextEstimateSource;
 }
@@ -118,7 +117,9 @@ export function decideContextBudgetAction(input: ContextBudgetDecisionInput): Co
   const providerLimit = input.providerContextLimitTokens;
   const measured = input.providerMeasuredTotalTokens;
   const estimateSource = measured !== undefined ? 'provider' : input.estimateSource;
-  const totalTokens = measured ?? breakdown.totalTokens;
+  const totalTokens = measured === undefined
+    ? breakdown.totalTokens
+    : measured + breakdown.suffixTokens + breakdown.outputReserveTokens;
   const overHardBy = Math.max(0, totalTokens - input.hardBudgetTokens);
 
   if (input.providerOverflowDetected) {

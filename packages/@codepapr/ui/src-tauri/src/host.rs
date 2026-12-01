@@ -65,15 +65,6 @@ pub fn global() -> Option<Arc<HostHandle>> {
     current_host()
 }
 
-pub fn from_app(app: &AppHandle) -> Result<Arc<HostHandle>, String> {
-    if let Some(host) = current_host() {
-        return Ok(host);
-    }
-    app.try_state::<Arc<HostHandle>>()
-        .map(|s| s.inner().clone())
-        .ok_or_else(|| "codepapr-server 尚未连接".to_string())
-}
-
 pub async fn call(app: &AppHandle, method: &str, params: Value) -> Result<Value, String> {
     let host = ensure_connected(app).await?;
     match host.invoke(method, params.clone()).await {
@@ -147,7 +138,6 @@ async fn reconnect_owned(app: &AppHandle) -> Result<Arc<HostHandle>, String> {
                 }
                 let arc = Arc::new(handle);
                 set_slot(Arc::clone(&arc));
-                import_vault_secrets(app).await;
                 return Ok(arc);
             }
             Err(err) => last_err = err,
@@ -239,27 +229,6 @@ pub async fn start(app: &AppHandle) -> Result<Arc<HostHandle>, String> {
     }
     eprintln!("[CodePapr] host::start spawn_and_connect");
     reconnect_owned(app).await
-}
-
-pub async fn import_vault_secrets(app: &AppHandle) {
-    let Ok(host) = from_app(app) else {
-        return;
-    };
-    let secrets = app.state::<crate::vault::AppSecrets>();
-    let mut map = serde_json::Map::new();
-    if let Some(value) = secrets.get_secret(crate::secrets::PRIMARY_KEY_ACCOUNT) {
-        map.insert("api_key".into(), Value::String(value));
-    }
-    if let Some(value) = secrets.get_secret(crate::secrets::MENTOR_KEY_ACCOUNT) {
-        map.insert("mentor_api_key".into(), Value::String(value));
-    }
-    if let Some(value) = secrets.get_secret(crate::secrets::FAST_KEY_ACCOUNT) {
-        map.insert("fast_api_key".into(), Value::String(value));
-    }
-    let imported = host.invoke("secrets/import", Value::Object(map)).await.is_ok();
-    if imported {
-        crate::secrets::mark_secrets_ready();
-    }
 }
 
 async fn spawn_and_connect(app: AppHandle) -> Result<HostHandle, String> {

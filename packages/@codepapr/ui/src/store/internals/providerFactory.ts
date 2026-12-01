@@ -17,6 +17,8 @@ interface ProviderBuildInput {
   apiKey: string;
   baseURL: string;
   streamIdleTimeoutMs?: number;
+  /** Total HTTP attempts for callers with an explicit request budget. */
+  maxRetries?: number;
   extraHeaders?: Record<string, string>;
   requestBodyOverrides?: RequestBodyOverrides;
 }
@@ -31,6 +33,7 @@ export function buildProviderInstance(
       apiKey: s.apiKey.trim() || 'local',
       baseURL: s.baseURL.trim().replace(/\/+$/, '') || DEFAULT_LOCAL_BASE_URL,
       idleTimeoutMs,
+      ...(s.maxRetries !== undefined ? { maxRetries: s.maxRetries } : {}),
       ...(s.extraHeaders ? { extraHeaders: s.extraHeaders } : {}),
       requestBodyOverrides: s.requestBodyOverrides,
     });
@@ -39,6 +42,7 @@ export function buildProviderInstance(
   const cfg: ProviderConfig = {
     apiKey: s.apiKey.trim(),
     idleTimeoutMs,
+    ...(s.maxRetries !== undefined ? { maxRetries: s.maxRetries } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(s.extraHeaders ? { extraHeaders: s.extraHeaders } : {}),
     requestBodyOverrides: s.requestBodyOverrides,
@@ -103,6 +107,7 @@ export function buildFastProviderInstance(
       apiKey,
       baseURL,
       streamIdleTimeoutMs: s.streamIdleTimeoutMs,
+      maxRetries: s.maxRetries,
       extraHeaders: s.extraHeaders,
       requestBodyOverrides: s.fastRequestBodyOverrides,
     },

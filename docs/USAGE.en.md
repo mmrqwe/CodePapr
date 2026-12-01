@@ -509,6 +509,8 @@ Create, import, and activate AI personas so the Agent speaks to you with a speci
 
 **Activating a character:** Click Enable on the character editor — unsaved edits are saved automatically first. Enable applies to the **current session only**; clicking a name in the list opens it for editing and does not activate it. In an empty session, switching characters replaces the greeting with the new character's first message. Opening the panel selects the character already enabled for this session. The profile is injected into the Session Bootstrap (not ImmutablePrefix), so switching characters does not break the DeepSeek system-prefix cache. Default is a coding persona: the character colors tone while still writing code and using tools. Switch to Roleplay in the character panel for stage-play format. In Ask / Plan modes the character is always injected as a coding persona; the roleplay format only applies in Agent mode. New sessions start with no character.
 
+**Background activity.** Open a saved character's **Background activity** tab to opt in. While CodePapr is open, the character uses the configured model to choose what to do or whether to rest. Set its check interval and daily token limit (10,000,000 by default), optionally allow public web search and reading, then use **Run once**, pause, or review the activity journal from the same tab.
+
 **Roleplay format convention (roleplay mode only):**
 - `*Asterisk-wrapped text*` → Actions/narration/scene description (not spoken by TTS)
 - Plain text → Character dialogue (spoken by TTS)

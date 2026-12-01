@@ -389,14 +389,18 @@ fn ensure_bundled_rust_analyzer() -> Result<(), String> {
     let output_path = output_dir.join(executable_name("rust-analyzer"));
     if output_path.is_file() {
         ensure_executable(&output_path)?;
-        return Ok(());
+        if rust_analyzer_works(&output_path) {
+            return Ok(());
+        }
     }
 
     if try_copy_from_managed_cache("rust-analyzer", &ra_root)? {
         let copied = ra_root.join("bin").join(executable_name("rust-analyzer"));
         if copied.is_file() {
             ensure_executable(&copied)?;
-            return Ok(());
+            if rust_analyzer_works(&copied) {
+                return Ok(());
+            }
         }
     }
 
@@ -417,14 +421,24 @@ fn ensure_bundled_rust_analyzer() -> Result<(), String> {
     }
 
     ensure_executable(&output_path)?;
+    if !rust_analyzer_works(&output_path) {
+        return Err(format!("bundled rust-analyzer did not start: {}", output_path.display()));
+    }
     Ok(())
 }
 
+fn rust_analyzer_works(path: &Path) -> bool {
+    Command::new(path).arg("--version").output().is_ok_and(|output| {
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).split_whitespace().next() == Some("rust-analyzer")
+    })
+}
+
 fn ensure_rust_analyzer_on_builder() -> Result<PathBuf, String> {
-    if let Some(path) = rustup_which_rust_analyzer() {
+    if let Some(path) = rustup_which_rust_analyzer().filter(|path| rust_analyzer_works(path)) {
         return Ok(path);
     }
-    if let Some(path) = resolve_command_path("rust-analyzer") {
+    if let Some(path) = resolve_command_path("rust-analyzer").filter(|path| rust_analyzer_works(path)) {
         return Ok(path);
     }
     if command_exists("rustup") {
@@ -437,7 +451,7 @@ fn ensure_rust_analyzer_on_builder() -> Result<PathBuf, String> {
         if !status.success() {
             return Err("rustup component add rust-analyzer failed".to_string());
         }
-        if let Some(path) = rustup_which_rust_analyzer() {
+        if let Some(path) = rustup_which_rust_analyzer().filter(|path| rust_analyzer_works(path)) {
             return Ok(path);
         }
     }

@@ -16,11 +16,11 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rusqlite::functions::FunctionFlags;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::shared::{canonical_workspace, home_dir, unix_millis};
@@ -29,6 +29,18 @@ pub trait SecretStorage: Send + Sync {
     fn get_secret(&self, account: &str) -> Option<String>;
     fn set_secret(&self, account: &str, value: &str) -> Result<(), String>;
     fn save(&self) -> Result<(), String>;
+
+    fn is_durable(&self) -> bool {
+        false
+    }
+
+    fn stage_settings(&self) -> Result<(), String> {
+        self.save()
+    }
+
+    fn publish_settings(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Default, Debug)]
@@ -65,7 +77,9 @@ impl SecretStorage for InMemorySecretStorage {
 const APP_DATA_DIR: &str = ".codepapr";
 const APP_DB_FILE: &str = "codepapr.sqlite";
 const APP_SETTINGS_KEY: &str = "ui.settings";
+const SETTINGS_VAULT_PENDING_KEY: &str = "ui.settings.vaultPending";
 const APP_CHARACTERS_KEY: &str = "ui.characters";
+const CHARACTER_ACTIVITY_KEY: &str = "ui.characterActivity";
 const PAPR_APP_PERMISSION_SETTINGS_KEY: &str = "papr.appPermissionSettings";
 const EXTERNAL_ACCESS_POLICY_KEY: &str = "fs.externalAccessPolicy";
 const PROJECT_STORAGE_DIR: &str = ".CodePapr";
@@ -80,6 +94,7 @@ const LEGACY_PROJECT_FILE: &str = ".CodePapr/project.json";
 const LEGACY_STATE_FILE: &str = ".CodePapr/state.json";
 const MAX_SETTINGS_JSON_BYTES: usize = 200_000;
 const MAX_CHARACTERS_JSON_BYTES: usize = 50_000_000;
+const MAX_CHARACTER_ACTIVITY_JSON_BYTES: usize = 2_000_000;
 const MAX_PROJECT_STATE_JSON_BYTES: usize = 20_000_000;
 
 // 缓存带 TTL：本进程内所有写入都走 save_external_access_policy 同步刷新，
@@ -105,6 +120,13 @@ pub struct AppSettingsResult {
 pub struct AppCharactersResult {
     pub(crate) characters_json: Option<String>,
     pub(crate) db_path: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CharacterActivityResult {
+    activity_json: Option<String>,
+    revision: i64,
 }
 
 #[derive(Serialize)]
@@ -180,7 +202,7 @@ pub(crate) fn save_external_access_policy(
 
 // ── App DB helpers ───────────────────────────────────────────────────
 
-fn app_db_path() -> Result<PathBuf, String> {
+pub(crate) fn app_db_path() -> Result<PathBuf, String> {
     let data_dir = home_dir()?.join(APP_DATA_DIR);
     fs::create_dir_all(&data_dir).map_err(|err| format!("创建数据目录失败: {err}"))?;
     Ok(data_dir.join(APP_DB_FILE))
@@ -192,6 +214,7 @@ fn open_app_db_at(db_path: &Path) -> Result<Connection, String> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA busy_timeout = 5000;
+         PRAGMA secure_delete = ON;
          PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS settings (
            key TEXT PRIMARY KEY,
@@ -251,6 +274,30 @@ fn open_project_db(workspace_path: &str) -> Result<(Connection, PathBuf, PathBuf
 
     maybe_startup_defense(&conn, &db_path)?;
     Ok((conn, workspace, db_path))
+}
+
+/// Headless readers may reach project memory before the first project DB open.
+/// Only an existing legacy database needs migration; an empty workspace stays untouched.
+pub(crate) fn migrate_existing_legacy_project_memory(workspace: &Path) -> Result<bool, String> {
+    let path = workspace.join(PROJECT_STORAGE_DIR).join(PROJECT_DB_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err("Invalid project database for memory migration".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("Could not access project database: {err}")),
+    }
+    let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|err| format!("Could not open project database for memory migration: {err}"))?;
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|err| format!("Could not read project database version: {err}"))?;
+    if version >= PROJECT_SCHEMA_VERSION {
+        return Ok(false);
+    }
+    drop(conn);
+    let workspace = workspace.to_str().ok_or("Invalid project memory path")?;
+    open_project_db(workspace)?;
+    Ok(true)
 }
 
 fn register_unicode_lower(conn: &Connection) -> Result<(), String> {
@@ -522,8 +569,6 @@ fn migrate_project_db(conn: &Connection, workspace: &Path) -> Result<(), String>
         // 已存在时跳过），随后 DROP 全部记忆表。记忆此后由记忆管家与面板
         // 维护的 .CodePapr/MEMORY.md 承载。
         migrate_project_db_v9(conn, workspace)?;
-        conn.pragma_update(None, "user_version", 9_i64)
-            .map_err(|err| format!("设置数据库版本失败: {err}"))?;
     }
 
     Ok(())
@@ -533,16 +578,28 @@ fn migrate_project_db(conn: &Connection, workspace: &Path) -> Result<(), String>
 /// 删除全部账本表。文件已存在或账本为空时只删表。
 fn migrate_project_db_v9(conn: &Connection, workspace: &Path) -> Result<(), String> {
     let memory_md = workspace.join(PROJECT_STORAGE_DIR).join("MEMORY.md");
-    let table_exists: bool = conn
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|err| format!("开始记忆账本迁移失败: {err}"))?;
+    let table_exists: bool = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_entries')",
             [],
             |row| row.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|err| format!("检查记忆账本失败: {err}"))?;
 
-    if table_exists && !memory_md.exists() {
-        let mut stmt = conn
+    let has_memory = if table_exists {
+        match fs::symlink_metadata(&memory_md) {
+            Ok(meta) if meta.is_file() => true,
+            Ok(_) => return Err("Invalid project memory file during migration".into()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(format!("Could not access project memory during migration: {err}")),
+        }
+    } else {
+        false
+    };
+    if table_exists && !has_memory {
+        let mut stmt = tx
             .prepare(
                 "SELECT category, content FROM memory_entries
                   WHERE status = 'active' AND confidence = 'confirmed'
@@ -552,25 +609,28 @@ fn migrate_project_db_v9(conn: &Connection, workspace: &Path) -> Result<(), Stri
         let rows: Vec<(String, String)> = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(|err| format!("查询记忆条目失败: {err}"))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<_, _>>()
+            .map_err(|err| format!("解码记忆条目失败: {err}"))?;
         drop(stmt);
 
         if !rows.is_empty() {
             let seed = render_memory_md_seed(&rows);
-            fs::write(&memory_md, seed)
+            crate::workspace_fs::write::seed_absent_project_memory(workspace, seed)
                 .map_err(|err| format!("写入 MEMORY.md 种子失败: {err}"))?;
-            crate::memory_write_seq::note_trusted_memory_write(workspace);
         }
     }
 
-    conn.execute_batch(
+    tx.execute_batch(
         "DROP TABLE IF EXISTS memory_entries_fts;
          DROP TABLE IF EXISTS memory_entries;
          DROP TABLE IF EXISTS memory_candidates;
          DROP TABLE IF EXISTS memory_recalls;",
     )
     .map_err(|err| format!("删除记忆账本表失败: {err}"))?;
+    tx.pragma_update(None, "user_version", 9_i64)
+        .map_err(|err| format!("设置数据库版本失败: {err}"))?;
+    tx.commit()
+        .map_err(|err| format!("提交记忆账本迁移失败: {err}"))?;
     Ok(())
 }
 
@@ -1027,118 +1087,253 @@ pub const FAST_KEY_ACCOUNT: &str = "fast_api_key";
 
 /// Names of settings JSON fields that hold API keys and must be diverted to
 /// the Stronghold vault instead of being persisted as plaintext in SQLite.
-const SECRET_FIELDS: [(&str, &str); 3] = [
-    ("apiKey", PRIMARY_KEY_ACCOUNT),
-    ("mentorApiKey", MENTOR_KEY_ACCOUNT),
-    ("fastApiKey", FAST_KEY_ACCOUNT),
+const SECRET_FIELDS: &[(&str, &str)] = &[
+    ("/apiKey", PRIMARY_KEY_ACCOUNT),
+    ("/mentorApiKey", MENTOR_KEY_ACCOUNT),
+    ("/fastApiKey", FAST_KEY_ACCOUNT),
+    ("/deepseek/apiKey", "deepseek_mode_api_key"),
+    ("/custom/apiKey", "custom_mode_api_key"),
+    ("/local/apiKey", "local_mode_api_key"),
 ];
+const MODEL_PROFILE_ACCOUNT_PREFIX: &str = "model_profile_api_key:";
 
-/// Moves API key values from the settings JSON into the Stronghold vault,
-/// replacing them with empty strings in the JSON so nothing sensitive lands
-/// in SQLite.  If vault storage fails for a field, the plaintext is left
-/// untouched (graceful degradation).
-///
-/// Returns `true` if any secret was actually stored or removed — 只有发生
-/// 真实变更时才值得执行一次 Stronghold 快照落盘（保存代价高且阻塞）。
-fn extract_and_store_secrets(secrets: &dyn SecretStorage, value: &mut serde_json::Value) -> bool {
-    let Some(obj) = value.as_object_mut() else {
-        return false;
-    };
-
-    let mut changed = false;
-    for (field, account) in SECRET_FIELDS {
-        // 区分「字段缺失」与「字段被显式清空」：缺失（部分设置更新、回写
-        // stripped JSON 等）绝不能删 vault 密钥，否则存储的 key 会被静默销毁；
-        // 只有字段存在且为空才视为用户主动清除。
-        let Some(raw) = obj.get(field).and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            // User cleared the key — remove from vault, 但仅当确实存在时
-            // 才算变更（避免每次保存都触发全量快照写盘）。
-            if secrets.get_secret(account).is_some() {
-                let _ = secrets.set_secret(account, "");
-                changed = true;
-            }
-            continue;
-        }
-        // 前端每次保存都会带回已注入的 key：值与 vault 一致时只做明文剥离，
-        // 不重复写库（Stronghold 快照全量落盘代价高），避免每次保存都写 vault。
-        if secrets.get_secret(account).as_deref() == Some(trimmed) {
-            obj.insert(
-                (*field).to_string(),
-                serde_json::Value::String(String::new()),
-            );
-            continue;
-        }
-        if secrets.set_secret(account, trimmed).is_ok() {
-            obj.insert(
-                (*field).to_string(),
-                serde_json::Value::String(String::new()),
-            );
-            changed = true;
-        }
-    }
-    changed
+fn model_profile_id(profile: &serde_json::Value) -> Option<&str> {
+    profile
+        .get("id")
+        .and_then(|id| id.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
 }
 
-/// Performs one-time migration of legacy plaintext keys (from older versions
-/// that stored them directly in SQLite) into the Stronghold vault, then injects
-/// the vault values back into the JSON for the frontend to consume.
-///
-/// Returns `Some(stripped_json)` when migration occurred and the stripped JSON
-/// should be re-persisted to SQLite to remove the plaintext. Returns `None`
-/// otherwise.
-fn migrate_and_inject_secrets(
+/// Older settings have the same positional fallback in the UI. Reserve all
+/// existing IDs first so malformed profiles never share a vault account.
+fn normalize_model_profile_ids(value: &mut serde_json::Value) {
+    let Some(profiles) = value
+        .get_mut("modelProfiles")
+        .and_then(|v| v.as_array_mut())
+    else {
+        return;
+    };
+    let mut reserved: HashSet<String> = profiles
+        .iter()
+        .filter_map(model_profile_id)
+        .map(str::to_owned)
+        .collect();
+    let mut seen = HashSet::new();
+    for (index, profile) in profiles.iter_mut().enumerate() {
+        let Some(object) = profile.as_object_mut() else {
+            continue;
+        };
+        let existing = object
+            .get("id")
+            .and_then(|id| id.as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let id = match existing {
+            Some(id) if seen.insert(id.to_string()) => id.to_string(),
+            _ => {
+                let base = format!("profile-{}", index + 1);
+                let mut id = base.clone();
+                let mut suffix = 2;
+                while !reserved.insert(id.clone()) {
+                    id = format!("{base}-{suffix}");
+                    suffix += 1;
+                }
+                id
+            }
+        };
+        object.insert("id".to_string(), serde_json::Value::String(id));
+    }
+}
+
+fn settings_secret_fields(value: &serde_json::Value) -> Vec<(String, String)> {
+    let mut fields: Vec<_> = SECRET_FIELDS
+        .iter()
+        .map(|(path, account)| (path.to_string(), account.to_string()))
+        .collect();
+    let Some(profiles) = value.get("modelProfiles").and_then(|v| v.as_array()) else {
+        return fields;
+    };
+    for (index, profile) in profiles.iter().enumerate() {
+        if let Some(id) = model_profile_id(profile) {
+            fields.push((
+                format!("/modelProfiles/{index}/apiKey"),
+                format!("{MODEL_PROFILE_ACCOUNT_PREFIX}{id}"),
+            ));
+        }
+    }
+    fields
+}
+
+struct SecretChange {
+    account: String,
+    old: Option<String>,
+    new: String,
+}
+
+/// Prepare a redacted document and its vault changes. During migration, an empty
+/// field is already redacted. In an explicit save, an empty field clears a key.
+fn prepare_settings_secrets(
     secrets: &dyn SecretStorage,
     value: &mut serde_json::Value,
-) -> Option<String> {
-    // Migration phase: move any non-empty plaintext keys to vault.
-    let mut migrated = false;
-    {
-        let obj = value.as_object_mut()?;
-        for (field, account) in SECRET_FIELDS {
-            let raw = obj.get(field).and_then(|v| v.as_str()).unwrap_or("");
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                if secrets.set_secret(account, trimmed).is_ok() {
-                    obj.insert(
-                        (*field).to_string(),
-                        serde_json::Value::String(String::new()),
-                    );
-                    migrated = true;
-                }
-            }
+    migrate: bool,
+) -> Vec<SecretChange> {
+    let mut changes = Vec::new();
+    for (path, account) in settings_secret_fields(value) {
+        let Some(field) = value.pointer_mut(&path) else {
+            continue;
+        };
+        let Some(key) = field.as_str().map(str::trim) else {
+            continue;
+        };
+        if migrate && key.is_empty() {
+            continue;
+        }
+        let old = secrets.get_secret(&account);
+        if old.as_deref().unwrap_or_default() != key {
+            changes.push(SecretChange {
+                account,
+                old,
+                new: key.to_string(),
+            });
+        }
+        // A null marks an explicit clear, so a legacy in-memory import cannot
+        // bring the key back. Redacted credentials still use an empty string.
+        *field = if key.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::String(String::new())
+        };
+    }
+    changes
+}
+
+fn stage_settings_secrets(
+    conn: &Connection,
+    secrets: &dyn SecretStorage,
+    changes: &[SecretChange],
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO settings (key, value, updated_at) VALUES (?1, '1', ?2)",
+        params![SETTINGS_VAULT_PENDING_KEY, unix_millis()?],
+    )
+    .map_err(|err| format!("记录密钥库提交状态失败: {err}"))?;
+    for (index, change) in changes.iter().enumerate() {
+        if let Err(error) = secrets.set_secret(&change.account, &change.new) {
+            restore_settings_secrets(secrets, &changes[..index]);
+            return Err(error);
         }
     }
-
-    // Capture stripped JSON for persistence *before* injecting vault values.
-    let stripped_json = if migrated {
-        Some(serde_json::to_string(value).unwrap_or_default())
-    } else {
-        None
-    };
-
-    // Injection phase: pull the authoritative values from the vault.
-    if let Some(obj) = value.as_object_mut() {
-        for (field, account) in SECRET_FIELDS {
-            let secret = secrets.get_secret(account).unwrap_or_default();
-            obj.insert((*field).to_string(), serde_json::Value::String(secret));
-        }
+    if let Err(error) = secrets.stage_settings() {
+        restore_settings_secrets(secrets, changes);
+        return Err(error);
     }
+    Ok(())
+}
 
-    stripped_json
+fn release_pending_settings_vault(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM settings WHERE key = ?1",
+        params![SETTINGS_VAULT_PENDING_KEY],
+    )
+    .map_err(|err| format!("清除密钥库提交状态失败: {err}"))?;
+    Ok(())
+}
+
+/// Called with the interprocess Stronghold lock held before loading credentials.
+pub(crate) fn recover_pending_settings_vault(
+    db_path: &Path,
+    publish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let conn = open_app_db_at(db_path)?;
+    let pending = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM settings WHERE key = ?1)",
+            params![SETTINGS_VAULT_PENDING_KEY],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|err| format!("读取密钥库提交状态失败: {err}"))?;
+    if pending {
+        publish()?;
+        release_pending_settings_vault(&conn)?;
+    }
+    Ok(())
+}
+
+fn restore_settings_secrets(secrets: &dyn SecretStorage, changes: &[SecretChange]) {
+    for change in changes {
+        let _ = secrets.set_secret(&change.account, change.old.as_deref().unwrap_or_default());
+    }
+}
+
+fn inject_settings_secrets(
+    secrets: &dyn SecretStorage,
+    fallback: Option<&dyn SecretStorage>,
+    value: &mut serde_json::Value,
+) {
+    for (path, account) in settings_secret_fields(value) {
+        let (parent, key) = path.rsplit_once('/').expect("known credential field");
+        let Some(object) = value
+            .pointer_mut(parent)
+            .and_then(|item| item.as_object_mut())
+        else {
+            continue;
+        };
+        if object.get(key).is_some_and(|item| item.is_null()) {
+            object.insert(key.to_string(), serde_json::Value::String(String::new()));
+            continue;
+        }
+        if object
+            .get(key)
+            .and_then(|item| item.as_str())
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            continue;
+        }
+        let secret = secrets
+            .get_secret(&account)
+            .or_else(|| fallback.and_then(|storage| storage.get_secret(&account)))
+            .unwrap_or_default();
+        object.insert(key.to_string(), serde_json::Value::String(secret));
+    }
+}
+
+fn write_app_settings(conn: &Connection, json: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO settings (key, value, data_type, updated_at)
+         VALUES (?1, ?2, 'json', ?3)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           data_type = excluded.data_type,
+           updated_at = excluded.updated_at",
+        params![APP_SETTINGS_KEY, json, unix_millis()?],
+    )
+    .map_err(|err| format!("保存应用配置失败: {err}"))?;
+    Ok(())
 }
 
 // ── Tauri commands ───────────────────────────────────────────────────
 
-pub fn load_app_settings(secrets: Option<&dyn SecretStorage>) -> Result<AppSettingsResult, String> {
+pub fn load_app_settings(
+    secrets: Option<&dyn SecretStorage>,
+    fallback: Option<&dyn SecretStorage>,
+) -> Result<AppSettingsResult, String> {
     let _guard = app_settings_db_lock()
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let (conn, db_path) = open_app_db()?;
-    let settings_json = conn
+    load_app_settings_at(&app_db_path()?, secrets, fallback)
+}
+
+fn load_app_settings_at(
+    db_path: &Path,
+    secrets: Option<&dyn SecretStorage>,
+    fallback: Option<&dyn SecretStorage>,
+) -> Result<AppSettingsResult, String> {
+    let mut conn = open_app_db_at(db_path)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| format!("读取应用配置失败: {err}"))?;
+    let settings_json = tx
         .query_row(
             "SELECT value FROM settings WHERE key = ?1",
             params![APP_SETTINGS_KEY],
@@ -1151,26 +1346,28 @@ pub fn load_app_settings(secrets: Option<&dyn SecretStorage>) -> Result<AppSetti
         Some(json) => {
             let mut value: serde_json::Value =
                 serde_json::from_str(&json).map_err(|err| format!("配置不是合法 JSON: {err}"))?;
+            normalize_model_profile_ids(&mut value);
 
             if let Some(s) = secrets {
-                let stripped_for_persistence = migrate_and_inject_secrets(s, &mut value);
-
-                // If migration happened, persist the stripped JSON so plaintext keys
-                // are removed from SQLite going forward, and flush the vault so the
-                // migrated secrets survive a restart.
-                if let Some(stripped) = stripped_for_persistence {
-                    if s.save().is_ok() {
-                        let _ = conn.execute(
-                            "INSERT INTO settings (key, value, data_type, updated_at)
-                             VALUES (?1, ?2, 'json', ?3)
-                             ON CONFLICT(key) DO UPDATE SET
-                               value = excluded.value,
-                               data_type = excluded.data_type,
-                               updated_at = excluded.updated_at",
-                            params![APP_SETTINGS_KEY, stripped, unix_millis()?],
-                        );
+                if s.is_durable() {
+                    let mut redacted = value.clone();
+                    let changes = prepare_settings_secrets(s, &mut redacted, true);
+                    if redacted != value {
+                        let stripped = serde_json::to_string(&redacted)
+                            .map_err(|err| format!("序列化配置失败: {err}"))?;
+                        // The prepared snapshot and transaction marker allow the
+                        // next process to complete publication after an interruption.
+                        if write_app_settings(&tx, &stripped).is_ok()
+                            && stage_settings_secrets(&tx, s, &changes).is_ok()
+                            && tx.commit().is_ok()
+                        {
+                            s.publish_settings()?;
+                            release_pending_settings_vault(&conn)?;
+                            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                        }
                     }
                 }
+                inject_settings_secrets(s, fallback, &mut value);
             }
 
             Some(serde_json::to_string(&value).map_err(|err| format!("序列化配置失败: {err}"))?)
@@ -1184,10 +1381,7 @@ pub fn load_app_settings(secrets: Option<&dyn SecretStorage>) -> Result<AppSetti
     })
 }
 
-pub async fn save_app_settings(
-    secrets: Option<Arc<dyn SecretStorage>>,
-    settings_json: String,
-) -> Result<AppSettingsResult, String> {
+pub async fn save_app_settings(settings_json: String) -> Result<AppSettingsResult, String> {
     if settings_json.len() > MAX_SETTINGS_JSON_BYTES {
         return Err(format!("配置内容超过上限 {MAX_SETTINGS_JSON_BYTES} bytes"));
     }
@@ -1196,46 +1390,94 @@ pub async fn save_app_settings(
     SETTINGS_SAVE_REQUESTS.fetch_add(1, Ordering::SeqCst);
 
     let result = tokio::task::spawn_blocking(move || {
-        let mut value: serde_json::Value =
-            serde_json::from_str(&settings_json).map_err(|err| format!("配置不是合法 JSON: {err}"))?;
-        if !value.is_object() {
-            return Err("配置 JSON 必须是对象".to_string());
-        }
-
-        if let Some(ref s) = secrets {
-            let secrets_changed = extract_and_store_secrets(s.as_ref(), &mut value);
-            if secrets_changed {
-                s.save().map_err(|e| format!("保存密钥库失败: {e}"))?;
-            }
-        }
-
-        let persisted_json =
-            serde_json::to_string(&value).map_err(|err| format!("序列化配置失败: {err}"))?;
-
+        let secrets = crate::settings_vault::SettingsSecrets::open()?;
         let _guard = app_settings_db_lock()
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        let (conn, db_path) = open_app_db()?;
-        conn.execute(
-            "INSERT INTO settings (key, value, data_type, updated_at)
-             VALUES (?1, ?2, 'json', ?3)
-             ON CONFLICT(key) DO UPDATE SET
-               value = excluded.value,
-               data_type = excluded.data_type,
-               updated_at = excluded.updated_at",
-            params![APP_SETTINGS_KEY, persisted_json, unix_millis()?],
-        )
-        .map_err(|err| format!("保存应用配置失败: {err}"))?;
-
-        Ok(AppSettingsResult {
-            settings_json: Some(persisted_json),
-            db_path: db_path.to_string_lossy().to_string(),
-        })
+        save_app_settings_at(&app_db_path()?, &secrets, &settings_json)
     })
     .await;
     // 无论成败都推进纪元：退出流程据此判断"已处理完毕"，无需继续等待。
     SETTINGS_SAVE_EPOCH.fetch_add(1, Ordering::SeqCst);
     result.map_err(|err| format!("保存设置任务失败: {err}"))?
+}
+
+fn save_app_settings_at(
+    db_path: &Path,
+    secrets: &dyn SecretStorage,
+    settings_json: &str,
+) -> Result<AppSettingsResult, String> {
+    let mut value: serde_json::Value =
+        serde_json::from_str(settings_json).map_err(|err| format!("配置不是合法 JSON: {err}"))?;
+    if !value.is_object() {
+        return Err("配置 JSON 必须是对象".to_string());
+    }
+    if value
+        .get("modelProfiles")
+        .is_some_and(|profiles| !profiles.is_array() && !profiles.is_null())
+    {
+        return Err("模型配置必须是数组".to_string());
+    }
+    normalize_model_profile_ids(&mut value);
+    let mut conn = open_app_db_at(db_path)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| format!("保存应用配置失败: {err}"))?;
+    let mut changes = prepare_settings_secrets(secrets, &mut value, false);
+    if settings_secret_fields(&value).iter().any(|(path, _)| {
+        value
+            .pointer(path)
+            .is_some_and(|field| !field.is_string() && !field.is_null())
+    }) {
+        return Err("API 密钥必须是字符串".to_string());
+    }
+    if let Some(profiles) = value.get("modelProfiles").and_then(|item| item.as_array()) {
+        let prior = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![APP_SETTINGS_KEY],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|err| format!("读取应用配置失败: {err}"))?;
+        if let Some(mut prior) = prior.and_then(|json| serde_json::from_str(&json).ok()) {
+            normalize_model_profile_ids(&mut prior);
+            let incoming_ids: HashSet<_> = profiles.iter().filter_map(model_profile_id).collect();
+            for (_, account) in settings_secret_fields(&prior) {
+                let Some(id) = account.strip_prefix(MODEL_PROFILE_ACCOUNT_PREFIX) else {
+                    continue;
+                };
+                if !incoming_ids.contains(id) {
+                    if let Some(old) = secrets.get_secret(&account) {
+                        changes.push(SecretChange {
+                            account,
+                            old: Some(old),
+                            new: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let persisted_json =
+        serde_json::to_string(&value).map_err(|err| format!("序列化配置失败: {err}"))?;
+    write_app_settings(&tx, &persisted_json)?;
+    if !changes.is_empty() {
+        stage_settings_secrets(&tx, secrets, &changes)
+            .map_err(|err| format!("保存密钥库失败: {err}"))?;
+    }
+    if let Err(error) = tx.commit() {
+        restore_settings_secrets(secrets, &changes);
+        return Err(format!("保存应用配置失败: {error}"));
+    }
+    if !changes.is_empty() {
+        secrets.publish_settings()?;
+        release_pending_settings_vault(&conn)?;
+    }
+    Ok(AppSettingsResult {
+        settings_json: Some(persisted_json),
+        db_path: db_path.to_string_lossy().to_string(),
+    })
 }
 
 // ui.settings 的读-改-写互斥：note_recent_workspace 与 load/save_app_settings
@@ -1381,8 +1623,10 @@ fn note_recent_workspace_impl(
     let _guard = app_settings_db_lock()
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let conn = open_app_db_at(db_path)?;
-    let settings_json = conn
+    let mut conn = open_app_db_at(db_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| format!("保存应用配置失败: {err}"))?;
+    let settings_json = tx
         .query_row(
             "SELECT value FROM settings WHERE key = ?1",
             params![APP_SETTINGS_KEY],
@@ -1392,16 +1636,8 @@ fn note_recent_workspace_impl(
         .map_err(|err| format!("读取应用配置失败: {err}"))?;
 
     let merged = merge_recent_workspace(settings_json.as_deref(), path)?;
-    conn.execute(
-        "INSERT INTO settings (key, value, data_type, updated_at)
-         VALUES (?1, ?2, 'json', ?3)
-         ON CONFLICT(key) DO UPDATE SET
-           value = excluded.value,
-           data_type = excluded.data_type,
-           updated_at = excluded.updated_at",
-        params![APP_SETTINGS_KEY, merged, unix_millis()?],
-    )
-    .map_err(|err| format!("保存应用配置失败: {err}"))?;
+    write_app_settings(&tx, &merged)?;
+    tx.commit().map_err(|err| format!("保存应用配置失败: {err}"))?;
 
     Ok(AppSettingsResult {
         settings_json: Some(merged),
@@ -1462,8 +1698,10 @@ fn set_recent_workspaces_impl(
     let _guard = app_settings_db_lock()
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let conn = open_app_db_at(db_path)?;
-    let settings_json = conn
+    let mut conn = open_app_db_at(db_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| format!("保存应用配置失败: {err}"))?;
+    let settings_json = tx
         .query_row(
             "SELECT value FROM settings WHERE key = ?1",
             params![APP_SETTINGS_KEY],
@@ -1486,16 +1724,8 @@ fn set_recent_workspaces_impl(
         .insert("recentWorkspaces".into(), serde_json::Value::Array(normalized));
     let merged = serde_json::to_string(&value).map_err(|err| format!("序列化配置失败: {err}"))?;
 
-    conn.execute(
-        "INSERT INTO settings (key, value, data_type, updated_at)
-         VALUES (?1, ?2, 'json', ?3)
-         ON CONFLICT(key) DO UPDATE SET
-           value = excluded.value,
-           data_type = excluded.data_type,
-           updated_at = excluded.updated_at",
-        params![APP_SETTINGS_KEY, merged, unix_millis()?],
-    )
-    .map_err(|err| format!("保存应用配置失败: {err}"))?;
+    write_app_settings(&tx, &merged)?;
+    tx.commit().map_err(|err| format!("保存应用配置失败: {err}"))?;
 
     Ok(AppSettingsResult {
         settings_json: Some(merged),
@@ -1554,6 +1784,74 @@ pub fn save_app_characters(characters_json: String) -> Result<AppCharactersResul
         characters_json: Some(characters_json),
         db_path: db_path.to_string_lossy().to_string(),
     })
+}
+
+pub async fn load_character_activity() -> Result<CharacterActivityResult, String> {
+    crate::shared::run_blocking_workspace_task(|| {
+        let (conn, _) = open_app_db()?;
+        read_character_activity(&conn)
+    })
+    .await
+}
+
+fn read_character_activity(conn: &Connection) -> Result<CharacterActivityResult, String> {
+    let row = conn
+        .query_row(
+            "SELECT value, updated_at FROM settings WHERE key = ?1",
+            [CHARACTER_ACTIVITY_KEY],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(|err| format!("Could not load character activity: {err}"))?;
+    Ok(match row {
+        Some((activity_json, revision)) => CharacterActivityResult {
+            activity_json: Some(activity_json),
+            revision,
+        },
+        None => CharacterActivityResult { activity_json: None, revision: 0 },
+    })
+}
+
+pub async fn save_character_activity(activity_json: String, expected_revision: i64) -> Result<i64, String> {
+    crate::shared::run_blocking_workspace_task(move || {
+        let (mut conn, _) = open_app_db()?;
+        write_character_activity(&mut conn, &activity_json, expected_revision)
+    })
+    .await
+}
+
+fn write_character_activity(conn: &mut Connection, activity_json: &str, expected_revision: i64) -> Result<i64, String> {
+    if activity_json.len() > MAX_CHARACTER_ACTIVITY_JSON_BYTES {
+        return Err("Character activity exceeds the storage limit".into());
+    }
+    if !serde_json::from_str::<serde_json::Value>(activity_json).is_ok_and(|value| value.is_object()) {
+        return Err("Character activity must be a JSON object".into());
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| format!("Could not start character activity save: {err}"))?;
+    let revision = tx
+        .query_row(
+            "SELECT updated_at FROM settings WHERE key = ?1",
+            [CHARACTER_ACTIVITY_KEY],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|err| format!("Could not read character activity revision: {err}"))?
+        .unwrap_or(0);
+    if revision != expected_revision {
+        return Err("character-activity-conflict".into());
+    }
+    let next = unix_millis()?.max(revision.checked_add(1).ok_or("Character activity revision exhausted")?);
+    tx.execute(
+        "INSERT INTO settings (key, value, data_type, updated_at)
+         VALUES (?1, ?2, 'json', ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![CHARACTER_ACTIVITY_KEY, activity_json, next],
+    )
+    .map_err(|err| format!("Could not save character activity: {err}"))?;
+    tx.commit().map_err(|err| format!("Could not commit character activity: {err}"))?;
+    Ok(next)
 }
 
 pub fn load_project_state(workspace_path: String) -> Result<ProjectStateResult, String> {
@@ -3412,10 +3710,23 @@ mod tests {
         );
     }
 
-    struct RestoreTestHome;
+    struct RestoreTestHome(Option<std::ffi::OsString>);
+
+    impl RestoreTestHome {
+        fn replace(path: &std::path::Path) -> Self {
+            let previous = std::env::var_os("CODEPAPR_TEST_HOME");
+            std::env::set_var("CODEPAPR_TEST_HOME", path);
+            Self(previous)
+        }
+    }
+
     impl Drop for RestoreTestHome {
         fn drop(&mut self) {
-            std::env::remove_var("CODEPAPR_TEST_HOME");
+            if let Some(previous) = &self.0 {
+                std::env::set_var("CODEPAPR_TEST_HOME", previous);
+            } else {
+                std::env::remove_var("CODEPAPR_TEST_HOME");
+            }
         }
     }
 
@@ -3425,8 +3736,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let fake_home = TestWorkspace::new("papr-global-home");
-        std::env::set_var("CODEPAPR_TEST_HOME", fake_home.workspace_arg());
-        let _restore = RestoreTestHome;
+        let _restore = RestoreTestHome::replace(&fake_home.path);
 
         let global_app = fake_home.path.join(".codepapr/apps/cursor-canvas");
         fs::create_dir_all(&global_app).unwrap();
@@ -3468,8 +3778,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let fake_home = TestWorkspace::new("papr-ws-wins-home");
-        std::env::set_var("CODEPAPR_TEST_HOME", fake_home.workspace_arg());
-        let _restore = RestoreTestHome;
+        let _restore = RestoreTestHome::replace(&fake_home.path);
 
         let global_app = fake_home.path.join(".codepapr/apps/local-tool");
         fs::create_dir_all(&global_app).unwrap();
@@ -3504,8 +3813,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let fake_home = TestWorkspace::new("papr-inbox-home");
-        std::env::set_var("CODEPAPR_TEST_HOME", fake_home.workspace_arg());
-        let _restore = RestoreTestHome;
+        let _restore = RestoreTestHome::replace(&fake_home.path);
 
         let global_app = fake_home.path.join(".codepapr/apps/cursor-canvas");
         fs::create_dir_all(&global_app).unwrap();
@@ -3969,35 +4277,214 @@ mod tests {
         assert!(set_recent_workspaces_impl(&db_path, "{{{").is_err(), "非法 JSON 应报错");
     }
 
+    #[derive(Default)]
+    struct TestSettingsVault {
+        stored: InMemorySecretStorage,
+        fail_save: bool,
+        saves: AtomicU64,
+    }
+
+    impl SecretStorage for TestSettingsVault {
+        fn get_secret(&self, account: &str) -> Option<String> {
+            self.stored.get_secret(account)
+        }
+
+        fn set_secret(&self, account: &str, value: &str) -> Result<(), String> {
+            self.stored.set_secret(account, value)
+        }
+
+        fn save(&self) -> Result<(), String> {
+            if self.fail_save {
+                return Err("synthetic snapshot failure".into());
+            }
+            self.saves.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn is_durable(&self) -> bool {
+            true
+        }
+    }
+
+    fn read_test_settings(path: &Path, secrets: Option<&dyn SecretStorage>) -> serde_json::Value {
+        let json = load_app_settings_at(path, secrets, None)
+            .unwrap()
+            .settings_json
+            .unwrap();
+        serde_json::from_str(&json).unwrap()
+    }
+
     #[test]
-    fn extract_and_store_secrets_reports_change_only_when_keys_actually_move() {
-        let _workspace = TestWorkspace::new("extract-secrets-changed");
-        let secrets = InMemorySecretStorage::new();
+    fn model_profile_secrets_follow_the_id_and_clear_on_delete() {
+        let workspace = TestWorkspace::new("profile-secrets");
+        let db_path = workspace.file_path("settings.sqlite");
+        let vault = TestSettingsVault::default();
+        save_app_settings_at(
+            &db_path,
+            &vault,
+            r#"{"apiKey":"global-synthetic", "modelProfiles":[
+            {"id":"one","apiKey":"first-synthetic"},{"id":"two","apiKey":"second-synthetic"}
+        ]}"#,
+        )
+        .unwrap();
+        let raw = read_test_settings(&db_path, None);
+        assert_eq!(raw["apiKey"], "");
+        assert_eq!(raw["modelProfiles"][0]["apiKey"], "");
+        assert_eq!(raw["modelProfiles"][1]["apiKey"], "");
 
-        // 新 key：应报告变更并剥离明文
-        let mut value: serde_json::Value =
-            serde_json::from_str(r#"{"apiKey":"sk-new","mentorApiKey":""}"#).unwrap();
-        assert!(extract_and_store_secrets(&secrets, &mut value));
-        assert_eq!(value["apiKey"], "");
-        assert_eq!(secrets.get_secret(PRIMARY_KEY_ACCOUNT).as_deref(), Some("sk-new"));
+        save_app_settings_at(
+            &db_path,
+            &vault,
+            r#"{"modelProfiles":[
+            {"id":"two","apiKey":"second-synthetic"},{"id":"one"}
+        ]}"#,
+        )
+        .unwrap();
+        let loaded = read_test_settings(&db_path, Some(&vault));
+        assert_eq!(loaded["apiKey"], "global-synthetic");
+        assert_eq!(loaded["modelProfiles"][0]["apiKey"], "second-synthetic");
+        assert_eq!(loaded["modelProfiles"][1]["apiKey"], "first-synthetic");
+        assert_eq!(vault.saves.load(Ordering::SeqCst), 1);
 
-        // 前端每次保存都会带回已注入的同一 key：值与 vault 一致，不应报告变更
-        let mut value2: serde_json::Value =
-            serde_json::from_str(r#"{"apiKey":"sk-new","mentorApiKey":""}"#).unwrap();
-        assert!(!extract_and_store_secrets(&secrets, &mut value2));
-        assert_eq!(value2["apiKey"], "", "明文仍应被剥离");
-        assert_eq!(secrets.get_secret(PRIMARY_KEY_ACCOUNT).as_deref(), Some("sk-new"));
+        save_app_settings_at(
+            &db_path,
+            &vault,
+            r#"{"modelProfiles":[{"id":"two","apiKey":""}]}"#,
+        )
+        .unwrap();
+        assert!(vault.get_secret("model_profile_api_key:one").is_none());
+        assert!(vault.get_secret("model_profile_api_key:two").is_none());
+        let imported = InMemorySecretStorage::new();
+        imported
+            .set_secret("model_profile_api_key:two", "stale-synthetic")
+            .unwrap();
+        let json = load_app_settings_at(&db_path, Some(&vault), Some(&imported))
+            .unwrap()
+            .settings_json
+            .unwrap();
+        let loaded: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded["modelProfiles"][0]["apiKey"], "");
+    }
 
-        // 显式清空已存在的 key：应报告变更并删除 vault 密钥
-        let mut value3: serde_json::Value =
-            serde_json::from_str(r#"{"apiKey":"","mentorApiKey":""}"#).unwrap();
-        assert!(extract_and_store_secrets(&secrets, &mut value3));
-        assert!(secrets.get_secret(PRIMARY_KEY_ACCOUNT).is_none());
+    #[test]
+    fn legacy_model_profile_secrets_are_redacted_only_after_durable_save() {
+        let workspace = TestWorkspace::new("legacy-profile-secrets");
+        let db_path = workspace.file_path("settings.sqlite");
+        let json = r#"{"apiKey":"global-synthetic","deepseek":{"apiKey":"ds-synthetic"},
+            "custom":{"apiKey":"custom-synthetic"},"local":{"apiKey":"local-synthetic"},
+            "modelProfiles":[{"id":"one","apiKey":"existing-synthetic"},
+            {"id":" one ","apiKey":"duplicate-synthetic"},{"apiKey":"missing-id-synthetic"}]}"#;
+        write_app_settings(&open_app_db_at(&db_path).unwrap(), json).unwrap();
 
-        // 空 key 且 vault 已无密钥：不是变更，无需写快照
-        let mut value4: serde_json::Value =
-            serde_json::from_str(r#"{"apiKey":"","mentorApiKey":""}"#).unwrap();
-        assert!(!extract_and_store_secrets(&secrets, &mut value4));
+        let volatile = InMemorySecretStorage::new();
+        assert_eq!(
+            read_test_settings(&db_path, Some(&volatile))["apiKey"],
+            "global-synthetic"
+        );
+        assert_eq!(
+            read_test_settings(&db_path, None)["custom"]["apiKey"],
+            "custom-synthetic"
+        );
+        let vault = TestSettingsVault {
+            fail_save: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            read_test_settings(&db_path, Some(&vault))["modelProfiles"][0]["apiKey"],
+            "existing-synthetic"
+        );
+        assert_eq!(
+            read_test_settings(&db_path, None)["modelProfiles"][1]["apiKey"],
+            "duplicate-synthetic"
+        );
+        assert!(vault.get_secret(PRIMARY_KEY_ACCOUNT).is_none());
+
+        let vault = TestSettingsVault::default();
+        let hydrated = read_test_settings(&db_path, Some(&vault));
+        assert_eq!(hydrated["modelProfiles"][0]["id"], "one");
+        assert_eq!(hydrated["modelProfiles"][1]["id"], "profile-2");
+        assert_eq!(hydrated["modelProfiles"][2]["id"], "profile-3");
+        let raw = read_test_settings(&db_path, None);
+        assert!(!raw.to_string().contains("synthetic"));
+        assert_eq!(read_test_settings(&db_path, Some(&vault)), hydrated);
+        assert_eq!(vault.saves.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn settings_vault_failure_rolls_back_a_new_save() {
+        let workspace = TestWorkspace::new("settings-vault-failure");
+        let db_path = workspace.file_path("settings.sqlite");
+        write_app_settings(
+            &open_app_db_at(&db_path).unwrap(),
+            r#"{"name":"before","modelProfiles":[{"id":"one","apiKey":""}]}"#,
+        )
+        .unwrap();
+        let vault = TestSettingsVault {
+            fail_save: true,
+            ..Default::default()
+        };
+        vault
+            .set_secret("model_profile_api_key:one", "old-synthetic")
+            .unwrap();
+        let result = save_app_settings_at(
+            &db_path,
+            &vault,
+            r#"{"name":"after","modelProfiles":[{"id":"one","apiKey":"new-synthetic"}]}"#,
+        );
+        assert!(result.err().unwrap().contains("synthetic snapshot failure"));
+        let loaded = read_test_settings(&db_path, Some(&vault));
+        assert_eq!(loaded["name"], "before");
+        assert_eq!(loaded["modelProfiles"][0]["apiKey"], "old-synthetic");
+    }
+
+    #[test]
+    fn settings_vault_restarts_before_and_after_sqlite_commit() {
+        use crate::settings_vault::{configure_test_snapshot_cost, SettingsSecrets};
+        configure_test_snapshot_cost();
+        let workspace = TestWorkspace::new("settings-vault-restart");
+        let vault_path = workspace.file_path("vault");
+        let db_path = workspace.file_path("settings.sqlite");
+        let open_vault = || SettingsSecrets::open_with_db(&vault_path, &db_path).unwrap();
+        let vault = open_vault();
+        let old = r#"{"modelProfiles":[{"id":"one","apiKey":"old-synthetic","baseURL":"https://old.invalid"}]}"#;
+        save_app_settings_at(&db_path, &vault, old).unwrap();
+
+        // Simulate exiting after staging an update before committing SQLite.
+        vault
+            .set_secret("model_profile_api_key:one", "uncommitted-synthetic")
+            .unwrap();
+        vault.stage_settings().unwrap();
+        drop(vault);
+        let vault = open_vault();
+        let loaded = read_test_settings(&db_path, Some(&vault));
+        assert_eq!(loaded["modelProfiles"][0]["apiKey"], "old-synthetic");
+        assert_eq!(loaded["modelProfiles"][0]["baseURL"], "https://old.invalid");
+
+        // Simulate exiting after SQLite commits but before snapshot publication.
+        let mut conn = open_app_db_at(&db_path).unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let mut new = serde_json::json!({
+            "modelProfiles": [{"id":"one","apiKey":"committed-synthetic","baseURL":"https://new.invalid"}]
+        });
+        let changes = prepare_settings_secrets(&vault, &mut new, false);
+        write_app_settings(&tx, &new.to_string()).unwrap();
+        stage_settings_secrets(&tx, &vault, &changes).unwrap();
+        tx.commit().unwrap();
+        drop(vault);
+        let vault = open_vault();
+        let loaded = read_test_settings(&db_path, Some(&vault));
+        assert_eq!(loaded["modelProfiles"][0]["apiKey"], "committed-synthetic");
+        assert_eq!(loaded["modelProfiles"][0]["baseURL"], "https://new.invalid");
+        let pending_count: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM settings WHERE key = ?1",
+                [SETTINGS_VAULT_PENDING_KEY],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_count, 0);
     }
 
     #[test]
@@ -4397,6 +4884,34 @@ mod tests {
     }
 
     #[test]
+    fn character_activity_claim_is_revision_checked_and_survives_reopen() {
+        let workspace = TestWorkspace::new("character-activity-cas");
+        let path = workspace.file_path("activity.sqlite");
+        let mut first = open_app_db_at(&path).unwrap();
+        let mut second = open_app_db_at(&path).unwrap();
+        let empty = read_character_activity(&first).unwrap();
+        assert!(empty.activity_json.is_none());
+        assert_eq!(empty.revision, 0);
+
+        let original = r#"{"version":1,"roles":{}}"#;
+        let revision = write_character_activity(&mut first, original, 0).unwrap();
+        assert!(revision > 0);
+        assert_eq!(write_character_activity(&mut second, "{}", 0).unwrap_err(), "character-activity-conflict");
+
+        let running = r#"{"version":1,"roles":{"role-a":{"status":"running"}}}"#;
+        let next_revision = write_character_activity(&mut second, running, revision).unwrap();
+        assert!(next_revision > revision);
+        assert!(write_character_activity(&mut first, "[]", next_revision).is_err());
+        drop(first);
+        drop(second);
+
+        let reopened = open_app_db_at(&path).unwrap();
+        let persisted = read_character_activity(&reopened).unwrap();
+        assert_eq!(persisted.activity_json.as_deref(), Some(running));
+        assert_eq!(persisted.revision, next_revision);
+    }
+
+    #[test]
     fn v9_migration_exports_memory_seed_and_drops_ledger_tables() {
         let workspace = TestWorkspace::new("v9-memory-retire");
         fs::create_dir_all(workspace.file_path(".CodePapr")).expect("create project dir");
@@ -4420,13 +4935,23 @@ mod tests {
             conn.pragma_update(None, "user_version", 8_i64).unwrap();
         }
         let memory_md = workspace.file_path(".CodePapr/MEMORY.md");
-        assert!(!std::path::Path::new(&memory_md).exists());
+        fs::create_dir(&memory_md).expect("simulate an invalid memory destination");
+        assert!(open_project_db(&ws).is_err());
+        {
+            let conn = Connection::open(workspace.file_path(".CodePapr/project.sqlite")).unwrap();
+            assert_eq!(conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 8);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM memory_entries", [], |row| row.get::<_, i64>(0)).unwrap(), 4);
+        }
+        fs::remove_dir(&memory_md).unwrap();
+        let seed = crate::workspace_fs::read::read_memory_file_impl(&ws, false)
+            .expect("the first direct memory read should retry legacy migration")
+            .expect("seed written");
         let (conn, ..) = open_project_db(&ws).unwrap();
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, 9);
-        let seed = fs::read_to_string(&memory_md).expect("seed written");
+        assert_eq!(fs::read_to_string(&memory_md).unwrap(), seed);
         assert!(seed.starts_with("# 项目与用户长期记忆"));
         assert!(seed.contains("用户偏好中文回复"));
         assert!(seed.contains("验证命令是 npm test"));

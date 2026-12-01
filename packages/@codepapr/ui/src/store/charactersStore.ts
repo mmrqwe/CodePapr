@@ -205,9 +205,12 @@ export function getActiveCharacterPrompt(workMode?: string): string {
 }
 
 export function getActiveCharacter(): CharacterProfile | null {
-  const { characters, activeCharacterId } = useCharactersStore.getState();
-  if (!activeCharacterId) return null;
-  return characters.find((c) => c.id === activeCharacterId) ?? null;
+  return getCharacterById(useCharactersStore.getState().activeCharacterId);
+}
+
+export function getCharacterById(characterId: string | null | undefined): CharacterProfile | null {
+  if (!characterId) return null;
+  return useCharactersStore.getState().characters.find((character) => character.id === characterId) ?? null;
 }
 
 export function syncActiveCharacterFromSession(characterId: string | null | undefined): void {

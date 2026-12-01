@@ -13,6 +13,7 @@ import {
   flattenRegistryArgs,
   formatTransportHeaders,
   fetchMarketServers,
+  mapOfficialRegistry,
 } from './mcpMarketApi';
 import type { RegistryPackage } from '../utils/mcpMarketTypes';
 
@@ -44,6 +45,39 @@ describe('package install mapping', () => {
     } as RegistryPackage;
     expect(computeCommand(pkg)).toBe('docker');
     expect(computeArgs(pkg).args).toBe('run -i --rm ghcr.io/gavinlucas/docker-mcp-server:1.8.1');
+  });
+
+  it('pins npm and PyPI launchers to the registry package version', () => {
+    const transport = { type: 'stdio' } as const;
+    expect(computeArgs({ registryType: 'npm', identifier: '@scope/server', version: '1.2.0', transport }).args)
+      .toBe('-y @scope/server@1.2.0');
+    expect(computeArgs({ registryType: 'pypi', identifier: 'docs-mcp', version: '2026.11.2', transport }).args)
+      .toBe('docs-mcp@2026.11.2');
+    expect(computeArgs({ registryType: 'npm', identifier: '@scope/server@2.0.0', version: '1.2.0', transport }).args)
+      .toBe('-y @scope/server@2.0.0');
+  });
+
+  it('uses a published remote when the package format is unsupported', () => {
+    const listing = mapOfficialRegistry({
+      server: {
+        name: 'example/docs', description: 'Documentation', version: '1',
+        packages: [{ registryType: 'mcpb', identifier: 'docs.mcpb', transport: { type: 'stdio' } }],
+        remotes: [{ type: 'streamable-http', url: 'https://example.com/mcp' }],
+      },
+      _meta: {},
+    });
+    expect(listing).toMatchObject({ command: '', url: 'https://example.com/mcp', needsManualConfig: false });
+  });
+
+  it('flags a remote that still requires a configured header', () => {
+    const listing = mapOfficialRegistry({
+      server: {
+        name: 'example/docs', description: 'Documentation', version: '1',
+        remotes: [{ type: 'streamable-http', url: 'https://example.com/mcp', headers: [{ name: 'Authorization', isRequired: true }] }],
+      },
+      _meta: {},
+    });
+    expect(listing.needsManualConfig).toBe(true);
   });
 
   it('flattens named/positional packageArguments instead of [object Object]', () => {
@@ -100,5 +134,22 @@ describe('fetchMarketServers', () => {
     const url = String(fetchMock.mock.calls[0]?.[0] ?? '');
     expect(url).toContain('search=github');
     expect(url).toContain('version=latest');
+  });
+
+  it('excludes inactive entries while preserving pagination', async () => {
+    const entry = (name: string, status: string) => ({
+      server: { name, description: 'Documentation', version: '1' },
+      _meta: { 'io.modelcontextprotocol.registry/official': { status } },
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        servers: [entry('example/active', 'active'), entry('example/old', 'deprecated')],
+        metadata: { nextCursor: 'next' },
+      }),
+    })));
+    const page = await fetchMarketServers();
+    expect(page.listings.map((listing) => listing.name)).toEqual(['example/active']);
+    expect(page.pagination).toMatchObject({ nextCursor: 'next', hasMore: true });
   });
 });

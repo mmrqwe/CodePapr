@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * L2 六项指标计算（论文第 5 点：评估 = 模型 + 接口 + 反馈闭环）。
  * 全部从事件流（run.start/tool.start/tool.end/message.end/run.end）派生，

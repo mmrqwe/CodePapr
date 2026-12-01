@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ProviderRequestError } from '../src/providers/ILLMProvider';
 import {
   applyStreamingToolCallDeltas,
+  DEFAULT_STREAM_MAX_RETRIES,
   DEFAULT_STREAM_RETRY_DELAYS_MS,
   defaultStreamRetryDelayMs,
   finalizeStreamingToolCalls,
@@ -199,22 +200,29 @@ describe('readSseStream idle timeout', () => {
     });
 
     const received: string[] = [];
-    await expect(
-      readSseStream(
-        new Response(stream, {
-          status: 200,
-          headers: { 'Content-Type': 'text/event-stream' },
-        }),
-        (p) => {
-          received.push(p);
-          // 心跳/空载荷：不产生进度。
-          return false;
-        },
-        undefined,
-        { idleTimeoutMs: 60 }
-      )
-    ).rejects.toBeInstanceOf(StreamIdleTimeoutError);
-    expect(received.length).toBeGreaterThanOrEqual(2);
+    vi.useFakeTimers();
+    try {
+      const timeout = expect(
+        readSseStream(
+          new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          }),
+          (p) => {
+            received.push(p);
+            // 心跳/空载荷：不产生进度。
+            return false;
+          },
+          undefined,
+          { idleTimeoutMs: 60 }
+        )
+      ).rejects.toBeInstanceOf(StreamIdleTimeoutError);
+      await vi.advanceTimersByTimeAsync(80);
+      await timeout;
+      expect(received.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('reports onWait periodically while no progress arrives', async () => {
@@ -305,22 +313,28 @@ describe('withStreamIdleRetry', () => {
     expect(calls).toBe(2);
   });
 
-  it('defaults to unlimited retries: keeps reconnecting past the old 6x cap until success', async () => {
+  it.each([undefined, Infinity])('uses the finite default with maxRetries=%s', async (maxRetries) => {
     let calls = 0;
-    const result = await withStreamIdleRetry(
-      async () => {
-        calls += 1;
-        // 旧默认 6 次上限之内始终失败，第 8 次才恢复：验证缺省不再提前放弃。
-        if (calls <= 7) throw new StreamIdleTimeoutError(50);
-        return 'recovered-late';
-      },
-      { ...noDelay }
-    );
-    expect(result).toBe('recovered-late');
-    expect(calls).toBe(8);
+    const retries: Array<[number, number]> = [];
+    const failure = new StreamIdleTimeoutError(50);
+    await expect(
+      withStreamIdleRetry(
+        async () => {
+          calls += 1;
+          if (calls > DEFAULT_STREAM_MAX_RETRIES + 1) return 'outside budget';
+          throw failure;
+        },
+        { maxRetries, onRetry: (attempt, _, limit) => retries.push([attempt, limit]), ...noDelay }
+      )
+    ).rejects.toBe(failure);
+    expect(calls).toBe(DEFAULT_STREAM_MAX_RETRIES + 1);
+    expect(retries).toEqual(Array.from(
+      { length: DEFAULT_STREAM_MAX_RETRIES },
+      (_, index) => [index + 1, DEFAULT_STREAM_MAX_RETRIES]
+    ));
   });
 
-  it('honors an explicit maxRetries cap (test/escape-hatch)', async () => {
+  it.each([0, 2])('honors a custom maxRetries of %d', async (maxRetries) => {
     let calls = 0;
     await expect(
       withStreamIdleRetry(
@@ -328,10 +342,10 @@ describe('withStreamIdleRetry', () => {
           calls += 1;
           throw new StreamIdleTimeoutError(50);
         },
-        { maxRetries: 6, ...noDelay }
+        { maxRetries, ...noDelay }
       )
     ).rejects.toBeInstanceOf(StreamIdleTimeoutError);
-    expect(calls).toBe(7);
+    expect(calls).toBe(maxRetries + 1);
   });
 
   it('uses the 5s/10s/15s/20s/25s/30s backoff schedule by default', () => {

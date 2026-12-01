@@ -24,12 +24,16 @@ xz2 = "0.1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
 bitflags = "2"
-rmcp = { version = "1.7.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "macros"] }
+rmcp = { version = "1.7.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider", "macros"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 base64 = "0.22"
 futures-util = "0.3"
 hex = "0.4"
 rand = "0.8"
 zeroize = "1"
+dirs = "6"
+iota_stronghold = "2"
+rust-argon2 = "2"
 toml = "0.8"
 libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "cookies", "gzip", "brotli", "deflate", "stream", "json"] }

@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * L3 回归仪表盘：把一轮评估的原始 run 结果聚合成"版本 x 模型 x 场景"的
  * 指标，并与 committed baseline 做阈值 diff（通过率下滑 > 5% 判红）。
@@ -38,10 +37,12 @@ export function aggregate(rows) {
 }
 
 /** 与 baseline diff：返回带 delta + verdict 的行。 */
-export function diffAgainstBaseline(current, baseline) {
+export function diffAgainstBaseline(current, baseline, { requireBaselineCoverage = false } = {}) {
   const baseMap = new Map((baseline?.cells ?? []).map((c) => [`${c.scenario}|${c.model}`, c]));
-  return current.map((cell) => {
-    const base = baseMap.get(`${cell.scenario}|${cell.model}`);
+  const diff = current.map((cell) => {
+    const key = `${cell.scenario}|${cell.model}`;
+    const base = baseMap.get(key);
+    baseMap.delete(key);
     const passDelta = base ? cell.passRate - base.passRate : null;
     // epsilon：恰好 5% 的下滑属于"阈值内"，但浮点 0.8-0.75=0.05000...04 会误判回归
     const regression =
@@ -54,6 +55,12 @@ export function diffAgainstBaseline(current, baseline) {
       verdict: !base ? 'new' : regression ? 'REGRESSION' : cell.passRate >= 0.6 ? 'ok' : 'weak',
     };
   });
+  if (requireBaselineCoverage) {
+    for (const base of baseMap.values()) {
+      diff.push({ ...base, count: 0, passed: 0, baselinePassRate: base.passRate, verdict: 'MISSING' });
+    }
+  }
+  return diff;
 }
 
 export function overallPassRate(cells) {
@@ -72,10 +79,16 @@ export function renderMarkdown(cells, meta) {
   lines.push(`- 总体通过率：${(overallPassRate(cells) * 100).toFixed(1)}%  (${cells.reduce((a, c) => a + c.count, 0)} runs)`);
   const regressions = cells.filter((c) => c.verdict === 'REGRESSION');
   lines.push(`- 对比 baseline：${regressions.length ? `**${regressions.length} 项回归**` : '无回归'}`);
+  const missing = cells.filter((c) => c.verdict === 'MISSING');
+  if (missing.length) lines.push(`- 基线覆盖：**${missing.length} 项未运行**`);
   lines.push('');
   lines.push('| 场景 | 模型 | 通过率 | Δ | 首调成功率 | 平均轮数 | 死循环runs | 上下文污染(峰值字符) |');
   lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
   for (const c of cells) {
+    if (c.verdict === 'MISSING') {
+      lines.push(`| ${c.scenario} | ${c.model} | 未运行 | — | — | — | — | — |`);
+      continue;
+    }
     const flag = c.verdict === 'REGRESSION' ? ' ⚠' : '';
     lines.push(
       `| ${c.scenario}${flag} | ${c.model} | ${(c.passRate * 100).toFixed(0)}% | ${c.passDelta === null ? '新增' : (c.passDelta > 0 ? '+' : '') + c.passDelta} | ${(c.firstCallSuccessRate * 100).toFixed(0)}% | ${c.meanRounds}r/${c.count}run | ${c.deadLoopRuns} | ${c.contextPollutionMax} |`

@@ -23,12 +23,14 @@ import {
 } from '../utils/characterCard';
 import { maybeInsertActiveCharacterGreeting } from '../utils/characterGreeting';
 import { getTranslation } from '../utils/i18n';
+import { CharacterActivityPanel } from './CharacterActivityPanel';
 
 interface CharacterModalProps {
   onClose: () => void;
 }
 
 type LangCode = 'all_zh' | 'all_yue' | 'en' | 'all_ja' | 'all_ko' | 'zh' | 'ja' | 'auto';
+type CharacterTab = 'basic' | 'voice' | 'activity';
 const DEFAULT_REFERENCE_LANG = 'all_zh';
 const VOICE_LANGUAGE_SELECT_CLASS = 'cursor-pointer rounded border border-line bg-base px-1.5 py-0.5 text-[10px] text-fg focus:border-accent focus:outline-none';
 const LANG_CONFIG: Record<LangCode, { name: string; instruction: string }> = {
@@ -57,7 +59,7 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
   } = useCharactersStore();
   const [editing, setEditing] = useState<CharacterProfile | null>(null);
   const [importError, setImportError] = useState<string>('');
-  const [voiceTab, setVoiceTab] = useState<'basic' | 'voice'>('basic');
+  const [activeTab, setActiveTab] = useState<CharacterTab>('basic');
   const [voicePreviewUrl, setVoicePreviewUrl] = useState<string | null>(null);
   const [voiceUploading, setVoiceUploading] = useState(false);
   const [voiceUploadError, setVoiceUploadError] = useState<{ characterId: string; message: string } | null>(null);
@@ -99,10 +101,10 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
     Boolean(character && snapshotCharacter(character) !== savedSnapshotRef.current);
 
   useEffect(() => {
-    if (!voiceFeatureEnabled && voiceTab === 'voice') {
-      setVoiceTab('basic');
+    if (!voiceFeatureEnabled && activeTab === 'voice') {
+      setActiveTab('basic');
     }
-  }, [voiceFeatureEnabled, voiceTab]);
+  }, [voiceFeatureEnabled, activeTab]);
   const confirmDiscard = () => {
     if (!isDirty(editing)) return true;
     return typeof window === 'undefined' || window.confirm(t.characterUnsavedConfirm);
@@ -150,6 +152,7 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
   const handleNew = () => {
     if (!confirmDiscard()) return;
     const fresh = createEmptyCharacter();
+    setActiveTab('basic');
     setEditing(fresh);
     savedSnapshotRef.current = snapshotCharacter(fresh);
   };
@@ -283,10 +286,10 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
   }, []);
 
   useEffect(() => {
-    if (voiceFeatureEnabled && voiceTab === 'voice') {
+    if (voiceFeatureEnabled && activeTab === 'voice') {
       void refreshVoiceStorage();
     }
-  }, [voiceFeatureEnabled, voiceTab, refreshVoiceStorage]);
+  }, [voiceFeatureEnabled, activeTab, refreshVoiceStorage]);
 
   const handlePruneVoiceStorage = async () => {
     if (typeof window !== 'undefined' && !window.confirm(t.voiceStorageCleanConfirm)) return;
@@ -640,6 +643,11 @@ Requirements:
     }
   };
 
+  const characterTabs: CharacterTab[] = voiceFeatureEnabled ? ['basic', 'voice', 'activity'] : ['basic', 'activity'];
+  const tabLabel = { basic: t.voiceTabBasic, voice: t.voiceTabVoice, activity: t.characterActivityTab };
+  const activityNeedsSavedCard = activeTab === 'activity'
+    && (isDirty(editing) || !characters.some((character) => character.id === editing?.id));
+
   return (
     <div className="fixed inset-0 z-50 flex select-none items-center justify-center bg-overlay backdrop-blur-sm animate-fade-in">
       <div className="flex max-h-[94vh] h-[94vh] w-[min(96vw,1480px)] flex-col overflow-hidden rounded-3xl border border-line bg-raised shadow-2xl">
@@ -847,26 +855,28 @@ Requirements:
                   </div>
                 )}
 
-                {voiceFeatureEnabled && (
                 <div className="flex items-center gap-1 rounded-xl border border-line bg-base p-1">
-                  {(['basic', 'voice'] as const).map((tab) => (
+                  {characterTabs.map((tab) => (
                     <button
                       key={tab}
                       type="button"
-                      onClick={() => setVoiceTab(tab)}
+                      aria-pressed={activeTab === tab}
+                      onClick={() => setActiveTab(tab)}
                       className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-                        voiceTab === tab
+                        activeTab === tab
                           ? 'bg-accent-soft text-accent-text'
                           : 'text-fg-muted hover:text-fg-soft'
                       }`}
                     >
-                      {tab === 'basic' ? t.voiceTabBasic : t.voiceTabVoice}
+                      {tabLabel[tab]}
                     </button>
                   ))}
                 </div>
-                )}
-
-                {(!voiceFeatureEnabled || voiceTab === 'basic') ? (
+                {activeTab === 'activity' ? (
+                  activityNeedsSavedCard
+                    ? <p className="px-1 py-2 text-sm text-fg-muted">{t.characterActivitySaveCard}</p>
+                    : <CharacterActivityPanel key={editing.id} characterId={editing.id} lang={settings.lang} />
+                ) : (!voiceFeatureEnabled || activeTab === 'basic') ? (
                   <div className="space-y-4">
                 <FieldRow label={t.characterName}>
                   <input
@@ -1644,14 +1654,16 @@ Requirements:
           >
             {t.characterCancel}
           </button>
-          <button
-            type="button"
-            onClick={handleSave}
-            disabled={!editing || !editing.name.trim() || saving || voiceUploading}
-            className="rounded-xl border border-accent-soft bg-accent-soft px-4 py-2 text-sm font-medium text-accent-text transition-colors hover:bg-accent-soft disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {saving ? t.characterSaving : savedFlash ? t.characterSavedState : t.characterSave}
-          </button>
+          {(activeTab !== 'activity' || activityNeedsSavedCard) && (
+            <button
+              type="button"
+              onClick={handleSave}
+              disabled={!editing || !editing.name.trim() || saving || voiceUploading}
+              className="rounded-xl border border-accent-soft bg-accent-soft px-4 py-2 text-sm font-medium text-accent-text transition-colors hover:bg-accent-soft disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {saving ? t.characterSaving : savedFlash ? t.characterSavedState : t.characterSave}
+            </button>
+          )}
         </div>
       </div>
     </div>

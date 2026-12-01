@@ -21,10 +21,7 @@ beforeEach(() => {
   fileContent = null;
   invokeMock.mockReset();
   invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
-    if (command === 'read_text_file') {
-      if (fileContent === null) throw new Error('file not found');
-      return { path: args?.relativePath, content: fileContent, bytes: fileContent.length };
-    }
+    if (command === 'read_memory_file') return fileContent;
     if (command === 'write_text_file') {
       fileContent = String(args?.content ?? '');
       return { path: args?.relativePath, bytes: fileContent.length };
@@ -54,6 +51,16 @@ describe('runWithMemoryShellGuard', () => {
     expect(result.intercepted).toBe(false);
     const writes = invokeMock.mock.calls.filter(([command]) => command === 'write_text_file');
     expect(writes).toHaveLength(0);
+  });
+
+  it('读取故障不阻止命令，也不会用不可信基线回滚', async () => {
+    invokeMock.mockRejectedValueOnce(new Error('read unavailable'));
+    const run = vi.fn(async () => ({ status: 0 }));
+    await expect(runWithMemoryShellGuard('/ws', run, 'win32')).resolves.toEqual({
+      result: { status: 0 }, intercepted: false,
+    });
+    expect(run).toHaveBeenCalledOnce();
+    expect(invokeMock.mock.calls.map(([command]) => command)).toEqual(['read_memory_file']);
   });
 
   it('非 macOS：命令越权改动 → 回滚原内容并标记 intercepted', async () => {

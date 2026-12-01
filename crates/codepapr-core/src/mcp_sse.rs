@@ -22,14 +22,24 @@ pub async fn connect_sse(
         return Err("MCP sse url is required".to_string());
     }
 
+    let sse_url = reqwest::Url::parse(server.url.trim())
+        .map_err(|err| format!("Invalid MCP sse URL: {err}"))?;
     let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > 10 {
+                return attempt.error("Too many MCP sse redirects");
+            }
+            if attempt.previous().first().is_some_and(|url| url.origin() != attempt.url().origin()) {
+                return attempt.error("MCP sse redirects must stay on the same origin");
+            }
+            attempt.follow()
+        }))
         .build()
         .map_err(|err| format!("Failed to create HTTP client: {err}"))?;
-    let sse_url = server.url.trim().to_string();
     let headers = server.headers.clone();
 
     let mut request = http
-        .get(&sse_url)
+        .get(sse_url)
         .header(reqwest::header::ACCEPT, "text/event-stream")
         .header(reqwest::header::CACHE_CONTROL, "no-cache");
     for (key, value) in &headers {
@@ -66,10 +76,11 @@ pub async fn connect_sse(
         ));
     }
 
+    let endpoint_base = response.url().clone();
     let mut byte_stream = response.bytes_stream();
     let (post_url, leftover) = tokio::time::timeout(
         timeout,
-        wait_for_endpoint(&sse_url, &mut byte_stream),
+        wait_for_endpoint(&endpoint_base, &mut byte_stream),
     )
     .await
     .map_err(|_| format!("Timed out waiting for SSE endpoint on '{}'", server.name))?
@@ -181,7 +192,7 @@ struct SseEvent {
 }
 
 async fn wait_for_endpoint<E, B>(
-    sse_url: &str,
+    sse_url: &reqwest::Url,
     stream: &mut (impl StreamExt<Item = Result<B, E>> + Unpin),
 ) -> Result<(String, String), String>
 where
@@ -194,24 +205,22 @@ where
         buffer.push_str(&String::from_utf8_lossy(bytes.as_ref()));
         while let Some(event) = pop_sse_event(&mut buffer) {
             if event.event == "endpoint" {
-                return Ok((join_endpoint_url(sse_url, event.data.trim()), buffer));
+                return Ok((join_endpoint_url(sse_url, event.data.trim())?, buffer));
             }
         }
     }
     Err("SSE stream ended before sending an endpoint event".to_string())
 }
 
-fn join_endpoint_url(sse_url: &str, endpoint: &str) -> String {
-    if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
-        return endpoint.to_string();
+fn join_endpoint_url(sse_url: &reqwest::Url, endpoint: &str) -> Result<String, String> {
+    if endpoint.is_empty() {
+        return Err("MCP sse endpoint is empty".to_string());
     }
-    match reqwest::Url::parse(sse_url) {
-        Ok(base) => base
-            .join(endpoint)
-            .map(|url| url.to_string())
-            .unwrap_or_else(|_| endpoint.to_string()),
-        Err(_) => endpoint.to_string(),
+    let url = sse_url.join(endpoint).map_err(|err| format!("Invalid MCP sse endpoint: {err}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.origin() != sse_url.origin() {
+        return Err("MCP sse POST endpoint must stay on the same origin as the SSE URL".to_string());
     }
+    Ok(url.to_string())
 }
 
 fn pop_sse_event(buffer: &mut String) -> Option<SseEvent> {
@@ -254,12 +263,35 @@ mod tests {
     }
 
     #[test]
-    fn join_endpoint_url_resolves_relative_paths() {
-        let joined = join_endpoint_url("https://example.com/sse", "/messages?s=1");
-        assert_eq!(joined, "https://example.com/messages?s=1");
+    fn join_endpoint_url_resolves_relative_and_absolute_same_origin_paths() {
+        let base = reqwest::Url::parse("https://example.com/api/sse").unwrap();
         assert_eq!(
-            join_endpoint_url("https://example.com/sse", "https://example.com/m"),
+            join_endpoint_url(&base, "/messages?s=1").unwrap(),
+            "https://example.com/messages?s=1"
+        );
+        assert_eq!(
+            join_endpoint_url(&base, "messages?s=1").unwrap(),
+            "https://example.com/api/messages?s=1"
+        );
+        assert_eq!(
+            join_endpoint_url(&base, "https://example.com:443/m").unwrap(),
             "https://example.com/m"
         );
+    }
+
+    #[test]
+    fn join_endpoint_url_rejects_other_origins_and_invalid_endpoints() {
+        let base = reqwest::Url::parse("https://example.com/sse").unwrap();
+        for endpoint in [
+            "https://example.org/messages",
+            "//example.org/messages",
+            "http://example.com/messages",
+            "https://example.com:8443/messages",
+        ] {
+            let error = join_endpoint_url(&base, endpoint).unwrap_err();
+            assert!(error.contains("same origin"), "{endpoint}: {error}");
+        }
+        assert!(join_endpoint_url(&base, "").is_err());
+        assert!(join_endpoint_url(&base, "https://[").is_err());
     }
 }

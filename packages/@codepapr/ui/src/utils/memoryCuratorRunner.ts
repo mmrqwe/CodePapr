@@ -211,12 +211,13 @@ export interface RunMemoryCuratorParams {
   abortSignal?: AbortSignal;
   /** 默认 update；consolidate 允许空素材（预算压力下的纯整理）。 */
   mode?: MemoryCuratorMode;
+  /** Headless runs use the same validated write path through the CLI host. */
+  writeMemory?: typeof requestMemoryMdWrite;
 }
 
 /**
  * 跑一次 curator 并（在校验通过时）尝试写盘。
- * 返回 updated 但 written=false 的情况：stale 守卫（并发修改）——由调用方决定
- * 下轮重试（素材仍在，下一卡点会再抽一次）。
+ * 并发修改或写入失败时返回 rejected。
  */
 export async function runMemoryCurator(
   params: RunMemoryCuratorParams
@@ -251,10 +252,11 @@ export async function runMemoryCurator(
     if (abortSignal?.aborted) {
       throw new DOMException('Memory curator aborted before write', 'AbortError');
     }
-    const written = await requestMemoryMdWrite(workspacePath, outcome.content, {
+    const written = await (params.writeMemory ?? requestMemoryMdWrite)(workspacePath, outcome.content, {
       expectedContent: currentMd,
       origin: 'memory-curator',
       consolidate,
+      abortSignal,
     });
     if (!written.ok) {
       return { kind: 'rejected', reasons: written.reasons, written: false };

@@ -288,7 +288,7 @@ export function listingToServerConfig(listing: MarketMCPListing): McpServerConfi
     name: listing.title || listing.name.split('/').pop() || listing.name,
     description: desc,
     // 搜索类不自动 enable：hasEnabledMcpSearch 会关掉内置 websearch。
-    enabled: isRemote && !hasRequiredEnv && !needsAuth && !isSearch,
+    enabled: isRemote && hasUrl && !listing.needsManualConfig && !hasRequiredEnv && !needsAuth && !isSearch,
     category: listing.categories[0] || 'custom',
     transport,
     command: listing.command || '',

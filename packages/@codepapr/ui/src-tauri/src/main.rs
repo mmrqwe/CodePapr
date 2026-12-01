@@ -8,12 +8,12 @@ mod asset_scope;
 mod browser;
 mod character_card;
 mod commands;
+mod desktop_use;
 mod embedded_browser;
 mod file_export;
 mod host;
 mod papr_runtime;
 mod power;
-mod secrets;
 mod tts;
 mod vault;
 
@@ -26,13 +26,14 @@ use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
 use tauri::Emitter;
 
-use crate::secrets::{FAST_KEY_ACCOUNT, MENTOR_KEY_ACCOUNT, PRIMARY_KEY_ACCOUNT};
-use crate::vault::{migrate_from_keyring, AppSecrets};
+use codepapr_core::db::{FAST_KEY_ACCOUNT, MENTOR_KEY_ACCOUNT, PRIMARY_KEY_ACCOUNT};
+use crate::vault::migrate_from_keyring;
 
 const DISABLE_CONTEXT_MENU_INIT_SCRIPT: &str = "";
 
 fn main() {
     tauri::Builder::default()
+        .manage(desktop_use::DesktopUseState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_prevent_default::Builder::new()
@@ -46,23 +47,11 @@ fn main() {
         )
         .register_uri_scheme_protocol("codepapr-app", app_runtime::handle_app_protocol)
         .setup(|app| {
-            let app_data_dir = app
-                .path()
-                .app_local_data_dir()
-                .map_err(|e| format!("无法获取应用数据目录: {e}"))?;
-            let app_secrets = AppSecrets::init(&app_data_dir)
-                .map_err(|e| format!("初始化密钥库失败: {e}"))?;
-
-            let migrated = migrate_from_keyring(
-                &app_secrets,
-                &[PRIMARY_KEY_ACCOUNT, MENTOR_KEY_ACCOUNT, FAST_KEY_ACCOUNT],
-            )
-            .unwrap_or(0);
+            let migrated = migrate_from_keyring(&[PRIMARY_KEY_ACCOUNT, MENTOR_KEY_ACCOUNT, FAST_KEY_ACCOUNT])
+                .unwrap_or(0);
             if migrated > 0 {
                 eprintln!("[CodePapr] 从系统钥匙串迁移了 {migrated} 个密钥到 Stronghold");
             }
-
-            app.manage(app_secrets);
 
             let handle = app.handle().clone();
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -70,10 +59,8 @@ fn main() {
                 .name("codepapr-host-start".into())
                 .spawn(move || {
                     eprintln!("[CodePapr] host thread: starting");
-                    let result = tauri::async_runtime::block_on(host::start(&handle)).and_then(|_| {
-                        tauri::async_runtime::block_on(host::import_vault_secrets(&handle));
+                    let result = tauri::async_runtime::block_on(host::start(&handle)).map(|_| {
                         eprintln!("[CodePapr] host thread: ready");
-                        Ok(())
                     });
                     if let Err(err) = &result {
                         eprintln!("[CodePapr] 连接 codepapr-server 失败: {err}");
@@ -95,6 +82,7 @@ fn main() {
                     .resizable(true)
                     .fullscreen(false)
                     .devtools(false)
+                    .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Throttle)
                     .initialization_script_for_all_frames(DISABLE_CONTEXT_MENU_INIT_SCRIPT)
                     .build()?;
             }
@@ -145,6 +133,8 @@ fn main() {
             commands::set_recent_workspaces,
             commands::load_app_characters,
             commands::save_app_characters,
+            commands::load_character_activity,
+            commands::save_character_activity,
             commands::mcp_list_tools,
             commands::mcp_update_settings,
             commands::mcp_call_tool,
@@ -197,6 +187,7 @@ fn main() {
             commands::compute_project_stats,
             commands::cancel_project_stats,
             commands::read_text_file,
+            commands::read_memory_file,
             commands::read_text_files_batch,
             commands::read_image_file,
             commands::read_artifact,
@@ -328,6 +319,14 @@ fn main() {
             character_card::read_character_avatar,
             character_card::delete_character_avatar,
             file_export::export_text_file,
+            file_export::export_media_file,
+            desktop_use::desktop_list,
+            desktop_use::desktop_grant,
+            desktop_use::desktop_revoke,
+            desktop_use::desktop_observe,
+            desktop_use::desktop_inspect,
+            desktop_use::desktop_control,
+            desktop_use::desktop_act,
             app_runtime::register_app_workspace,
             app_runtime::unregister_app_workspace,
             app_runtime::register_app_backend_port,

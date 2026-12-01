@@ -28,12 +28,11 @@ async function fetchJson<T>(url: string): Promise<T> {
 
 function mapOfficialRegistry(entry: RegistryServerEntry): MarketMCPListing {
   const server = entry.server;
-  const firstPkg: RegistryPackage | undefined = (server.packages && server.packages.length > 0)
-    ? server.packages[0]
-    : undefined;
-  const firstRemote = (server.remotes && server.remotes.length > 0)
-    ? server.remotes[0]
-    : undefined;
+  const firstRemote = server.remotes?.find((remote) =>
+    (remote.type === 'streamable-http' || remote.type === 'sse') && remote.url?.trim()
+  );
+  const supportedPackage = server.packages?.find((pkg) => computeCommand(pkg));
+  const firstPkg = supportedPackage ?? (firstRemote ? undefined : server.packages?.[0]);
 
   const transport = firstPkg?.transport ?? firstRemote ?? { type: 'stdio' as const };
 
@@ -41,7 +40,8 @@ function mapOfficialRegistry(entry: RegistryServerEntry): MarketMCPListing {
   const argsResult = firstPkg ? computeArgs(firstPkg) : { args: '', missingRequired: false };
   const url = transport.url ?? '';
   const unmappedRuntime = Boolean(firstPkg && !command);
-  const needsManualConfig = unmappedRuntime || argsResult.missingRequired || (!firstPkg && !(firstRemote?.url));
+  const missingRemoteConfig = !firstPkg && (!firstRemote || remoteRequiresConfiguration(firstRemote));
+  const needsManualConfig = unmappedRuntime || argsResult.missingRequired || missingRemoteConfig;
 
   return {
     id: server.name.replace(/[./]/g, '_'),
@@ -56,7 +56,7 @@ function mapOfficialRegistry(entry: RegistryServerEntry): MarketMCPListing {
     envVars: firstPkg?.environmentVariables ?? [],
     packageArgs: flattenRegistryArgs(firstPkg?.packageArguments).parts,
     runtimeArgs: flattenRegistryArgs(firstPkg?.runtimeArguments).parts,
-    command: command || (firstRemote ? '' : ''),
+    command,
     args: argsResult.args || '',
     url,
     categories: inferCategories(server.name, server.description),
@@ -69,9 +69,9 @@ function mapOfficialRegistry(entry: RegistryServerEntry): MarketMCPListing {
     needsManualConfig,
     manualConfigNote: unmappedRuntime
       ? `Unsupported package type '${firstPkg?.registryType}'. Install then configure the command in MCP Settings.`
-      : firstRemote?.url
-        ? ''
-        : 'Remote server — install then configure the URL in MCP Settings.',
+      : missingRemoteConfig
+        ? 'Complete the remote URL and required headers in MCP Settings.'
+        : argsResult.missingRequired ? 'Complete the required arguments in MCP Settings.' : '',
   };
 }
 
@@ -83,6 +83,15 @@ function isDockerPackage(pkg?: RegistryPackage): boolean {
 
 function looksLikeTemplate(value: string): boolean {
   return /\{[^{}]+\}/.test(value);
+}
+
+function remoteRequiresConfiguration(remote: RegistryTransport): boolean {
+  return looksLikeTemplate(remote.url ?? '') || (
+    Array.isArray(remote.headers) && remote.headers.some((header) => {
+      const value = (header.value ?? header.default ?? '').trim();
+      return header.isRequired && (!value || looksLikeTemplate(value));
+    })
+  );
 }
 
 export function flattenRegistryArgs(args?: Array<string | RegistryArgument>): {
@@ -161,6 +170,11 @@ export function computeArgs(pkg?: RegistryPackage): { args: string; missingRequi
   const runtime = flattenRegistryArgs(pkg.runtimeArguments);
   const pack = flattenRegistryArgs(pkg.packageArguments);
   const missingRequired = runtime.missingRequired || pack.missingRequired;
+  const command = computeCommand(pkg);
+  const { identifier, version } = pkg;
+  const hasPackagePin = identifier.includes('@', identifier.startsWith('@') ? 1 : 0);
+  const packageSpec = (command === 'npx' || command === 'uvx') && version &&
+    /^[0-9][\w.+-]*$/.test(version) && !hasPackagePin ? `${identifier}@${version}` : identifier;
   const parts: string[] = [];
   if (isDockerPackage(pkg)) {
     const rest = runtime.parts[0] === 'run' ? runtime.parts.slice(1) : runtime.parts;
@@ -168,16 +182,16 @@ export function computeArgs(pkg?: RegistryPackage): { args: string; missingRequi
     if (!rest.includes('-i') && !rest.includes('--interactive')) parts.push('-i');
     if (!rest.includes('--rm')) parts.push('--rm');
     parts.push(...rest);
-    parts.push(pkg.identifier);
+    parts.push(identifier);
     parts.push(...pack.parts);
   } else if (pkg.runtimeHint === 'uvx' || pkg.registryType === 'pypi') {
     parts.push(...runtime.parts);
-    parts.push(pkg.identifier);
+    parts.push(packageSpec);
     parts.push(...pack.parts);
-  } else if (computeCommand(pkg) === 'npx') {
+  } else if (command === 'npx') {
     parts.push('-y');
     parts.push(...runtime.parts);
-    parts.push(pkg.identifier);
+    parts.push(packageSpec);
     parts.push(...pack.parts);
   } else {
     parts.push(...runtime.parts);
@@ -226,12 +240,16 @@ export async function fetchOfficialRegistry(cursor?: string, search?: string): P
   if (query) params.set('search', query);
   const url = `${OFFICIAL_REGISTRY_URL}?${params.toString()}`;
 
-  const ck = `official_latest_${query || 'all'}_${cursor || 'page1'}`;
+  const ck = `official_active_${query || 'all'}_${cursor || 'page1'}`;
   const cached = await cacheGet<Awaited<ReturnType<typeof fetchOfficialRegistry>>>(cacheKey(ck));
   if (cached) return cached;
 
   const data = await fetchJson<RegistryListResponse>(url);
   const listings = (data.servers || [])
+    .filter((entry) => {
+      const status = entry?._meta?.['io.modelcontextprotocol.registry/official']?.status;
+      return status === undefined || status === 'active';
+    })
     .map((entry) => {
       try {
         return mapOfficialRegistry(entry);

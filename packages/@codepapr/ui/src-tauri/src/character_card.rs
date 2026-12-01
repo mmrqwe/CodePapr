@@ -212,8 +212,7 @@ fn generate_fallback_card(json: &str) -> Result<Vec<u8>, String> {
     Ok(png)
 }
 
-fn validate_export_path(save_path: &str) -> Result<(), String> {
-    let path = Path::new(save_path);
+fn validate_export_path(path: &Path, user_directory: &Path) -> Result<(PathBuf, PathBuf), String> {
     let is_png = path
         .extension()
         .and_then(|e| e.to_str())
@@ -225,31 +224,31 @@ fn validate_export_path(save_path: &str) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "Export path has no parent directory".to_string())?;
-    let home = match codepapr_core::shared::home_dir() {
-        Ok(h) => h,
-        // Cannot resolve the sandbox root: keep the legacy (unchecked) behaviour
-        // rather than blocking legitimate exports.
-        Err(_) => return Ok(()),
-    };
     let parent_canonical = parent
         .canonicalize()
         .map_err(|_| "Export directory does not exist".to_string())?;
-    let home_canonical = home.canonicalize().unwrap_or_else(|_| home.clone());
+    let home_canonical = user_directory
+        .canonicalize()
+        .map_err(|err| format!("Could not resolve the user directory: {err}"))?;
     if !parent_canonical.starts_with(&home_canonical) {
         return Err(format!(
             "Character card export is restricted to the user directory ({}) for security; choose Desktop, Documents or Downloads",
             home_canonical.display()
         ));
     }
-    Ok(())
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| "Export path has no file name".to_string())?;
+    Ok((parent_canonical.join(file_name), home_canonical))
 }
 
 fn generate_and_write(
     json_spec: &str,
     avatar_data_url: Option<&str>,
-    save_path: &str,
+    save_path: &Path,
+    user_directory: &Path,
 ) -> Result<(), String> {
-    validate_export_path(save_path)?;
+    let (target, allowed_directory) = validate_export_path(save_path, user_directory)?;
     let png_bytes = if let Some(data_url) = avatar_data_url {
         let raw_avatar = parse_data_url(data_url)?;
         if raw_avatar.len() >= 8 && raw_avatar[..8] == PNG_SIGNATURE {
@@ -261,8 +260,8 @@ fn generate_and_write(
         generate_fallback_card(json_spec)?
     };
 
-    std::fs::write(save_path, &png_bytes)
-        .map_err(|e| format!("Failed to write file: {}", e))
+    codepapr_core::shared::write_file_rejecting_symlink(&target, &allowed_directory, &png_bytes)
+        .map_err(|err| format!("Failed to write file: {err}"))
 }
 
 #[tauri::command]
@@ -271,10 +270,13 @@ pub fn export_character_card(
     avatar_data_url: Option<String>,
     save_path: String,
 ) -> Result<(), String> {
+    let user_directory = codepapr_core::shared::home_dir()
+        .map_err(|err| format!("Could not resolve the user directory: {err}"))?;
     generate_and_write(
         &json_spec,
         avatar_data_url.as_deref(),
-        &save_path,
+        Path::new(&save_path),
+        &user_directory,
     )
 }
 
@@ -539,32 +541,41 @@ mod tests {
 
     #[test]
     fn test_validate_export_path_rejects_non_png() {
-        let err = validate_export_path("/tmp/card.txt").unwrap_err();
+        let base = tempfile::tempdir().unwrap();
+        let err = validate_export_path(&base.path().join("card.txt"), base.path()).unwrap_err();
         assert!(err.contains(".png"));
     }
 
     #[test]
     fn test_validate_export_path_rejects_missing_directory() {
-        let err = validate_export_path("/definitely/not/a/real/dir/card.png").unwrap_err();
+        let base = tempfile::tempdir().unwrap();
+        let err = validate_export_path(&base.path().join("missing/card.png"), base.path())
+            .unwrap_err();
         assert!(err.contains("does not exist"));
     }
 
     #[test]
     fn test_validate_export_path_allows_home_and_blocks_outside() {
-        let home = match codepapr_core::shared::home_dir() {
-            Ok(h) => h,
-            // No home resolvable: validation deliberately passes everything through.
-            Err(_) => {
-                assert!(validate_export_path("/tmp/whatever-card.png").is_ok());
-                return;
-            }
-        };
-        if home == std::path::Path::new("/") {
-            return; // root home would make the outside check vacuous
-        }
-        let inside = home.join("codepapr-card-test.png");
-        assert!(validate_export_path(inside.to_str().unwrap()).is_ok());
-        let outside = std::env::temp_dir().join("codepapr-card-test.png");
-        assert!(validate_export_path(outside.to_str().unwrap()).is_err());
+        let base = tempfile::tempdir().unwrap();
+        let user_directory = base.path().join("profile");
+        std::fs::create_dir(&user_directory).unwrap();
+        let inside = user_directory.join("card.png");
+        let outside = base.path().join("card.png");
+
+        generate_and_write(r#"{"name":"test"}"#, None, &inside, &user_directory).unwrap();
+        let png = std::fs::read(inside).unwrap();
+        assert!(png.starts_with(&PNG_SIGNATURE));
+
+        let error = validate_export_path(&outside, &user_directory).unwrap_err();
+        assert!(error.contains("restricted to the user directory"));
+        assert!(!outside.exists());
+    }
+
+    #[test]
+    fn test_validate_export_path_rejects_unavailable_home() {
+        let base = tempfile::tempdir().unwrap();
+        let error = validate_export_path(&base.path().join("card.png"), &base.path().join("missing"))
+            .unwrap_err();
+        assert!(error.contains("Could not resolve the user directory"));
     }
 }

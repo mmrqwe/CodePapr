@@ -661,6 +661,9 @@ async fn connect_http(
         }
     }
 
+    // rmcp uses reqwest 0.13, whose TLS feature and provider are separate from
+    // the reqwest 0.12 client used by the rest of the host.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let transport = rmcp::transport::StreamableHttpClientTransport::from_config(config);
 
     let client = tokio::time::timeout(timeout, ().serve(transport))
@@ -1518,6 +1521,29 @@ mod tests {
             .unwrap();
         assert!(!result.success);
         assert!(result.message.contains("disabled"));
+    }
+
+    #[tokio::test]
+    async fn streamable_https_starts_a_tls_handshake() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("https://{}/mcp", listener.local_addr().unwrap());
+        let server = make_server("streamable-http", &url, &[]);
+        let budget = Duration::from_secs(3);
+        let record = tokio::time::timeout(budget, async {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 3];
+            connection.read_exact(&mut header).await.unwrap();
+            header
+        });
+
+        let (connection, record) = tokio::join!(connect_http(&server, budget), record);
+        assert!(connection.is_err(), "the fixture does not finish TLS negotiation");
+        let header = record.expect("the client must open a TLS connection");
+        assert_eq!(&header[..2], &[0x16, 0x03]);
     }
 
     #[test]

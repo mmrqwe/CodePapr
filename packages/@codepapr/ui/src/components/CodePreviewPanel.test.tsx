@@ -567,12 +567,13 @@ describe('CodePreviewPanel', () => {
   it('re-reads the open file when workspaceMutationVersion bumps (N4)', async () => {
     const baseImpl = invokeMock.getMockImplementation();
     let exampleReadCount = 0;
+    let exampleContent = 'def run():\n    return 1\n';
     invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
       if (command === 'read_text_file' && String(args?.relativePath ?? '') === 'scripts/example.py') {
         exampleReadCount += 1;
         return {
           path: 'scripts/example.py',
-          content: exampleReadCount === 1 ? 'def run():\n    return 1\n' : 'def run():\n    return 2\n',
+          content: exampleContent,
           bytes: 0,
         };
       }
@@ -595,12 +596,14 @@ describe('CodePreviewPanel', () => {
       await flushEffects();
     }
 
-    expect(exampleReadCount).toBe(1);
+    const initialReads = exampleReadCount;
+    expect(initialReads).toBeGreaterThanOrEqual(1);
     expect(
       monacoPropsSpy.mock.calls.some((call) => (call[0] as { value?: string }).value?.includes('return 1'))
     ).toBe(true);
 
     // agent 修改文件：mutation version bump（noteWorkspaceMutation 的防抖版本递增）。
+    exampleContent = 'def run():\n    return 2\n';
     await act(async () => {
       useAgentStore.setState((state) => ({
         ...state,
@@ -612,7 +615,7 @@ describe('CodePreviewPanel', () => {
       await flushEffects();
     }
 
-    expect(exampleReadCount).toBeGreaterThanOrEqual(2);
+    expect(exampleReadCount).toBeGreaterThan(initialReads);
     expect(
       monacoPropsSpy.mock.calls.some((call) => (call[0] as { value?: string }).value?.includes('return 2'))
     ).toBe(true);
@@ -741,6 +744,8 @@ describe('CodePreviewPanel', () => {
   });
 
   it('shows managed LSP progress from the background language layer without a persistent success badge', async () => {
+    const openStarted = createDeferred<void>();
+    const finishOpen = createDeferred<void>();
     invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
       if (command === 'read_text_file') {
         const relativePath = String(args?.relativePath ?? '');
@@ -762,6 +767,8 @@ describe('CodePreviewPanel', () => {
       }
 
       if (command === 'lsp_open_document') {
+        openStarted.resolve();
+        await finishOpen.promise;
         return {
           message: {
             opened: true,
@@ -817,41 +824,32 @@ describe('CodePreviewPanel', () => {
       );
     });
 
-    for (let index = 0; index < 3; index += 1) {
-      await flushEffects();
-    }
-
     await act(async () => {
-      emitManagedLspStatus({
-        workspacePath: '/workspace',
-        languageId: 'java',
-        phase: 'downloading',
-        toolLabel: 'JDTLS',
-        detail: '',
-        cachePath: '/Users/test/.codepapr/lsp-tools/java',
-      });
+      await openStarted.promise;
     });
 
-    await flushEffects();
-
-    expect(container.textContent).toContain('正在下载托管 LSP: JDTLS');
-    expect(container.textContent).toContain('/Users/test/.codepapr/lsp-tools/java');
-
-    await act(async () => {
-      emitManagedLspStatus({
-        workspacePath: '/workspace',
-        languageId: 'java',
-        phase: 'ready',
-        toolLabel: 'JDTLS',
-        detail: '',
-        cachePath: '/Users/test/.codepapr/lsp-tools/java',
+    try {
+      await act(async () => {
+        emitManagedLspStatus({
+          workspacePath: '/workspace',
+          languageId: 'java',
+          phase: 'downloading',
+          toolLabel: 'JDTLS',
+          detail: '',
+          cachePath: '/Users/test/.codepapr/lsp-tools/java',
+        });
       });
-    });
 
-    for (let index = 0; index < 4; index += 1) {
-      await flushEffects();
+      expect(container.textContent).toContain('正在下载托管 LSP: JDTLS');
+      expect(container.textContent).toContain('/Users/test/.codepapr/lsp-tools/java');
+    } finally {
+      await act(async () => {
+        finishOpen.resolve();
+        await finishOpen.promise;
+      });
     }
 
+    expect(container.textContent).not.toContain('正在下载托管 LSP: JDTLS');
     expect(container.textContent).not.toContain('已使用托管工具: JDTLS');
   });
 

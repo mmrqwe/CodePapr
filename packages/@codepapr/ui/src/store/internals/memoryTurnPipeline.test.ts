@@ -1,10 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { runMemoryCuratorMock, readMemoryMdMock, getMemoryMdPressureMock } = vi.hoisted(() => ({
+const { runMemoryCuratorMock, readMemoryMdMock, getMemoryMdPressureMock, invokeMock } = vi.hoisted(() => ({
   runMemoryCuratorMock: vi.fn(async (..._args: unknown[]): Promise<unknown> => ({ kind: 'nochange' })),
   readMemoryMdMock: vi.fn(async (): Promise<string | null> => '# 记忆\n- 条目\n'),
   getMemoryMdPressureMock: vi.fn(() => ({ tokens: 0, lines: 0, overPressure: false })),
+  invokeMock: vi.fn(async (_command: string, _args: Record<string, unknown>): Promise<unknown> => null),
 }));
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
 vi.mock('../../utils/memoryCuratorRunner', () => ({
   runMemoryCurator: runMemoryCuratorMock,
@@ -49,6 +52,8 @@ beforeEach(() => {
   readMemoryMdMock.mockResolvedValue('# 记忆\n- 条目\n');
   getMemoryMdPressureMock.mockReset();
   getMemoryMdPressureMock.mockReturnValue({ tokens: 0, lines: 0, overPressure: false });
+  invokeMock.mockReset();
+  invokeMock.mockResolvedValue(null);
   clearCuratorOutcomes();
 });
 
@@ -138,6 +143,96 @@ describe('交付卡点（多信号门）', () => {
     expect(getLastCuratorOutcome('/ws')).toMatchObject({ kind: 'failed', trigger: 'turn' });
   });
 
+  it('读取故障不调用整理器，同项目恢复后补上待处理的显式记忆', async () => {
+    readMemoryMdMock.mockRejectedValueOnce(new Error('disk unavailable'));
+    await runDeliveryCuratorForTurn({
+      workspacePath: '/ws-read-fault',
+      turnMessages: [userMsg('u1', '记住：线上端口是 5432'), assistantMsg('a1', '收到')],
+      settings,
+    });
+    expect(runMemoryCuratorMock).not.toHaveBeenCalled();
+    expect(getLastCuratorOutcome('/ws-read-fault')).toMatchObject({ kind: 'failed', reasons: ['disk unavailable'] });
+
+    const routine = [userMsg('u2', '看看按钮'), assistantMsg('a2', '好了')];
+    await runDeliveryCuratorForTurn({ workspacePath: '/other', turnMessages: routine, settings });
+    expect(runMemoryCuratorMock).not.toHaveBeenCalled();
+
+    await runDeliveryCuratorForTurn({ workspacePath: '/ws-read-fault', turnMessages: routine, settings });
+    expect(runMemoryCuratorMock).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      currentMd: '# 记忆\n- 条目\n',
+      material: expect.stringContaining('线上端口是 5432'),
+    }));
+    await runDeliveryCuratorForTurn({ workspacePath: '/ws-read-fault', turnMessages: routine, settings });
+    expect(runMemoryCuratorMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains explicit material across a read failure and a subsequent temporary model failure', async () => {
+    vi.useFakeTimers();
+    try {
+      const workspacePath = '/retry-explicit';
+      const routine = { workspacePath, turnMessages: [userMsg('u2', '看看按钮')], settings };
+      readMemoryMdMock.mockRejectedValueOnce(new Error('disk unavailable'));
+      runMemoryCuratorMock.mockResolvedValueOnce({ kind: 'failed', message: 'provider 503' });
+
+      await runDeliveryCuratorForTurn({ ...routine, turnMessages: [userMsg('u1', '记住：线上端口是 5432')] });
+      await runDeliveryCuratorForTurn(routine);
+      await runDeliveryCuratorForTurn(routine);
+      await runDeliveryCuratorForTurn({ ...routine, workspacePath: '/other-project' });
+      expect(runMemoryCuratorMock).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(30_001);
+      await runDeliveryCuratorForTurn(routine);
+      await runDeliveryCuratorForTurn(routine);
+      expect(runMemoryCuratorMock).toHaveBeenCalledTimes(2);
+      expect(runMemoryCuratorMock.mock.calls[1]?.[0]).toMatchObject({
+        workspacePath,
+        material: expect.stringContaining('线上端口是 5432'),
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reads fresh memory and retries captured intent immediately after a CAS conflict', async () => {
+    const workspacePath = '/retry-cas';
+    const routine = { workspacePath, turnMessages: [userMsg('u2', '看看按钮')], settings };
+    runMemoryCuratorMock.mockResolvedValueOnce({ kind: 'rejected', reasons: ['concurrent-change'] });
+    await runDeliveryCuratorForTurn({ ...routine, turnMessages: [userMsg('u1', '记住：测试用 pnpm')] });
+    await runDeliveryCuratorForTurn(routine);
+    expect(runMemoryCuratorMock).toHaveBeenCalledTimes(1);
+
+    const currentMd = '# 新记忆\n- 用户手动保存的条目\n';
+    readMemoryMdMock.mockResolvedValue(currentMd);
+    await runDeliveryCuratorForTurn(routine);
+    expect(runMemoryCuratorMock.mock.calls[1]?.[0]).toMatchObject({
+      currentMd,
+      material: expect.stringContaining('测试用 pnpm'),
+    });
+  });
+
+  it('审计日志读取失败时不覆盖旧日志，恢复后保留旧记录', async () => {
+    const path = '/ws-log-fault';
+    const prior = '{"kind":"updated"}';
+    let attempts = 0;
+    const writes: string[] = [];
+    invokeMock.mockImplementation(async (command, args) => {
+      if (args.workspacePath !== path) return null;
+      if (command === 'read_memory_file' && args.auditLog === true) {
+        if (++attempts === 1) throw new Error('audit unavailable');
+        return `${prior}\n`;
+      }
+      if (command === 'write_text_file') writes.push(String(args.content));
+      return null;
+    });
+    const turn = { workspacePath: path, turnMessages: [userMsg('u1', '记住：统一用 pnpm')], settings };
+    await runDeliveryCuratorForTurn(turn);
+    await vi.waitFor(() => expect(attempts).toBe(1));
+    expect(writes).toHaveLength(0);
+    await runDeliveryCuratorForTurn(turn);
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]?.split('\n').filter(Boolean)).toEqual([prior, expect.stringContaining('"kind":"nochange"')]);
+  });
+
   it('scheduleDeliveryCuratorForTurn：fire-and-forget 不抛', async () => {
     runMemoryCuratorMock.mockRejectedValue(new Error('boom'));
     expect(() =>
@@ -203,6 +298,29 @@ describe('预算压力整理（ADR-017：无信号也整理）', () => {
     readMemoryMdMock.mockResolvedValue('# 大记忆 v2\n- 条目\n');
     await runDeliveryCuratorForTurn(turn);
     expect(runMemoryCuratorMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries pressure consolidation after a transient model failure without editing the file', async () => {
+    vi.useFakeTimers();
+    try {
+      getMemoryMdPressureMock.mockReturnValue({ tokens: 3900, lines: 110, overPressure: true });
+      readMemoryMdMock.mockResolvedValue(bigMd);
+      runMemoryCuratorMock.mockResolvedValueOnce({ kind: 'failed', message: 'provider 503' });
+      const turn = { workspacePath: '/pressure-failure', turnMessages: [userMsg('u1', '看看按钮')], settings };
+
+      await runDeliveryCuratorForTurn(turn);
+      await runDeliveryCuratorForTurn(turn);
+      await vi.advanceTimersByTimeAsync(29_999);
+      await runDeliveryCuratorForTurn(turn);
+      expect(runMemoryCuratorMock).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await runDeliveryCuratorForTurn(turn);
+      await runDeliveryCuratorForTurn(turn);
+      expect(runMemoryCuratorMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('整理成功落盘 → 节流墙清除（仍超线时下一回合继续迭代压缩）', async () => {
@@ -298,6 +416,67 @@ describe('预算压力整理（ADR-017：无信号也整理）', () => {
 });
 
 describe('pre-compact 卡点（无条件）', () => {
+  it('同一工作区的整理依序读取刚保存的记忆，其他工作区不受阻塞', async () => {
+    let finishFirst!: (value: unknown) => void;
+    const firstResult = new Promise((resolve) => { finishFirst = resolve; });
+    runMemoryCuratorMock.mockImplementationOnce(() => firstResult);
+    const turn = (workspacePath: string, fact: string) => runDeliveryCuratorForTurn({
+      workspacePath,
+      turnMessages: [userMsg('u1', `记住：${fact}`)],
+      settings,
+    });
+
+    const first = turn('/shared', '先使用 pnpm');
+    const second = turn('/shared', '端口是 5432');
+    await turn('/other', '使用 npm');
+    expect(runMemoryCuratorMock.mock.calls.map(([call]) => call)).toEqual([
+      expect.objectContaining({ workspacePath: '/shared' }),
+      expect.objectContaining({ workspacePath: '/other' }),
+    ]);
+
+    const saved = '# 记忆\n- 使用 pnpm\n';
+    readMemoryMdMock.mockResolvedValue(saved);
+    finishFirst({ kind: 'updated', content: saved });
+    await Promise.all([first, second]);
+    expect(runMemoryCuratorMock.mock.calls[2]?.[0]).toMatchObject({
+      currentMd: saved,
+      material: expect.stringContaining('端口是 5432'),
+    });
+  });
+
+  it('压缩等待期间到达 20 秒时取消排队任务，也不会越过仍在运行的交付', async () => {
+    vi.useFakeTimers();
+    try {
+      let finishFirst!: (value: unknown) => void;
+      runMemoryCuratorMock.mockImplementationOnce(() => new Promise((resolve) => {
+        finishFirst = resolve;
+      }));
+      const turn = {
+        workspacePath: '/shared-timeout',
+        turnMessages: [userMsg('u1', '记住：使用 pnpm')],
+        settings,
+      };
+      const first = runDeliveryCuratorForTurn(turn);
+      const compact = runPreCompactCurator({
+        workspacePath: turn.workspacePath,
+        skeleton: [{ userId: 'u1', q: 'q', a: 'a' }],
+        settings,
+      });
+      const next = runDeliveryCuratorForTurn(turn);
+
+      await vi.advanceTimersByTimeAsync(20_100);
+      await compact;
+      expect(getLastCuratorOutcome(turn.workspacePath)).toMatchObject({ kind: 'timeout' });
+      expect(runMemoryCuratorMock).toHaveBeenCalledTimes(1);
+
+      finishFirst({ kind: 'nochange' });
+      await Promise.all([first, next]);
+      expect(runMemoryCuratorMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('空骨架 → skipped，不调模型', async () => {
     await runPreCompactCurator({ workspacePath: '/ws', skeleton: [], settings });
     expect(runMemoryCuratorMock).not.toHaveBeenCalled();
@@ -334,6 +513,36 @@ describe('pre-compact 卡点（无条件）', () => {
       await pending;
       expect(capturedSignal?.aborted).toBe(true);
       expect(getLastCuratorOutcome('/ws-timeout')).toMatchObject({ kind: 'timeout', trigger: 'compact' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves explicit material from a timed-out model, ignoring its late result', async () => {
+    vi.useFakeTimers();
+    try {
+      let finish!: (value: unknown) => void;
+      runMemoryCuratorMock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+      const workspacePath = '/retry-aborted';
+      const routine = { workspacePath, turnMessages: [userMsg('u2', '看看按钮')], settings };
+      const pending = runDeliveryCuratorForTurn({ ...routine, turnMessages: [userMsg('u1', '记住：端口是 5432')] });
+
+      await vi.advanceTimersByTimeAsync(120_000);
+      await pending;
+      const call = runMemoryCuratorMock.mock.calls[0]?.[0] as { abortSignal: AbortSignal };
+      expect(call.abortSignal.aborted).toBe(true);
+      expect(getLastCuratorOutcome(workspacePath)).toMatchObject({ kind: 'timeout' });
+
+      finish({ kind: 'updated', content: 'late result' });
+      await runDeliveryCuratorForTurn(routine);
+      expect(runMemoryCuratorMock).toHaveBeenCalledTimes(1);
+      expect(getLastCuratorOutcome(workspacePath)).toMatchObject({ kind: 'timeout' });
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      await runDeliveryCuratorForTurn(routine);
+      expect(runMemoryCuratorMock.mock.calls[1]?.[0]).toMatchObject({
+        material: expect.stringContaining('端口是 5432'),
+      });
     } finally {
       vi.useRealTimers();
     }

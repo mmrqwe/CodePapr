@@ -53,27 +53,33 @@ fn command_cancels() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
     ACTIVE_COMMAND_CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 注册一个可取消前台命令的取消标志；返回的 Arc 用于轮询，token 用于
-/// cancel_running_command 远程置位。命令结束后必须调用
-/// `unregister_command_cancel(token)` 清理。
-fn register_command_cancel(token: &str) -> Option<Arc<AtomicBool>> {
-    let token = token.trim();
-    if token.is_empty() {
-        return None;
-    }
-    let flag = Arc::new(AtomicBool::new(false));
-    command_cancels()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .insert(token.to_string(), flag.clone());
-    Some(flag)
+struct CommandCancelRegistration {
+    token: String,
+    flag: Arc<AtomicBool>,
 }
 
-fn unregister_command_cancel(token: &str) {
-    command_cancels()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .remove(token);
+impl CommandCancelRegistration {
+    fn new(token: String) -> Option<Self> {
+        let token = token.trim().to_string();
+        if token.is_empty() {
+            return None;
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        command_cancels()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(token.clone(), flag.clone());
+        Some(Self { token, flag })
+    }
+}
+
+impl Drop for CommandCancelRegistration {
+    fn drop(&mut self) {
+        let mut active = command_cancels().lock().unwrap_or_else(|err| err.into_inner());
+        if active.get(&self.token).is_some_and(|flag| Arc::ptr_eq(flag, &self.flag)) {
+            active.remove(&self.token);
+        }
+    }
 }
 
 pub fn cancel_running_command(token: String) -> Result<bool, String> {
@@ -439,8 +445,10 @@ pub async fn run_workspace_command(
     workdir: Option<String>,
     cancel_token: Option<String>,
 ) -> Result<CommandResult, String> {
+    let cancellation = cancel_token.and_then(CommandCancelRegistration::new);
     run_blocking_workspace_task(move || {
-        run_workspace_command_impl(workspace_path, command, args, timeout_seconds, workdir, cancel_token)
+        let flag = cancellation.as_ref().map(|entry| entry.flag.clone());
+        run_workspace_command_impl(workspace_path, command, args, timeout_seconds, workdir, flag)
     })
     .await
 }
@@ -451,8 +459,9 @@ pub(crate) fn run_workspace_command_impl(
     args: Option<Vec<String>>,
     timeout_seconds: Option<u64>,
     workdir: Option<String>,
-    cancel_token: Option<String>,
+    cancel_flag: Option<Arc<AtomicBool>>,
 ) -> Result<CommandResult, String> {
+    ensure_command_active(&cancel_flag)?;
     if !command_allowed(&command) {
         return Err(format!(
             "命令 `{command}` 被安全策略阻止。已阻止的入口: {}",
@@ -492,6 +501,7 @@ pub(crate) fn run_workspace_command_impl(
         .stderr(Stdio::piped());
 
     prepare_new_process_group(&mut cmd);
+    ensure_command_active(&cancel_flag)?;
     let child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -507,13 +517,7 @@ pub(crate) fn run_workspace_command_impl(
         }
     };
 
-    let cancel_flag = register_command_cancel(cancel_token.as_deref().unwrap_or(""));
-    let collected =
-        collect_command_output_with_cancel(child, timeout, cancel_flag.clone());
-    // 无论成功失败都必须注销取消令牌，否则错误路径会让条目永久泄漏。
-    if let Some(token) = cancel_token.as_deref() {
-        unregister_command_cancel(token);
-    }
+    let collected = collect_command_output_with_cancel(child, timeout, cancel_flag);
     let (status, stdout, stderr, timed_out) = match collected {
         Ok(collected) => collected,
         Err(err) => {
@@ -571,6 +575,13 @@ fn decode_command_output(bytes: &[u8]) -> String {
 fn reap_child_quietly(child: &mut Child) {
     let _ = kill_process_tree(child);
     wait_for_child_exit(child, child_reap_timeout());
+}
+
+fn ensure_command_active(flag: &Option<Arc<AtomicBool>>) -> Result<(), String> {
+    if flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err("命令已取消".to_string());
+    }
+    Ok(())
 }
 
 fn collect_command_output_with_cancel(
@@ -701,8 +712,12 @@ fn build_shell_spawn_command(
 ) -> Result<Command, String> {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+
         let mut cmd = background_command("cmd");
-        cmd.arg("/C").arg(command);
+        // Pass raw shell text so /S can strip the outer quotes before cmd
+        // interprets the command's original quoting.
+        cmd.args(["/S", "/C"]).raw_arg(format!("\"{command}\""));
         cmd.current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -731,8 +746,10 @@ pub async fn run_workspace_shell_command(
     sandbox: Option<SandboxAccessArgs>,
     cancel_token: Option<String>,
 ) -> Result<CommandResult, String> {
+    let cancellation = cancel_token.and_then(CommandCancelRegistration::new);
     run_blocking_workspace_task(move || {
-        run_workspace_shell_command_impl(workspace_path, command, workdir, timeout_seconds, sandbox, cancel_token)
+        let flag = cancellation.as_ref().map(|entry| entry.flag.clone());
+        run_workspace_shell_command_impl(workspace_path, command, workdir, timeout_seconds, sandbox, flag)
     })
     .await
 }
@@ -743,8 +760,9 @@ pub(crate) fn run_workspace_shell_command_impl(
     workdir: Option<String>,
     timeout_seconds: Option<u64>,
     sandbox: Option<SandboxAccessArgs>,
-    cancel_token: Option<String>,
+    cancel_flag: Option<Arc<AtomicBool>>,
 ) -> Result<CommandResult, String> {
+    ensure_command_active(&cancel_flag)?;
     if command.trim().is_empty() {
         return Err("命令不能为空".to_string());
     }
@@ -763,6 +781,7 @@ pub(crate) fn run_workspace_shell_command_impl(
     let timeout = Duration::from_secs(timeout_seconds.unwrap_or(30).clamp(1, MAX_COMMAND_SECONDS));
     let memory = super::memory_guard::snapshot(&workspace);
     let mut cmd = build_shell_spawn_command(&command, &cwd, &workspace, sandbox.map(Into::into))?;
+    ensure_command_active(&cancel_flag)?;
     let child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -770,12 +789,7 @@ pub(crate) fn run_workspace_shell_command_impl(
             return Err(format!("启动命令失败: {err}"));
         }
     };
-    let cancel_flag = register_command_cancel(cancel_token.as_deref().unwrap_or(""));
     let collected = collect_command_output_with_cancel(child, timeout, cancel_flag);
-    // 无论成功失败都必须注销取消令牌，否则错误路径会让条目永久泄漏。
-    if let Some(token) = cancel_token.as_deref() {
-        unregister_command_cancel(token);
-    }
     let (status, stdout, stderr, timed_out) = match collected {
         Ok(collected) => collected,
         Err(err) => {

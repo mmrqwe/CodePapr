@@ -99,18 +99,13 @@ export function buildMemoryMdTemplate(lang: MemoryMdLang): string {
 }
 
 export async function readMemoryMd(workspacePath: string): Promise<string | null> {
-  try {
-    const result = await invoke<{ content?: string } | null>('read_text_file', {
-      workspacePath: workspacePath.trim(),
-      relativePath: MEMORY_MD_PATH,
-      maxBytes: 64_000,
-    });
-    if (!result || typeof result.content !== 'string') return null;
-    // 文件不存在时 read_text_file 报错 → null（调用方区分「空/缺失」用 exists 判断）。
-    return result.content;
-  } catch {
-    return null;
+  const result = await invoke<string | null>('read_memory_file', {
+    workspacePath: workspacePath.trim(),
+  });
+  if (result !== null && typeof result !== 'string') {
+    throw new Error('Invalid project memory response');
   }
+  return result;
 }
 
 /** 写盘机械门（curator 与面板保存共用）。prev=null 表示新建文件。 */
@@ -267,19 +262,20 @@ export function validateMemoryMdContent(
 
 // ── 单飞写队列 ────────────────────────────────────────────────────────
 // 所有对 MEMORY.md 的写（curator 落盘 / 面板保存 / 迁移种子 / 越权写回滚）
-// 串行执行，并在写前重读文件做「期望内容」比对：读入之后文件已被其他路径
-// 改动 → 放弃本次写（防并发会话/连点保存互相覆盖）。
-let writeChain: Promise<unknown> = Promise.resolve();
+// 同一工作区内串行校验。宿主落盘前也以读取到的完整内容校验。
+const writeChains = new Map<string, Promise<unknown>>();
 /** 受信写入序号：memoryShellGuard 用它区分「合法写入赢得竞态」与越权写。 */
-let writeSeq = 0;
+const writeSequences = new Map<string, number>();
 
-export function getMemoryMdWriteSeq(): number {
-  return writeSeq;
+export function getMemoryMdWriteSeq(workspacePath: string): number {
+  return writeSequences.get(workspacePath.trim()) ?? 0;
 }
 
 export interface MemoryMdWriteResult extends MemoryMdGateVerdict {
   /** 因外部并发修改被守卫拒绝。 */
   stale?: boolean;
+  /** 写入成功后的完整文件内容，包括补齐的尾换行。 */
+  writtenContent?: string;
 }
 
 export async function requestMemoryMdWrite(
@@ -293,18 +289,25 @@ export async function requestMemoryMdWrite(
     skipIfExists?: boolean;
     /** 管家 consolidate 落盘：走目标线与保留锚点，不走 update 的 mass-drop。 */
     consolidate?: boolean;
+    abortSignal?: AbortSignal;
   }
 ): Promise<MemoryMdWriteResult> {
   const workspace = workspacePath.trim();
   const run = async (): Promise<MemoryMdWriteResult> => {
-    const current = await readMemoryMd(workspace);
+    options.abortSignal?.throwIfAborted();
+    let current: string | null;
+    try {
+      current = await readMemoryMd(workspace);
+    } catch (error) {
+      options.abortSignal?.throwIfAborted();
+      return { ok: false, reasons: [`read-failed:${error instanceof Error ? error.message : String(error)}`] };
+    }
+    options.abortSignal?.throwIfAborted();
     if (options.skipIfExists && current !== null) {
       return { ok: true, reasons: ['skipped:already-exists'] };
     }
     const expected = options.expectedContent;
-    const currentNormalized = current?.trim() ?? null;
-    const expectedNormalized = expected?.trim() ?? null;
-    if (currentNormalized !== expectedNormalized) {
+    if (current !== expected) {
       return { ok: false, reasons: ['concurrent-change'], stale: true };
     }
     const verdict = validateMemoryMdContent(current, next, options.origin, {
@@ -319,16 +322,26 @@ export async function requestMemoryMdWrite(
         workspacePath: workspace,
         relativePath: MEMORY_MD_PATH,
         content,
+        expectedMemory: { content: expected },
       });
     } catch (err) {
-      return { ok: false, reasons: [`write-failed:${err instanceof Error ? err.message : String(err)}`] };
+      const message = err instanceof Error ? err.message : String(err);
+      if (message === 'memory-write-conflict') {
+        return { ok: false, reasons: ['concurrent-change'], stale: true };
+      }
+      return { ok: false, reasons: [`write-failed:${message}`] };
     }
-    writeSeq += 1;
-    return { ok: true, reasons: [] };
+    writeSequences.set(workspace, getMemoryMdWriteSeq(workspace) + 1);
+    return { ok: true, reasons: [], writtenContent: content };
   };
-  const queued = writeChain.then(run, run);
-  writeChain = queued.catch(() => undefined);
-  return await queued;
+  const queued = (writeChains.get(workspace) ?? Promise.resolve()).then(run);
+  const tail = queued.catch(() => undefined);
+  writeChains.set(workspace, tail);
+  try {
+    return await queued;
+  } finally {
+    if (writeChains.get(workspace) === tail) writeChains.delete(workspace);
+  }
 }
 
 // ── 旧账本 → MEMORY.md 的种子迁移：由 Rust DB v9 迁移完成（打开项目时执行）。

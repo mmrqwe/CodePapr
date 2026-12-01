@@ -59,12 +59,8 @@ tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 futures-util = "0.3"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 tauri-plugin-stronghold = { version = "2", features = ["kdf"] }
-# 与 tauri-plugin-stronghold 的传递依赖同版本（已在 Cargo.lock 中），
-# 用于 vault 重加密迁移（KeyProvider/SnapshotPath）与主密钥 hex 编码。
-iota_stronghold = "2"
 hex = "0.4"
 rand = "0.8"
-zeroize = "1"
 toml = "0.8"
 
 # 内置浏览器截图：WKWebView.takeSnapshot + NSBitmapImageRep 编码。
@@ -77,6 +73,27 @@ objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfigura
 objc2-core-graphics = { version = "0.3", features = ["CGImage", "CGColorSpace"] }
 block2 = "0.6"
 
+[target.'cfg(windows)'.dependencies]
+png = "0.17"
+webview2-com = "0.38"
+windows = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+  "Win32_UI_Accessibility",
+] }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_Storage_Xps",
+  "Win32_System_Threading",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+] }
 [features]
 # this feature is used for production builds or when `devPath` points to the filesystem
 # DO NOT REMOVE!!

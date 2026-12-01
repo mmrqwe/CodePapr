@@ -140,7 +140,7 @@ describe('runMemoryCurator', () => {
     const updatedMd = `${currentMd}- 端口固定 5432\n`;
     runCompactorSessionMock.mockResolvedValue({ content: updatedMd });
     invokeMock.mockImplementation(async (cmd) =>
-      cmd === 'read_text_file' ? { content: currentMd } : {}
+      cmd === 'read_memory_file' ? currentMd : {}
     );
     const result = await runMemoryCurator({
       workspacePath: '/ws',
@@ -201,7 +201,7 @@ describe('runMemoryCurator', () => {
     const updatedMd = `${currentMd}- 端口固定 5432\n`;
     runCompactorSessionMock.mockResolvedValue({ content: updatedMd });
     invokeMock.mockImplementation(async (cmd) => {
-      if (cmd === 'read_text_file') return { content: '# 别人改过的记忆\n- 别的条目\n' };
+      if (cmd === 'read_memory_file') return '# 别人改过的记忆\n- 别的条目\n';
       return {};
     });
     const result = await runMemoryCurator({
@@ -293,7 +293,7 @@ describe('runMemoryCurator', () => {
     const updatedMd = `${currentMd}- 端口固定 5432\n`;
     runCompactorSessionMock.mockResolvedValue({ content: updatedMd });
     invokeMock.mockImplementation(async (cmd) =>
-      cmd === 'read_text_file' ? { content: currentMd } : {}
+      cmd === 'read_memory_file' ? currentMd : {}
     );
     const controller = new AbortController();
     controller.abort();
