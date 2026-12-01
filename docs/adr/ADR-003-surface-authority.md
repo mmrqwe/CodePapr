@@ -26,6 +26,7 @@ else:
 ```
 
 Surface 负责：哪些 archive message / checkpoint 节点属于当前模型历史及其顺序。
+恢复时按节点顺序读取，并补上节点覆盖范围之后新入库的可见对话消息。追加部分不采纳未提交的 checkpoint。
 Surface 不负责：直接取代编译逻辑（prune / repair / summaries / contextContent 选择）。
 
 ## 后果

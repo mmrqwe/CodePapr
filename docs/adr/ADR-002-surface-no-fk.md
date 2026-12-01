@@ -26,8 +26,8 @@ compaction 表的 `checkpoint_message_id` 也会被 ON DELETE SET NULL 置空。
 应用层规则：
 
 1. 加载 Surface 时批量按 ID 从 archive 查找消息；
-2. 某 ID 缺失：标记该 generation 为 degraded → 回退 parent generation →
-   无 parent 则从 archive 重新生成 generation 0；
+2. 某 ID 缺失：在当前读取中回退到可用的 parent generation。无可用 parent 时，
+   从 archive 读取对话消息。读取过程不删除或改写已保存的 projection；
 3. 不自动删除 archive；
 4. 不默默改写 checkpoint；
 5. 孤儿 checkpoint（已入 archive 未入 surface）判定为无害（synthetic+hidden，

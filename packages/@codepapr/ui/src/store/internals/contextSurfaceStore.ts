@@ -17,6 +17,7 @@ import { createId } from '../../utils/createId';
 import {
   computeSurfaceNodes,
   hydrateSurfaceMessages,
+  isModelVisibleUiMessage,
   resolveCheckpointSummaryInfo,
   serializeDisabledRenderParams,
   validateCompactionCommit,
@@ -29,7 +30,6 @@ import {
 } from '../../utils/contextCompaction';
 import {
   commitContextCompaction,
-  discardContextSurfacesFromGeneration,
   loadContextSurface,
   markContextCompactionFailed,
   saveContextSurface,
@@ -366,10 +366,31 @@ export interface HydratedSessionContext {
   degraded: boolean;
 }
 
+function hydrateSurfaceWithArchiveTail(
+  archive: readonly ContextMessageLike[],
+  surface: PersistedContextSurface
+): ContextMessageLike[] | undefined {
+  const nodeIds = surface.nodes.map((node) => node.messageId);
+  const hydrated = hydrateSurfaceMessages(archive, nodeIds);
+  if (!hydrated.complete) return undefined;
+
+  // The persisted order still governs the projected prefix. CLI writes and
+  // failed projection saves can leave newer archive messages beyond that
+  // prefix, but earlier omissions and uncommitted checkpoints stay omitted.
+  const projected = new Set(nodeIds);
+  let tailStart = archive.length;
+  while (tailStart > 0 && !projected.has(archive[tailStart - 1].id)) {
+    tailStart -= 1;
+  }
+  const tail = archive.slice(tailStart).filter(
+    (message) => !message.contextCheckpoint && isModelVisibleUiMessage(message)
+  );
+  return [...hydrated.messages, ...tail];
+}
+
 /**
- * ADR-002 水合：节点 ID 缺失时标记 degraded，回退 parent generation；
- * 无 parent 或 parent 也缺失则从 archive 重建 generation 0。
- * 禁止把全量数组写回同一 compacted generation（会破坏 generation 语义）。
+ * Recover a model view from the newest usable projection. The in-memory
+ * archive can be older than SQLite, so hydration never modifies the database.
  */
 export async function hydrateSessionContext(
   workspacePath: string,
@@ -387,16 +408,12 @@ export async function hydrateSessionContext(
   } catch {
     return fallback;
   }
-  if (!surface || surface.nodes.length === 0) {
-    return fallback;
-  }
+  if (!surface) return fallback;
 
-  const nodeIds = surface.nodes.map((node) => node.messageId);
-  const hydrated = hydrateSurfaceMessages(archiveMessages, nodeIds);
-  if (hydrated.complete) {
-    return { messages: hydrated.messages, degraded: false };
-  }
+  const hydrated = hydrateSurfaceWithArchiveTail(archiveMessages, surface);
+  if (hydrated) return { messages: hydrated, degraded: false };
 
+  forgetContextSurface(workspacePath, sessionId);
   console.warn(
     `[surface] generation ${surface.generation} degraded（节点 ID 缺失），按 ADR-002 回退`
   );
@@ -404,16 +421,9 @@ export async function hydrateSessionContext(
   if (typeof surface.parentGeneration === 'number') {
     try {
       const parent = await loadContextSurface(workspacePath, sessionId, surface.parentGeneration);
-      if (parent && parent.nodes.length > 0) {
-        const parentHydrated = hydrateSurfaceMessages(
-          archiveMessages,
-          parent.nodes.map((node) => node.messageId)
-        );
-        if (parentHydrated.complete) {
-          await discardContextSurfacesFromGeneration(workspacePath, sessionId, surface.generation);
-          rememberContextSurface(workspacePath, parent);
-          return { messages: parentHydrated.messages, degraded: true };
-        }
+      if (parent) {
+        const parentHydrated = hydrateSurfaceWithArchiveTail(archiveMessages, parent);
+        if (parentHydrated) return { messages: parentHydrated, degraded: true };
       }
     } catch (err) {
       console.warn(
@@ -423,24 +433,10 @@ export async function hydrateSessionContext(
     }
   }
 
-  try {
-    await discardContextSurfacesFromGeneration(workspacePath, sessionId, 0);
-    const nodes = computeSurfaceNodes(archiveMessages);
-    const created: PersistedContextSurface = {
-      sessionId,
-      generation: 0,
-      parentGeneration: null,
-      compactionId: null,
-      renderParamsJson: serializeDisabledRenderParams(),
-      createdAt: Date.now(),
-      nodes,
-    };
-    await saveContextSurface(workspacePath, created);
-    rememberContextSurface(workspacePath, created);
-    return { messages: [...archiveMessages], degraded: true };
-  } catch (err) {
-    console.warn('[surface] 重建 generation 0 失败:', err instanceof Error ? err.message : err);
-    forgetContextSurface(workspacePath, sessionId);
-    return { ...fallback, degraded: true };
-  }
+  return {
+    messages: archiveMessages.filter(
+      (message) => !message.contextCheckpoint && isModelVisibleUiMessage(message)
+    ),
+    degraded: true,
+  };
 }

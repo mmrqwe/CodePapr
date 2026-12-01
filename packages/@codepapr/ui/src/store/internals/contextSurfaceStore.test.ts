@@ -290,7 +290,37 @@ describe('failContextCheckpoint', () => {
 });
 
 describe('hydrateSessionContext', () => {
-  it('falls back to parent generation and discards the degraded latest', async () => {
+  it('appends the visible CLI tail after a complete surface without changing its order or checkpoint', async () => {
+    const sid = freshSession();
+    vi.mocked(loadContextSurface).mockResolvedValueOnce(surface({
+      sessionId: sid,
+      nodes: [
+        { position: 0, messageId: 'cp-old', nodeKind: 'checkpoint' },
+        { position: 1, messageId: 'a1', nodeKind: 'conversation' },
+        { position: 2, messageId: 'u1', nodeKind: 'conversation' },
+      ],
+    }));
+    const archive = [
+      user('compacted-prefix'),
+      checkpoint('cp-old', { compactionId: 'comp-1', generation: 1 }),
+      user('u1'),
+      assistant('omitted-by-surface'),
+      assistant('a1'),
+      user('cli-user'),
+      { ...checkpoint('cp-orphan', { compactionId: 'not-committed' }), carryForwardInContext: true },
+      { ...assistant('ui-only'), hidden: true, synthetic: true },
+      assistant('cli-reply'),
+    ];
+
+    const result = await hydrateSessionContext('/ws', sid, archive);
+
+    expect(result.degraded).toBe(false);
+    expect(result.messages.map((m) => m.id)).toEqual(['cp-old', 'a1', 'u1', 'cli-user', 'cli-reply']);
+    expect(discardContextSurfacesFromGeneration).not.toHaveBeenCalled();
+    expect(saveContextSurface).not.toHaveBeenCalled();
+  });
+
+  it('uses the parent generation and CLI tail as a read-only fallback if the latest is incomplete', async () => {
     const sid = freshSession();
     const parent = surface({
       sessionId: sid,
@@ -319,35 +349,48 @@ describe('hydrateSessionContext', () => {
     const result = await hydrateSessionContext(
       '/ws',
       sid,
-      [checkpoint('cp-old', { compactionId: 'comp-parent', generation: 1 }), user('u1')]
+      [
+        user('compacted-prefix'),
+        checkpoint('cp-old', { compactionId: 'comp-parent', generation: 1 }),
+        user('u1'),
+        user('cli-user'),
+        checkpoint('cp-orphan', { compactionId: 'not-committed' }),
+        assistant('cli-reply'),
+      ]
     );
 
     expect(result.degraded).toBe(true);
-    expect(result.messages.map((m) => m.id)).toEqual(['cp-old', 'u1']);
-    expect(discardContextSurfacesFromGeneration).toHaveBeenCalledWith('/ws', sid, 2);
+    expect(result.messages.map((m) => m.id)).toEqual(['cp-old', 'u1', 'cli-user', 'cli-reply']);
+    expect(discardContextSurfacesFromGeneration).not.toHaveBeenCalled();
+    expect(saveContextSurface).not.toHaveBeenCalled();
+
+    const newer = surface({ sessionId: sid, generation: 3, parentGeneration: 2, compactionId: 'newer' });
+    vi.mocked(loadContextSurface).mockResolvedValueOnce(newer);
+    await expect(getContextSurfaceCached('/ws', sid)).resolves.toEqual(newer);
   });
 
-  it('rebuilds generation 0 from archive when parent hydrate also fails', async () => {
+  it('uses the archive without deleting or rewriting any generation when neither surface can hydrate', async () => {
     const sid = freshSession();
-    vi.mocked(loadContextSurface).mockResolvedValue(
+    vi.mocked(loadContextSurface).mockResolvedValueOnce(
       surface({
         sessionId: sid,
         generation: 1,
-        parentGeneration: null,
         nodes: [{ position: 0, messageId: 'missing-cp', nodeKind: 'checkpoint' }],
       })
-    );
+    ).mockResolvedValueOnce(null);
 
-    const archive = [user('u1'), assistant('a1')];
+    const archive = [
+      user('u1'),
+      checkpoint('cp-orphan', { compactionId: 'not-committed' }),
+      assistant('a1'),
+    ];
     const result = await hydrateSessionContext('/ws', sid, archive);
 
     expect(result.degraded).toBe(true);
     expect(result.messages.map((m) => m.id)).toEqual(['u1', 'a1']);
-    expect(discardContextSurfacesFromGeneration).toHaveBeenCalledWith('/ws', sid, 0);
-    expect(saveContextSurface).toHaveBeenCalled();
-    const saved = vi.mocked(saveContextSurface).mock.calls[0]?.[1];
-    expect(saved?.generation).toBe(0);
-    expect(saved?.compactionId).toBeNull();
+    expect(loadContextSurface).toHaveBeenCalledWith('/ws', sid, 0);
+    expect(discardContextSurfacesFromGeneration).not.toHaveBeenCalled();
+    expect(saveContextSurface).not.toHaveBeenCalled();
   });
 
   it('v4：render params 不再被解析——畸形 JSON 也不影响水合', async () => {
@@ -362,25 +405,5 @@ describe('hydrateSessionContext', () => {
     const result = await hydrateSessionContext('/ws', sid, [user('u1')]);
     expect(result.degraded).toBe(false);
     expect(result.messages.map((m) => m.id)).toEqual(['u1']);
-  });
-
-  it('v4：压缩归档重建 generation 0 也写禁用 render 参数', async () => {
-    const sid = freshSession();
-    vi.mocked(loadContextSurface).mockResolvedValue(
-      surface({
-        sessionId: sid,
-        generation: 1,
-        parentGeneration: null,
-        nodes: [{ position: 0, messageId: 'missing-cp', nodeKind: 'checkpoint' }],
-      })
-    );
-    const archive = [
-      checkpoint('cp-old', { compactionId: 'comp-parent', generation: 1 }),
-      user('u1'),
-    ];
-    const result = await hydrateSessionContext('/ws', sid, archive);
-    expect(result.degraded).toBe(true);
-    const saved = vi.mocked(saveContextSurface).mock.calls[0]?.[1];
-    expect(JSON.parse(saved?.renderParamsJson ?? '{}').pruneParams.enabled).toBe(false);
   });
 });
