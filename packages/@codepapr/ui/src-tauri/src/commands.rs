@@ -448,10 +448,12 @@ pub async fn read_memory_file(
     app: AppHandle,
     workspace_path: String,
     audit_log: Option<bool>,
+    for_editor: Option<bool>,
 ) -> Result<Value, String> {
     rpc(&app, "fs/readMemoryFile", json!({
         "workspacePath": workspace_path,
         "auditLog": audit_log,
+        "forEditor": for_editor,
     })).await
 }
 

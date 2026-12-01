@@ -105,6 +105,7 @@ export function createHeadlessMemoryMaintenance(
       const controller = new AbortController();
       active.set(requestId, controller);
       const signal = controller.signal;
+      const writeDeadlineMs = Date.now() + MEMORY_TIMEOUT_MS;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timeout = new Promise<Outcome>((resolve) => {
         timer = setTimeout(() => {
@@ -134,14 +135,18 @@ export function createHeadlessMemoryMaintenance(
           lang: toMemoryMdLang(settings.lang),
           mode: overPressure ? 'consolidate' : 'update',
           abortSignal: signal,
+          writeDeadlineMs,
           writeMemory: async (_workspace, content, options) => {
             const write = await request(requestId, {
               kind: 'write',
               content: content.endsWith('\n') ? content : `${content}\n`,
               expectedContent: options.expectedContent,
+              deadlineUnixMs: options.writeDeadlineMs,
             }, signal);
             signal.throwIfAborted();
             if (!write.ok) {
+              if (write.reason === 'expired') controller.abort();
+              signal.throwIfAborted();
               return write.reason === 'conflict'
                 ? { ok: false, stale: true, reasons: ['concurrent-change'] }
                 : { ok: false, reasons: ['write-failed'] };

@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { estimateTokens } from '@codepapr/common';
 import { getTranslation, type Lang } from '../utils/i18n';
 import {
   MEMORY_MD_MAX_LINES,
   MEMORY_MD_MAX_TOKENS,
   buildMemoryMdTemplate,
+  getMemoryMdPressure,
   readMemoryMd,
   requestMemoryMdWrite,
   toMemoryMdLang,
@@ -38,7 +38,7 @@ function describeReason(
  * 项目记忆（v5）：MEMORY.md 编辑器。
  *
  * 文件由后台记忆管家在「交付 / 压缩前」两个卡点自动维护；这里提供人工通道：
- * 直接编辑、保存（过同一道机械门：密钥/风险/尺寸/丢行守卫）、冲突检测
+ * 直接编辑、保存（校验密钥、风险和尺寸）、冲突检测
  * （后台或外部已改动 → 拒绝保存并提示重新加载）。保存后下一回合生效。
  */
 export function MemoryFilePanel(props: MemoryFilePanelProps) {
@@ -63,11 +63,11 @@ function WorkspaceMemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps)
     setNotice(null);
     setConflict(false);
     try {
-      const content = await readMemoryMd(workspacePath);
+      const content = await readMemoryMd(workspacePath, true);
       setSaved(content);
       setDraft(content ?? buildMemoryMdTemplate(mdLang));
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(`${t.memoryFileLoadError} · ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setLoading(false);
       setCuratorTick((tick) => tick + 1);
@@ -105,7 +105,7 @@ function WorkspaceMemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps)
       }
       setNotice(t.memoryFileSaved);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(`${t.memoryFileSaveRejected} · ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setSaving(false);
       setCuratorTick((tick) => tick + 1);
@@ -120,8 +120,7 @@ function WorkspaceMemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps)
   );
 
   const dirty = saved !== undefined && (saved === null ? draft.trim().length > 0 : draft !== saved);
-  const lineCount = draft.split(/\r?\n/).length;
-  const tokenCount = estimateTokens(draft);
+  const { lines: lineCount, tokens: tokenCount } = getMemoryMdPressure(draft);
   const overBudget = lineCount > MEMORY_MD_MAX_LINES || tokenCount > MEMORY_MD_MAX_TOKENS;
 
   const curatorText = (() => {
@@ -152,7 +151,7 @@ function WorkspaceMemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps)
 
       {error ? (
         <p className="rounded-lg border border-warn-bg bg-warn-bg/10 px-3 py-2 text-xs text-warn">
-          {t.memoryFileLoadError}: {error}
+          {error}
         </p>
       ) : null}
       {notice ? (

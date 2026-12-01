@@ -55,6 +55,7 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
         "fs/readMemoryFile" => json_ok(codepapr_core::workspace_fs::read::read_memory_file(
             require_workspace(ctx, &params)?,
             opt_bool(&params, "auditLog").unwrap_or(false),
+            opt_bool(&params, "forEditor").unwrap_or(false),
         ).await?),
         "fs/readTextFile" => json_ok(codepapr_core::workspace_fs::read::read_text_file(
             require_workspace(ctx, &params)?,
@@ -92,7 +93,11 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
                     Some(Value::String(expected)) => Some(expected.clone()),
                     _ => return Err("expectedMemory.content must be a string or null".to_string()),
                 };
-                json_ok(write_text_file_if_memory_unchanged(workspace, path, content, expected).await?)
+                let deadline_unix_ms = expectation.get("deadlineUnixMs")
+                    .map(|value| value.as_i64().filter(|deadline| *deadline > 0)
+                        .ok_or("expectedMemory.deadlineUnixMs must be a positive integer"))
+                    .transpose()?;
+                json_ok(write_text_file_if_memory_unchanged(workspace, path, content, expected, deadline_unix_ms).await?)
             } else {
                 json_ok(write_text_file(workspace, path, content).await?)
             }

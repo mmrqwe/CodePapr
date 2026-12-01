@@ -5,8 +5,7 @@
  * 整存整取维护、用户在面板直接编辑。本模块负责全部文件侧契约：
  * - 读：注入文本 = 文件全文（写入端已封顶，注入侧永远全量，不再投影/检索）；
  * - 写：单飞队列串行化 + 「读时内容守卫」（并发会话防互相覆盖）+
- *   机械门（密钥 redact、注入风险、token/行数上限、更新模式的 mass-drop、
- *   整理模式的目标线与保留锚点）；
+ *   机械门（密钥 redact、注入风险、token/行数上限，以及管家的丢行检查）；
  *   校验不过 = 拒写并返回原因（curator 与面板保存共用同一道门）。
  *
  * 尺寸限制：MEMORY_MD_MAX_TOKENS 是唯一硬闸（约 16KB ≈ 120 行），curator 输出
@@ -98,9 +97,10 @@ export function buildMemoryMdTemplate(lang: MemoryMdLang): string {
   return `${c.title}\n\n${c.preferences}\n- （暂无）\n\n${c.stack}\n- （暂无）\n\n${c.facts}\n- （暂无）\n`;
 }
 
-export async function readMemoryMd(workspacePath: string): Promise<string | null> {
+export async function readMemoryMd(workspacePath: string, forEditor = false): Promise<string | null> {
   const result = await invoke<string | null>('read_memory_file', {
     workspacePath: workspacePath.trim(),
+    ...(forEditor ? { forEditor: true } : {}),
   });
   if (result !== null && typeof result !== 'string') {
     throw new Error('Invalid project memory response');
@@ -108,7 +108,7 @@ export async function readMemoryMd(workspacePath: string): Promise<string | null
   return result;
 }
 
-/** 写盘机械门（curator 与面板保存共用）。prev=null 表示新建文件。 */
+/** 写盘机械门。prev=null 表示新建文件。 */
 export interface MemoryMdGateVerdict {
   ok: boolean;
   reasons: string[];
@@ -206,15 +206,15 @@ export function validateMemoryMdContent(
 ): MemoryMdGateVerdict {
   const reasons: string[] = [];
   const trimmed = next.trim();
+  const trusted = origin === 'panel';
   if (!trimmed) {
-    return { ok: false, reasons: ['empty'] };
+    return trusted ? { ok: true, reasons: [] } : { ok: false, reasons: ['empty'] };
   }
   // 1) 密钥：redact 后内容变化 = 试图写入疑似密钥（curator 与人都一样禁）。
   if (redactSecrets(trimmed) !== trimmed) {
     reasons.push('secrets');
   }
   // 2) 注入式内容风险（复用账本时代的 envelope 风险门）。
-  const trusted = origin === 'panel';
   const envelope = envelopeContent({
     source: trusted ? 'user' : 'memory-candidate',
     trust: trusted ? 'trusted' : 'derived',
@@ -240,7 +240,7 @@ export function validateMemoryMdContent(
     if (estimateTokens(trimmed) > MEMORY_MD_TARGET_TOKENS) reasons.push('over-target:tokens');
     if (lineCount > MEMORY_MD_TARGET_LINES) reasons.push('over-target:lines');
   }
-  if (prev) {
+  if (prev && !trusted) {
     const nextItems = memoryUnitLines(trimmed);
     const prevItems = memoryUnitLines(prev);
     if (options?.consolidate) {
@@ -283,6 +283,7 @@ export async function requestMemoryMdWrite(
     /** 管家 consolidate 落盘：走目标线与保留锚点，不走 update 的 mass-drop。 */
     consolidate?: boolean;
     abortSignal?: AbortSignal;
+    writeDeadlineMs?: number;
   }
 ): Promise<MemoryMdWriteResult> {
   const workspace = workspacePath.trim();
@@ -290,7 +291,7 @@ export async function requestMemoryMdWrite(
     options.abortSignal?.throwIfAborted();
     let current: string | null;
     try {
-      current = await readMemoryMd(workspace);
+      current = await readMemoryMd(workspace, options.origin === 'panel');
     } catch (error) {
       options.abortSignal?.throwIfAborted();
       return { ok: false, reasons: [`read-failed:${error instanceof Error ? error.message : String(error)}`] };
@@ -309,17 +310,18 @@ export async function requestMemoryMdWrite(
     if (!verdict.ok) {
       return verdict;
     }
-    const content = next.endsWith('\n') ? next : `${next}\n`;
+    let content = next.trim() ? next : '';
+    if (content && !content.endsWith('\n')) content += '\n';
     try {
       await invoke('write_text_file', {
         workspacePath: workspace,
         relativePath: MEMORY_MD_PATH,
         content,
-        expectedMemory: { content: expected },
+        expectedMemory: { content: expected, deadlineUnixMs: options.writeDeadlineMs },
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      if (message === 'memory-write-conflict') {
+      if (/^(?:RPC error \[-?\d+\]: )?memory-write-conflict$/.test(message)) {
         return { ok: false, reasons: ['concurrent-change'], stale: true };
       }
       return { ok: false, reasons: [`write-failed:${message}`] };

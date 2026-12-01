@@ -95,8 +95,34 @@ describe('MemoryFilePanel workspace reads', () => {
     expect(container.querySelector('textarea')?.readOnly).toBe(true);
     expect(button(text.memoryFileSave).disabled).toBe(true);
     expect(invokeMock.mock.calls).toEqual([
-      ['read_memory_file', { workspacePath: '/a' }],
-      ['read_memory_file', { workspacePath: '/b' }],
+      ['read_memory_file', { workspacePath: '/a', forEditor: true }],
+      ['read_memory_file', { workspacePath: '/b', forEditor: true }],
     ]);
+  });
+
+  it('recovers and clears an older oversized memory using its full expected baseline', async () => {
+    const legacy = `# Project A\n- ${'x'.repeat(64_000)}\n`;
+    let disk = legacy;
+    invokeMock.mockImplementation(async (method, args) => {
+      if (method === 'read_memory_file') {
+        if (!(args as { forEditor?: boolean }).forEditor) throw Error('Project memory exceeds 64000 bytes');
+        return disk;
+      }
+      disk = (args as { content: string }).content;
+      return {};
+    });
+    await act(async () => root.render(<MemoryFilePanel workspacePath="/a" lang="en" />));
+    await editDraft('');
+    expect(button(text.memoryFileSave).disabled).toBe(false);
+    await act(async () => button(text.memoryFileSave).click());
+    expect(invokeMock).toHaveBeenCalledWith('write_text_file', {
+      workspacePath: '/a',
+      relativePath: '.CodePapr/MEMORY.md',
+      content: '',
+      expectedMemory: { content: legacy },
+    });
+    expect(disk).toBe('');
+    expect(button(text.memoryFileSave).disabled).toBe(true);
+    expect(container.textContent).toContain('0/120 lines');
   });
 });

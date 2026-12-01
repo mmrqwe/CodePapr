@@ -136,23 +136,28 @@ describe('parseCuratorOutput', () => {
 });
 
 describe('runMemoryCurator', () => {
-  it('updated → 过门后写盘（write_text_file 带 MEMORY.md 路径）', async () => {
+  it('forwards the curator deadline and expected content to the host write', async () => {
     const updatedMd = `${currentMd}- 端口固定 5432\n`;
     runCompactorSessionMock.mockResolvedValue({ content: updatedMd });
     invokeMock.mockImplementation(async (cmd) =>
       cmd === 'read_memory_file' ? currentMd : {}
     );
+    const writeDeadlineMs = Date.now() + 20_000;
     const result = await runMemoryCurator({
       workspacePath: '/ws',
       currentMd,
       material: 'User: 端口是 5432\nAssistant: 已确认',
       settings,
       lang: 'zh-CN',
+      writeDeadlineMs,
     });
     expect(result.kind).toBe('updated');
     expect(result.written).toBe(true);
     const write = invokeMock.mock.calls.find(([cmd]) => cmd === 'write_text_file');
-    expect(write?.[1]).toMatchObject({ relativePath: '.CodePapr/MEMORY.md' });
+    expect(write?.[1]).toMatchObject({
+      relativePath: '.CodePapr/MEMORY.md',
+      expectedMemory: { content: currentMd, deadlineUnixMs: writeDeadlineMs },
+    });
   });
 
   it('NO_CHANGE → 不写盘', async () => {

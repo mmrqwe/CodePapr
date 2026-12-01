@@ -209,6 +209,7 @@ export interface RunMemoryCuratorParams {
   settings: CompactionSettings;
   lang: MemoryMdLang;
   abortSignal?: AbortSignal;
+  writeDeadlineMs?: number;
   /** 默认 update；consolidate 允许空素材（预算压力下的纯整理）。 */
   mode?: MemoryCuratorMode;
   /** Headless runs use the same validated write path through the CLI host. */
@@ -257,6 +258,7 @@ export async function runMemoryCurator(
       origin: 'memory-curator',
       consolidate,
       abortSignal,
+      writeDeadlineMs: params.writeDeadlineMs,
     });
     if (!written.ok) {
       return { kind: 'rejected', reasons: written.reasons, written: false };

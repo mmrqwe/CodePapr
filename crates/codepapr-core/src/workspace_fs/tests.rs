@@ -8,23 +8,42 @@ fn project_memory_read_distinguishes_missing_empty_and_unreadable() {
     let workspace = TestWorkspace::new("project-memory-read");
     let root = workspace.workspace_arg();
     let memory = workspace.file_path(".CodePapr/MEMORY.md");
-    assert_eq!(read::read_memory_file_impl(&root, false).unwrap(), None);
+    assert_eq!(read::read_memory_file_impl(&root, false, false).unwrap(), None);
     fs::create_dir_all(memory.parent().unwrap()).unwrap();
     fs::write(&memory, "").unwrap();
-    assert_eq!(read::read_memory_file_impl(&root, false).unwrap(), Some(String::new()));
+    assert_eq!(read::read_memory_file_impl(&root, false, false).unwrap(), Some(String::new()));
     fs::write(&memory, "# 记忆\n- 中文 😀\n").unwrap();
-    assert_eq!(read::read_memory_file_impl(&root, false).unwrap().as_deref(), Some("# 记忆\n- 中文 😀\n"));
-    assert_eq!(read::read_memory_file_impl(&root, true).unwrap(), None);
+    assert_eq!(read::read_memory_file_impl(&root, false, false).unwrap().as_deref(), Some("# 记忆\n- 中文 😀\n"));
+    assert_eq!(read::read_memory_file_impl(&root, true, false).unwrap(), None);
     let audit = workspace.file_path(".CodePapr/logs/memory-curator.log");
     fs::create_dir_all(audit.parent().unwrap()).unwrap();
     fs::write(audit, "{\"kind\":\"updated\"}\n").unwrap();
-    assert_eq!(read::read_memory_file_impl(&root, true).unwrap().as_deref(), Some("{\"kind\":\"updated\"}\n"));
+    assert_eq!(read::read_memory_file_impl(&root, true, false).unwrap().as_deref(), Some("{\"kind\":\"updated\"}\n"));
 
     fs::write(&memory, vec![b'x'; 64_001]).unwrap();
-    assert!(read::read_memory_file_impl(&root, false).unwrap_err().contains("exceeds"));
+    assert!(read::read_memory_file_impl(&root, false, false).unwrap_err().contains("exceeds"));
     fs::remove_file(&memory).unwrap();
     fs::create_dir(&memory).unwrap();
-    assert!(read::read_memory_file_impl(&root, false).is_err());
+    assert!(read::read_memory_file_impl(&root, false, false).is_err());
+}
+
+#[tokio::test]
+async fn project_memory_editor_can_recover_a_legacy_oversized_file() {
+    let workspace = TestWorkspace::new("project-memory-editor");
+    let root = workspace.workspace_arg();
+    let memory = workspace.file_path(".CodePapr/MEMORY.md");
+    fs::create_dir_all(memory.parent().unwrap()).unwrap();
+    let oversized = format!("# Legacy\n- {}\n", "x".repeat(MAX_PROJECT_MEMORY_BYTES));
+    fs::write(&memory, &oversized).unwrap();
+    assert!(read::read_memory_file_impl(&root, false, false).is_err());
+    let baseline = read::read_memory_file_impl(&root, false, true).unwrap();
+    assert_eq!(baseline.as_deref(), Some(oversized.as_str()));
+
+    let fixed = "# Legacy\n- Retained entry\n".to_owned();
+    write::write_text_file_if_memory_unchanged(root.clone(), ".CodePapr/MEMORY.md".into(), fixed.clone(), baseline, None)
+        .await
+        .unwrap();
+    assert_eq!(read::read_memory_file_impl(&root, false, false).unwrap(), Some(fixed));
 }
 
 #[cfg(unix)]
@@ -32,7 +51,8 @@ fn project_memory_read_distinguishes_missing_empty_and_unreadable() {
 fn project_memory_read_rejects_dangling_symlinks_as_failures() {
     let workspace = TestWorkspace::new("project-memory-symlink");
     std::os::unix::fs::symlink("missing-target", workspace.file_path(".CodePapr")).unwrap();
-    assert!(read::read_memory_file_impl(&workspace.workspace_arg(), false).is_err());
+    assert!(read::read_memory_file_impl(&workspace.workspace_arg(), false, false).is_err());
+    assert!(read::read_memory_file_impl(&workspace.workspace_arg(), false, true).is_err());
 }
 
 #[test]
@@ -590,6 +610,7 @@ async fn conditional_memory_write_rejects_missing_or_partial_expectations() {
             relative_path.to_string(),
             content.to_string(),
             expected.map(str::to_string),
+            None,
         )
     };
     write(original, None).await.expect("new memory file");
@@ -612,6 +633,7 @@ async fn conditional_memory_writes_with_the_same_base_have_one_winner() {
             path.to_owned(),
             content.to_owned(),
             expected.map(str::to_owned),
+            None,
         )
     };
     write(base, None).await.unwrap();
@@ -619,6 +641,64 @@ async fn conditional_memory_writes_with_the_same_base_have_one_winner() {
     let (winner, loser) = if left.is_ok() { ("# Left\n", right) } else { ("# Right\n", left) };
     assert_eq!(loser.unwrap_err(), "memory-write-conflict");
     assert_eq!(fs::read_to_string(workspace.file_path(path)).unwrap(), winner);
+}
+
+#[tokio::test]
+async fn conditional_memory_write_expires_while_waiting_for_the_native_lock() {
+    let workspace = TestWorkspace::new("write-memory-deadline");
+    let path = ".CodePapr/MEMORY.md";
+    let next = "# Memory\n- Update\n";
+    let write = |deadline| {
+        write::write_text_file_if_memory_unchanged(
+            workspace.workspace_arg(),
+            path.to_owned(),
+            next.to_owned(),
+            None,
+            Some(deadline),
+        )
+    };
+    let root = fs::canonicalize(workspace.workspace_arg()).unwrap();
+    let directory = root.join(".CodePapr");
+    let lock = write::lock_memory_directory(&root, &directory).unwrap();
+    let deadline = crate::shared::unix_millis().unwrap() + 100;
+    let blocked = tokio::spawn(write(deadline));
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    drop(lock);
+    assert_eq!(blocked.await.unwrap().unwrap_err(), "memory-write-expired");
+    assert!(!workspace.file_path(path).exists());
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+
+    let future = crate::shared::unix_millis().unwrap() + 30_000;
+    write(future).await.unwrap();
+    assert_eq!(fs::read_to_string(workspace.file_path(path)).unwrap(), next);
+}
+
+#[tokio::test]
+async fn project_memory_write_enforces_both_size_limits_before_replacing_the_file() {
+    use super::MAX_PROJECT_MEMORY_BYTES;
+
+    let workspace = TestWorkspace::new("write-memory-size");
+    let path = ".CodePapr/MEMORY.md";
+    let baseline = "# Memory\n";
+    let mut bytes = vec![0xff, 0xfe];
+    bytes.extend(baseline.encode_utf16().flat_map(u16::to_le_bytes));
+    fs::create_dir(workspace.file_path(".CodePapr")).unwrap();
+    fs::write(workspace.file_path(path), &bytes).unwrap();
+
+    let write = |content: String| write::write_text_file_if_memory_unchanged(
+        workspace.workspace_arg(), path.into(), content, Some(baseline.into()), None,
+    );
+    let decoded_oversize = "a".repeat(MAX_PROJECT_MEMORY_BYTES + 1);
+    assert_eq!(write(decoded_oversize).await.unwrap_err(), "Decoded project memory exceeds 64000 bytes");
+    let encoded_oversize = "a".repeat(MAX_PROJECT_MEMORY_BYTES / 2);
+    assert_eq!(write(encoded_oversize).await.unwrap_err(), "Project memory exceeds 64000 bytes");
+    assert_eq!(fs::read(workspace.file_path(path)).unwrap(), bytes);
+
+    let exact_limit = "a".repeat((MAX_PROJECT_MEMORY_BYTES - 2) / 2);
+    write(exact_limit.clone()).await.unwrap();
+    let root = fs::canonicalize(workspace.workspace_arg()).unwrap();
+    assert_eq!(read::read_bounded_memory_text(&root, &workspace.file_path(path)).unwrap(), exact_limit);
+    assert_eq!(fs::metadata(workspace.file_path(path)).unwrap().len(), MAX_PROJECT_MEMORY_BYTES as u64);
 }
 
 #[test]

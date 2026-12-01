@@ -97,6 +97,19 @@ describe('detectTurnMemorySignals', () => {
     ).toBe('npm run build');
   });
 
+  it('does not spend a curator run on a launched background task, a process query or a hidden message', () => {
+    const background = { ...bash('npm test'), arguments: { command: 'npm test', background: true } };
+    const query = { ...bash('npm test'), arguments: { command: 'npm test', action: 'list' } };
+    const signals = detectTurnMemorySignals([
+      assistant('queued', '', [background, query]),
+      assistant('hidden', '', [bash('npm test')], { hidden: true }),
+    ]);
+    expect(shouldRunDeliveryCurator(signals)).toBe(false);
+    expect(detectTurnMemorySignals([
+      assistant('verified', '', [background, query, bash('cargo test')]),
+    ]).verifiedCommand).toBe('cargo test');
+  });
+
   it('shouldRunDeliveryCurator：任一信号命中即开', () => {
     expect(
       shouldRunDeliveryCurator({

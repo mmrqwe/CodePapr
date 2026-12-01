@@ -480,6 +480,33 @@ describe('pre-compact 卡点（无条件）', () => {
     });
   });
 
+  it('starts compaction deadlines at enqueue time and delivery deadlines when they can run', async () => {
+    vi.useFakeTimers();
+    try {
+      const started = Date.now();
+      let finishFirst!: (value: unknown) => void;
+      runMemoryCuratorMock.mockImplementationOnce(() => new Promise((resolve) => { finishFirst = resolve; }));
+      const workspacePath = '/deadline-queue';
+      const delivery = {
+        workspacePath,
+        turnMessages: [userMsg('u1', '记住：使用 pnpm')],
+        settings,
+      };
+      const first = runDeliveryCuratorForTurn(delivery);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const compact = runPreCompactCurator({ workspacePath, skeleton: [{ userId: 'u1', q: 'q', a: 'a' }], settings });
+      const queued = runDeliveryCuratorForTurn(delivery);
+      await vi.advanceTimersByTimeAsync(5_000);
+      finishFirst({ kind: 'nochange' });
+      await Promise.all([first, compact, queued]);
+
+      expect(runMemoryCuratorMock.mock.calls.map(([call]) => (call as { writeDeadlineMs: number }).writeDeadlineMs))
+        .toEqual([started + 120_000, started + 21_000, started + 126_000]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('压缩等待期间到达 20 秒时取消排队任务，也不会越过仍在运行的交付', async () => {
     vi.useFakeTimers();
     try {

@@ -41,6 +41,14 @@ describe('validateMemoryMdContent', () => {
     expect(validateMemoryMdContent(null, base, 'panel').ok).toBe(true);
   });
 
+  it('lets users remove old entries or clear their memory while keeping the curator guard', () => {
+    const previous = `${base}- Old test command\n- Obsolete environment\n- Old directory\n`;
+    expect(validateMemoryMdContent(previous, base, 'panel')).toEqual({ ok: true, reasons: [] });
+    expect(validateMemoryMdContent(previous, ' \n', 'panel')).toEqual({ ok: true, reasons: [] });
+    expect(validateMemoryMdContent(previous, base, 'memory-curator').reasons).toContain('mass-drop:3');
+    expect(validateMemoryMdContent(previous, '', 'memory-curator').reasons).toEqual(['empty']);
+  });
+
   it('拒绝疑似密钥', () => {
     const verdict = validateMemoryMdContent(
       null,
@@ -207,7 +215,7 @@ describe('requestMemoryMdWrite', () => {
       expectedContent: good,
       origin: 'panel',
     })).resolves.toEqual({ ok: false, reasons: ['concurrent-change'], stale: true });
-    expect(invokeMock).toHaveBeenCalledExactlyOnceWith('read_memory_file', { workspacePath: '/ws' });
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith('read_memory_file', { workspacePath: '/ws', forEditor: true });
   });
 
   it('正常写入：补尾换行 + 目标路径正确', async () => {
@@ -265,15 +273,29 @@ describe('requestMemoryMdWrite', () => {
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'write_text_file')).toBe(false);
   });
 
-  it('宿主发现新版本时向面板返回并发冲突', async () => {
+  it.each(['memory-write-conflict', 'RPC error [-32603]: memory-write-conflict'])(
+    '宿主发现新版本时向面板返回并发冲突（%s）', async (hostError) => {
+      invokeMock.mockImplementation(async (cmd) => {
+        if (cmd === 'read_memory_file') return null;
+        throw hostError;
+      });
+      await expect(requestMemoryMdWrite('/ws', good, {
+        expectedContent: null,
+        origin: 'panel',
+      })).resolves.toEqual({ ok: false, reasons: ['concurrent-change'], stale: true });
+    },
+  );
+
+  it('returns other host write failures without classifying them as conflicts', async () => {
+    const message = 'RPC error [-32603]: could not write file';
     invokeMock.mockImplementation(async (cmd) => {
       if (cmd === 'read_memory_file') return null;
-      throw 'memory-write-conflict';
+      throw new Error(message);
     });
     await expect(requestMemoryMdWrite('/ws', good, {
       expectedContent: null,
       origin: 'panel',
-    })).resolves.toEqual({ ok: false, reasons: ['concurrent-change'], stale: true });
+    })).resolves.toEqual({ ok: false, reasons: [`write-failed:${message}`] });
   });
 
   it('读失败不会被当作不存在，也不会提交覆盖', async () => {
@@ -282,7 +304,7 @@ describe('requestMemoryMdWrite', () => {
       expectedContent: null,
       origin: 'panel',
     })).resolves.toEqual({ ok: false, reasons: ['read-failed:I/O unavailable'] });
-    expect(invokeMock).toHaveBeenCalledExactlyOnceWith('read_memory_file', { workspacePath: '/ws' });
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith('read_memory_file', { workspacePath: '/ws', forEditor: true });
   });
 });
 
@@ -290,6 +312,7 @@ describe('loadMemorySectionForPrompt（纯文件；账本 seed 已由 Rust v9 �
   it('文件存在 → 直接返回全文（trim）', async () => {
     invokeMock.mockImplementation(async (cmd) => (cmd === 'read_memory_file' ? '# 记忆\n- a\n' : {}));
     expect(await loadMemorySectionForPrompt('/ws')).toBe('# 记忆\n- a');
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith('read_memory_file', { workspacePath: '/ws' });
   });
 
   it('文件缺失 → null，且不写盘（不读账本）', async () => {

@@ -32,6 +32,7 @@ pub(crate) const MAX_RANGE_SOURCE_BYTES: usize = 20_000_000;
 pub(crate) const DEFAULT_ANCHORED_CONTEXT_LINES: usize = 20;
 pub(crate) const MAX_READ_CONTEXT_LINES: usize = 200;
 pub(crate) const MAX_WRITE_BYTES: usize = 20_000_000;
+pub(crate) const MAX_PROJECT_MEMORY_BYTES: usize = 64_000;
 pub(crate) const MAX_PATH_SEARCH_RESULTS: usize = 120;
 pub(crate) const MAX_SEARCH_RESULTS: usize = 80;
 pub(crate) const DEFAULT_SEARCH_MAX_FILE_BYTES: usize = 500_000;

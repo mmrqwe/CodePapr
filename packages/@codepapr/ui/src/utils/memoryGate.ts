@@ -74,25 +74,15 @@ export function detectTurnMemorySignals(messages: readonly GateMessage[]): TurnM
       if (CUE_PATTERN.test(text)) cue = true;
       if (CONSTRAINT_CUE_PATTERN.test(text)) constraint = true;
     }
-    if (
-      message.role === 'assistant' &&
-      !message.synthetic &&
-      !message.hidden &&
-      !message.contextCheckpoint &&
-      message.workMode !== 'ask' &&
-      message.content &&
-      !agentProposal
-    ) {
-      if (AGENT_PROPOSAL_PATTERN.test(message.content)) {
-        agentProposal = true;
-      }
-    }
-    if (message.role === 'assistant' && !verifiedCommand) {
+    if (message.role !== 'assistant' || message.synthetic || message.hidden ||
+        message.contextCheckpoint || message.workMode === 'ask') continue;
+    if (!agentProposal && AGENT_PROPOSAL_PATTERN.test(message.content)) agentProposal = true;
+    if (!verifiedCommand) {
       for (const invocation of message.toolInvocations ?? []) {
         if (invocation.name !== 'bash' || invocation.status !== 'success' || invocation.error) continue;
-        const command =
-          typeof invocation.arguments?.command === 'string' ? invocation.arguments.command : '';
-        if (command && TEST_COMMAND_PATTERN.test(command)) {
+        const { action, background, command } = invocation.arguments ?? {};
+        if (background === true || (typeof action === 'string' && action !== 'run')) continue;
+        if (typeof command === 'string' && TEST_COMMAND_PATTERN.test(command)) {
           verifiedCommand = command.slice(0, 120);
           break;
         }

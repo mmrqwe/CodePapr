@@ -574,9 +574,7 @@ fn migrate_project_db(conn: &Connection, workspace: &Path) -> Result<(), String>
     }
 
     if version < MEMORY_LEDGER_MIGRATION_VERSION {
-        // v9: 账本退役——confirmed+active 条目导出为 MEMORY.md 种子（文件
-        // 已存在时跳过），随后 DROP 全部记忆表。记忆此后由记忆管家与面板
-        // 维护的 .CodePapr/MEMORY.md 承载。
+        // v9: 将已确认的有效条目导出为 MEMORY.md。未能完整迁移时保留原条目。
         migrate_project_db_v9(conn, workspace)?;
     }
 
@@ -587,8 +585,8 @@ fn migrate_project_db(conn: &Connection, workspace: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// v9：导出 confirmed 条目为 MEMORY.md 种子（零 LLM、按内容去重），然后
-/// 删除全部账本表。文件已存在或账本为空时只删表。
+/// v9：导出 confirmed 条目为可读取的 MEMORY.md。种子不完整或已有文件
+/// 不可读取时保留原条目作为恢复来源。
 fn migrate_project_db_v9(conn: &Connection, workspace: &Path) -> Result<(), String> {
     let memory_md = workspace.join(PROJECT_STORAGE_DIR).join("MEMORY.md");
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
@@ -601,50 +599,67 @@ fn migrate_project_db_v9(conn: &Connection, workspace: &Path) -> Result<(), Stri
         )
         .map_err(|err| format!("检查记忆账本失败: {err}"))?;
 
-    let has_memory = if table_exists {
+    let retain_entries = if table_exists {
         match fs::symlink_metadata(&memory_md) {
-            Ok(meta) if meta.is_file() => true,
+            Ok(metadata) if metadata.is_file() => {
+                match crate::workspace_fs::read::read_bounded_memory_text(workspace, &memory_md) {
+                    Ok(existing) => match read_confirmed_legacy_memory(&tx) {
+                        Ok(rows) => {
+                            let (seed, omitted) = render_memory_md_seed(&rows);
+                            // Retry after publishing a partial seed but before committing
+                            // the migration still needs the original rows for recovery.
+                            omitted && existing == seed
+                        }
+                        Err(_) => true,
+                    },
+                    Err(_) => true,
+                }
+            }
             Ok(_) => return Err("Invalid project memory file during migration".into()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let rows = read_confirmed_legacy_memory(&tx)?;
+                if rows.is_empty() {
+                    false
+                } else {
+                    let (seed, omitted) = render_memory_md_seed(&rows);
+                    crate::workspace_fs::write::seed_absent_project_memory(workspace, seed)
+                        .map_err(|err| format!("写入 MEMORY.md 种子失败: {err}"))?;
+                    // A concurrent writer may have populated the file first.
+                    omitted || crate::workspace_fs::read::read_bounded_memory_text(workspace, &memory_md).is_err()
+                }
+            }
             Err(err) => return Err(format!("Could not access project memory during migration: {err}")),
         }
     } else {
         false
     };
-    if table_exists && !has_memory {
-        let mut stmt = tx
-            .prepare(
-                "SELECT category, content FROM memory_entries
-                  WHERE status = 'active' AND confidence = 'confirmed'
-                  ORDER BY created_at ASC",
-            )
-            .map_err(|err| format!("读取记忆条目失败: {err}"))?;
-        let rows: Vec<(String, String)> = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|err| format!("查询记忆条目失败: {err}"))?
-            .collect::<Result<_, _>>()
-            .map_err(|err| format!("解码记忆条目失败: {err}"))?;
-        drop(stmt);
-
-        if !rows.is_empty() {
-            let seed = render_memory_md_seed(&rows);
-            crate::workspace_fs::write::seed_absent_project_memory(workspace, seed)
-                .map_err(|err| format!("写入 MEMORY.md 种子失败: {err}"))?;
-        }
-    }
 
     tx.execute_batch(
         "DROP TABLE IF EXISTS memory_entries_fts;
-         DROP TABLE IF EXISTS memory_entries;
          DROP TABLE IF EXISTS memory_candidates;
          DROP TABLE IF EXISTS memory_recalls;",
     )
     .map_err(|err| format!("删除记忆账本表失败: {err}"))?;
+    if !retain_entries {
+        tx.execute_batch("DROP TABLE IF EXISTS memory_entries;")
+            .map_err(|err| format!("删除记忆条目表失败: {err}"))?;
+    }
     tx.pragma_update(None, "user_version", MEMORY_LEDGER_MIGRATION_VERSION)
         .map_err(|err| format!("设置数据库版本失败: {err}"))?;
     tx.commit()
         .map_err(|err| format!("提交记忆账本迁移失败: {err}"))?;
     Ok(())
+}
+
+fn read_confirmed_legacy_memory(conn: &Connection) -> Result<Vec<(String, String)>, String> {
+    let mut stmt = conn.prepare(
+        "SELECT category, content FROM memory_entries
+          WHERE status = 'active' AND confidence = 'confirmed'
+          ORDER BY created_at ASC, category ASC, content ASC",
+    ).map_err(|err| format!("读取记忆条目失败: {err}"))?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|err| format!("查询记忆条目失败: {err}"))?;
+    rows.collect::<Result<_, _>>().map_err(|err| format!("解码记忆条目失败: {err}"))
 }
 
 fn migrate_project_db_v10(conn: &Connection) -> Result<(), String> {
@@ -700,8 +715,11 @@ fn migrate_project_db_v10(conn: &Connection) -> Result<(), String> {
         .map_err(|err| format!("Could not commit session revision migration: {err}"))
 }
 
-/// 账本条目 → 三节种子 Markdown。按内容去重；上限 60 行。
-fn render_memory_md_seed(entries: &[(String, String)]) -> String {
+/// 账本条目去重后导出为 Markdown，保留仍能装入种子的完整条目。
+fn render_memory_md_seed(entries: &[(String, String)]) -> (String, bool) {
+    use crate::workspace_fs::MAX_PROJECT_MEMORY_BYTES;
+
+    const MAX_SEED_LINES: usize = 59;
     let section_of = |category: &str| -> usize {
         match category {
             "preference" | "constraint" => 0,
@@ -725,26 +743,33 @@ fn render_memory_md_seed(entries: &[(String, String)]) -> String {
             groups[idx].push(text);
         }
     }
-    let mut lines = vec!["# 项目与用户长期记忆".to_string()];
+    let mut seed = "# 项目与用户长期记忆\n".to_string();
     let mut line_count = 1usize;
+    let mut omitted = false;
     for (idx, heading) in headings.iter().enumerate() {
-        if line_count + 1 >= 60 {
-            break;
-        }
-        if groups[idx].is_empty() {
-            continue;
-        }
-        lines.push(heading.to_string());
-        line_count += 1;
+        let mut needs_heading = true;
         for item in &groups[idx] {
-            if line_count + 1 >= 60 {
-                break;
+            let heading_bytes = if needs_heading { heading.len() + 1 } else { 0 };
+            let added_lines = 1 + usize::from(needs_heading);
+            let required_bytes = heading_bytes.saturating_add(item.len()).saturating_add(3);
+            if line_count + added_lines > MAX_SEED_LINES
+                || seed.len().saturating_add(required_bytes) > MAX_PROJECT_MEMORY_BYTES
+            {
+                omitted = true;
+                continue;
             }
-            lines.push(format!("- {item}"));
-            line_count += 1;
+            if needs_heading {
+                seed.push_str(heading);
+                seed.push('\n');
+                needs_heading = false;
+            }
+            seed.push_str("- ");
+            seed.push_str(item);
+            seed.push('\n');
+            line_count += added_lines;
         }
     }
-    format!("{}\n", lines.join("\n"))
+    (seed, omitted)
 }
 
 fn migrate_project_db_v6(conn: &Connection) -> Result<(), String> {
@@ -5470,7 +5495,7 @@ mod tests {
             assert_eq!(conn.query_row("SELECT COUNT(*) FROM memory_entries", [], |row| row.get::<_, i64>(0)).unwrap(), 4);
         }
         fs::remove_dir(&memory_md).unwrap();
-        let seed = crate::workspace_fs::read::read_memory_file_impl(&ws, false)
+        let seed = crate::workspace_fs::read::read_memory_file_impl(&ws, false, false)
             .expect("the first direct memory read should retry legacy migration")
             .expect("seed written");
         let (conn, ..) = open_project_db(&ws).unwrap();
@@ -5518,6 +5543,75 @@ mod tests {
         let _ = open_project_db(&ws).unwrap();
         let content = fs::read_to_string(&memory_md).expect("read MEMORY.md");
         assert_eq!(content, "# 手工维护内容\n");
+    }
+
+    fn seed_v8_memory_entries(workspace: &TestWorkspace, rows: &[(String, String)]) {
+        let (conn, ..) = open_project_db(&workspace.workspace_arg()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memory_entries (
+               category TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL,
+               confidence TEXT NOT NULL, created_at INTEGER NOT NULL
+             );",
+        ).unwrap();
+        for (index, (category, content)) in rows.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO memory_entries VALUES (?1, ?2, 'active', 'confirmed', ?3)",
+                params![category, content, index as i64],
+            ).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 8_i64).unwrap();
+    }
+
+    #[test]
+    fn v9_migration_keeps_omitted_rows_and_recovers_from_partial_seed_publish() {
+        use crate::workspace_fs::MAX_PROJECT_MEMORY_BYTES;
+
+        let mut rows = vec![
+            ("preference".into(), "z".repeat(MAX_PROJECT_MEMORY_BYTES)),
+            ("preference".into(), "Smaller fact after the oversized entry".into()),
+        ];
+        rows.extend((0..61).map(|index| ("fact".into(), format!("Additional fact {index}"))));
+        let (expected_seed, omitted) = render_memory_md_seed(&rows);
+        assert!(omitted);
+        assert!(expected_seed.len() <= MAX_PROJECT_MEMORY_BYTES);
+        assert!(expected_seed.lines().count() <= 59);
+        assert!(expected_seed.contains("- Smaller fact after the oversized entry\n"));
+        assert!(!expected_seed.contains("Additional fact 60"));
+
+        for published_before_commit in [false, true] {
+            let workspace = TestWorkspace::new("v9-memory-partial-seed");
+            seed_v8_memory_entries(&workspace, &rows);
+            let memory = workspace.file_path(".CodePapr/MEMORY.md");
+            if published_before_commit {
+                fs::write(&memory, &expected_seed).unwrap();
+            }
+            let (conn, root, _) = open_project_db(&workspace.workspace_arg()).unwrap();
+            let actual = crate::workspace_fs::read::read_bounded_memory_text(&root, &memory).unwrap();
+            assert_eq!(actual, expected_seed);
+            let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+            assert_eq!(version, PROJECT_SCHEMA_VERSION);
+            let retained: i64 = conn.query_row("SELECT COUNT(*) FROM memory_entries", [], |row| row.get(0)).unwrap();
+            assert_eq!(retained, rows.len() as i64);
+        }
+    }
+
+    #[test]
+    fn v9_migration_preserves_original_rows_when_existing_memory_is_unreadable() {
+        use crate::workspace_fs::MAX_PROJECT_MEMORY_BYTES;
+
+        let workspace = TestWorkspace::new("v9-memory-open-oversized");
+        seed_v8_memory_entries(&workspace, &[("preference".into(), "Recoverable legacy fact".into())]);
+        let memory = workspace.file_path(".CodePapr/MEMORY.md");
+        let existing = "x".repeat(MAX_PROJECT_MEMORY_BYTES + 1);
+        fs::write(&memory, &existing).unwrap();
+
+        let (conn, root, _) = open_project_db(&workspace.workspace_arg()).unwrap();
+        assert_eq!(fs::read_to_string(&memory).unwrap(), existing);
+        assert!(crate::workspace_fs::read::read_bounded_memory_text(&root, &memory).is_err());
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, PROJECT_SCHEMA_VERSION);
+        let retained: String = conn.query_row("SELECT content FROM memory_entries", [], |row| row.get(0)).unwrap();
+        assert_eq!(retained, "Recoverable legacy fact");
     }
 
     #[test]

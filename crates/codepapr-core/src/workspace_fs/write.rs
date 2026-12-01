@@ -10,13 +10,23 @@ use crate::shared::{
 };
 
 use super::diff::compute_line_change_summary;
-use super::read::{decode_text_bytes, detect_text_encoding, encode_text_with_encoding};
+use super::read::{decode_bounded_memory_text, decode_text_bytes, detect_text_encoding, encode_text_with_encoding};
 use super::types::WriteFileResult;
-use super::MAX_WRITE_BYTES;
+use super::{MAX_PROJECT_MEMORY_BYTES, MAX_WRITE_BYTES};
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MEMORY_WRITE_CONFLICT: &str = "memory-write-conflict";
+const MEMORY_WRITE_EXPIRED: &str = "memory-write-expired";
 const MEMORY_PATH: &str = ".CodePapr/MEMORY.md";
+
+fn check_memory_write_deadline(deadline_unix_ms: Option<i64>) -> Result<(), String> {
+    if let Some(deadline) = deadline_unix_ms {
+        if crate::shared::unix_millis()? >= deadline {
+            return Err(MEMORY_WRITE_EXPIRED.to_string());
+        }
+    }
+    Ok(())
+}
 
 fn is_memory_md_path(relative_path: &str) -> bool {
     let normalized = relative_path
@@ -151,14 +161,17 @@ fn replace_staged_file(
     tmp: &Path,
     target: &Path,
     memory_lock: Option<&mut fs::File>,
+    deadline_unix_ms: Option<i64>,
 ) -> Result<(), String> {
     let replace = || -> Result<(), String> {
+        check_memory_write_deadline(deadline_unix_ms)?;
         if let Some(lock) = memory_lock {
             // Publish before the rename. A guard must leave a trusted commit in
             // place even if this host exits immediately after the rename.
             crate::memory_write_seq::note_trusted_memory_write(lock)
                 .map_err(|err| format!("Could not record project memory generation: {err}"))?;
         }
+        check_memory_write_deadline(deadline_unix_ms)?;
         fs::rename(tmp, target)
             .map_err(|err| format!("写入文件 {} 失败: {err}", target.display()))
     };
@@ -175,7 +188,7 @@ pub(crate) fn restore_project_memory_bytes(
     memory_lock: &mut fs::File,
 ) -> Result<(), String> {
     let tmp = stage_file(target, bytes, true)?;
-    replace_staged_file(&tmp, target, Some(memory_lock))
+    replace_staged_file(&tmp, target, Some(memory_lock), None)
 }
 
 pub async fn write_text_file(
@@ -194,9 +207,16 @@ pub async fn write_text_file_if_memory_unchanged(
     relative_path: String,
     content: String,
     expected_memory: Option<String>,
+    deadline_unix_ms: Option<i64>,
 ) -> Result<WriteFileResult, String> {
     run_blocking_workspace_task(move || {
-        write_text_file_checked(workspace_path, relative_path, content, Some(expected_memory))
+        write_text_file_checked(
+            workspace_path,
+            relative_path,
+            content,
+            Some(expected_memory),
+            deadline_unix_ms,
+        )
     })
     .await
 }
@@ -206,12 +226,12 @@ pub(crate) fn write_text_file_impl(
     relative_path: String,
     content: String,
 ) -> Result<WriteFileResult, String> {
-    write_text_file_checked(workspace_path, relative_path, content, None)
+    write_text_file_checked(workspace_path, relative_path, content, None, None)
 }
 
 pub(crate) fn seed_absent_project_memory(workspace: &Path, content: String) -> Result<(), String> {
     let workspace = workspace.to_str().ok_or("Invalid project memory path")?;
-    match write_text_file_checked(workspace.into(), MEMORY_PATH.into(), content, Some(None)) {
+    match write_text_file_checked(workspace.into(), MEMORY_PATH.into(), content, Some(None), None) {
         Ok(_) => Ok(()),
         Err(err) if err == MEMORY_WRITE_CONFLICT => Ok(()),
         Err(err) => Err(err),
@@ -223,6 +243,7 @@ fn write_text_file_checked(
     relative_path: String,
     content: String,
     expected_memory: Option<Option<String>>,
+    deadline_unix_ms: Option<i64>,
 ) -> Result<WriteFileResult, String> {
     if content.len() > MAX_WRITE_BYTES {
         return Err(format!("写入内容超过上限 {MAX_WRITE_BYTES} bytes"));
@@ -244,11 +265,15 @@ fn write_text_file_checked(
     };
     let rel = relative_string(&workspace, &target);
     let is_memory = is_memory_md_path(&rel);
+    if is_memory && content.len() > MAX_PROJECT_MEMORY_BYTES {
+        return Err(format!("Decoded project memory exceeds {MAX_PROJECT_MEMORY_BYTES} bytes"));
+    }
     let parent = target
         .parent()
         .ok_or_else(|| "无法确定目标文件目录".to_string())?;
     let mut memory_lock = if is_memory {
         let lock = lock_memory_directory(&workspace, parent)?;
+        check_memory_write_deadline(deadline_unix_ms)?;
         match fs::symlink_metadata(&target) {
             Ok(meta) if !meta.is_file() => {
                 return Err("Invalid project memory file".into());
@@ -311,10 +336,13 @@ fn write_text_file_checked(
     }
 
     let (bytes_to_write, encoding_label) = match original_encoding {
-        Some(encoding) => (
-            encode_text_with_encoding(&content, encoding),
-            Some(encoding.label().to_string()),
-        ),
+        Some(encoding) => {
+            let encoded = encode_text_with_encoding(&content, encoding);
+            if is_memory {
+                decode_bounded_memory_text(encoded.clone())?;
+            }
+            (encoded, Some(encoding.label().to_string()))
+        }
         None => (content.as_bytes().to_vec(), None),
     };
 
@@ -333,7 +361,7 @@ fn write_text_file_checked(
             return Err(err);
         }
     }
-    replace_staged_file(&tmp, &target, memory_lock.as_mut())?;
+    replace_staged_file(&tmp, &target, memory_lock.as_mut(), deadline_unix_ms)?;
 
     Ok(WriteFileResult {
         path: rel,

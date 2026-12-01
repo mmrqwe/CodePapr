@@ -821,17 +821,28 @@ async fn answer_memory_request(
             let expected = operation.get("expectedContent").filter(|value| {
                 value.is_null() || value.as_str().is_some_and(|text| text.len() <= 64_000)
             });
-            if let (Some(content), Some(expected)) = (content, expected) {
+            let deadline = operation.get("deadlineUnixMs")
+                .map(|value| value.as_i64().filter(|deadline| *deadline > 0).ok_or(()))
+                .transpose();
+            if let (Some(content), Some(expected), Ok(deadline)) = (content, expected, deadline) {
+                let mut expectation = json!({ "content": expected });
+                if let Some(deadline) = deadline {
+                    expectation["deadlineUnixMs"] = json!(deadline);
+                }
                 match client.call("fs/writeTextFile", json!({
                     "workspacePath": workspace,
                     "relativePath": ".CodePapr/MEMORY.md",
                     "content": content,
-                    "expectedMemory": { "content": expected },
+                    "expectedMemory": expectation,
                 })).await {
                     Ok(_) => json!({ "ok": true }),
                     Err(error) if error.downcast_ref::<JsonRpcError>()
                         .is_some_and(|rpc| rpc.message == "memory-write-conflict") => {
                         json!({ "ok": false, "reason": "conflict" })
+                    }
+                    Err(error) if error.downcast_ref::<JsonRpcError>()
+                        .is_some_and(|rpc| rpc.message == "memory-write-expired") => {
+                        json!({ "ok": false, "reason": "expired" })
                     }
                     Err(_) => json!({ "ok": false, "reason": "unavailable" }),
                 }

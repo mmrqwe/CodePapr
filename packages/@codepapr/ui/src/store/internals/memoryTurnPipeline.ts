@@ -213,6 +213,8 @@ async function runCuratorSafe(params: {
   const workspacePath = params.workspacePath.trim();
   const previous = curatorQueue.get(workspacePath) ?? Promise.resolve();
   const controller = new AbortController();
+  const timeoutMs = trigger === 'compact' ? PRE_COMPACT_TIMEOUT_MS : DELIVERY_TIMEOUT_MS;
+  let writeDeadlineMs = trigger === 'compact' ? Date.now() + timeoutMs : undefined;
   let readComplete = false;
   let modelStarted = false;
   let usedDeferred: string[] = [];
@@ -235,6 +237,7 @@ async function runCuratorSafe(params: {
 
   async function run(): Promise<RunOutcome | undefined> {
     if (controller.signal.aborted) return;
+    const deadline = writeDeadlineMs ??= Date.now() + timeoutMs;
     try {
       currentMd = await readMemoryMd(workspacePath);
       readComplete = true;
@@ -277,6 +280,7 @@ async function runCuratorSafe(params: {
       settings,
       lang: settings.lang === 'en' ? 'en' : settings.lang === 'zh-TW' ? 'zh-TW' : 'zh-CN',
       abortSignal: controller.signal,
+      writeDeadlineMs: deadline,
       mode,
     });
   }
@@ -284,7 +288,7 @@ async function runCuratorSafe(params: {
   const task = previous.then(run);
   const runWithTimeout = () => withTimeout(
     task,
-    trigger === 'compact' ? PRE_COMPACT_TIMEOUT_MS : DELIVERY_TIMEOUT_MS,
+    Math.max(0, (writeDeadlineMs ??= Date.now() + timeoutMs) - Date.now()),
     (): RunOutcome => {
       if (!readComplete) deferCurrentMaterial(retryableMaterial);
       controller.abort();

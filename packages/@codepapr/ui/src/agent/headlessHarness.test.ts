@@ -232,7 +232,7 @@ describe('harness run frame assembly', () => {
     }).compactionModel).toBe('fast');
   });
 
-  it('confirms a headless compaction only after guarded memory persistence', async () => {
+  it.each(['saved', 'expired'] as const)('confirms a headless compaction after its guarded memory write is %s', async (status) => {
     const oldMemory = '# Memory\n- Existing fact\n';
     const newMemory = '# Memory\n- Existing fact\n- New fact';
     const curate = vi.spyOn(memoryCurator, 'runMemoryCurator').mockImplementation(async (params) => {
@@ -240,6 +240,7 @@ describe('harness run frame assembly', () => {
       const result = await params.writeMemory!(params.workspacePath, newMemory, {
         expectedContent: params.currentMd,
         origin: 'memory-curator',
+        writeDeadlineMs: params.writeDeadlineMs,
       });
       expect(result.ok).toBe(true);
       return { kind: 'updated', content: newMemory, written: true };
@@ -248,6 +249,7 @@ describe('harness run frame assembly', () => {
       const harness = createHarness();
       harness.init({ ...BASE_INIT, mode: 'agent', memoryMaintenance: true, memorySection: oldMemory });
       harness.run({ requestId: 'r1', sessionId: 's1', prompt: 'current turn' });
+      const beforeMaintenance = Date.now();
       const forwarded = harness.mediator.handleOutgoing({
         type: 'commit-context-compaction',
         chatRequestId: 'r1',
@@ -283,12 +285,16 @@ describe('harness run frame assembly', () => {
       });
       expect(write.operation).toEqual({
         kind: 'write', content: `${newMemory}\n`, expectedContent: oldMemory,
+        deadlineUnixMs: expect.any(Number),
       });
+      if (write.operation.kind !== 'write') throw new Error('missing memory write');
+      expect(write.operation.deadlineUnixMs).toBeGreaterThanOrEqual(beforeMaintenance + 20_000);
+      expect(write.operation.deadlineUnixMs).toBeLessThanOrEqual(Date.now() + 20_000);
       harness.mediator.handleInbound({
         type: 'harness/memory-response',
         requestId: 'r1',
         operationId: write.operationId,
-        reply: { ok: true },
+        reply: status === 'saved' ? { ok: true } : { ok: false, reason: 'expired' },
       });
       await vi.waitFor(() => expect(harness.toLoop.at(-1)).toMatchObject({
         type: 'commit-context-compaction-response', requestId: 'compact-1', success: true,
@@ -297,7 +303,8 @@ describe('harness run frame assembly', () => {
         type: 'refresh-bootstrap-request', requestId: 'r1', bootstrapRequestId: 'bootstrap-1',
       });
       expect(harness.toLoop.at(-1)).toMatchObject({
-        type: 'refresh-bootstrap-response', bootstrap: expect.stringContaining('New fact'),
+        type: 'refresh-bootstrap-response',
+        bootstrap: status === 'saved' ? expect.stringContaining('New fact') : expect.not.stringContaining('New fact'),
       });
     } finally {
       curate.mockRestore();
