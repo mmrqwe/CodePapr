@@ -1244,8 +1244,18 @@ fn send_notification(server: &ManagedLspServer, method: &str, params: Value) -> 
 
 static EXPANDED_PATH_CACHE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
+#[cfg(any(target_os = "macos", test))]
+fn macos_path_helper_value(output: &str) -> Option<&str> {
+    output.lines().find_map(|line| {
+        line.strip_prefix("PATH=\"")?.strip_suffix("\"; export PATH;")
+    })
+}
+
 fn expanded_path() -> String {
     fn compute() -> String {
+        let current = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = Vec::new();
+
         #[cfg(target_os = "macos")]
         {
             if let Ok(output) = std::process::Command::new("/usr/libexec/path_helper")
@@ -1253,44 +1263,31 @@ fn expanded_path() -> String {
                 .output()
             {
                 let stdout = String::from_utf8_lossy(&output.stdout);
-                if let Some(line) = stdout.lines().find(|l| l.starts_with("PATH=")) {
-                    let shell_path = line
-                        .strip_prefix("PATH=")
-                        .unwrap_or("")
-                        .trim_matches('"')
-                        .trim_matches('\'');
-                    if !shell_path.is_empty() {
-                        let home = std::env::var("HOME").unwrap_or_default();
-                        let expanded: Vec<String> = std::env::split_paths(shell_path)
-                            .map(|p| {
-                                let s = p.to_string_lossy().to_string();
-                                if s.starts_with("~") {
-                                    s.replacen("~", &home, 1)
-                                } else {
-                                    s
-                                }
-                            })
-                            .collect();
-                        let mut result = expanded.join(":");
-                        if let Ok(current) = std::env::var("PATH") {
-                            if !current.is_empty() {
-                                result.push(':');
-                                result.push_str(&current);
-                            }
-                        }
-                        return result;
+                if output.status.success() {
+                    if let Some(value) = macos_path_helper_value(&stdout) {
+                        paths.extend(std::env::split_paths(value).filter(|path| !path.as_os_str().is_empty()));
                     }
                 }
             }
         }
 
-        let current = std::env::var("PATH").unwrap_or_default();
-        let mut paths: Vec<String> = std::env::split_paths(&current)
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
+        for path in std::env::split_paths(&current) {
+            if !path.as_os_str().is_empty() && !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
 
-        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()))
+        {
             let home_path = std::path::Path::new(&home);
+            #[cfg(target_os = "macos")]
+            for path in &mut paths {
+                if let Ok(relative) = path.strip_prefix("~") {
+                    *path = home_path.join(relative);
+                }
+            }
+
             let extras = [
                 home_path.join(".cargo/bin"),
                 home_path.join(".dotnet/tools"),
@@ -1299,26 +1296,24 @@ fn expanded_path() -> String {
                 home_path.join("miniconda3/bin"),
                 home_path.join("anaconda3/bin"),
             ];
-            for extra in &extras {
-                let s = extra.to_string_lossy().to_string();
-                if extra.is_dir() && !paths.contains(&s) && s != home {
-                    paths.push(s);
+            for extra in extras {
+                if extra.is_dir() && !paths.contains(&extra) {
+                    paths.push(extra);
                 }
             }
-            #[cfg(target_os = "macos")]
-            {
-                for prefix in &["/opt/homebrew/bin", "/usr/local/bin"] {
-                    let s = prefix.to_string();
-                    if std::path::Path::new(&s).is_dir() && !paths.contains(&s) {
-                        paths.push(s);
-                    }
-                }
+        }
+
+        #[cfg(target_os = "macos")]
+        for directory in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            let path = PathBuf::from(directory);
+            if path.is_dir() && !paths.contains(&path) {
+                paths.push(path);
             }
         }
 
         std::env::join_paths(&paths)
             .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| current)
+            .unwrap_or_else(|_| current.to_string_lossy().into_owned())
     }
 
     if let Some(cached) = read(&EXPANDED_PATH_CACHE).as_ref() {
@@ -2616,6 +2611,16 @@ mod tests {
     };
 
     static LSP_SMOKE_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+
+    #[test]
+    fn parses_macos_path_helper_shell_assignment() {
+        let output = "PATH=\"/usr/bin:/bin:/Library/Application Support/Tools/bin\"; export PATH;\nMANPATH=\"/usr/share/man:\"; export MANPATH;\n";
+        assert_eq!(
+            super::macos_path_helper_value(output),
+            Some("/usr/bin:/bin:/Library/Application Support/Tools/bin")
+        );
+        assert_eq!(super::macos_path_helper_value("PATH=\"/unterminated"), None);
+    }
 
     fn lsp_smoke_lock() -> std::sync::MutexGuard<'static, ()> {
         LSP_SMOKE_MUTEX

@@ -243,7 +243,6 @@ fn screen_capture_class(name: &CStr) -> Result<&'static AnyClass, String> {
 }
 
 pub(super) fn list_windows() -> Result<Vec<DesktopWindow>, String> {
-    screen_capture_class(c"SCScreenshotManager")?;
     require_screen_recording()?;
     Ok(onscreen_windows()?
         .into_iter()
@@ -283,6 +282,7 @@ pub(super) fn accessible_surface(window: &DesktopWindow) -> Result<[f64; 4], Str
 }
 
 pub(super) fn capture(window: &DesktopWindow) -> Result<CapturedWindow, String> {
+    let manager = screen_capture_class(c"SCScreenshotManager")?;
     require_screen_recording()?;
     current_index(&onscreen_windows()?, window)?;
     let window_number = window
@@ -302,6 +302,7 @@ pub(super) fn capture(window: &DesktopWindow) -> Result<CapturedWindow, String> 
                     // ScreenCaptureKit keeps callback arguments alive for the callback.
                     capture_shareable_window(
                         unsafe { &*content },
+                        manager,
                         window_number,
                         &target,
                         sender.clone(),
@@ -327,6 +328,7 @@ pub(super) fn capture(window: &DesktopWindow) -> Result<CapturedWindow, String> 
 
 fn capture_shareable_window(
     content: &AnyObject,
+    manager: &AnyClass,
     window_number: u32,
     target: &DesktopWindow,
     sender: mpsc::SyncSender<Result<CapturedWindow, String>>,
@@ -362,7 +364,6 @@ fn capture_shareable_window(
 
     let config_class = screen_capture_class(c"SCStreamConfiguration")?;
     let config: Retained<AnyObject> = unsafe { msg_send![config_class, new] };
-    let manager = screen_capture_class(c"SCScreenshotManager")?;
     let block = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
         let result = autoreleasepool(|_| {
             if image.is_null() || !error.is_null() {
