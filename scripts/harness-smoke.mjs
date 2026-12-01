@@ -350,14 +350,19 @@ async function scenarioSessionIdMultiTurn() {
     r2.stdout.includes('purple banana'), r2.stdout.slice(0, 120));
 }
 
+function explicitProviderFixtureEnv() {
+  const home = fs.mkdtempSync(path.join(fixtureRoot, 'explicit-provider-home-'));
+  // The model is configured entirely by flags. Skip vault initialization so
+  // the smoke can exercise the CLI behavior without vault startup latency.
+  const unusedVault = path.join(home, 'unused-vault');
+  fs.writeFileSync(unusedVault, '');
+  return { HOME: home, CODEPAPR_SETTINGS_VAULT_DIR: unusedVault };
+}
+
 function makeNamedSession() {
   const workspace = makeWorkspace({});
   const sessionId = 'named-session';
-  const home = fs.mkdtempSync(path.join(fixtureRoot, 'named-session-home-'));
-  // The model is configured entirely by flags. Skip vault initialization so
-  // the smoke measures project history, including in an unoptimized build.
-  const unusedVault = path.join(home, 'unused-vault');
-  fs.writeFileSync(unusedVault, '');
+  const cliEnv = explicitProviderFixtureEnv();
   const run = async (provider, prompt, name) => {
     const output = path.join(workspace, `${name}.json`);
     const result = await runCli(workspace, [
@@ -365,7 +370,7 @@ function makeNamedSession() {
       '-p', 'openai', '-m', 'mock-model', '--api-key', 'k', '--base-url', provider.url,
       '--timeout-ms', '30000', '--session-id', sessionId, '--result-json', output,
       prompt,
-    ], { HOME: home, CODEPAPR_SETTINGS_VAULT_DIR: unusedVault });
+    ], cliEnv);
     return { ...result, doc: fs.existsSync(output) ? JSON.parse(fs.readFileSync(output, 'utf8')) : null };
   };
   return { workspace, sessionId, run };
@@ -922,17 +927,8 @@ async function scenarioNamedRoleplayMemory() {
   const memory = '# Shared workspace memory\n- workspace-memory-only-fixture\n';
   const ws = makeWorkspace({ '.CodePapr/MEMORY.md': memory });
   const sessionId = 'roleplay-memory-fixture';
-  const rpc = (method, params) => {
-    const host = spawnSync(serverPath, ['-C', ws], {
-      input: `${JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })}\n`,
-      encoding: 'utf8', timeout: 15_000,
-    });
-    if (host.error || host.status !== 0) throw new Error(`Fixture host failed: ${host.error ?? host.stderr}`);
-    const reply = host.stdout.trim().split('\n').map(JSON.parse).find((message) => message.id === 1);
-    if (!reply || reply.error) throw new Error(`Fixture RPC failed: ${JSON.stringify(reply)}`);
-    return reply.result;
-  };
-  rpc('db/saveDesktopSession', {
+  const cliEnv = explicitProviderFixtureEnv();
+  fixtureRpc(ws, 'db/saveDesktopSession', {
     sessionId, expectedRevision: null,
     sessionJson: JSON.stringify({ id: sessionId, name: 'Private scene', provider: 'openai', model: 'mock-model', createdAt: 1 }),
     messagesJson: JSON.stringify([
@@ -946,15 +942,15 @@ async function scenarioNamedRoleplayMemory() {
       'run', '--session-id', sessionId, '-p', 'openai', '-m', 'mock-model', '--api-key', 'k',
       '--base-url', provider.url, '--timeout-ms', '30000', '--tools-preset', 'default',
     ];
-    const first = await runCli(ws, [...args, 'Please remember the fable ending.']);
+    const first = await runCli(ws, [...args, 'Please remember the fable ending.'], cliEnv);
     const request = JSON.stringify(provider.requests[0] ?? {});
     check('CLI continues the story without shared memory or a curator call', first.code === 0
       && provider.requests.length === 1 && request.includes('fable-history-only-fixture')
       && !request.includes('workspace-memory-only-fixture')
       && fs.readFileSync(path.join(ws, '.CodePapr', 'MEMORY.md'), 'utf8') === memory, `code=${first.code}`);
     fs.writeFileSync(path.join(ws, '.CodePapr', 'MEMORY.md'), memory + 'x'.repeat(64_000));
-    const next = await runCli(ws, [...args, 'Continue the fable.']);
-    const rows = JSON.parse(rpc('db/loadSessionSnapshot', { sessionId }).messagesJson);
+    const next = await runCli(ws, [...args, 'Continue the fable.'], cliEnv);
+    const rows = JSON.parse(fixtureRpc(ws, 'db/loadSessionSnapshot', { sessionId }).messagesJson);
     check('fresh CLI retains the private scope and skips the oversized memory read', next.code === 0
       && !next.stderr.includes('project memory could not be read') && provider.requests.length === 2
       && rows.filter((row) => row.role === 'user').at(-1)?.projectMemoryScope === 'roleplay', `code=${next.code}`);
