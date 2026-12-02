@@ -105,7 +105,8 @@ describe('autonomous character activity', () => {
       { url: 'https://example.com/article', title: 'Public update', snippet: 'The public briefing.' },
       { url: 'http://127.0.0.1/admin', title: 'Local', snippet: 'Do not include.' },
     ] });
-    const result = await runCharacterActivity({ ...defaults, allowWeb: true });
+    const progress = vi.fn();
+    const result = await runCharacterActivity({ ...defaults, allowWeb: true, onProgress: progress });
     expect(chat.mock.calls[0]![0].tools?.map((tool) => tool.name)).toEqual(['websearch', 'webfetch']);
     expect(invoke).toHaveBeenCalledOnce();
     expect(invoke).toHaveBeenCalledWith('search_web', expect.objectContaining({ query: 'spaceflight updates', maxResults: 3 }));
@@ -116,6 +117,11 @@ describe('autonomous character activity', () => {
     expect(result.sources).toEqual([{ url: 'https://example.com/article', title: 'Public update' }]);
     expect(result.usage?.totalTokens).toBe(330);
     expect(result.costUsd).toBeNull();
+    expect(progress.mock.calls.map(([event]) => event)).toEqual([
+      { kind: 'model', model: 'role-model' },
+      { kind: 'web', step: { kind: 'search', target: 'spaceflight updates', status: 'succeeded', resultCount: 1 } },
+      { kind: 'model', model: 'role-model' },
+    ]);
   });
 
   it('keeps useful Chinese personality and the latest follow-up while completing a bounded lookup', async () => {

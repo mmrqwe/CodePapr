@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CharacterActivityResult } from '../utils/characterActivityRunner';
+import type { CharacterActivityRunInput, CharacterActivityResult } from '../utils/characterActivityRunner';
 import {
   CHARACTER_ACTIVITY_CLAIM_MS,
   CHARACTER_ACTIVITY_DAILY_TOKEN_LIMIT,
@@ -74,6 +74,21 @@ afterEach(() => {
 });
 
 describe('character activity scheduling', () => {
+  it('preserves observed actions and the original objective when a run fails before a summary', async () => {
+    await store().configure('a', { objective: 'Track release notes', allowWeb: true });
+    await store().start('a');
+    fake.runner.mockImplementationOnce(async ({ onProgress }: CharacterActivityRunInput) => {
+      onProgress?.({ kind: 'model', model: 'release-model' });
+      onProgress?.({ kind: 'web', step: { kind: 'search', target: 'release notes', status: 'failed' } });
+      throw new Error('Temporary provider failure');
+    });
+    await expect(store().runNow('a')).rejects.toThrow('Temporary provider failure');
+    expect(document.activities.a.logs[0]).toMatchObject({
+      status: 'failed', objective: 'Track release notes', model: 'release-model', modelCalls: 1,
+      steps: [{ kind: 'search', target: 'release notes', status: 'failed' }],
+    });
+  });
+
   it('does not dispatch a model when off or before the first automatic deadline', async () => {
     await store().tick();
     await expect(store().runNow('a')).rejects.toThrow();

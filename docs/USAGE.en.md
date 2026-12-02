@@ -302,7 +302,7 @@ Cross-session project memory is a single file in your workspace: **`.CodePapr/ME
 | Delivery | End of turn | Multi-signal: explicit memory intent (“remember / from now on / please remember…”), durable prohibitions (“never use … again”), the Agent's `Memory candidate:` proposal in its final answer, or a verified test/build command. Never in Ask mode; plain modal words (“must / always…”) do not trigger. Plus a budget fallback: at 90% budget the file is condensed even without any signal (see below) |
 | Pre-compaction | Before a compaction commit (turn-end epoch, `/compact`, Goal, mid-loop) | Uses folded project turns. Pending memory writes are canceled when the turn or workspace changes or the 20-second budget expires. |
 
-The curator reads only the user’s text and the assistant’s final answer from the relevant turns. For long messages, it prioritizes an explicit memory request, an assistant proposal, or the conclusion within the same budget. It returns the full file content or `NO_CHANGE`.
+The curator reads only the user’s text and the assistant’s final answer from the relevant turns. For long messages, it prioritizes an explicit memory request, an assistant proposal, or the conclusion within the same budget. After a temporary failure, it can retry from surviving session history, including after a restart. It returns the full file content or `NO_CHANGE`.
 
 **Budget-pressure consolidation** (ADR-017): once the file reaches 90% of the hard cap (~3600 tokens or 108 lines), delivery switches to `consolidate`: merge duplicates, tighten wording, drop outdated or instantly-detectable entries, and land at or under the target (≤3200 tokens / ≤100 lines — output over that line is rejected and not written). The pre-compaction checkpoint uses the same mode under the same condition, including when there is no memory signal. If a consolidation attempt does not land and the file is unchanged, later turns do not retry just because a test command succeeded. An explicit “remember”, a durable prohibition, or the Agent's `Memory candidate:` can break that throttle. After a successful write that is still over the pressure line, the next turn consolidates again.
 
@@ -316,9 +316,11 @@ The curator reads only the user’s text and the assistant’s final answer from
 
 **Panel**: Context inspector → Memory tab. Editor with line/token budget bar, save button, and curator status line (idle / updated / rejected / failed / timed out).
 
-## Computer Use
+## Media and Computer Use
 
-In the Agent composer on Windows or macOS, select **Computer use**, choose a window, and confirm the native prompt. Access lasts up to 10 minutes. Switching conversations, projects, or modes revokes access. You can also select **Stop computer use**. Screenshots or control names may be sent to the selected model.
+Ask the Agent in chat to read or generate an image, transcribe audio, or speak text. Image reading uses the configured vision route. Generation and audio currently use an official OpenAI profile. For transcription, provide the audio file's workspace path. Results appear in chat.
+
+On Windows or macOS, name the app you want the Agent to operate and confirm the native prompt. Access lasts up to 10 minutes and ends when you switch conversations or stop the run. Screenshots or control names may be sent to the selected model.
 
 ## Code Intelligence (lsp / list)
 
@@ -514,7 +516,7 @@ Create, import, and activate AI personas so the Agent speaks to you with a speci
 
 **Activating a character:** Click Enable on the character editor — unsaved edits are saved automatically first. Enable applies to the **current session only**; clicking a name in the list opens it for editing and does not activate it. In an empty session, switching characters replaces the greeting with the new character's first message. Opening the panel selects the character already enabled for this session. The profile is injected into the Session Bootstrap (not ImmutablePrefix), so switching characters does not break the DeepSeek system-prefix cache. Default is a coding persona: the character colors tone while still writing code and using tools. Switch to Roleplay in the character panel for stage-play format. In Ask / Plan modes the character is always injected as a coding persona; the roleplay format only applies in Agent mode. New sessions start with no character.
 
-**Background activity.** Open a saved character's **Background activity** tab to opt in. While CodePapr is open, the character uses the configured model to choose what to do or whether to rest. Set its check interval and daily token limit (10,000,000 by default), optionally allow public web search and reading, then use **Run once**, pause, or review the activity journal from the same tab.
+**Background activity.** Open a saved character's **Background activity** tab to opt in. While CodePapr is open, the character uses the configured model to choose what to do or whether to rest. Set its interval and daily token limit (10,000,000 by default), and optionally allow public web search and reading. Expand a journal entry to see the objective, actions taken, sources, model usage, and reason it stopped.
 
 **Roleplay format convention (roleplay mode only):**
 - `*Asterisk-wrapped text*` → Actions/narration/scene description (not spoken by TTS)

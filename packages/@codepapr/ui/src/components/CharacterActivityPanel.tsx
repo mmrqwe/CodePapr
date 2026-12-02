@@ -17,6 +17,21 @@ type ActivityAction = 'save' | 'start' | 'pause' | 'run' | 'clear';
 const fieldClass = 'w-full rounded-xl border border-line bg-base px-3 py-2 text-sm text-fg focus:border-accent-soft focus:outline-none disabled:opacity-50';
 const buttonClass = 'rounded-xl border border-line px-3 py-2 text-xs font-medium text-fg transition-colors hover:border-accent disabled:opacity-50';
 
+const journalCopy = {
+  en: { actions: 'Actions taken', search: 'Searched', read: 'Read page', results: 'results', model: 'Model', calls: 'calls',
+    usage: 'Tokens', input: 'input', output: 'output', duration: 'Duration', automatic: 'Chosen by the character', unknownUsage: 'Usage unavailable',
+    stop: { allowance: 'Run allowance reached', paused: 'Paused by the user', timeout: 'Time limit reached',
+      'authorization-changed': 'Activity authorization changed', interrupted: 'Run interrupted' } },
+  'zh-CN': { actions: '实际操作', search: '搜索', read: '读取网页', results: '条结果', model: '模型', calls: '次调用',
+    usage: '令牌', input: '输入', output: '输出', duration: '耗时', automatic: '由角色自行决定', unknownUsage: '服务未返回用量',
+    stop: { allowance: '达到本轮用量上限', paused: '用户暂停', timeout: '达到本轮时间上限',
+      'authorization-changed': '活动授权已变更', interrupted: '本轮中断' } },
+  'zh-TW': { actions: '實際操作', search: '搜尋', read: '讀取網頁', results: '筆結果', model: '模型', calls: '次呼叫',
+    usage: '權杖', input: '輸入', output: '輸出', duration: '耗時', automatic: '由角色自行決定', unknownUsage: '服務未回傳用量',
+    stop: { allowance: '達到本輪用量上限', paused: '使用者暫停', timeout: '達到本輪時間上限',
+      'authorization-changed': '活動授權已變更', interrupted: '本輪中斷' } },
+};
+
 function publicSourceUrl(value: string): string | null {
   try {
     const url = new URL(value);
@@ -30,6 +45,7 @@ function publicSourceUrl(value: string): string | null {
 
 export function CharacterActivityPanel({ characterId, lang }: { characterId: string; lang?: Lang }) {
   const t = getTranslation(lang);
+  const journal = journalCopy[lang ?? 'zh-CN'];
   const activity = useCharacterActivityStore((state) => state.activities[characterId]);
   const loaded = useCharacterActivityStore((state) => state.loaded);
   const storeError = useCharacterActivityStore((state) => state.error);
@@ -83,6 +99,7 @@ export function CharacterActivityPanel({ characterId, lang }: { characterId: str
     'budget-exhausted': t.characterActivityBudgetStatus,
   };
   const number = new Intl.NumberFormat(lang ?? 'zh-CN');
+  const seconds = new Intl.NumberFormat(lang ?? 'zh-CN', { style: 'unit', unit: 'second', maximumFractionDigits: 1 });
   const date = new Intl.DateTimeFormat(lang ?? 'zh-CN', { dateStyle: 'short', timeStyle: 'short' });
   const displayTime = (timestamp?: number | null) => timestamp != null && Number.isFinite(timestamp) ? date.format(timestamp) : '—';
 
@@ -203,6 +220,30 @@ export function CharacterActivityPanel({ characterId, lang }: { characterId: str
                 </summary>
                 {entry.summary && <p className="mt-2 select-text whitespace-pre-wrap break-words text-sm text-fg">{entry.summary}</p>}
                 {entry.error && <p className="mt-2 select-text whitespace-pre-wrap break-words text-sm text-danger">{entry.error}</p>}
+                {entry.stopReason && <p className="mt-2 text-xs text-fg-muted">{journal.stop[entry.stopReason]}</p>}
+                <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs text-fg-muted">
+                  {(entry.objective || entry.modelCalls !== undefined) && <>
+                    <dt>{t.characterActivityObjective}</dt><dd className="break-words">{entry.objective || journal.automatic}</dd>
+                  </>}
+                  {entry.model && <><dt>{journal.model}</dt><dd className="break-words">{entry.model}
+                    {entry.modelCalls === undefined ? '' : ` · ${number.format(entry.modelCalls)} ${journal.calls}`}</dd></>}
+                  {entry.finishedAt !== null && <><dt>{journal.duration}</dt>
+                    <dd>{seconds.format(Math.max(0, entry.finishedAt - entry.startedAt) / 1_000)}</dd></>}
+                  {entry.inputTokens !== undefined && entry.outputTokens !== undefined ? <>
+                    <dt>{journal.usage}</dt><dd>{journal.input} {number.format(entry.inputTokens)} · {journal.output} {number.format(entry.outputTokens)}</dd>
+                  </> : Boolean(entry.modelCalls) && <><dt>{journal.usage}</dt><dd>{journal.unknownUsage}</dd></>}
+                </dl>
+                {entry.steps?.length ? <div className="mt-2 text-xs text-fg-muted">
+                  <p className="font-medium">{journal.actions}</p>
+                  <ul className="mt-1 space-y-1">
+                    {entry.steps.map((step, stepIndex) => (
+                      <li key={`${entry.id}-${stepIndex}`} className="break-words">
+                        {journal[step.kind]}{step.target ? ` · ${step.target}` : ''} · {statusText[step.status]}
+                        {step.resultCount === undefined ? '' : ` · ${number.format(step.resultCount)} ${journal.results}`}
+                      </li>
+                    ))}
+                  </ul>
+                </div> : null}
                 {entry.followUp && (
                   <div className="mt-2 text-xs text-fg-muted">
                     <p className="font-medium">{t.characterActivityFollowUp}</p>

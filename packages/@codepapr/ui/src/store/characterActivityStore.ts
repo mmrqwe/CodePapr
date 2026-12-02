@@ -21,6 +21,7 @@ import {
   configuredActivityCount,
   limitedText,
   newActivity,
+  normalizeActivitySteps,
   normalizeSources,
   readActivityDocument,
   validId,
@@ -32,6 +33,7 @@ import {
   type CharacterActivity,
   type CharacterActivityConfig,
   type CharacterActivityLog,
+  type CharacterActivityStep,
 } from './characterActivityState';
 
 export {
@@ -221,7 +223,7 @@ function finishExpiredClaim(document: ActivityDocument, now: number): ActivityDo
   return withActivity(cleared, claim.characterId, withLog({
     ...activity, status: activity.enabled ? 'interrupted' : 'paused', lastRunAt: now,
     nextRunAt: activity.enabled ? now + activity.intervalMinutes * MINUTE_MS : null,
-  }, { ...log, status: 'interrupted', finishedAt: now }));
+  }, { ...log, status: 'interrupted', finishedAt: now, stopReason: 'interrupted' }));
 }
 
 async function claimRun(
@@ -257,7 +259,8 @@ async function claimRun(
       const claim = { id: generateUUID(), characterId, day: budget.day, expiresAt: now + CHARACTER_ACTIVITY_CLAIM_MS };
       run.characterId = characterId;
       run.allowWeb = activity.allowWeb;
-      const log: CharacterActivityLog = { id: claim.id, trigger: id ? 'manual' : 'scheduled', status: 'running', startedAt: now, finishedAt: null };
+      const log: CharacterActivityLog = { id: claim.id, trigger: id ? 'manual' : 'scheduled', status: 'running',
+        startedAt: now, finishedAt: null, objective: activity.objective || undefined };
       return {
         document: withActivity({ ...document, claim }, characterId, withLog({
           ...activity, status: 'running', nextRunAt: now + activity.intervalMinutes * MINUTE_MS,
@@ -275,11 +278,19 @@ async function claimRun(
 interface RunOutcome {
   result?: CharacterActivityResult;
   interrupted?: boolean;
+  timedOut?: boolean;
   notDispatched?: boolean;
   error?: string;
 }
 
-async function finishRun(claim: ActivityClaim, outcome: RunOutcome, roleExists: boolean): Promise<void> {
+interface RunTrace {
+  objective?: string;
+  model?: string;
+  modelCalls: number;
+  steps: CharacterActivityStep[];
+}
+
+async function finishRun(claim: ActivityClaim, outcome: RunOutcome, roleExists: boolean, trace: RunTrace): Promise<void> {
   await transact((document) => {
     if (document.claim?.id !== claim.id) return null;
     if (document.claim.removed) return { document: withoutActivity(document, claim.characterId), value: undefined };
@@ -293,6 +304,10 @@ async function finishRun(claim: ActivityClaim, outcome: RunOutcome, roleExists: 
     const result = active ? outcome.result : undefined;
     const status = result ? result.status === 'resting' ? 'resting' : 'succeeded'
       : outcome.interrupted || !active ? 'interrupted' : 'failed';
+    const stopReason = status !== 'interrupted' ? result?.stopReason
+      : !enabled ? 'paused'
+      : document.claim.revoked || !featureEnabled() ? 'authorization-changed'
+      : outcome.timedOut ? 'timeout' : 'interrupted';
     const usage = outcome.result?.usage;
     const trustedTotal = usage && validTokenCount(usage.totalTokens) && usage.calls > 0
       && validTokenCount(usage.inputTokens) && validTokenCount(usage.outputTokens)
@@ -316,6 +331,10 @@ async function finishRun(claim: ActivityClaim, outcome: RunOutcome, roleExists: 
       followUp: result ? followUp || null : activity.followUp,
     }, {
       ...pending, status, finishedAt: now, summary: summary || undefined, followUp: followUp || undefined,
+      objective: trace.objective ?? pending.objective,
+      model: limitedText(trace.model, 160) || undefined,
+      modelCalls: trace.modelCalls,
+      steps: normalizeActivitySteps(trace.steps), stopReason,
       sources: normalizeSources(result?.sources), error: status === 'failed' ? outcome.error : undefined,
       inputTokens: usage?.inputTokens, outputTokens: usage?.outputTokens, costUsd: result?.costUsd,
     })), value: undefined };
@@ -330,7 +349,7 @@ async function runWithDeadline(run: LocalRun, work: () => Promise<CharacterActiv
     rejectAbort = () => reject(signal.reason);
     signal.addEventListener('abort', rejectAbort, { once: true });
   });
-  const timeout = setTimeout(() => run.controller.abort(new Error('Character activity timed out')), CHARACTER_ACTIVITY_RUN_TIMEOUT_MS);
+  const timeout = setTimeout(() => run.controller.abort(new DOMException('Character activity timed out', 'TimeoutError')), CHARACTER_ACTIVITY_RUN_TIMEOUT_MS);
   try {
     return await Promise.race([work(), cancelled]);
   } finally {
@@ -345,6 +364,7 @@ async function performRun(run: LocalRun, id?: string): Promise<void> {
   if (!claim) return;
   run.claim = claim;
   let outcome: RunOutcome = { interrupted: true, notDispatched: true };
+  const trace: RunTrace = { modelCalls: 0, steps: [] };
   let character: CharacterProfile | undefined;
   let activity: CharacterActivity | undefined;
   if (featureEnabled() && !run.controller.signal.aborted) {
@@ -363,6 +383,7 @@ async function performRun(run: LocalRun, id?: string): Promise<void> {
   if (character && activity?.enabled && featureEnabled() && !run.controller.signal.aborted
     && claim.expiresAt - Date.now() >= CHARACTER_ACTIVITY_RUN_TIMEOUT_MS) {
     const { objective, allowWeb } = activity;
+    trace.objective = objective || undefined;
     run.allowWeb = allowWeb;
     const history = activity.logs.flatMap((log) => (log.status === 'succeeded' || log.status === 'resting')
       && log.summary && log.finishedAt !== null
@@ -373,16 +394,25 @@ async function performRun(run: LocalRun, id?: string): Promise<void> {
         objective, allowWeb, signal: run.controller.signal,
         maxInputTokens: CHARACTER_ACTIVITY_MAX_INPUT_TOKENS, maxOutputTokens: CHARACTER_ACTIVITY_MAX_OUTPUT_TOKENS,
         maxTotalTokens: CHARACTER_ACTIVITY_MAX_RUN_TOKENS, maxWallClockMs: CHARACTER_ACTIVITY_RUN_TIMEOUT_MS,
+        onProgress: (event) => {
+          if (event.kind === 'model') {
+            trace.model = event.model;
+            trace.modelCalls++;
+          } else {
+            trace.steps.push(event.step);
+          }
+        },
       }));
       outcome = run.controller.signal.aborted ? { interrupted: true } : { result };
     } catch (error) {
-      const interrupted = error instanceof DOMException && error.name === 'AbortError';
-      outcome = { interrupted, error: limitedText(errorMessage(error), 160) };
+      const timedOut = error instanceof DOMException && error.name === 'TimeoutError';
+      const interrupted = timedOut || run.controller.signal.aborted || (error instanceof DOMException && error.name === 'AbortError');
+      outcome = { interrupted, timedOut, error: limitedText(errorMessage(error), 160) };
     }
   }
   const roleExists = outcome.result ? await loadRoles().then((fresh) => fresh.has(claim.characterId), () => false) : true;
   const finalOutcome = run.controller.signal.aborted && outcome.result ? { interrupted: true } : outcome;
-  await finishRun(claim, finalOutcome, roleExists);
+  await finishRun(claim, finalOutcome, roleExists, trace);
   if (id && outcome.error && !outcome.interrupted) throw new Error(outcome.error);
 }
 

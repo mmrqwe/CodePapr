@@ -1,14 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
-import { OpenAIMediaClient } from '../src/media/OpenAIMediaClient';
+import { OpenAIMediaProvider } from '../src/media/OpenAIMediaProvider';
 
 const API_KEY = 'sk-media-test-key';
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXMgAAAAASUVORK5CYII=';
 const MP3_BYTES = Uint8Array.of(0x49, 0x44, 0x33, 0x04, 0x00);
 
-describe('OpenAIMediaClient', () => {
+describe('OpenAIMediaProvider', () => {
   it('generates one low-quality PNG from inline data at the official endpoint', async () => {
     const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ data: [{ b64_json: PNG }] }));
-    const media = new OpenAIMediaClient({ apiKey: API_KEY, fetchFn });
+    const media = new OpenAIMediaProvider({ apiKey: API_KEY, fetchFn });
 
     const image = await media.generateImage('A paper kite');
 
@@ -40,7 +40,7 @@ describe('OpenAIMediaClient', () => {
     const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
       data: [{ url: 'https://example.test/image.png' }],
     }));
-    const media = new OpenAIMediaClient({ apiKey: API_KEY, fetchFn });
+    const media = new OpenAIMediaProvider({ apiKey: API_KEY, fetchFn });
 
     await expect(media.generateImage('A paper kite')).rejects.toThrow('requested media data');
     expect(fetchFn).toHaveBeenCalledTimes(1);
@@ -50,7 +50,7 @@ describe('OpenAIMediaClient', () => {
     const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(new Response(MP3_BYTES, {
       headers: { 'Content-Type': 'application/octet-stream' },
     }));
-    const media = new OpenAIMediaClient({ apiKey: API_KEY, fetchFn });
+    const media = new OpenAIMediaProvider({ apiKey: API_KEY, fetchFn });
 
     const speech = await media.synthesizeSpeech('Hello');
 
@@ -78,14 +78,14 @@ describe('OpenAIMediaClient', () => {
       expect(new Uint8Array(await uploaded.arrayBuffer())).toEqual(MP3_BYTES);
       return Response.json({ text: 'This is the transcript.' });
     });
-    const media = new OpenAIMediaClient({ apiKey: API_KEY, fetchFn });
+    const media = new OpenAIMediaProvider({ apiKey: API_KEY, fetchFn });
 
     await expect(media.transcribeAudio(file)).resolves.toBe('This is the transcript.');
   });
 
   it('reports HTTP status without returning a credential or provider body', async () => {
     const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(new Response(`Rejected ${API_KEY}`, { status: 401 }));
-    const media = new OpenAIMediaClient({ apiKey: API_KEY, fetchFn });
+    const media = new OpenAIMediaProvider({ apiKey: API_KEY, fetchFn });
 
     await expect(media.synthesizeSpeech('Hello')).rejects.toMatchObject({
       status: 401,
@@ -104,7 +104,7 @@ describe('OpenAIMediaClient', () => {
           message: { audio: { data: btoa('ID3\u0004\u0000'), transcript: 'Blue square' } },
         }],
       }));
-    const media = new OpenAIMediaClient({ apiKey: API_KEY, fetchFn });
+    const media = new OpenAIMediaProvider({ apiKey: API_KEY, fetchFn });
 
     const speech = await media.synthesizeSpeech('Blue square.');
 
@@ -133,7 +133,7 @@ describe('OpenAIMediaClient', () => {
 
   it.each([403, 429, 500])('does not fall back when legacy speech returns HTTP %s', async (status) => {
     const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status }));
-    const media = new OpenAIMediaClient({ apiKey: API_KEY, fetchFn });
+    const media = new OpenAIMediaProvider({ apiKey: API_KEY, fetchFn });
 
     await expect(media.synthesizeSpeech('Blue square.')).rejects.toMatchObject({ status });
     expect(fetchFn).toHaveBeenCalledTimes(1);
@@ -153,7 +153,7 @@ describe('OpenAIMediaClient', () => {
           message: { audio: { data: btoa('ID3\u0004\u0000'), transcript } },
         }],
       }));
-    const media = new OpenAIMediaClient({ apiKey: API_KEY, fetchFn });
+    const media = new OpenAIMediaProvider({ apiKey: API_KEY, fetchFn });
 
     await expect(media.synthesizeSpeech(text)).rejects.toThrow('requested media data');
     expect(fetchFn).toHaveBeenCalledTimes(2);
@@ -161,7 +161,7 @@ describe('OpenAIMediaClient', () => {
 
   it('avoids dispatch when the user cancelled and cancels an in-flight request', async () => {
     const fetchFn = vi.fn<typeof fetch>().mockImplementation(() => new Promise(() => undefined));
-    const media = new OpenAIMediaClient({ apiKey: API_KEY, fetchFn });
+    const media = new OpenAIMediaProvider({ apiKey: API_KEY, fetchFn });
     const controller = new AbortController();
     const request = media.generateImage('A kite', controller.signal);
     const cancelled = expect(request).rejects.toMatchObject({ name: 'AbortError' });
@@ -180,7 +180,7 @@ describe('OpenAIMediaClient', () => {
       const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(new Response(new ReadableStream(), {
         headers: { 'Content-Type': 'audio/mpeg' },
       }));
-      const media = new OpenAIMediaClient({ apiKey: API_KEY, fetchFn, timeoutMs: 10 });
+      const media = new OpenAIMediaProvider({ apiKey: API_KEY, fetchFn, timeoutMs: 10 });
       const timedOut = expect(media.synthesizeSpeech('Hello')).rejects.toMatchObject({ name: 'TimeoutError' });
 
       await vi.advanceTimersByTimeAsync(10);

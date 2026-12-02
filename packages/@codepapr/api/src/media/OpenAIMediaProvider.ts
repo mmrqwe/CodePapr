@@ -1,4 +1,5 @@
 import { getGlobalFetchFn, ProviderRequestError } from '../providers/ILLMProvider';
+import type { MediaProvider } from './MediaProvider';
 
 const OPENAI_API_BASE = 'https://api.openai.com/v1';
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -14,7 +15,7 @@ export const OPENAI_MEDIA_MODELS = {
   transcription: 'gpt-transcribe',
 } as const;
 
-export interface OpenAIMediaClientOptions {
+export interface OpenAIMediaProviderOptions {
   apiKey: string;
   fetchFn?: typeof globalThis.fetch;
   timeoutMs?: number;
@@ -30,12 +31,12 @@ function normalizeTranscript(text: string): string {
 }
 
 /** Desktop media requests use the official OpenAI API, independent of the chat provider. */
-export class OpenAIMediaClient {
+export class OpenAIMediaProvider implements MediaProvider {
   readonly #apiKey: string;
   private readonly fetchFn?: typeof globalThis.fetch;
   private readonly timeoutMs: number;
 
-  constructor({ apiKey, fetchFn, timeoutMs = DEFAULT_TIMEOUT_MS }: OpenAIMediaClientOptions) {
+  constructor({ apiKey, fetchFn, timeoutMs = DEFAULT_TIMEOUT_MS }: OpenAIMediaProviderOptions) {
     this.#apiKey = apiKey.trim();
     if (!this.#apiKey) throw new Error('An OpenAI API key is required');
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('A positive media timeout is required');

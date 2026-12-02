@@ -65,6 +65,43 @@ beforeEach(() => {
   clearCuratorOutcomes();
 });
 
+it.each(['turn', 'compact'] as const)('retries a failed %s from archived source IDs after a restart', async (trigger) => {
+  const workspacePath = '/retry-after-restart';
+  const source = foldedTurn('記住專案約定：部署使用 4300 埠。', '已確認專案部署埠。');
+  const complete = { kind: 'complete', ids: ['a'.repeat(64)] };
+  let persisted = false;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command !== 'project_memory_retry' || args.workspacePath !== workspacePath) return null;
+    const request = args.request as { kind: string };
+    if (request.kind === 'defer') persisted = true;
+    if (request.kind === 'complete') persisted = false;
+    return request.kind === 'load' && persisted ? [{ id: complete.ids[0], trigger, messages: source }] : [];
+  });
+  runMemoryCuratorMock.mockResolvedValueOnce({ kind: 'failed', message: 'Temporary provider failure' });
+  if (trigger === 'turn') {
+    await runDeliveryCuratorForTurn({ workspacePath, sessionId: 'original', settings, turnMessages: source });
+  } else {
+    await runPreCompactCurator({ workspacePath, sessionId: 'original', settings, foldedMessages: source });
+  }
+  expect(invokeMock).toHaveBeenCalledWith('project_memory_retry', {
+    workspacePath, request: { kind: 'defer', source: {
+      sessionId: 'original', startMessageId: 'u1', endMessageId: 'a1', trigger,
+    } },
+  });
+
+  clearCuratorOutcomes();
+  const routine = { sessionId: 'new-session', settings, turnMessages: [userMsg('next', '查看按鈕')] };
+  await runDeliveryCuratorForTurn({ ...routine, workspacePath: '/another-project' });
+  expect(runMemoryCuratorMock).toHaveBeenCalledTimes(1);
+  await runDeliveryCuratorForTurn({ ...routine, workspacePath });
+  expect(runMemoryCuratorMock).toHaveBeenLastCalledWith(expect.objectContaining({
+    material: expect.stringContaining('部署使用 4300 埠'),
+  }));
+  expect(invokeMock).toHaveBeenCalledWith('project_memory_retry', { workspacePath, request: complete });
+  await runDeliveryCuratorForTurn({ ...routine, workspacePath });
+  expect(runMemoryCuratorMock).toHaveBeenCalledTimes(2);
+});
+
 describe('交付卡点（多信号门）', () => {
   it('does not read or curate a roleplay turn, even at the pressure limit', async () => {
     getMemoryMdPressureMock.mockReturnValue({ tokens: 3900, lines: 110, overPressure: true });

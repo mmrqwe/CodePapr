@@ -1,10 +1,117 @@
 #![forbid(unsafe_code)]
 
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use codepapr_core::shared::home_dir;
+use codepapr_core::shared::{
+    canonical_workspace, home_dir, normalize_relative_path, path_is_same, path_is_same_or_child,
+    run_blocking_workspace_task,
+};
 use tauri_plugin_dialog::DialogExt;
+
+const MAX_AGENT_AUDIO_BYTES: usize = 25_000_000;
+const AGENT_MEDIA_DIR: &str = ".CodePapr/agent-media";
+
+#[tauri::command]
+pub async fn read_agent_audio(
+    workspace_path: String,
+    relative_path: String,
+) -> Result<serde_json::Value, String> {
+    run_blocking_workspace_task(move || read_agent_audio_at(&workspace_path, &relative_path)).await
+}
+
+fn read_agent_audio_at(
+    workspace_path: &str,
+    relative_path: &str,
+) -> Result<serde_json::Value, String> {
+    let workspace = canonical_workspace(workspace_path)?;
+    let relative = normalize_relative_path(Some(relative_path))?;
+    let target = workspace
+        .join(relative)
+        .canonicalize()
+        .map_err(|_| "Audio file is unavailable")?;
+    if !path_is_same_or_child(&target, &workspace) || !target.is_file() {
+        return Err("Choose an audio file inside the workspace".into());
+    }
+    let media_type = match target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("mp3" | "mpga" | "mpeg") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("m4a" | "mp4") => "audio/mp4",
+        Some("ogg") => "audio/ogg",
+        Some("flac") => "audio/flac",
+        Some("webm") => "audio/webm",
+        _ => return Err("Unsupported audio format".into()),
+    };
+    let mut bytes = Vec::new();
+    std::fs::File::open(&target)
+        .map_err(|_| "Audio file is unavailable")?
+        .take((MAX_AGENT_AUDIO_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Could not read the audio file")?;
+    if bytes.is_empty() || bytes.len() > MAX_AGENT_AUDIO_BYTES {
+        return Err("Audio must be nonempty and at most 25 MB".into());
+    }
+    Ok(serde_json::json!({
+        "fileName": target.file_name().and_then(|name| name.to_str()).ok_or("Invalid audio filename")?,
+        "mediaType": media_type,
+        "data": STANDARD.encode(bytes),
+    }))
+}
+
+#[tauri::command]
+pub async fn save_agent_audio(workspace_path: String, data: String) -> Result<String, String> {
+    run_blocking_workspace_task(move || save_agent_audio_at(&workspace_path, &data)).await
+}
+
+fn save_agent_audio_at(workspace_path: &str, data: &str) -> Result<String, String> {
+    if data.len() > MAX_AGENT_AUDIO_BYTES.div_ceil(3) * 4 {
+        return Err("Audio is too large".into());
+    }
+    let bytes = STANDARD.decode(data).map_err(|_| "Invalid audio data")?;
+    if bytes.len() > MAX_AGENT_AUDIO_BYTES || !is_mp3(&bytes) {
+        return Err("Expected MP3 audio under 25 MB".into());
+    }
+    let workspace = canonical_workspace(workspace_path)?;
+    let mut directory = workspace;
+    for segment in [".CodePapr", "agent-media"] {
+        let child = directory.join(segment);
+        match std::fs::create_dir(&child) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("Could not create media directory: {error}")),
+        }
+        let resolved = child
+            .canonicalize()
+            .map_err(|_| "Media directory is unavailable")?;
+        if !resolved.is_dir() || !path_is_same(&resolved, &child) {
+            return Err("Media directory cannot be redirected".into());
+        }
+        directory = resolved;
+    }
+    let file_name = format!("{}.mp3", hex::encode(rand::random::<[u8; 16]>()));
+    let target = directory.join(&file_name);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .map_err(|_| "Could not create media file")?;
+    if file.write_all(&bytes).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(target);
+        return Err("Could not write the media file".into());
+    }
+    Ok(format!("{AGENT_MEDIA_DIR}/{file_name}"))
+}
+
+fn is_mp3(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"ID3") || matches!(bytes, [0xff, second, ..] if second & 0xe0 == 0xe0)
+}
 
 /// 把文本内容写入用户在保存对话框中选择的路径（主题 JSON 等导出用途）。
 ///
@@ -40,12 +147,7 @@ pub async fn export_media_file(
     let bytes = STANDARD.decode(content).map_err(|_| "Invalid media data")?;
     let (extension, file_name) = match kind.as_str() {
         "image" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => ("png", "openai-image.png"),
-        "speech"
-            if bytes.starts_with(b"ID3")
-                || matches!(bytes.as_slice(), [0xff, second, ..] if second & 0xe0 == 0xe0) =>
-        {
-            ("mp3", "openai-speech.mp3")
-        }
+        "speech" if is_mp3(&bytes) => ("mp3", "agent-speech.mp3"),
         _ => return Err("Invalid media format".into()),
     };
 

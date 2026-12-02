@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::shared::{canonical_workspace, home_dir, unix_millis};
 
 mod character_voices;
+pub mod project_memory_retry;
 mod session_characters;
 mod session_context;
 pub use character_voices::{load_character_voice_roster, with_character_voice_roster, CharacterVoiceRoster};

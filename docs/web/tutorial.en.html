@@ -1015,7 +1015,7 @@ After the change, at least run verification for the affected scope; if no narrow
         </ol>
 
         <h3 id="character-background-activity" style="scroll-margin-top:72px">Background activity</h3>
-        <p>Open a saved character's <strong>Background activity</strong> tab to opt in. While CodePapr is open, the character uses the configured model to choose what to do or whether to rest. Set its check interval and daily token limit (10,000,000 by default), optionally allow public web search and reading, and use <strong>Run once</strong>, pause, or review the activity journal from the same tab.</p>
+        <p>Open a saved character's <strong>Background activity</strong> tab to opt in. While CodePapr is open, the character uses the configured model and can optionally consult public pages. Expand a journal entry for the objective, actions, sources, model usage, and stop reason. The daily token limit is editable and defaults to 10,000,000.</p>
 
         <h3>Importing Character Cards (CCv3 / SillyTavern Compatible)</h3>
         <p>CodePapr is compatible with the chara-card-v3 specification and can import characters from other tools:</p>
@@ -2239,7 +2239,8 @@ First locate the statistics aggregation logic, then make a minimal fix, and fina
         </p>
 
         <h3>7. How to use local models</h3>
-        <p>In settings, you can connect to a local model provider (OpenAI-compatible endpoint) for offline or private deployment scenarios. With supported models, you can paste or drag images directly into the chat box as input.</p>
+        <p>In settings, you can connect to a local model provider (OpenAI-compatible endpoint) for offline or private deployment scenarios. With supported models, paste or drag images directly into chat. Ask the Agent to generate an image, transcribe audio, or speak text. The <code>media</code> tool currently uses an official OpenAI profile.</p>
+        <p>On Windows or macOS, name the app you want the Agent to operate. Confirm the native window prompt to let the Agent proceed through <code>computer_use</code>.</p>
 
         <h3>8. Why does a popup appear when reading certain absolute paths</h3>
         <p>This is the desktop's external path permission mechanism. When the Agent attempts to read or list absolute paths outside the project, it requests your explicit authorization to ensure system files are not accessed without permission.</p>

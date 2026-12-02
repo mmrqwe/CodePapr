@@ -4,8 +4,8 @@ use std::{
     io::{BufRead, BufReader},
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
-    process::{Child, ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -17,7 +17,7 @@ const HEALTH_CHECK_INTERVAL_MS: u64 = 500;
 const LOG_BUFFER_MAX_LINES: usize = 1000;
 
 pub(crate) struct GptSovitsServer {
-    child: Option<Arc<Mutex<Option<Child>>>>,
+    process: Arc<ServerProcess>,
     python_path: Option<String>,
     api_path: PathBuf,
     address: Option<SocketAddrV4>,
@@ -31,6 +31,57 @@ pub(crate) struct GptSovitsServer {
     half_precision: bool,
 }
 
+/// The pending start and the ready server share this process slot. Stop can
+/// cancel the spawn or take the child even while startup is waiting for HTTP.
+#[derive(Default)]
+pub(super) struct ServerProcess {
+    cancelled: AtomicBool,
+    child: Mutex<Option<Child>>,
+}
+
+impl ServerProcess {
+    pub(super) fn check_active(&self) -> Result<(), String> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err("TTS server startup was cancelled".to_string());
+        }
+        Ok(())
+    }
+
+    fn launch(&self, cmd: &mut Command) -> Result<(Option<ChildStdout>, Option<ChildStderr>), String> {
+        let mut slot = self.child.lock().map_err(|_| "Could not lock the TTS server process")?;
+        self.check_active()?;
+        if slot.is_some() {
+            return Err("TTS server is already running".to_string());
+        }
+        let mut child = cmd.spawn()
+            .map_err(|e| format!("Failed to start GPT-SoVITS server: {e}"))?;
+        let output = (child.stdout.take(), child.stderr.take());
+        *slot = Some(child);
+        Ok(output)
+    }
+
+    pub(super) fn cancel(&self) -> Result<(), String> {
+        self.cancelled.store(true, Ordering::Release);
+        self.stop_child()
+    }
+
+    fn stop_child(&self) -> Result<(), String> {
+        let child = self.child.lock().map_err(|_| "Could not lock the TTS server process")?.take();
+        if let Some(child) = child {
+            reap_child(child);
+        }
+        Ok(())
+    }
+
+    fn try_wait(&self) -> Result<Option<ExitStatus>, String> {
+        self.check_active()?;
+        let mut child = self.child.lock().map_err(|_| "Could not lock the TTS server process")?;
+        child.as_mut().ok_or("TTS server process has been stopped")?
+            .try_wait()
+            .map_err(|e| format!("Could not check the TTS server process: {e}"))
+    }
+}
+
 /// Model version preference for server startup.
 /// `"v4"` loads the v4 pretrained SoVITS + s1v3 GPT (default, recommended).
 /// `"v1"` loads the legacy v1 pretrained models.
@@ -39,9 +90,9 @@ pub(crate) const MODEL_VERSION_V4: &str = "v4";
 pub(crate) const MODEL_VERSION_V1: &str = "v1";
 
 impl GptSovitsServer {
-    pub(crate) fn new(api_path: PathBuf) -> Self {
+    pub(super) fn new(api_path: PathBuf, process: Arc<ServerProcess>) -> Self {
         Self {
-            child: None,
+            process,
             python_path: None,
             api_path,
             address: None,
@@ -65,14 +116,16 @@ impl GptSovitsServer {
         self.address
     }
 
+    pub(super) fn default_v4_model_path(&self) -> PathBuf {
+        self.api_path.join("GPT_SoVITS/pretrained_models/gsv-v4-pretrained/s2Gv4.pth")
+    }
+
     pub(crate) fn gpu_backend(&self) -> Option<&'static str> {
         self.gpu_backend
     }
 
     pub(crate) fn start(&mut self, app_handle: Option<AppHandle>, device: &str, model_version: &str) -> Result<SocketAddrV4, String> {
-        if self.child.is_some() {
-            return Err("TTS server is already running".to_string());
-        }
+        self.process.check_active()?;
 
         let python = self.detect_python()?;
         self.python_path = Some(python.clone());
@@ -162,8 +215,7 @@ impl GptSovitsServer {
             }
         }
 
-        let mut child = cmd.spawn()
-            .map_err(|e| format!("Failed to start GPT-SoVITS server: {e}"))?;
+        let (stdout, stderr) = self.process.launch(&mut cmd)?;
 
         // Reset log buffer for the new process.
         if let Ok(mut buf) = self.log_buffer.lock() {
@@ -173,15 +225,13 @@ impl GptSovitsServer {
 
         // Spawn reader threads that pump stdout & stderr into a shared buffer
         // and emit each line as a `tts-server-log` event.
-        if let Some(stdout) = child.stdout.take() {
+        if let Some(stdout) = stdout {
             spawn_log_reader(stdout, "stdout", self.log_buffer.clone(), app_handle.clone());
         }
-        if let Some(stderr) = child.stderr.take() {
+        if let Some(stderr) = stderr {
             spawn_log_reader(stderr, "stderr", self.log_buffer.clone(), app_handle.clone());
         }
 
-        let child_arc = Arc::new(Mutex::new(Some(child)));
-        self.child = Some(Arc::clone(&child_arc));
         let address = self.wait_healthy(HEALTH_CHECK_TIMEOUT_SECS)?;
         self.address = Some(address);
         self.gpu_backend = match device {
@@ -195,78 +245,15 @@ impl GptSovitsServer {
         // GPT-SoVITS logs lines like "INFO:     模型版本: v4" and "INFO:     半精: True".
         self.parse_startup_info();
 
-        // Watchdog: poll the child process directly via try_wait so PID
-        // reuse cannot cause false-alive detection.
-        if let Some(app) = app_handle {
-            let watchdog_child = Arc::clone(&child_arc);
-            std::thread::spawn(move || {
-                loop {
-                    std::thread::sleep(Duration::from_secs(2));
-                    let exited = match watchdog_child.lock() {
-                        // None = 已被 stop() 交给收割线程
-                        Ok(mut c) => c.as_mut().map_or(true, |c| c.try_wait().is_ok_and(|s| s.is_some())),
-                        Err(_) => true,
-                    };
-                    if exited {
-                        let _ = app.emit("tts-server-stopped", ());
-                        break;
-                    }
-                }
-            });
-        }
-
         Ok(address)
     }
 
     pub(crate) fn stop(&mut self) -> Result<(), String> {
         self.running = false;
         self.gpu_backend = None;
-        if let Some(address) = self.address.take() {
-            super::ws::disconnect(address);
-        }
-        let child_arc = match self.child.take() {
-            Some(c) => c,
-            None => return Ok(()),
-        };
-
-        // 从互斥体中取出 Child（Option），kill/收割完成后锁立即释放；
-        // 旧实现整个等待过程持锁，watchdog 线程（每 2s 锁一次）一并卡死。
-        let mut child = match child_arc.lock() {
-            Ok(mut c) => c.take(),
-            Err(_) => {
-                self.python_path = None;
-                return Ok(());
-            }
-        };
-
-        let Some(child_ref) = child.as_mut() else {
-            self.python_path = None;
-            return Ok(());
-        };
-
-        let _ = codepapr_core::shell::process_tree::kill_process_tree(child_ref);
-        codepapr_core::shell::process_tree::wait_for_child_exit(
-            child_ref,
-            codepapr_core::shared::child_reap_timeout(),
-        );
-
-        if let Some(mut orphan) = child.take() {
-            // 仍未退出（如 D 状态）：用户停止时交给独立线程 wait，避免本函数阻塞；
-            // 宿主退出路径绝不能再 spawn——`process::exit` 会立刻杀掉该线程，
-            // 孤儿 Python 会在 macOS 上让 Dock 显示「正在后台运行」。
-            let still_running = matches!(orphan.try_wait(), Ok(None) | Err(_));
-            if still_running {
-                let _ = orphan.kill();
-                if !codepapr_core::shared::is_fast_child_reap() {
-                    std::thread::spawn(move || {
-                        let _ = orphan.wait();
-                    });
-                }
-            }
-        }
-
+        self.address = None;
         self.python_path = None;
-        Ok(())
+        self.process.stop_child()
     }
 
     #[allow(dead_code)]
@@ -275,19 +262,11 @@ impl GptSovitsServer {
     }
 
     pub(crate) fn check_alive(&mut self) -> bool {
-        let alive = matches!(self.try_wait(), Ok(None));
+        let alive = matches!(self.process.try_wait(), Ok(None));
         if !alive {
             self.running = false;
         }
         alive
-    }
-
-    fn try_wait(&self) -> Result<Option<ExitStatus>, String> {
-        let child = self.child.as_ref().ok_or("TTS server process is unavailable")?;
-        let mut child = child.lock().map_err(|_| "Could not lock the TTS server process")?;
-        child.as_mut().ok_or("TTS server process has been stopped")?
-            .try_wait()
-            .map_err(|e| format!("Could not check the TTS server process: {e}"))
     }
 
     fn wait_healthy(&self, timeout_secs: u64) -> Result<SocketAddrV4, String> {
@@ -305,7 +284,7 @@ impl GptSovitsServer {
         let mut last_err = "Uvicorn did not report a loopback listening address".to_string();
 
         while Instant::now() < deadline {
-            if let Some(status) = self.try_wait()? {
+            if let Some(status) = self.process.try_wait()? {
                 // Give reader threads a moment to flush remaining output.
                 std::thread::sleep(Duration::from_millis(300));
                 let captured = self.captured_logs();
@@ -325,7 +304,10 @@ impl GptSovitsServer {
             }
             if let Some(address) = address {
                 match client.get(format!("http://{address}/health")).send() {
-                    Ok(_) => return Ok(address),
+                    Ok(_) => {
+                        self.process.check_active()?;
+                        return Ok(address);
+                    }
                     Err(e) => last_err = e.to_string(),
                 }
             }
@@ -449,6 +431,24 @@ impl Drop for GptSovitsServer {
     }
 }
 
+fn reap_child(mut child: Child) {
+    // try_wait reaps a finished child. Avoid sending signals to an old PID.
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let _ = codepapr_core::shell::process_tree::kill_process_tree(&mut child);
+    codepapr_core::shell::process_tree::wait_for_child_exit(
+        &mut child,
+        codepapr_core::shared::child_reap_timeout(),
+    );
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+        if !codepapr_core::shared::is_fast_child_reap() {
+            std::thread::spawn(move || { let _ = child.wait(); });
+        }
+    }
+}
+
 fn reported_api_address(line: &str) -> Option<SocketAddrV4> {
     // Uvicorn announces the actual port after binding, including when -p 0 was passed.
     let line = line.strip_prefix("[stderr] INFO:")?.trim_start();
@@ -534,6 +534,41 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_reaps_pending_child_and_invalidates_only_its_own_start() {
+        use crate::tts::TtsServerState;
+        use std::{io::Read, sync::mpsc};
+
+        let mut state = TtsServerState::default();
+        let pending = state.begin().unwrap();
+        assert!(state.begin().is_err());
+        let mut command = background_command(std::env::current_exe().unwrap());
+        command.args(["--exact", "tts::server::tests::controlled_tts_child", "--ignored"])
+            .stdout(Stdio::piped());
+        codepapr_core::shell::process_tree::prepare_new_process_group(&mut command);
+        let (stdout, _) = pending.launch(&mut command).unwrap();
+        let mut stdout = stdout.unwrap();
+        let (done, observed) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(stdout.read_to_end(&mut Vec::new()));
+        });
+
+        assert!(state.stop().unwrap());
+        assert!(!state.stop().unwrap());
+        assert!(observed.recv_timeout(Duration::from_secs(4)).unwrap().is_ok());
+        let successor = state.begin().unwrap();
+        assert!(!state.is_current(&pending));
+        assert!(pending.launch(&mut command).is_err());
+        assert!(state.is_current(&successor));
+        assert!(successor.check_active().is_ok());
+    }
+
+    #[test]
+    #[ignore = "helper subprocess for stop_reaps_pending_child_and_invalidates_only_its_own_start"]
+    fn controlled_tts_child() {
+        std::thread::sleep(Duration::from_secs(15));
+    }
 
     #[test]
     fn reads_only_a_bound_loopback_address_from_uvicorn() {

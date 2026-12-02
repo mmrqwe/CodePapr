@@ -18,17 +18,16 @@ use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use reqwest::blocking::Client;
 use tauri::Emitter;
 
 use codepapr_core::shared::run_blocking_workspace_task;
-use server::GptSovitsServer;
+use server::{GptSovitsServer, ServerProcess};
 
-static TTS_SERVER: std::sync::OnceLock<Mutex<Option<GptSovitsServer>>> = std::sync::OnceLock::new();
+static TTS_SERVER: std::sync::OnceLock<Mutex<TtsServerState>> = std::sync::OnceLock::new();
 static AUDIO_PLAYER: std::sync::OnceLock<Mutex<player::AudioPlayer>> = std::sync::OnceLock::new();
-static STARTING: AtomicBool = AtomicBool::new(false);
 static FIRST_SYNTH_COMPLETED: AtomicBool = AtomicBool::new(false);
 static SYNTHESIS_GENERATION: AtomicU64 = AtomicU64::new(0);
 static PLAYBACK_WATCH_STARTED: AtomicBool = AtomicBool::new(false);
@@ -40,10 +39,6 @@ static HTTP_CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
 static LAST_REFER_KEY: std::sync::OnceLock<Mutex<Option<String>>> = std::sync::OnceLock::new();
 /// Tracks the last model name sent via `/set_model`.
 static LAST_MODEL_NAME: std::sync::OnceLock<Mutex<Option<String>>> = std::sync::OnceLock::new();
-/// Default v4 SoVITS model path, set during server start. Used to reset
-/// the model when switching from a fine-tuned character to one without.
-static DEFAULT_SOVITS_V4_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
 fn synthesis_generation() -> u64 {
     SYNTHESIS_GENERATION.load(Ordering::SeqCst)
 }
@@ -59,32 +54,55 @@ fn check_generation(generation: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn tts_server_lock() -> &'static Mutex<Option<GptSovitsServer>> {
-    TTS_SERVER.get_or_init(|| Mutex::new(None))
+#[derive(Default)]
+struct TtsServerState {
+    current: Option<Arc<ServerProcess>>,
+    ready: Option<GptSovitsServer>,
 }
 
-/// Keep a live GPT-SoVITS handle; drop a dead one so the next start is not
-/// blocked by a stale `Some`. The Python child can exit (crash, OOM, kill)
-/// while the mutex still holds the struct with `running == true`.
-fn retain_live_tts_server(guard: &mut Option<GptSovitsServer>) -> bool {
-    let live = match guard.as_mut() {
-        Some(srv) => srv.check_alive(),
-        None => return false,
-    };
-    if live {
-        return true;
+impl TtsServerState {
+    fn begin(&mut self) -> Result<Arc<ServerProcess>, String> {
+        if self.current.is_some() && self.ready.is_none() {
+            return Err("TTS server is already starting. Please wait...".to_string());
+        }
+        if self.live_server().is_some() {
+            return Err("TTS server is already running. Stop it first.".to_string());
+        }
+        self.stop()?;
+        let process = Arc::new(ServerProcess::default());
+        self.current = Some(process.clone());
+        Ok(process)
     }
-    if let Some(mut srv) = guard.take() {
-        let _ = srv.stop();
+
+    fn is_current(&self, process: &Arc<ServerProcess>) -> bool {
+        self.current.as_ref().is_some_and(|current| Arc::ptr_eq(current, process))
     }
-    false
+
+    fn live_server(&mut self) -> Option<&GptSovitsServer> {
+        let server = self.ready.as_mut()?;
+        server.check_alive().then_some(server)
+    }
+
+    fn stop(&mut self) -> Result<bool, String> {
+        let Some(process) = self.current.take() else {
+            return Ok(false);
+        };
+        if let Some(address) = self.ready.as_ref().and_then(GptSovitsServer::address) {
+            ws::disconnect(address);
+        }
+        let stopped = process.cancel();
+        self.ready.take();
+        stopped.map(|()| true)
+    }
+}
+
+fn tts_server_lock() -> &'static Mutex<TtsServerState> {
+    TTS_SERVER.get_or_init(|| Mutex::new(TtsServerState::default()))
 }
 
 fn tts_server_address() -> Result<Option<SocketAddrV4>, String> {
-    let lock = tts_server_lock();
-    let mut guard = lock.lock().map_err(|e| format!("Lock error: {e}"))?;
-    retain_live_tts_server(&mut guard);
-    Ok(guard.as_ref().and_then(GptSovitsServer::address))
+    let mut state = tts_server_lock().lock().map_err(|e| format!("Lock error: {e}"))?;
+    Ok(state.live_server().and_then(GptSovitsServer::address))
 }
 
 fn tts_player_lock() -> &'static Mutex<player::AudioPlayer> {
@@ -165,163 +183,128 @@ pub fn tts_server_start(
     fine_tuned_model_path: Option<String>,
 ) -> Result<(), String> {
     ensure_playback_watch(app_handle.clone());
-    // Each new server lifecycle starts with a fresh "first synthesis" flag
-    // so the perf-warning heuristic correctly treats the first request after
-    // restart as a Metal-warmup outlier.
-    FIRST_SYNTH_COMPLETED.store(false, Ordering::SeqCst);
+    let process = tts_server_lock().lock().map_err(|e| format!("Lock error: {e}"))?.begin()?;
+    let path = gpt_sovits_path.map(PathBuf::from).unwrap_or_else(default_gpt_sovits_path);
+    let model_version = model_version.unwrap_or_else(|| server::MODEL_VERSION_V4.to_string());
 
-    // Reject concurrent / repeated start attempts. The user-visible scenario:
-    // Python takes 30-60s to warm up on CPU, during which time `tts_server_status`
-    // returns false and the UI may say "stopped". A frustrated user clicking
-    // again would otherwise spawn a second Python process and load the models twice.
-    if STARTING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err("TTS server is already starting. Please wait...".to_string());
-    }
-
-    let path = gpt_sovits_path
-        .map(PathBuf::from)
-        .unwrap_or_else(default_gpt_sovits_path);
-
-    let lock = tts_server_lock();
-    {
-        let mut guard = match lock.lock() {
-            Ok(g) => g,
-            Err(e) => {
-                STARTING.store(false, Ordering::SeqCst);
-                return Err(format!("Lock error: {e}"));
-            }
-        };
-        if retain_live_tts_server(&mut guard) {
-            STARTING.store(false, Ordering::SeqCst);
-            return Err("TTS server is already running. Stop it first.".to_string());
-        }
-    }
-
-    let app_handle_for_thread = app_handle.clone();
-    let mv = model_version.unwrap_or_else(|| server::MODEL_VERSION_V4.to_string());
-    let ft_path = fine_tuned_model_path.clone();
-    // Spawn a thread because start() does a blocking health-check loop (up to 90s).
-    // The command returns immediately so the frontend doesn't freeze.
+    // Model loading and the readiness probe run outside the command thread.
     std::thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let device = server::recommended_device(&path);
-            let _ = app_handle_for_thread.emit(
-            "tts-server-log",
-            ServerLogEvent {
-                stream: "system",
-                line: format!(
-                    "Starting GPT-SoVITS server on {} backend{}...",
-                    device,
-                    if device == "mps" {
-                        " (Apple Silicon GPU acceleration; first synthesis after start may take longer due to Metal kernel compilation)"
-                    } else {
-                        ""
-                    }
-                ),
-            },
-        );
-
-            // Deploy the bundled patched api.py before launching. The full
-            // installer is the only other writer, so without this check an
-            // existing installation would keep running its old api.py forever
-            // (the WebSocket/model-reload fixes would never reach it).
-            if installer::deploy_patched_api_py(&app_handle_for_thread, &path) {
-                let _ = app_handle_for_thread.emit(
-                    "tts-server-log",
-                    ServerLogEvent {
-                        stream: "system",
-                        line: "Updated TTS api.py to the bundled version (model reload + streaming fixes).".to_string(),
-                    },
-                );
+            start_server(&app_handle, path, &model_version, fine_tuned_model_path, &process)
+        }));
+        {
+            let Ok(mut state) = tts_server_lock().lock() else { return; };
+            // Serializing the event with the state change keeps an older start
+            // from publishing after Stop or superseding a newer process.
+            if !state.is_current(&process) {
+                return;
             }
-
-            // Store the default v4 SoVITS path BEFORE path is consumed by start_with_retry.
-            // Used later by tts_set_model to reset from fine-tuned back to default.
-            let default_v4 = path.join("GPT_SoVITS/pretrained_models/gsv-v4-pretrained/s2Gv4.pth");
-            if default_v4.exists() {
-                let _ = DEFAULT_SOVITS_V4_PATH.set(default_v4.to_string_lossy().to_string());
-            }
-
-            let result = start_with_retry(path, app_handle_for_thread.clone(), &mv, device);
-            match result {
-                Ok((srv, address, used_device)) => {
-                    let reported_version = srv.model_version().to_string();
-                    let half_prec = srv.half_precision();
-                    // New Python process has no refer/model state — reset caches
-                    if let Ok(mut g) = last_refer_lock().lock() {
-                        *g = None;
-                    }
-                    if let Ok(mut g) = last_model_lock().lock() {
-                        *g = None;
-                    }
-                    if let Ok(mut g) = lock.lock() {
-                        *g = Some(srv);
-                    }
-
-                    // Load the fine-tuned model BEFORE emitting tts-server-started.
-                    // This eliminates the race condition between /set_model and the
-                    // first synthesis that caused "Broken pipe" WS errors.
-                    if let Some(ref ft) = ft_path {
-                        if !ft.is_empty() {
-                            let _ = app_handle_for_thread.emit(
-                                "tts-server-log",
-                                ServerLogEvent {
-                                    stream: "system",
-                                    line: format!("Loading fine-tuned model: {}", ft),
-                                },
-                            );
-                            let client = tts_client();
-                            // GET + query matches the synthesis hot-path
-                            // (`synthesize_blocking`) and api.py's `/set_model`
-                            // handler — keep all set_model calls on one method.
-                            if let Ok(resp) = client
-                                .get(format!("http://{address}/set_model"))
-                                .query(&[("sovits_model_path", ft.as_str())])
-                                .send()
-                            {
-                                if resp.status().is_success() {
-                                    if let Ok(mut g) = last_model_lock().lock() {
-                                        *g = Some(ft.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    let _ = app_handle_for_thread.emit(
-                        "tts-server-started",
-                        ServerStartedPayload {
-                            device: used_device,
-                            model_version: reported_version,
-                            half_precision: half_prec,
-                        },
-                    );
+            let result = match result {
+                Ok(result) => result,
+                Err(panic) => {
+                    let reason = panic.downcast_ref::<String>().map(String::as_str)
+                        .or_else(|| panic.downcast_ref::<&str>().copied())
+                        .unwrap_or("Unknown panic");
+                    Err(format!("TTS server start panicked: {reason}"))
                 }
-                Err(e) => {
-                    let _ = app_handle_for_thread.emit("tts-server-error", e.clone());
-                    eprintln!("Failed to start TTS server: {e}");
-                }
-            }
-        })); // catch_unwind
-        STARTING.store(false, Ordering::SeqCst);
-        if let Err(panic_err) = result {
-            let msg = if let Some(s) = panic_err.downcast_ref::<String>() {
-                s.clone()
-            } else if let Some(s) = panic_err.downcast_ref::<&str>() {
-                s.to_string()
-            } else {
-                "Unknown panic".to_string()
             };
-            let _ = app_handle_for_thread.emit(
-                "tts-server-error",
-                format!("TTS server start panicked: {}", msg),
-            );
+            match result {
+                Ok((server, payload, loaded_model)) => {
+                    if let Ok(mut refer) = last_refer_lock().lock() {
+                        *refer = None;
+                    }
+                    if let Ok(mut model) = last_model_lock().lock() {
+                        *model = loaded_model;
+                    }
+                    // The warm-up indicator belongs to this particular Python process.
+                    FIRST_SYNTH_COMPLETED.store(false, Ordering::SeqCst);
+                    state.ready = Some(server);
+                    let _ = app_handle.emit("tts-server-started", payload);
+                }
+                Err(error) => {
+                    let _ = state.stop();
+                    let _ = app_handle.emit("tts-server-error", error.clone());
+                    eprintln!("Failed to start TTS server: {error}");
+                    return;
+                }
+            }
         }
+        watch_server(&app_handle, &process);
     });
     Ok(())
+}
+
+fn start_server(
+    app: &tauri::AppHandle,
+    path: PathBuf,
+    model_version: &str,
+    fine_tuned_model_path: Option<String>,
+    process: &Arc<ServerProcess>,
+) -> Result<(GptSovitsServer, ServerStartedPayload, Option<String>), String> {
+    process.check_active()?;
+    let device = server::recommended_device(&path);
+    process.check_active()?;
+    let _ = app.emit("tts-server-log", ServerLogEvent {
+        stream: "system",
+        line: format!(
+            "Starting GPT-SoVITS server on {device} backend{}...",
+            if device == "mps" {
+                " (Apple Silicon GPU acceleration; first synthesis after start may take longer due to Metal kernel compilation)"
+            } else {
+                ""
+            }
+        ),
+    });
+    // Update older installations before launching their Python entry point.
+    if installer::deploy_patched_api_py(app, &path) {
+        let _ = app.emit("tts-server-log", ServerLogEvent {
+            stream: "system",
+            line: "Updated TTS api.py to the bundled version (model reload + streaming fixes).".to_string(),
+        });
+    }
+    let (mut server, address, used_device) = start_with_retry(path, app, model_version, device, process)?;
+    process.check_active()?;
+    // Keep startup pending until /set_model is done so the first request
+    // cannot race the selected fine-tuned model.
+    let loaded_model = fine_tuned_model_path.filter(|model| {
+        if model.is_empty() {
+            return false;
+        }
+        let _ = app.emit("tts-server-log", ServerLogEvent {
+            stream: "system",
+            line: format!("Loading fine-tuned model: {model}"),
+        });
+        tts_client()
+            .get(format!("http://{address}/set_model"))
+            .query(&[("sovits_model_path", model)])
+            .send()
+            .is_ok_and(|response| response.status().is_success())
+    });
+    process.check_active()?;
+    if !server.check_alive() {
+        return Err("TTS server exited before startup completed".to_string());
+    }
+    let payload = ServerStartedPayload {
+        device: used_device,
+        model_version: server.model_version().to_string(),
+        half_precision: server.half_precision(),
+    };
+    Ok((server, payload, loaded_model))
+}
+
+fn watch_server(app: &tauri::AppHandle, process: &Arc<ServerProcess>) {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let Ok(mut state) = tts_server_lock().lock() else { return; };
+        if !state.is_current(process) {
+            return;
+        }
+        if state.live_server().is_none() {
+            let _ = state.stop();
+            let _ = app.emit("tts-server-stopped", ());
+            return;
+        }
+    }
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -334,18 +317,20 @@ struct ServerStartedPayload {
 /// Try the recommended device first, then fall back to full-precision CPU.
 fn start_with_retry(
     path: PathBuf,
-    app_handle: tauri::AppHandle,
+    app_handle: &tauri::AppHandle,
     model_version: &str,
     preferred: &str,
+    process: &Arc<ServerProcess>,
 ) -> Result<(GptSovitsServer, SocketAddrV4, String), String> {
     let start = |device: &str| -> Result<_, String> {
-        let mut srv = GptSovitsServer::new(path.clone());
+        let mut srv = GptSovitsServer::new(path.clone(), process.clone());
         let address = srv.start(Some(app_handle.clone()), device, model_version)?;
         Ok((srv, address, device.to_string()))
     };
     match start(preferred) {
         Ok(started) => Ok(started),
         Err(e) if preferred != "cpu" => {
+            process.check_active()?;
             let _ = app_handle.emit(
                 "tts-server-log",
                 ServerLogEvent {
@@ -386,25 +371,20 @@ struct ServerLogEvent {
 
 #[tauri::command]
 pub fn tts_server_stop(app_handle: tauri::AppHandle) -> Result<(), String> {
-    tts_stop_playback()?;
-    let lock = tts_server_lock();
-    let mut guard = lock.lock().map_err(|e| format!("Lock error: {e}"))?;
-    if let Some(mut srv) = guard.take() {
-        srv.stop()?;
+    let mut state = tts_server_lock().lock().map_err(|e| format!("Lock error: {e}"))?;
+    let playback = tts_stop_playback();
+    let stopped = state.stop();
+    if stopped? {
         let _ = app_handle.emit("tts-server-stopped", ());
-        Ok(())
-    } else {
-        Ok(())
     }
+    playback
 }
 
 /// Stop the managed Python child during application shutdown.
 pub(crate) fn tts_server_stop_internal() {
     if let Some(lock) = TTS_SERVER.get() {
         if let Ok(mut guard) = lock.lock() {
-            if let Some(mut srv) = guard.take() {
-                let _ = srv.stop();
-            }
+            let _ = guard.stop();
         }
     }
 }
@@ -428,8 +408,7 @@ pub async fn tts_warmup_gpu(
 ) -> Result<&'static str, String> {
     let (address, backend) = {
         let mut server = tts_server_lock().lock().map_err(|e| format!("Lock error: {e}"))?;
-        retain_live_tts_server(&mut server);
-        let server = server.as_ref().ok_or("TTS server is not running. Start it first.")?;
+        let server = server.live_server().ok_or("TTS server is not running. Start it first.")?;
         let address = server.address().ok_or("TTS server is not running. Start it first.")?;
         let backend = server.gpu_backend().ok_or("GPU warm-up requires a TTS server running on CUDA or MPS.")?;
         (address, backend)
@@ -533,33 +512,26 @@ pub fn tts_check_installed() -> Result<TtsInstallStatus, String> {
 #[tauri::command]
 pub async fn tts_set_model(model_name: String) -> Result<(), String> {
     run_blocking_workspace_task(move || {
-        let address = tts_server_address()?.ok_or("TTS server is not running.")?;
-        let model_url = format!("http://{address}/set_model");
-        if model_name.is_empty() {
-            // Reset to default v4 pretrained model.
-            let default_path = DEFAULT_SOVITS_V4_PATH.get().cloned().unwrap_or_default();
-            if default_path.is_empty() {
-                return Err("Default model path not set. Start the server first.".to_string());
-            }
-            let client = tts_client();
-            let resp = client
-                .get(&model_url)
-                .query(&[("sovits_model_path", default_path.as_str())])
-                .send()
-                .map_err(|e| format!("set_model request failed: {e}"))?;
-            if !resp.status().is_success() {
-                let body = resp.text().unwrap_or_default();
-                return Err(format!("set_model failed: {body}"));
-            }
-            if let Ok(mut g) = last_model_lock().lock() {
-                *g = None;
-            }
-            return Ok(());
-        }
+        let reset = model_name.is_empty();
+        let (address, path) = {
+            let mut state = tts_server_lock().lock().map_err(|e| format!("Lock error: {e}"))?;
+            let server = state.live_server().ok_or("TTS server is not running.")?;
+            let address = server.address().ok_or("TTS server is not running.")?;
+            let path = if reset {
+                let path = server.default_v4_model_path();
+                if !path.is_file() {
+                    return Err("The default v4 model is missing from the current installation.".to_string());
+                }
+                path.to_string_lossy().into_owned()
+            } else {
+                model_name.clone()
+            };
+            (address, path)
+        };
         let client = tts_client();
         let resp = client
-            .get(&model_url)
-            .query(&[("sovits_model_path", model_name.as_str())])
+            .get(format!("http://{address}/set_model"))
+            .query(&[("sovits_model_path", path.as_str())])
             .send()
             .map_err(|e| format!("set_model request failed: {e}"))?;
         if !resp.status().is_success() {
@@ -569,7 +541,7 @@ pub async fn tts_set_model(model_name: String) -> Result<(), String> {
         // Update the model cache so the first synthesis doesn't redundantly
         // call /set_model again.
         if let Ok(mut g) = last_model_lock().lock() {
-            *g = Some(model_name);
+            *g = (!reset).then_some(model_name);
         }
         Ok(())
     })
@@ -1162,7 +1134,7 @@ fn server_log_excerpt() -> String {
     let Ok(guard) = lock.lock() else {
         return String::new();
     };
-    let Some(srv) = guard.as_ref() else {
+    let Some(srv) = guard.ready.as_ref() else {
         return String::new();
     };
     let logs = srv.recent_log_excerpt(40);

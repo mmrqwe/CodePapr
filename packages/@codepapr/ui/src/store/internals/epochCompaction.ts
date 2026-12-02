@@ -134,6 +134,7 @@ export async function applyEpochCompaction(
   if (workspacePath.trim() && !roleplay) {
     await runPreCompactCurator({
       workspacePath,
+      sessionId: sid,
       foldedMessages: baseMessages.slice(0, checkpoint.insertIndex),
       settings,
       ...(abortSignal ? { abortSignal } : {}),

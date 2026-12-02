@@ -5,6 +5,7 @@ import { getTranslation } from '../../utils/i18n';
 import { parseDecisionOptionCards, type PlanFollowUpAction } from '../../utils/planMode';
 import { ReasoningPanel, RunningStatusIndicator } from './ReasoningPanel';
 import { ToolInvocationsPanel } from './ToolInvocationsPanel';
+import { AgentMediaResults } from './AgentMediaResults';
 import { RelatedFileLinks } from './RelatedFileLinks';
 import { MessageContent } from './MessageContent';
 import { QuestionCard } from './QuestionCard';
@@ -175,6 +176,7 @@ export const MessageBubble = memo(function MessageBubble({
           />
         )}
         <ToolInvocationsPanel msg={msg} lang={lang} onOpenWorkspacePath={onOpenWorkspacePath} />
+        <AgentMediaResults tools={msg.toolInvocations} workspacePath={workspacePath} lang={lang} onPreviewImage={onPreviewImage} />
         <RelatedFileLinks paths={msg.relatedFilePaths ?? []} onOpenWorkspacePath={onOpenWorkspacePath} />
         {showRunningStatusIndicator && msg.statusText && (
           <RunningStatusIndicator label={msg.statusText} />

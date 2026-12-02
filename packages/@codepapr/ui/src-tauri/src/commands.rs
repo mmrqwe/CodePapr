@@ -500,6 +500,11 @@ pub async fn cancel_memory_write(app: AppHandle, lease: String) -> Result<Value,
 }
 
 #[tauri::command]
+pub async fn project_memory_retry(app: AppHandle, workspace_path: String, request: Value) -> Result<Value, String> {
+    rpc(&app, "db/projectMemoryRetry", json!({ "workspacePath": workspace_path, "request": request })).await
+}
+
+#[tauri::command]
 pub async fn read_text_file(
     app: AppHandle,
     workspace_path: String,

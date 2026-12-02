@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { redactSecrets, resolveSubagentExecution, type AgentDefinition } from '@codepapr/core';
 import type { IChatRequest, IChatResponse, IMessage, IToolCall, IToolDefinition } from '@codepapr/types';
 import { buildFastProviderInstance, buildProviderInstance } from '../store/internals/providerFactory';
+import type { CharacterActivityStep } from '../store/characterActivityState';
 import type { Settings } from '../store/internals/types';
 import type { WebFetchUrlResult, WebSearchResponse } from '../tools/workspaceToolHelpers';
 import type { CharacterProfile } from './characterTypes';
@@ -47,7 +48,10 @@ export interface CharacterActivityResult {
   sources: { url: string; title?: string }[];
   usage: CharacterActivityUsage | null;
   costUsd: number | null;
+  stopReason?: 'allowance';
 }
+
+export type CharacterActivityProgress = { kind: 'model'; model: string } | { kind: 'web'; step: CharacterActivityStep };
 
 export interface CharacterActivityRunInput {
   character: CharacterProfile;
@@ -62,6 +66,7 @@ export interface CharacterActivityRunInput {
   maxTotalTokens?: number;
   maxWallClockMs?: number;
   pricing?: CharacterActivityPricing;
+  onProgress?: (event: CharacterActivityProgress) => void;
 }
 
 const SYSTEM_PROMPT = [
@@ -211,7 +216,7 @@ async function readWeb(
   call: IToolCall,
   settings: Settings,
   sources: Map<string, PublicSource>,
-): Promise<string> {
+): Promise<{ text: string; resultCount?: number }> {
   const args = call.arguments;
   if (call.name === 'websearch' && args && Object.keys(args).length === 1 && typeof args.query === 'string') {
     const query = compact(args.query, 130);
@@ -227,13 +232,14 @@ async function readWeb(
       searxngSafeSearch: settings.searxngSafeSearch,
       searxngEngines: settings.searxngEngines,
     });
-    return results.results.slice(0, 3).flatMap((result) => {
+    const readable = results.results.slice(0, 3).flatMap((result) => {
       const url = checkedPublicUrl(result.url);
       if (!url) return [];
       const title = compact(result.title, 64);
       sources.set(url, { url, ...(title ? { title } : {}) });
       return [`${url}\n${title}: ${compact(result.snippet, 90)}`];
-    }).join('\n') || 'No public search results.';
+    });
+    return { text: readable.join('\n') || 'No public search results.', resultCount: readable.length };
   }
   if (call.name === 'webfetch' && args && Object.keys(args).length === 1) {
     const url = checkedPublicUrl(args.url);
@@ -242,7 +248,7 @@ async function readWeb(
     const finalUrl = checkedPublicUrl(result.url);
     if (!finalUrl || result.status < 200 || result.status >= 300) throw new Error('Public page unavailable');
     if (!sources.has(finalUrl)) sources.set(finalUrl, { url: finalUrl });
-    return `${finalUrl}\n${compact(result.content, 330)}`;
+    return { text: `${finalUrl}\n${compact(result.content, 330)}` };
   }
   throw new Error('Only public read-only websearch and webfetch are available');
 }
@@ -401,6 +407,7 @@ export async function runCharacterActivity(input: CharacterActivityRunInput): Pr
       request.maxTokens = outputCap;
       let response: IChatResponse;
       try {
+        input.onProgress?.({ kind: 'model', model: exec.route.model });
         response = await awaitWithAbort(provider.chat(request, signal), signal);
       } catch (error) {
         signal.throwIfAborted();
@@ -439,12 +446,22 @@ export async function runCharacterActivity(input: CharacterActivityRunInput): Pr
         webCalls++;
         let text: string;
         let success = true;
+        const step: CharacterActivityStep | undefined = call.name === 'websearch'
+          ? { kind: 'search', target: typeof call.arguments?.query === 'string' ? compact(call.arguments.query, 130) : undefined, status: 'succeeded' }
+          : call.name === 'webfetch'
+            ? { kind: 'read', target: checkedPublicUrl(call.arguments?.url) ?? undefined, status: 'succeeded' }
+            : undefined;
         try {
-          text = compact(await awaitWithAbort(readWeb(call, settings, sources), signal), calls.length > 1 ? 160 : 335);
+          const result = await awaitWithAbort(readWeb(call, settings, sources), signal);
+          text = compact(result.text, calls.length > 1 ? 160 : 335);
+          if (step) step.resultCount = result.resultCount;
         } catch {
+          if (step) step.status = signal.aborted ? 'interrupted' : 'failed';
           signal.throwIfAborted();
           success = false;
           text = 'Public web tool unavailable or arguments rejected.';
+        } finally {
+          if (step) input.onProgress?.({ kind: 'web', step });
         }
         messages.push({
           id: `activity-tool-${webCalls}`, role: 'tool', content: text, timestamp: round + 2,
@@ -458,7 +475,7 @@ export async function runCharacterActivity(input: CharacterActivityRunInput): Pr
       : settings.lang === 'zh-TW'
         ? '本次活動已達用量上限，暫停於此。'
         : '本次活动已达用量上限，暂时休息。';
-    return { status: 'resting', summary, sources: [], usage: measured, costUsd: knownCost(measured, input.pricing) };
+    return { status: 'resting', summary, sources: [], usage: measured, costUsd: knownCost(measured, input.pricing), stopReason: 'allowance' };
   } finally {
     clearTimeout(timer);
     input.signal?.removeEventListener('abort', parentAbort);

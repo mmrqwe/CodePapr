@@ -19,6 +19,7 @@
  * 内存审计重启即失，事故后需要能查「为什么没整理」。
  */
 
+import { invoke } from '@tauri-apps/api/core';
 import type { CompactionSettings, UIMessage } from './types';
 import type { WorkMode } from '../../utils/agentPrompts';
 import {
@@ -27,6 +28,7 @@ import {
   detectTurnMemorySignals,
   shouldRunDeliveryCurator,
   takeProjectMemoryTurn,
+  type GateMessage,
 } from '../../utils/memoryGate';
 import { getMemoryMdPressure, readMemoryMdSnapshot } from '../../utils/memoryFile';
 import {
@@ -59,6 +61,44 @@ const curatorLogQueue = new Map<string, Promise<void>>();
 const deferredMaterial = new Map<string, string[]>();
 const retryAfter = new Map<string, { currentRevision: string | undefined; until: number }>();
 
+interface RetrySource {
+  sessionId: string;
+  startMessageId: string;
+  endMessageId: string;
+  trigger: 'turn' | 'compact';
+}
+
+interface PendingRetry {
+  id: string;
+  trigger: RetrySource['trigger'];
+  messages: GateMessage[];
+}
+
+function retrySource(sessionId: string | undefined, trigger: RetrySource['trigger'], messages: readonly GateMessage[]): RetrySource | undefined {
+  const startMessageId = messages[0]?.id;
+  const endMessageId = messages.at(-1)?.id;
+  return sessionId && startMessageId && endMessageId ? { sessionId, startMessageId, endMessageId, trigger } : undefined;
+}
+
+async function loadRetries(workspacePath: string): Promise<PendingRetry[]> {
+  try {
+    const result = await invoke<PendingRetry[]>('project_memory_retry', { workspacePath, request: { kind: 'load' } });
+    return Array.isArray(result) ? result : [];
+  } catch {
+    return [];
+  }
+}
+
+async function updateRetries(workspacePath: string, request: { kind: 'defer'; source: RetrySource } | { kind: 'complete'; ids: string[] }): Promise<boolean> {
+  try {
+    await invoke('project_memory_retry', { workspacePath, request });
+    return true;
+  } catch (error) {
+    console.warn('[memory-curator] Could not update pending retries:', error);
+    return false;
+  }
+}
+
 /**
  * 预算压力整理节流：记录上次无变化或被校验拒绝时的文件内容。文件未变时，
  * 无信号与「仅有成功测试/构建」都不再重试。显式记住、持久禁令、记忆候选
@@ -86,7 +126,6 @@ async function writeCuratorLog(
   pressure: { tokens: number; lines: number } | null
 ): Promise<void> {
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
     const previous = await invoke<string | null>('read_memory_file', {
       workspacePath: workspacePath.trim(),
       auditLog: true,
@@ -221,8 +260,9 @@ async function runCuratorSafe(params: {
   trigger: 'turn' | 'compact';
   signals?: ReturnType<typeof detectTurnMemorySignals>;
   abortSignal?: AbortSignal;
+  source?: RetrySource;
 }): Promise<void> {
-  const { material, settings, trigger, signals, abortSignal } = params;
+  const { material, settings, trigger, signals, abortSignal, source } = params;
   if (abortSignal?.aborted) return;
   const workspacePath = params.workspacePath.trim();
   const previous = curatorQueue.get(workspacePath) ?? Promise.resolve();
@@ -232,6 +272,8 @@ async function runCuratorSafe(params: {
   let readComplete = false;
   let modelStarted = false;
   let usedDeferred: string[] = [];
+  let usedRetryIds: string[] = [];
+  let persistRetry = false;
   let currentMd: string | null = null;
   let currentRevision: string | undefined;
   let pressure: ReturnType<typeof getMemoryMdPressure> | null = null;
@@ -247,7 +289,18 @@ async function runCuratorSafe(params: {
   }
 
   function deferCurrentMaterial(candidate: string): void {
+    if (source && candidate.trim()) {
+      persistRetry = true;
+      return;
+    }
     storeDeferred([...(deferredMaterial.get(workspacePath) ?? []), candidate]);
+  }
+
+  async function persistCurrentRetry(): Promise<void> {
+    if (persistRetry && source && !abortSignal?.aborted &&
+        !await updateRetries(workspacePath, { kind: 'defer', source })) {
+      storeDeferred([...(deferredMaterial.get(workspacePath) ?? []), retryableMaterial]);
+    }
   }
 
   async function run(): Promise<RunOutcome | undefined> {
@@ -270,7 +323,16 @@ async function runCuratorSafe(params: {
       return;
     }
 
-    const deferred = deferredMaterial.get(workspacePath) ?? [];
+    const retries = source ? await loadRetries(workspacePath) : [];
+    if (controller.signal.aborted) return;
+    const recovered = retries.map((retry) => retry.trigger === 'compact'
+      ? buildProjectMemoryCompactionMaterial(retry.messages)
+      : buildTurnMaterial(takeProjectMemoryTurn(retry.messages)));
+    const inMemory = deferredMaterial.get(workspacePath) ?? [];
+    const deferred = [...new Set([...inMemory,
+      ...recovered.map((chunk) => chunk.slice(0, DEFERRED_MATERIAL_MAX_CHARS)).filter(Boolean)])];
+    // Drop ranges whose surviving messages no longer belong to eligible project turns.
+    usedRetryIds = retries.map((retry) => retry.id);
     const hasDeferred = deferred.length > 0;
     pressure = getMemoryMdPressure(currentMd);
     if (pressure.overPressure) mode = 'consolidate';
@@ -284,7 +346,7 @@ async function runCuratorSafe(params: {
     const eligibleMaterial = !signals || pressure.overPressure || shouldRunDeliveryCurator(signals)
       ? material
       : '';
-    usedDeferred = deferred;
+    usedDeferred = inMemory;
     modelStarted = true;
     deferredMaterial.delete(workspacePath);
 
@@ -307,7 +369,7 @@ async function runCuratorSafe(params: {
     task,
     Math.max(0, (writeDeadlineMs ??= Date.now() + timeoutMs) - Date.now()),
     (): RunOutcome => {
-      if (!readComplete) deferCurrentMaterial(retryableMaterial);
+      if (!readComplete || !modelStarted) deferCurrentMaterial(retryableMaterial);
       controller.abort();
       return { kind: 'timeout' };
     },
@@ -326,8 +388,12 @@ async function runCuratorSafe(params: {
       kind: 'failed',
       message: err instanceof Error ? err.message : String(err),
     }))
-    .then((outcome) => {
-      if (!outcome) return;
+    .then(async (outcome) => {
+      if (!outcome) {
+        if (persistRetry) await persistCurrentRetry();
+        else if (usedRetryIds.length) await updateRetries(workspacePath, { kind: 'complete', ids: usedRetryIds });
+        return;
+      }
       if (outcome.kind === 'cancelled') {
         // Earlier valid turns remain eligible. A superseded compaction contributes no material.
         if (usedDeferred.length) storeDeferred([...usedDeferred, ...(deferredMaterial.get(workspacePath) ?? [])]);
@@ -339,11 +405,14 @@ async function runCuratorSafe(params: {
       if (isTransientOutcome(outcome)) {
         if (modelStarted) {
           retryAfter.set(workspacePath, { currentRevision, until: Date.now() + TRANSIENT_RETRY_DELAY_MS });
-          storeDeferred([...usedDeferred, retryableMaterial, ...(deferredMaterial.get(workspacePath) ?? [])]);
+          storeDeferred([...usedDeferred, ...(deferredMaterial.get(workspacePath) ?? [])]);
+          deferCurrentMaterial(retryableMaterial);
         }
+        await persistCurrentRetry();
       } else {
         if (modelStarted) retryAfter.delete(workspacePath);
         noteConsolidationAttempt(workspacePath, currentMd, mode, outcome);
+        if (usedRetryIds.length) await updateRetries(workspacePath, { kind: 'complete', ids: usedRetryIds });
       }
     });
   // 即使排队中的压缩先超时，后续任务也必须等更早的交付结束。
@@ -358,6 +427,7 @@ async function runCuratorSafe(params: {
  */
 export async function runDeliveryCuratorForTurn(params: {
   workspacePath: string;
+  sessionId?: string;
   turnMessages: readonly UIMessage[];
   settings: CompactionSettings;
   workMode?: WorkMode;
@@ -373,12 +443,14 @@ export async function runDeliveryCuratorForTurn(params: {
     settings: params.settings,
     trigger: 'turn',
     signals: detectTurnMemorySignals(turnMessages),
+    source: retrySource(params.sessionId, 'turn', turnMessages),
   });
 }
 
 /** 卡点 1 的 fire-and-forget 包装（sendMessage 收尾处调用，不 await）。 */
 export function scheduleDeliveryCuratorForTurn(params: {
   workspacePath: string;
+  sessionId?: string;
   turnMessages: readonly UIMessage[];
   settings: CompactionSettings;
   workMode?: WorkMode;
@@ -393,6 +465,7 @@ export function scheduleDeliveryCuratorForTurn(params: {
  */
 export async function runPreCompactCurator(params: {
   workspacePath: string;
+  sessionId?: string;
   foldedMessages: readonly UIMessage[];
   settings: CompactionSettings;
   abortSignal?: AbortSignal;
@@ -406,5 +479,6 @@ export async function runPreCompactCurator(params: {
     settings: params.settings,
     trigger: 'compact',
     abortSignal: params.abortSignal,
+    source: retrySource(params.sessionId, 'compact', params.foldedMessages),
   });
 }

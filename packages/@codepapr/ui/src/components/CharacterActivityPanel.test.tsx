@@ -159,6 +159,8 @@ describe('CharacterActivityPanel', () => {
       logs: [{
         id: 'previous', status: 'resting', trigger: 'scheduled', startedAt: 1_799_000_000_000, finishedAt: 1_799_000_000_100,
         summary: 'Reviewed the release notes. There is no new release.', followUp: 'Check the next release.',
+        objective: 'Track releases', model: 'test-model', modelCalls: 2, inputTokens: 312, outputTokens: 48,
+        stopReason: 'allowance', steps: [{ kind: 'search', target: 'latest release', status: 'succeeded', resultCount: 1 }],
         sources: [{ url: 'https://example.org/releases', title: 'Release notes' }, { url: 'javascript:alert(1)' }],
       }],
     }) } });
@@ -169,6 +171,11 @@ describe('CharacterActivityPanel', () => {
     expect(metric('Daily token usage')).toBe('2,100');
     expect(metric('Daily token limit')).toBe('10,000,000');
     expect(container.textContent).toContain('Check the next release.');
+    expect(container.textContent).toContain('Track releases');
+    expect(container.textContent).toContain('test-model · 2 calls');
+    expect(container.textContent).toContain('Searched · latest release');
+    expect(container.textContent).toContain('input 312 · output 48');
+    expect(container.textContent).toContain('Run allowance reached');
     expect([...container.querySelectorAll('a')].map((link) => link.href)).toEqual(['https://example.org/releases']);
   });
 

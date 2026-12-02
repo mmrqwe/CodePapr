@@ -33,6 +33,7 @@ import { effectiveMaxContextTokens } from '../../utils/contextLimits';
 import { createSubagentSummarizer } from '../../utils/compactorRunner';
 import { SidecarTransport } from '../../agent/sidecarTransport';
 import { registerWorkspaceTools } from '../../tools/workspaceTools';
+import { registerMediaTool, resolveMediaProvider } from '../../tools/mediaTools';
 import { registerUiTaskTool, type UiTaskToolContext } from '../../tools/uiTaskTool';
 
 import { registerMcpTools } from '../../tools/mcpTools';
@@ -466,6 +467,7 @@ export function buildAgentSessionParts(
     mode,
     sessionId,
   });
+  registerMediaTool(toolRegistry, workspacePath, mode, mode === 'agent' ? resolveMediaProvider(settings) : null);
   const originalExecute = toolRegistry.execute.bind(toolRegistry);
   toolRegistry.execute = async (name, args, execContext) => {
     const result = await originalExecute(name, args, execContext);
@@ -614,6 +616,7 @@ export function createAgent(
           omitImages: !modelSupportsVision(settings, baseModel),
         }),
         settings: toWorkerAgentSettings(settings),
+        mediaProvider: (runtime.mode ?? 'agent') === 'agent' ? resolveMediaProvider(settings) : null,
         providerName: provider,
         model: baseModel,
         systemPrompt,

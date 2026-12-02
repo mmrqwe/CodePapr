@@ -1278,6 +1278,7 @@ export function createSendMessage(
               await withCompactionOwner(ownsCompaction, async (abortSignal) => {
                 await runPreCompactCurator({
                   workspacePath,
+                  sessionId: sid,
                   foldedMessages: liveMessages.slice(0, insertIndex),
                   settings: normalizedSettings,
                   abortSignal,
@@ -2645,6 +2646,7 @@ export function createSendMessage(
             if (turnAnchorIndex >= 0) {
               scheduleDeliveryCuratorForTurn({
                 workspacePath,
+                sessionId: activeSessionId,
                 turnMessages: turnHistory.slice(turnAnchorIndex),
                 settings: normalizedSettings,
                 workMode: mode,

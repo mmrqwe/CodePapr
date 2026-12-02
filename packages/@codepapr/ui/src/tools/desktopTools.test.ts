@@ -1,17 +1,22 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { applyMinimalToolProfile, DESKTOP_CONTROL_TOOL_NAME, ToolRegistry } from '@codepapr/core';
 import type { Settings } from '../store/internals/types';
 
-const { invoke, active } = vi.hoisted(() => ({
-  invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
-  active: {
+const { invoke, active, listeners } = vi.hoisted(() => {
+  const active = {
     workspacePath: '/workspace', activeSessionId: 'session-a', _currentMode: 'agent', workspaceRevision: 0,
+    _stopRequestedSeq: 0, _turnSeq: 0, loadingSessionId: null as string | null,
     _sessionInputState: {} as Record<string, { mode: string }>, settings: { agentToolProfile: 'default', model: 'fixture' },
-  },
-}));
+  };
+  return { active, listeners: new Set<(state: typeof active) => void>(),
+    invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>() };
+});
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('../store/agentStore', () => ({
-  useAgentStore: { getState: () => active },
+  useAgentStore: { getState: () => ({ ...active }), subscribe: (listener: (state: typeof active) => void) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  } },
   getWorkspaceSelectionRevision: () => active.workspaceRevision,
 }));
 
@@ -21,6 +26,8 @@ import { registerWorkspaceTools, type RegisterWorkspaceToolsOptions } from './wo
 const WORKSPACE = '/workspace';
 const SESSION = 'session-a';
 const LEASE = 'native-grant-secret';
+const TARGET = { id: 'private-window-id', title: 'Draft notes', app: 'Notepad.exe' };
+const GRANT = { leaseId: LEASE, title: TARGET.title, app: TARGET.app, durationMs: 60_000 };
 const FRAME = {
   observationId: 'frame-a', width: 100, height: 80, title: 'Fixture', app: 'Editor', imageBase64: 'AAAA',
 };
@@ -42,6 +49,15 @@ function createRegistry(options: RegisterWorkspaceToolsOptions = {}): ToolRegist
   return registry;
 }
 
+function updateActive(patch: Partial<typeof active>): void {
+  Object.assign(active, patch);
+  for (const listener of listeners) listener({ ...active });
+}
+
+function requestAccess(registry = createRegistry(), signal?: AbortSignal, window = 'Notepad') {
+  return registry.execute(DESKTOP_CONTROL_TOOL_NAME, { action: 'request_access', window }, { signal });
+}
+
 describe('desktop computer_use', () => {
   beforeEach(() => {
     active.workspacePath = WORKSPACE;
@@ -49,12 +65,106 @@ describe('desktop computer_use', () => {
     active._currentMode = 'agent';
     active._sessionInputState = {};
     active.workspaceRevision = 0;
+    active._stopRequestedSeq = 0;
+    active._turnSeq = 0;
+    active.loadingSessionId = null;
     active.settings.agentToolProfile = 'default';
     active.settings.model = 'fixture';
     setDesktopControlLease(null);
     invoke.mockReset().mockImplementation(async (command) => (
-      command === 'desktop_observe' ? FRAME : command === 'desktop_inspect' ? INSPECTION : undefined
+      command === 'desktop_observe' ? FRAME : command === 'desktop_inspect' ? INSPECTION
+        : command === 'desktop_list' ? [TARGET] : command === 'desktop_begin_grant' ? LEASE
+          : command === 'desktop_grant' ? GRANT : undefined
     ));
+  });
+
+  afterEach(() => setDesktopControlLease(null));
+
+  it('requests native confirmation for the unique app and releases without showing identifiers', async () => {
+    const registry = createRegistry({ multimodalEnabled: false });
+    await expect(requestAccess(registry)).resolves.toEqual({ granted: true, title: TARGET.title, app: TARGET.app });
+    expect(invoke.mock.calls).toEqual([
+      ['desktop_list'], ['desktop_begin_grant', { windowId: TARGET.id }],
+      ['desktop_grant', { requestId: LEASE, lang: 'zh-CN' }],
+    ]);
+    await expect(registry.execute(DESKTOP_CONTROL_TOOL_NAME, { action: 'inspect' })).resolves.toMatchObject({ controls: expect.any(Array) });
+    await expect(registry.execute(DESKTOP_CONTROL_TOOL_NAME, { action: 'release' })).resolves.toEqual({ released: true });
+    expect(invoke).toHaveBeenLastCalledWith('desktop_revoke', { leaseId: LEASE });
+    expect(getDesktopControlLease()).toBeNull();
+  });
+
+  it('requires a unique target without disclosing the window list and respects denial', async () => {
+    invoke.mockResolvedValueOnce([TARGET, { ...TARGET, id: 'other', title: 'Other Draft' }]);
+    await expect(requestAccess()).rejects.toThrow('Ask the user for the exact window title');
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('desktop_list');
+    invoke.mockResolvedValueOnce([TARGET]).mockResolvedValueOnce(LEASE).mockResolvedValueOnce(null);
+    await expect(requestAccess(createRegistry(), undefined, TARGET.title)).resolves.toEqual({ granted: false });
+    expect(getDesktopControlLease()).toBeNull();
+  });
+
+  it('revokes approval if the native reply names a different window', async () => {
+    invoke.mockResolvedValueOnce([TARGET]).mockResolvedValueOnce(LEASE)
+      .mockResolvedValueOnce({ ...GRANT, title: 'A changed document' });
+
+    await expect(requestAccess()).rejects.toThrow('did not match the requested window');
+
+    expect(invoke).toHaveBeenLastCalledWith('desktop_revoke', { leaseId: LEASE });
+    expect(getDesktopControlLease()).toBeNull();
+  });
+
+  it('revokes the native request immediately on AbortSignal and ignores a late grant', async () => {
+    const controller = new AbortController();
+    let approve!: (grant: typeof GRANT) => void;
+    invoke.mockResolvedValueOnce([TARGET]).mockResolvedValueOnce(LEASE).mockImplementationOnce(() =>
+      new Promise((resolve) => { approve = resolve; }));
+    const result = expect(requestAccess(createRegistry(), controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(3));
+    controller.abort();
+    await result;
+    expect(invoke).toHaveBeenLastCalledWith('desktop_revoke', { leaseId: LEASE });
+    approve(GRANT);
+    await Promise.resolve();
+    expect(getDesktopControlLease()).toBeNull();
+  });
+
+  it('revokes a late begin token without displaying a prompt after switching chats and back', async () => {
+    let completeBegin!: (token: string) => void;
+    invoke.mockResolvedValueOnce([TARGET]).mockImplementationOnce(() => new Promise((resolve) => { completeBegin = resolve; }));
+    const result = expect(requestAccess()).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    updateActive({ activeSessionId: 'other' });
+    updateActive({ activeSessionId: SESSION });
+    await result;
+    completeBegin(LEASE);
+    await vi.waitFor(() => expect(invoke).toHaveBeenLastCalledWith('desktop_revoke', { leaseId: LEASE }));
+    expect(invoke.mock.calls.map(([command]) => command)).not.toContain('desktop_grant');
+  });
+
+  it('revokes an approved token when an in-flight inspection is cancelled', async () => {
+    const registry = createRegistry();
+    await requestAccess(registry);
+    const controller = new AbortController();
+    let inspect!: (inspection: typeof INSPECTION) => void;
+    invoke.mockImplementationOnce(() => new Promise((resolve) => { inspect = resolve; }));
+    const result = expect(registry.execute(DESKTOP_CONTROL_TOOL_NAME, { action: 'inspect' }, { signal: controller.signal }))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    await vi.waitFor(() => expect(invoke).toHaveBeenLastCalledWith('desktop_inspect', { leaseId: LEASE }));
+    controller.abort();
+    expect(invoke).toHaveBeenLastCalledWith('desktop_revoke', { leaseId: LEASE });
+    inspect(INSPECTION);
+    await result;
+    expect(getDesktopControlLease()).toBeNull();
+  });
+
+  it.each([
+    { activeSessionId: 'other' }, { workspaceRevision: 1 }, { _currentMode: 'ask' }, { _stopRequestedSeq: 1 },
+    { _turnSeq: 1 }, { loadingSessionId: null }, { settings: { agentToolProfile: 'default', model: 'new-model' } },
+  ])('revokes an approved token when its owner changes: %o', async (patch) => {
+    active.loadingSessionId = SESSION;
+    await requestAccess();
+    updateActive(patch);
+    expect(getDesktopControlLease()).toBeNull();
+    expect(invoke).toHaveBeenLastCalledWith('desktop_revoke', { leaseId: LEASE });
   });
 
   it('rejects a stale workspace generation, model route, and persisted mode before native access', async () => {
@@ -98,13 +208,13 @@ describe('desktop computer_use', () => {
 
   it('requires a scoped grant and the active Agent, and rejects App callers', async () => {
     const run = () => createRegistry().execute(DESKTOP_CONTROL_TOOL_NAME, { action: 'observe' });
-    await expect(run()).rejects.toThrow('select a desktop window');
+    await expect(run()).rejects.toThrow('with request_access');
     setDesktopControlLease(LEASE);
     expect(getDesktopControlLease()).toBeNull();
     setDesktopControlLease(LEASE, '/other-workspace', SESSION);
-    await expect(run()).rejects.toThrow('select a desktop window');
+    await expect(run()).rejects.toThrow('with request_access');
     setDesktopControlLease(LEASE, WORKSPACE, 'session-b');
-    await expect(run()).rejects.toThrow('select a desktop window');
+    await expect(run()).rejects.toThrow('with request_access');
 
     setDesktopControlLease(LEASE, WORKSPACE, SESSION);
     expect(getDesktopControlLease(WORKSPACE, SESSION)).toBe(LEASE);

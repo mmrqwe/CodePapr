@@ -18,6 +18,8 @@ import {
   subscribePermissionWait,
 } from '../store/permissionStore';
 import { registerWorkspaceTools, type WorkspaceMutationListener } from '../tools/workspaceTools';
+import { registerMediaTool } from '../tools/mediaTools';
+import type { MediaProvider } from '@codepapr/api';
 
 import { registerMcpTools } from '../tools/mcpTools';
 import { registerTodoListTools } from '../tools/todoListTool';
@@ -181,6 +183,8 @@ export interface WorkerBackedAgentConfig {
   workspacePath: string;
   initialMessages: IMessage[];
   settings: WorkerAgentSettings;
+  /** Executed by the UI tool bridge without sending the media credential to the Worker. */
+  mediaProvider?: MediaProvider | null;
   providerName: WorkerAgentSettings['provider'];
   model: string;
   systemPrompt: string;
@@ -241,6 +245,8 @@ function createWorkerToolExecutor(config: WorkerBackedAgentConfig): {
       sessionId: config.sessionId,
     },
   );
+
+  registerMediaTool(registry, config.workspacePath, mode, config.mediaProvider);
 
   // TodoList 工具：handler 改主线程的 store，由 Worker 通过 tool-request 桥回执行
   // 极简工具面：todo/MCP 不在 allowlist，不注册（worker 收到的

@@ -17,6 +17,13 @@ export const MAX_ACTIVITIES = 16;
 
 export type CharacterActivityRunStatus = 'running' | 'succeeded' | 'resting' | 'failed' | 'interrupted';
 export type CharacterActivityStatus = CharacterActivityRunStatus | 'paused' | 'scheduled' | 'budget-exhausted';
+export type CharacterActivityStopReason = 'allowance' | 'paused' | 'timeout' | 'authorization-changed' | 'interrupted';
+export interface CharacterActivityStep {
+  kind: 'search' | 'read';
+  target?: string;
+  status: 'succeeded' | 'failed' | 'interrupted';
+  resultCount?: number;
+}
 
 export interface CharacterActivityConfig {
   objective: string;
@@ -31,6 +38,11 @@ export interface CharacterActivityLog {
   trigger: 'scheduled' | 'manual';
   startedAt: number;
   finishedAt: number | null;
+  objective?: string;
+  model?: string;
+  modelCalls?: number;
+  steps?: CharacterActivityStep[];
+  stopReason?: CharacterActivityStopReason;
   summary?: string;
   followUp?: string;
   sources?: { url: string; title?: string }[];
@@ -138,6 +150,17 @@ export function configuredActivityCount(document: ActivityDocument): number {
 
 const RUN_STATES: readonly CharacterActivityRunStatus[] = ['running', 'succeeded', 'resting', 'failed', 'interrupted'];
 const STATES: readonly CharacterActivityStatus[] = [...RUN_STATES, 'paused', 'scheduled', 'budget-exhausted'];
+const STOP_REASONS: readonly CharacterActivityStopReason[] = ['allowance', 'paused', 'timeout', 'authorization-changed', 'interrupted'];
+
+export function normalizeActivitySteps(raw: unknown): CharacterActivityStep[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 2).flatMap((entry): CharacterActivityStep[] => {
+    if (!entry || (entry.kind !== 'search' && entry.kind !== 'read') ||
+        !['succeeded', 'failed', 'interrupted'].includes(entry.status)) return [];
+    return [{ kind: entry.kind, target: limitedText(entry.target, 240) || undefined, status: entry.status,
+      resultCount: validTokenCount(entry.resultCount) ? entry.resultCount : undefined }];
+  });
+}
 
 function readLog(raw: unknown): CharacterActivityLog {
   const log = asRecord(raw);
@@ -148,6 +171,12 @@ function readLog(raw: unknown): CharacterActivityLog {
   return {
     id: log.id, startedAt, status: log.status as CharacterActivityRunStatus, trigger: log.trigger,
     finishedAt: timeOrNull(log.finishedAt),
+    objective: limitedText(log.objective, CHARACTER_ACTIVITY_MAX_OBJECTIVE_LENGTH) || undefined,
+    model: limitedText(log.model, 160) || undefined,
+    modelCalls: validTokenCount(log.modelCalls) ? log.modelCalls : undefined,
+    steps: normalizeActivitySteps(log.steps),
+    stopReason: STOP_REASONS.includes(log.stopReason as CharacterActivityStopReason)
+      ? log.stopReason as CharacterActivityStopReason : undefined,
     summary: limitedText(log.summary, 700) || undefined,
     followUp: limitedText(log.followUp, 300) || undefined,
     sources: normalizeSources(log.sources), error: limitedText(log.error, 160) || undefined,

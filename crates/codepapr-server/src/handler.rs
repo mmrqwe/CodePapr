@@ -526,6 +526,13 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
         "db/loadAllSessionMessages" => json_ok(codepapr_core::db::load_all_session_messages(require_workspace(ctx, &params)?)?),
         "db/aggregateToolUsage" => json_ok(codepapr_core::db::aggregate_tool_usage(require_workspace(ctx, &params)?)?),
         "db/aggregateSessionRuntime" => json_ok(codepapr_core::db::aggregate_session_runtime(require_workspace(ctx, &params)?)?),
+        "db/projectMemoryRetry" => {
+            use codepapr_core::db::project_memory_retry::{process, RetryRequest};
+            let workspace = require_workspace(ctx, &params)?;
+            let request: RetryRequest = serde_json::from_value(params.get("request").cloned().unwrap_or(Value::Null))
+                .map_err(|err| format!("Invalid project memory retry request: {err}"))?;
+            json_ok(codepapr_core::shared::run_blocking_workspace_task(move || process(&workspace, request)).await?)
+        }
         "db/saveProjectMeta" => { codepapr_core::db::save_project_meta(require_workspace(ctx, &params)?, require_string(&params, "key")?, require_string(&params, "value")?)?; Ok(json!({ "ok": true })) }
         "db/loadProjectMeta" => json_ok(codepapr_core::db::load_project_meta(require_workspace(ctx, &params)?, require_string(&params, "key")?)?),
         "db/loadAllProjectMeta" => json_ok(codepapr_core::db::load_all_project_meta(require_workspace(ctx, &params)?)?),
