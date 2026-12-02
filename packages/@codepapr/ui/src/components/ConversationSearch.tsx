@@ -2,17 +2,21 @@ import { useState, useRef, useCallback, useMemo, useEffect, useDeferredValue, me
 import { createPortal } from 'react-dom';
 import type { ChangeEvent, KeyboardEvent } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { useAgentStore } from '../store/agentStore';
+import { getWorkspaceSelectionRevision, useAgentStore, type UIMessage } from '../store/agentStore';
 import type { PreviewLocation } from '../utils/projectDiagnosticLocations';
 
 const MAX_RESULTS = 50;
 const CONTEXT_RADIUS = 25;
+const EMPTY_MESSAGES: readonly UIMessage[] = [];
 
 interface MsgResult { id: string; role: 'user' | 'assistant'; content: string; timestamp: number; roundIndex: number; }
 interface FileResult { path: string; line: number; preview: string; column?: number; }
+const EMPTY_FILE_RESULTS: readonly FileResult[] = [];
 type SearchTab = 'conversation' | 'files';
 type MsgScope = 'all' | 'user' | 'assistant';
 type FileMode = 'content' | 'filename';
+interface FileSearchRequest { query: string; mode: FileMode; workspacePath: string; workspaceRevision: number; }
+interface FileSearchResult { results: FileResult[]; total: number; truncated: boolean; }
 
 function getCopy(lang: string) {
   switch (lang) {
@@ -52,13 +56,12 @@ function getCopy(lang: string) {
   }
 }
 
-function searchMessages(query: string, scope: MsgScope): { results: MsgResult[]; total: number } {
-  const { messages } = useAgentStore.getState();
+function searchMessages(messages: readonly UIMessage[], query: string, scope: MsgScope): { results: MsgResult[]; total: number } {
   const items: MsgResult[] = [];
   const lower = query.toLowerCase();
   let roundIdx = 0, total = 0;
   for (const m of messages) {
-    if (m.hidden || m.role === 'error') continue;
+    if (m.hidden || m.role === 'error' || (m.synthetic && m.carryForwardInContext)) continue;
     if (scope !== 'all' && m.role !== scope) { if (m.role === 'user') roundIdx++; continue; }
     const text = m.promptContent ?? m.content;
     if (!text) { if (m.role === 'user') roundIdx++; continue; }
@@ -73,22 +76,22 @@ function searchMessages(query: string, scope: MsgScope): { results: MsgResult[];
   return { results: items, total };
 }
 
-async function searchFileContent(query: string, workspacePath: string) {
+async function searchFileContent(query: string, workspacePath: string): Promise<FileSearchResult> {
   try {
     const raw = await invoke<{ query: string; matches: Array<{ path: string; line: number; preview: string; column?: number }>; truncated: boolean }>(
       'search_workspace_text', { workspacePath, query, caseSensitive: false, isRegexp: false, contextLines: 0, maxResults: MAX_RESULTS, maxMatchesPerFile: 3, maxBytesPerFile: 100_000 },
     );
     return { results: raw.matches.map((m) => ({ path: m.path, line: m.line, preview: m.preview, column: m.column })), total: raw.matches.length, truncated: raw.truncated };
-  } catch { return { results: [] as FileResult[], total: 0, truncated: false }; }
+  } catch { return { results: [], total: 0, truncated: false }; }
 }
 
-async function searchFileNames(query: string, workspacePath: string) {
+async function searchFileNames(query: string, workspacePath: string): Promise<FileSearchResult> {
   try {
     const raw = await invoke<{ query: string; matches: Array<{ path: string; name: string; isDir: boolean; bytes: number }>; truncated: boolean }>(
       'search_workspace_paths', { workspacePath, query, caseSensitive: false, isRegexp: false, maxResults: MAX_RESULTS },
     );
     return { results: raw.matches.map((m) => ({ path: m.path, line: 1, preview: m.name, column: undefined })), total: raw.matches.length, truncated: raw.truncated };
-  } catch { return { results: [] as FileResult[], total: 0, truncated: false }; }
+  } catch { return { results: [], total: 0, truncated: false }; }
 }
 
 function formatRelativeTime(ts: number, lang: string): string {
@@ -130,58 +133,47 @@ export const ConversationSearch = memo(function ConversationSearch({ onNavigateT
   const copy = getCopy(lang);
   const hasMessages = useAgentStore((s) => s.messages.length > 0);
   const workspacePath = useAgentStore((s) => s.workspacePath);
-  const activeSessionId = useAgentStore((s) => s.activeSessionId);
+  const workspaceRevision = useAgentStore(getWorkspaceSelectionRevision);
 
   const [query, setQuery] = useState('');
-  const deferredQuery = useDeferredValue(query);
+  const trimmedQuery = query.trim();
+  const deferredQuery = useDeferredValue(trimmedQuery);
   const [open, setOpen] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [tab, setTab] = useState<SearchTab>('conversation');
   const [msgScope, setMsgScope] = useState<MsgScope>('all');
   const [fileMode, setFileMode] = useState<FileMode>('content');
-  const [fileResults, setFileResults] = useState<FileResult[]>([]);
-  const [fileTotal, setFileTotal] = useState(0);
-  const [fileTruncated, setFileTruncated] = useState(false);
-  const [fileLoading, setFileLoading] = useState(false);
+  const [fileResponse, setFileResponse] = useState<{ request: FileSearchRequest; result: FileSearchResult } | null>(null);
+  const messages = useAgentStore((s) => open && tab === 'conversation' && deferredQuery ? s.messages : EMPTY_MESSAGES);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const selectedRef = useRef<HTMLButtonElement | null>(null);
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const seqRef = useRef<number>(0);
-
-  const { results: msgResults, total: msgTotal } = useMemo(() => {
-    const t = deferredQuery.trim();
-    if (!t) return { results: [] as MsgResult[], total: 0 } as const;
-    return searchMessages(t, msgScope);
-    // N14：切换会话后 messages 换源——结果必须随 activeSessionId 失效重算。
-    // 旧实现只依赖 query/scope，切换会话后残留旧会话结果，点击跳转到当前
-    // 会话不存在的消息（DOM 找不到 + jump 请求落空）→ 无反应。
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- D-4 ratchet：接入插件时的存量欠账，勿新增
-  }, [deferredQuery, msgScope, activeSessionId]);
-
-  // file search only when files tab + 300ms debounce
+  const { results: msgResults, total: msgTotal } = useMemo(
+    () => searchMessages(messages, deferredQuery, msgScope), [messages, deferredQuery, msgScope],
+  );
+  const fileRequest = useMemo<FileSearchRequest | null>(
+    () => tab === 'files' && workspacePath && deferredQuery && deferredQuery === trimmedQuery
+      ? { query: deferredQuery, mode: fileMode, workspacePath, workspaceRevision } : null,
+    [tab, workspacePath, workspaceRevision, deferredQuery, trimmedQuery, fileMode],
+  );
   useEffect(() => {
-    const trimmed = deferredQuery.trim();
-    if (!trimmed || !workspacePath || tab !== 'files') {
-      setFileResults([]); setFileTotal(0); setFileTruncated(false); setFileLoading(false);
-      return;
-    }
-    setFileLoading(true);
-    const seq = ++seqRef.current;
-    if (debounceRef.current) clearTimeout(debounceRef.current);
-    debounceRef.current = setTimeout(async () => {
-      const res = fileMode === 'content' ? await searchFileContent(trimmed, workspacePath) : await searchFileNames(trimmed, workspacePath);
-      if (seq !== seqRef.current) return;
-      setFileResults(res.results); setFileTotal(res.total); setFileTruncated(res.truncated); setFileLoading(false);
+    if (!fileRequest) return;
+    let active = true;
+    const timer = setTimeout(async () => {
+      const search = fileRequest.mode === 'content' ? searchFileContent : searchFileNames;
+      const result = await search(fileRequest.query, fileRequest.workspacePath);
+      if (active) setFileResponse({ request: fileRequest, result });
     }, 300);
-    return () => { if (debounceRef.current) clearTimeout(debounceRef.current); };
-  }, [deferredQuery, fileMode, workspacePath, tab]);
+    return () => { active = false; clearTimeout(timer); };
+  }, [fileRequest]);
 
-  const results = tab === 'conversation' ? msgResults : fileResults;
-  const totalCount = tab === 'conversation' ? msgTotal : fileTotal;
-  const isTruncated = tab === 'conversation' ? msgTotal > MAX_RESULTS : fileTruncated;
-  const hasQuery = query.trim().length > 0;
+  const currentFileResult = fileResponse?.request === fileRequest ? fileResponse.result : undefined;
+  const fileLoading = tab === 'files' && Boolean(workspacePath && trimmedQuery) && !currentFileResult;
+  const results = tab === 'conversation' ? msgResults : currentFileResult?.results ?? EMPTY_FILE_RESULTS;
+  const totalCount = tab === 'conversation' ? msgTotal : currentFileResult?.total ?? 0;
+  const isTruncated = tab === 'conversation' ? msgTotal > MAX_RESULTS : currentFileResult?.truncated;
+  const hasQuery = trimmedQuery.length > 0;
   const hasResults = results.length > 0;
   const showPanel = open && hasQuery;
 
@@ -216,7 +208,12 @@ export const ConversationSearch = memo(function ConversationSearch({ onNavigateT
     }
     setOpen(false);
   }, []);
-  const navigateToFile = useCallback((f: FileResult) => { onNavigateToFile({ path: f.path, line: f.line, column: f.column ?? 1 }); setOpen(false); }, [onNavigateToFile]);
+  const navigateToFile = useCallback((f: FileResult) => {
+    if (!fileRequest || useAgentStore.getState().workspacePath !== fileRequest.workspacePath ||
+        getWorkspaceSelectionRevision() !== fileRequest.workspaceRevision) return;
+    onNavigateToFile({ path: f.path, line: f.line, column: f.column ?? 1 });
+    setOpen(false);
+  }, [fileRequest, onNavigateToFile]);
 
   const handleFocus = useCallback(() => { if (query.trim()) setOpen(true); }, [query]);
   const handleChange = useCallback((e: ChangeEvent<HTMLInputElement>) => { setQuery(e.target.value); setOpen(true); }, []);

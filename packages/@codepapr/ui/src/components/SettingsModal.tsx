@@ -31,6 +31,11 @@ function tabButtonClass(active: boolean): string {
 }
 
 export function SettingsModal() {
+  const settingsLoaded = useAgentStore((state) => state.settingsLoaded);
+  return settingsLoaded ? <SettingsModalForm /> : null;
+}
+
+function SettingsModalForm() {
   const { setSettings, setShowSettings } = useAgentStore();
   const [activeTab, setActiveTab] = useState<SettingsTab>('general');
   const { local, update, clampOnBlur } = useSettingsForm();

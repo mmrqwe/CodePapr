@@ -8,16 +8,19 @@ interface AppSettingsResult {
 
 export async function loadAppSettings(): Promise<Partial<Settings> | null> {
   const result = await invoke<AppSettingsResult>('load_app_settings');
-  if (!result.settingsJson) return null;
+  const settingsJson = result?.settingsJson;
+  if (settingsJson === null) return null;
+  if (typeof settingsJson !== 'string') throw new Error('Stored app settings are invalid');
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(result.settingsJson);
+    parsed = JSON.parse(settingsJson);
   } catch {
-    console.warn('App settings JSON is corrupted, resetting to defaults.');
-    return null;
+    throw new Error('Stored app settings are invalid');
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Stored app settings are invalid');
+  }
 
   return parsed as Partial<Settings>;
 }

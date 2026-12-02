@@ -44,11 +44,46 @@ describe('SettingsModal', () => {
         systemPrompt: '',
       }),
       showSettings: true,
+      settingsLoaded: true,
+      _settingsPersistable: true,
     }));
 
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
+  });
+
+  it('waits for restored settings before creating the draft and preserves restored profile credentials on save', async () => {
+    useAgentStore.setState({ settingsLoaded: false, _settingsPersistable: false });
+    let restore!: (payload: { settingsJson: string }) => void;
+    const delayed = new Promise<{ settingsJson: string }>((resolve) => { restore = resolve; });
+    invokeMock.mockImplementation((command: string) => command === 'load_app_settings'
+      ? delayed
+      : Promise.resolve({ settingsJson: null }));
+    const profile = {
+      id: 'saved-route', name: 'Restored profile fixture', apiMode: 'custom', apiFormat: 'response',
+      model: 'saved-model', baseURL: 'https://fixture.invalid/v1', apiKey: 'fixture-only-key',
+    };
+    const start = useAgentStore.getState().loadSettings();
+    try {
+      await act(async () => { root.render(<SettingsModal />); });
+      expect(container.querySelector('button[title^="保存当前设置"]')).toBeNull();
+    } finally {
+      await act(async () => {
+        restore({ settingsJson: JSON.stringify({ lang: 'zh-CN', primaryProfileId: profile.id, modelProfiles: [profile] }) });
+        await start;
+      });
+    }
+
+    const save = container.querySelector<HTMLButtonElement>('button[title^="保存当前设置"]');
+    expect(save).not.toBeNull();
+    await act(async () => { save?.click(); });
+
+    const persisted = invokeMock.mock.calls.find(([command]) => command === 'save_app_settings');
+    expect(persisted).toBeDefined();
+    expect(JSON.parse(persisted![1].settingsJson)).toMatchObject({
+      primaryProfileId: profile.id, modelProfiles: [profile],
+    });
   });
 
   afterEach(async () => {

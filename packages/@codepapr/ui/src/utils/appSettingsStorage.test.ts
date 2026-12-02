@@ -10,7 +10,7 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: invokeMock,
 }));
 
-import { queueAppSettingsSave, saveAppSettings } from './appSettingsStorage';
+import { loadAppSettings, queueAppSettingsSave, saveAppSettings } from './appSettingsStorage';
 
 function settings(lang: 'en' | 'zh-TW'): Settings {
   return normalizeSettings({ lang });
@@ -27,6 +27,16 @@ describe('appSettingsStorage queue', () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('returns null on an authoritative first-run settings response', async () => {
+    await expect(loadAppSettings()).resolves.toBeNull();
+  });
+
+  it.each(['', '{', 'null', '[]', '42'])('fails closed for a present invalid settings row (%j)', async (settingsJson) => {
+    invokeMock.mockResolvedValueOnce({ settingsJson, dbPath: 'fixture.db' });
+    await expect(loadAppSettings()).rejects.toThrow('Stored app settings are invalid');
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith('load_app_settings');
   });
 
   it('serializes saves so a later save starts only after the earlier one lands', async () => {
