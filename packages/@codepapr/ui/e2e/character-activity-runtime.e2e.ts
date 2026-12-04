@@ -2,6 +2,10 @@ import { test, expect } from './fixtures';
 import { tauriMockInitScript } from './tauriMock';
 
 const roleId = 'activity-role-fixture';
+const query = 'public archive first source';
+const task = 'Find a primary source in the public archive';
+const conversation = 'I found the original issue in the archive. Want to see what surprised me?';
+const finding = 'The original issue records the opening date.';
 const firstSummary = 'Catalogued the first public-topic idea.';
 const secondSummary = 'Decided to develop the next idea after resting.';
 
@@ -14,9 +18,10 @@ test('a character resumes autonomous work after reload with its own journal', as
       const mockEndpoint = 'https://role-activity.test/v1';
       const snapshotKey = 'e2e-role-activity-snapshot';
       const requestsKey = 'e2e-role-activity-requests';
+      const chatKey = 'e2e-role-activity-chat';
       const profile = {
         id: 'activity-model', name: 'Activity fixture', apiMode: 'custom', apiFormat: 'openai',
-        baseURL: mockEndpoint, apiKey: 'not-a-real-key', model: 'activity-fixture', maxTokens: 2048,
+        baseURL: mockEndpoint, apiKey: 'not-a-real-key', model: 'activity-fixture', maxTokens: 16_384,
       };
       const character = { id: roleId, name: 'Independent Atlas', personality: 'Prefers primary sources and concise notes.' };
       mock.setHandler('load_app_settings', () => ({ settingsJson: JSON.stringify({
@@ -27,6 +32,8 @@ test('a character resumes autonomous work after reload with its own journal', as
         charactersJson: JSON.stringify({ characters: [character] }),
         revision: 1, dbPath: '',
       }));
+      mock.setHandler('list_background_processes', () => []);
+      mock.setHandler('list_workspace_files', () => ({ root: '', entries: [], truncated: false }));
       const read = () => JSON.parse(localStorage.getItem(snapshotKey) ?? '{"activityJson":null,"revision":0}');
       const requests = () => JSON.parse(localStorage.getItem(requestsKey) ?? '[]');
       mock.setHandler('load_character_activity', read);
@@ -39,6 +46,17 @@ test('a character resumes autonomous work after reload with its own journal', as
       });
       mock.setHandler('test_role_activity_snapshot', () => JSON.parse(read().activityJson ?? '{}'));
       mock.setHandler('test_role_activity_requests', requests);
+      mock.setHandler('test_role_activity_chat', () => JSON.parse(localStorage.getItem(chatKey) ?? '[]'));
+      mock.setHandler('save_message_batch', ({ sessionId, messagesJson }) => {
+        if (sessionId === 'activity-chat') localStorage.setItem(chatKey, messagesJson);
+        return { revision: 'f'.repeat(64) };
+      });
+      let finishSearch;
+      mock.setHandler('search_web', ({ query }) => new Promise((resolve) => {
+        if (query !== ${JSON.stringify(query)}) throw new Error('Unexpected search');
+        finishSearch = () => resolve({ results: [{ url: 'https://example.com/archive', title: 'Public archive', snippet: 'The first source.' }] });
+      }));
+      mock.setHandler('test_role_activity_finish_search', () => finishSearch());
       mock.setHandler('test_role_activity_make_due', () => {
         const { activityJson, revision } = read();
         const state = JSON.parse(activityJson);
@@ -54,12 +72,21 @@ test('a character resumes autonomous work after reload with its own journal', as
         const identity = recorded.length + 1;
         recorded.push({ request, claim: JSON.parse(read().activityJson).claim });
         localStorage.setItem(requestsKey, JSON.stringify(recorded));
-        const summary = identity === 1 ? ${JSON.stringify(firstSummary)} : ${JSON.stringify(secondSummary)};
-        const note = { status: identity === 1 ? 'completed' : 'resting', summary, followUp: 'Compare primary sources.', nextIntervalMinutes: 90 };
+        const summary = identity === 2 ? ${JSON.stringify(firstSummary)} : ${JSON.stringify(secondSummary)};
+        const note = { status: identity === 2 ? 'completed' : 'resting', task: ${JSON.stringify(task)}, summary,
+          followUp: 'Compare primary sources.', nextIntervalMinutes: 90, sources: ['https://example.com/archive'],
+          chatMessage: identity === 2 ? ${JSON.stringify(conversation)} : 'This idle message should not be shared.',
+          memoryUpdate: { topic: 'Public archive', finding: ${JSON.stringify(finding)} } };
+        const choice = identity === 1 ? { index: 0, message: { role: 'assistant', content: null, tool_calls: [{
+          id: 'public-search', type: 'function', function: { name: 'websearch', arguments: JSON.stringify({ query: ${JSON.stringify(query)} }) },
+        }] }, finish_reason: 'tool_calls' }
+          : { index: 0, message: { role: 'assistant', content: JSON.stringify(note) }, finish_reason: 'stop' };
         const response = {
           id: 'role-run-' + identity, object: 'chat.completion', model: 'activity-fixture',
-          choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(note) }, finish_reason: 'stop' }],
-          usage: { prompt_tokens: 350, completion_tokens: 32, total_tokens: 382 },
+          choices: [choice],
+          usage: identity === 1 ? { prompt_tokens: 431, completion_tokens: 38, total_tokens: 469 }
+            : identity === 2 ? { prompt_tokens: 350, completion_tokens: 7500, total_tokens: 7850 }
+              : { prompt_tokens: 350, completion_tokens: 32, total_tokens: 382 },
         };
         responses.set(identity, [...new TextEncoder().encode(JSON.stringify(response)), 0]);
         return identity;
@@ -77,22 +104,39 @@ test('a character resumes autonomous work after reload with its own journal', as
   `);
 
   await page.goto('/');
+  const mountBoundConversation = () => page.evaluate(async (characterId) => {
+    const agentModule = '/src/store/agentStore.ts';
+    const { useAgentStore } = await import(agentModule);
+    const messages = await window.__TAURI_INTERNALS__.invoke('test_role_activity_chat');
+    useAgentStore.setState({ workspacePath: '/fixture/activity', activeSessionId: 'activity-chat',
+      sessions: [{ id: 'activity-chat', name: 'Atlas chat', provider: 'openai', model: 'activity-fixture',
+        createdAt: 1, updatedAt: 1, activeCharacterId: characterId }],
+      sessionMessages: { 'activity-chat': messages }, sessionMessagesLoading: false,
+      _messageLoadFailedSessions: {}, messages,
+    });
+  }, roleId);
+  await mountBoundConversation();
   const openActivity = async () => {
     await page.getByRole('button', { name: 'Characters', exact: true }).click();
     await page.getByRole('button', { name: 'Background activity', exact: true }).click();
   };
   const readSnapshot = () => page.evaluate(() => window.__TAURI_INTERNALS__.invoke<{
-    activities?: Record<string, { enabled: boolean; summary: string; budget: { usedTokens: number; limitTokens: number } }>;
+    activities?: Record<string, { enabled: boolean; summary: string; nextRunAt: number; lastRunAt: number;
+      memories?: { topic: string; findings: { text: string }[] }[]; budget: { usedTokens: number; limitTokens: number } }>;
   }>('test_role_activity_snapshot'));
+  const readChat = () => page.evaluate(() => window.__TAURI_INTERNALS__.invoke<{ role: string; content: string }[]>('test_role_activity_chat'));
   const readRequests = () => page.evaluate(() => window.__TAURI_INTERNALS__.invoke<{
-    request: { messages: unknown[]; tools?: unknown[] };
-    claim: { characterId: string } | null;
+    request: { messages: unknown[]; tools?: unknown[]; max_tokens: number };
+    claim: { characterId: string; reservedTokens: number } | null;
   }[]>('test_role_activity_requests'));
 
   await openActivity();
   expect(await readRequests()).toHaveLength(0);
   const tokenLimit = () => page.getByRole('spinbutton', { name: 'Daily token limit' });
+  const interval = () => page.getByRole('spinbutton', { name: 'Check interval (minutes)' });
   await expect(tokenLimit()).toHaveValue('10000000');
+  await interval().fill('1');
+  await page.getByRole('checkbox', { name: 'Allow search and reading of public web pages' }).check();
   await page.getByRole('button', { name: 'Enable background activity' }).click();
   expect(await readRequests()).toHaveLength(0);
   const clockLockHeld = () => page.evaluate(async () => {
@@ -101,31 +145,57 @@ test('a character resumes autonomous work after reload with its own journal', as
   });
   await expect.poll(clockLockHeld).toBe(true);
   await page.getByRole('button', { name: 'Run once' }).click();
+  await expect(page.getByText(`This run · Searching · ${query}`, { exact: true })).toBeVisible();
+  await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('test_role_activity_finish_search'));
   await expect.poll(async () => (await readSnapshot()).activities?.[roleId]?.summary).toBe(firstSummary);
-  await expect.poll(async () => (await readSnapshot()).activities?.[roleId]?.budget.usedTokens).toBe(382);
+  await expect.poll(async () => (await readSnapshot()).activities?.[roleId]?.budget.usedTokens).toBe(8_319);
+  const completed = (await readSnapshot()).activities![roleId]!;
+  expect(completed.nextRunAt - completed.lastRunAt).toBe(60_000);
+  expect(completed.memories?.[0]).toMatchObject({ topic: 'Public archive', findings: [{ text: finding }] });
+  await expect.poll(readChat).toEqual([{ id: expect.stringMatching(/^character-activity:/), role: 'assistant',
+    content: `**Independent Atlas**\n\n${conversation}`, timestamp: expect.any(Number) }]);
   await expect(page.getByText(firstSummary, { exact: true }).first()).toBeVisible();
+  await expect(page.locator('summary').filter({ hasText: task })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Public archive' })).toBeVisible();
   await tokenLimit().fill('65000000');
+  await expect(page.getByText('Unsaved changes', { exact: true })).toBeVisible();
+  const discard = page.waitForEvent('dialog').then(async (dialog) => {
+    expect(dialog.message()).toContain('unsaved changes');
+    await dialog.dismiss();
+  });
+  await page.getByRole('button', { name: 'Basic', exact: true }).click();
+  await discard;
+  await expect(tokenLimit()).toHaveValue('65000000');
   await page.getByRole('button', { name: 'Save activity settings' }).click();
   await expect.poll(async () => {
     const budget = (await readSnapshot()).activities?.[roleId]?.budget;
     return { limit: budget?.limitTokens, used: budget?.usedTokens };
-  }).toEqual({ limit: 65_000_000, used: 382 });
+  }).toEqual({ limit: 65_000_000, used: 8_319 });
 
   await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('test_role_activity_make_due'));
   await page.reload();
+  await mountBoundConversation();
   await expect.poll(async () => (await readSnapshot()).activities?.[roleId]?.summary, { timeout: 30_000 }).toBe(secondSummary);
   const recorded = await readRequests();
-  expect(recorded).toHaveLength(2);
+  expect(recorded).toHaveLength(3);
   expect(recorded.every(({ claim }) => claim?.characterId === roleId)).toBe(true);
   expect(JSON.stringify(recorded[0]?.request.messages)).toContain('Prefers primary sources');
-  expect(JSON.stringify(recorded[1]?.request.messages)).toContain(firstSummary);
-  expect(recorded.every(({ request }) => (request.tools?.length ?? 0) === 0)).toBe(true);
+  expect(JSON.stringify(recorded[1]?.request.messages)).toContain('Public archive');
+  expect(JSON.stringify(recorded[2]?.request.messages)).toContain(firstSummary);
+  expect(recorded[0]?.request.tools).toHaveLength(2);
+  expect(recorded.every(({ request }) => request.max_tokens === 16_384)).toBe(true);
+  expect(recorded.every(({ request, claim }) => (claim?.reservedTokens ?? 0) > request.max_tokens)).toBe(true);
 
   await openActivity();
   await expect(tokenLimit()).toHaveValue('65000000');
+  await expect(interval()).toHaveValue('1');
+  await expect(page.getByText('Activity settings saved.', { exact: true })).toBeVisible();
   await expect(page.getByText(secondSummary, { exact: true }).first()).toBeVisible();
+  await page.locator('summary').filter({ hasText: /^Public archive$/ }).click();
+  await expect(page.getByText(finding, { exact: true })).toBeVisible();
+  expect(await readChat()).toHaveLength(1);
   await page.getByRole('button', { name: 'Pause background activity' }).click();
   await expect.poll(async () => (await readSnapshot()).activities?.[roleId]?.enabled).toBe(false);
   await expect.poll(clockLockHeld).toBe(false);
-  expect(await readRequests()).toHaveLength(2);
+  expect(await readRequests()).toHaveLength(3);
 });

@@ -103,11 +103,13 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
   const voiceStorageRequest = useRef(0);
   const voiceSampleInputRef = useRef<HTMLInputElement | null>(null);
   const savedSnapshotRef = useRef('');
+  const activityDirty = useRef(false);
   const savedFlashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const snapshotCharacter = (character: CharacterProfile) => JSON.stringify(character);
   const isDirty = (character: CharacterProfile | null) =>
     Boolean(character && snapshotCharacter(character) !== savedSnapshotRef.current);
+  const setActivityDirty = useCallback((dirty: boolean) => { activityDirty.current = dirty; }, []);
 
   useEffect(() => {
     if (!voiceFeatureEnabled && activeTab === 'voice') {
@@ -115,7 +117,7 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
     }
   }, [voiceFeatureEnabled, activeTab]);
   const confirmDiscard = () => {
-    if (!isDirty(editing)) return true;
+    if (!isDirty(editing) && !activityDirty.current) return true;
     return typeof window === 'undefined' || window.confirm(t.characterUnsavedConfirm);
   };
 
@@ -179,6 +181,7 @@ export function CharacterModal({ onClose }: CharacterModalProps) {
   };
 
   const handlePickFile = () => {
+    if (activityDirty.current && !confirmDiscard()) return;
     fileInputRef.current?.click();
   };
 
@@ -917,7 +920,9 @@ Requirements:
                       key={tab}
                       type="button"
                       aria-pressed={activeTab === tab}
-                      onClick={() => setActiveTab(tab)}
+                      onClick={() => {
+                        if (tab !== activeTab && (!activityDirty.current || confirmDiscard())) setActiveTab(tab);
+                      }}
                       className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
                         activeTab === tab
                           ? 'bg-accent-soft text-accent-text'
@@ -931,7 +936,8 @@ Requirements:
                 {activeTab === 'activity' ? (
                   activityNeedsSavedCard
                     ? <p className="px-1 py-2 text-sm text-fg-muted">{t.characterActivitySaveCard}</p>
-                    : <CharacterActivityPanel key={editing.id} characterId={editing.id} lang={settings.lang} />
+                    : <CharacterActivityPanel key={editing.id} characterId={editing.id} lang={settings.lang}
+                        onDirtyChange={setActivityDirty} />
                 ) : (!voiceFeatureEnabled || activeTab === 'basic') ? (
                   <div className="space-y-4">
                 <FieldRow label={t.characterName}>

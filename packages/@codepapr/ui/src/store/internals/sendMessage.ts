@@ -41,6 +41,7 @@ import {
   writeStreamStallLog,
 } from '../../utils/streamStallLog';
 import { buildUserMessageTitleSource } from '../../utils/taskTitle';
+import { activityMemoryForChat } from '../../utils/characterActivityMemory';
 import { yieldToMainThread } from '../../utils/taskScheduling';
 import {
   buildPrimaryModelRoute,
@@ -1139,6 +1140,20 @@ export function createSendMessage(
             if (!ownsPendingSend() || !useCharactersStore.getState().loaded) return false;
             ensureNotStopped();
             characterPrompt = captureSessionCharacterPrompt(normalizedSettings, get().sessions, optimisticSid, mode);
+          }
+          const boundCharacterId = get().sessions.find((session) => session.id === optimisticSid)?.activeCharacterId;
+          if (characterPrompt?.prompt && boundCharacterId) {
+            const { readCharacterActivityMemories } = await import('../characterActivityStore');
+            const memories = await readCharacterActivityMemories(boundCharacterId).catch(() => []);
+            if (!ownsPendingSend()) return false;
+            ensureNotStopped();
+            const currentBinding = get().sessions.find((session) => session.id === optimisticSid)?.activeCharacterId;
+            if (currentBinding === boundCharacterId) {
+              const memory = activityMemoryForChat(memories, effectiveDisplay ?? effectiveInput);
+              if (memory) characterPrompt = { ...characterPrompt, prompt: `${characterPrompt.prompt}\n\n${memory}` };
+            } else {
+              characterPrompt = captureSessionCharacterPrompt(normalizedSettings, get().sessions, optimisticSid, mode);
+            }
           }
           const roleplay = characterPrompt?.roleplay === true;
           const _userMsgId = createId();

@@ -1,16 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CharacterActivityRunInput, CharacterActivityResult } from '../utils/characterActivityRunner';
+import { activityMemoryForChat } from '../utils/characterActivityMemory';
 import {
   CHARACTER_ACTIVITY_CLAIM_MS,
   CHARACTER_ACTIVITY_DAILY_TOKEN_LIMIT,
-  CHARACTER_ACTIVITY_MAX_RUN_TOKENS,
   MAX_ACTIVITIES,
   dayOf,
   newActivity,
   readActivityDocument,
   type ActivityDocument,
 } from './characterActivityState';
-import { removeCharacterActivity, useCharacterActivityStore } from './characterActivityStore';
+import { readCharacterActivityMemories, removeCharacterActivity, useCharacterActivityStore } from './characterActivityStore';
 
 const fake = vi.hoisted(() => ({
   invoke: vi.fn<(method: string, args?: { activityJson: string; expectedRevision: number }) => Promise<unknown>>(),
@@ -32,11 +32,26 @@ vi.mock('./charactersStore', () => ({
 }));
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
+const DAILY_TEST_LIMIT = 2_560;
 const store = useCharacterActivityStore.getState;
 let document: ActivityDocument;
 let revision: number;
 let beforeSave: ((next: ActivityDocument) => Promise<void>) | undefined;
 let afterSave: ((next: ActivityDocument) => void) | undefined;
+
+async function chargeCall(input: CharacterActivityRunInput, total: number | null, reservation = 2_560) {
+  const authorization = await input.accounting!.reserve(100, reservation - 100, 0);
+  if (authorization.outputTokens) await input.accounting!.settle(total);
+}
+
+const resultWithoutUsage = {
+  status: 'completed', summary: 'Activity note', sources: [], usage: null, costUsd: null,
+} satisfies CharacterActivityResult;
+
+async function completeWithoutUsage(input: CharacterActivityRunInput) {
+  await chargeCall(input, null);
+  return resultWithoutUsage;
+}
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -49,11 +64,12 @@ beforeEach(() => {
   afterSave = undefined;
   fake.invoke.mockReset();
   fake.listCharacters.mockReset().mockImplementation(async () => ({ characters: [...fake.roles].map((id) => ({ id })) }));
-  fake.runner.mockReset().mockResolvedValue({
-    status: 'completed', summary: 'Private activity note', followUp: 'Revisit the idea',
-    sources: [], usage: { calls: 1, inputTokens: 40, outputTokens: 20, totalTokens: 60,
-      cachedInputTokens: 0, cacheWriteTokens: 0 }, costUsd: null,
-  } satisfies CharacterActivityResult);
+  fake.runner.mockReset().mockImplementation(async (input: CharacterActivityRunInput) => {
+    await chargeCall(input, 60);
+    return { status: 'completed', summary: 'Private activity note', followUp: 'Revisit the idea',
+      sources: [], usage: { calls: 1, inputTokens: 40, outputTokens: 20, totalTokens: 60,
+        cachedInputTokens: 0, cacheWriteTokens: 0 }, costUsd: null } satisfies CharacterActivityResult;
+  });
   fake.invoke.mockImplementation(async (method, args) => {
     if (method === 'load_character_activity') return { activityJson: revision === 0 ? null : JSON.stringify(document), revision };
     if (method !== 'save_character_activity' || !args) throw new Error(`Unexpected command ${method}`);
@@ -77,16 +93,59 @@ describe('character activity scheduling', () => {
   it('preserves observed actions and the original objective when a run fails before a summary', async () => {
     await store().configure('a', { objective: 'Track release notes', allowWeb: true });
     await store().start('a');
-    fake.runner.mockImplementationOnce(async ({ onProgress }: CharacterActivityRunInput) => {
+    fake.runner.mockImplementationOnce(async ({ onProgress, accounting }: CharacterActivityRunInput) => {
+      await accounting!.reserve(100, 500, 0);
+      await accounting!.settle(431);
       onProgress?.({ kind: 'model', model: 'release-model' });
-      onProgress?.({ kind: 'web', step: { kind: 'search', target: 'release notes', status: 'failed' } });
+      onProgress?.({ kind: 'web', step: { kind: 'search', target: 'release notes', status: 'succeeded', resultCount: 1 },
+        sources: [{ url: 'https://example.com/releases', title: 'Release notes' }] });
+      await accounting!.reserve(200, 800, 0);
       throw new Error('Temporary provider failure');
     });
     await expect(store().runNow('a')).rejects.toThrow('Temporary provider failure');
     expect(document.activities.a.logs[0]).toMatchObject({
       status: 'failed', objective: 'Track release notes', model: 'release-model', modelCalls: 1,
-      steps: [{ kind: 'search', target: 'release notes', status: 'failed' }],
+      steps: [{ kind: 'search', target: 'release notes', status: 'succeeded', resultCount: 1 }],
+      sources: [{ url: 'https://example.com/releases', title: 'Release notes' }],
     });
+    expect(document.activities.a.budget.usedTokens).toBe(1_431);
+  });
+
+  it('charges a long web run against the daily allowance and renews the claim between calls', async () => {
+    await store().configure('a', { allowWeb: true, dailyTokenLimit: 50_000 });
+    await store().start('a');
+    fake.runner.mockImplementationOnce(async ({ remainingDailyTokens, accounting }: CharacterActivityRunInput) => {
+      expect(remainingDailyTokens).toBe(50_000);
+      expect(document.activities.a.budget.usedTokens).toBe(0);
+      expect(await accounting!.reserve(4_000, 20_000, 0)).toEqual({ outputTokens: 20_000, remaining: 50_000 });
+      expect(document.activities.a.budget.usedTokens).toBe(24_000);
+      expect(store().activities.a.budget.usedTokens).toBe(0);
+      expect(await accounting!.settle(16_000)).toBe(34_000);
+      vi.setSystemTime(NOW + 120_001);
+      await accounting!.renew();
+      vi.setSystemTime(NOW + CHARACTER_ACTIVITY_CLAIM_MS + 1);
+      expect(await accounting!.reserve(5_000, 36_000, 3_000)).toEqual({ outputTokens: 26_000, remaining: 34_000 });
+      expect(document.activities.a.budget.usedTokens).toBe(47_000);
+      await accounting!.settle(15_000);
+      return { ...resultWithoutUsage, task: 'Check public releases' };
+    });
+    await store().runNow('a');
+    expect(document.activities.a.budget.usedTokens).toBe(31_000);
+    expect(document.activities.a.logs[0]?.task).toBe('Check public releases');
+  });
+
+  it('honors a lowered daily limit before the next call and does not charge an unsent request', async () => {
+    await store().configure('a', { dailyTokenLimit: 50_000 });
+    await store().start('a');
+    fake.runner.mockImplementationOnce(async ({ accounting }: CharacterActivityRunInput) => {
+      expect(await accounting!.reserve(1_000, 20_000, 0)).toMatchObject({ outputTokens: 20_000 });
+      await accounting!.settle(9_000);
+      await store().configure('a', { dailyTokenLimit: 10_000 });
+      expect(await accounting!.reserve(980, 4_000, 0)).toEqual({ outputTokens: 0, remaining: 1_000 });
+      return resultWithoutUsage;
+    });
+    await store().runNow('a');
+    expect(document.activities.a.budget).toMatchObject({ usedTokens: 9_000, limitTokens: 10_000 });
   });
 
   it('does not dispatch a model when off or before the first automatic deadline', async () => {
@@ -103,13 +162,67 @@ describe('character activity scheduling', () => {
     expect(fake.runner).not.toHaveBeenCalled();
   });
 
+  it('starts and reschedules an automatic activity at the persisted one-minute interval', async () => {
+    await expect(store().configure('a', { intervalMinutes: 0 })).rejects.toThrow('Invalid');
+    await store().configure('a', { intervalMinutes: 1 });
+    await store().start('a');
+    await store().initialize();
+    expect(store().activities.a).toMatchObject({ intervalMinutes: 1, nextRunAt: NOW + 60_000 });
+    vi.setSystemTime(NOW + 59_999);
+    await store().tick();
+    expect(fake.runner).not.toHaveBeenCalled();
+    vi.setSystemTime(NOW + 60_000);
+    await store().tick();
+    await vi.waitFor(() => expect(document.activities.a.logs[0]?.status).toBe('succeeded'));
+    expect(document.activities.a.nextRunAt).toBe(document.activities.a.lastRunAt! + 60_000);
+  });
+
+  it('retains a role’s findings and interests across runs, reload and journal deletion', async () => {
+    await store().start('a');
+    await store().start('b');
+    const first = { topic: '游戏配乐', finding: '原声版本里有一段弦乐独奏。', interest: '对同一主题的编曲变化感兴趣。' };
+    fake.runner.mockResolvedValueOnce({ ...resultWithoutUsage, memoryUpdate: first,
+      sources: [{ url: 'https://example.com/score' }] } satisfies CharacterActivityResult);
+    await store().runNow('a');
+    const [memory] = await readCharacterActivityMemories('a');
+    expect(memory).toMatchObject({ topic: '游戏配乐', findings: [{ text: first.finding, sources: [{ url: 'https://example.com/score' }] }] });
+    expect(memory?.interest).toBeUndefined();
+
+    fake.runner.mockImplementationOnce(async ({ memories }: CharacterActivityRunInput) => {
+      expect(memories?.[0]?.id).toBe(memory?.id);
+      return { ...resultWithoutUsage, memoryUpdate: { ...first, topicId: memory?.id, topic: '配乐版本',
+        finding: '另一个版本改用打击乐。', nextStep: '对照两个版本。' } } satisfies CharacterActivityResult;
+    });
+    await store().runNow('a');
+    fake.runner.mockResolvedValueOnce({ ...resultWithoutUsage, chatMessage: '我刚发现另一个版本用了打击乐。',
+      memoryUpdate: { ...first, topicId: memory?.id, finding: '另一个版本改用打击乐！' } } satisfies CharacterActivityResult);
+    await store().runNow('a');
+    expect(document.activities.a.logs[0]?.chat).toBeUndefined();
+    expect(await readCharacterActivityMemories('b')).toEqual([]);
+    await store().clearHistory('a');
+    useCharacterActivityStore.setState({ loaded: false, activities: {} });
+    const stored = await readCharacterActivityMemories('a');
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({ topic: '游戏配乐', interest: first.interest, nextStep: '对照两个版本。',
+      findings: [{ text: '另一个版本改用打击乐。' }, { text: first.finding }] });
+    expect(activityMemoryForChat(stored, '游戏配乐查得怎么样？')).toContain(first.finding);
+    expect(activityMemoryForChat(stored, '你最近的兴趣是什么？')).toContain(first.interest);
+    expect(activityMemoryForChat(stored, '怎样煮面条？')).toBe('');
+
+    await store().forgetMemory('a', stored[0]!.id);
+    expect(await readCharacterActivityMemories('a')).toEqual([]);
+    expect(document.activities.a.logs).toEqual([]);
+    expect(document.activities.a.enabled).toBe(true);
+  });
+
   it('reserves tokens and claims before dispatch, then keeps follow-up history scoped to its role', async () => {
     await store().start('a');
     await store().start('b');
-    fake.runner.mockImplementationOnce(async (input) => {
+    fake.runner.mockImplementationOnce(async (input: CharacterActivityRunInput) => {
       expect(document.claim?.characterId).toBe('a');
-      expect(document.activities.a.budget.usedTokens).toBe(CHARACTER_ACTIVITY_MAX_RUN_TOKENS);
-      expect(input).toMatchObject({ maxInputTokens: 2048, maxOutputTokens: 512, maxTotalTokens: 2560, allowWeb: false });
+      expect(document.activities.a.budget.usedTokens).toBe(0);
+      expect(input).toMatchObject({ remainingDailyTokens: CHARACTER_ACTIVITY_DAILY_TOKEN_LIMIT, allowWeb: false });
+      await chargeCall(input, 60);
       return { status: 'resting', summary: 'Only A remembers this', followUp: 'Check later', sources: [],
         usage: { calls: 1, inputTokens: 40, outputTokens: 20, totalTokens: 60 }, costUsd: null };
     });
@@ -124,7 +237,7 @@ describe('character activity scheduling', () => {
   it('retains the full reservation when actual usage is unknown and stops at the daily budget', async () => {
     await store().configure('a', { dailyTokenLimit: 10_240 });
     await store().start('a');
-    fake.runner.mockResolvedValue({ status: 'completed', summary: 'Activity note', sources: [], usage: null, costUsd: null });
+    fake.runner.mockImplementation(completeWithoutUsage);
     for (let i = 0; i < 4; i += 1) await store().runNow('a');
     await expect(store().runNow('a')).rejects.toThrow(/daily budget/);
     expect(fake.runner).toHaveBeenCalledTimes(4);
@@ -132,23 +245,23 @@ describe('character activity scheduling', () => {
   });
 
   it('raises an exhausted limit, persists a custom 60M cap, and preserves usage when lowered', async () => {
-    await store().configure('a', { dailyTokenLimit: CHARACTER_ACTIVITY_MAX_RUN_TOKENS });
+    await store().configure('a', { dailyTokenLimit: DAILY_TEST_LIMIT });
     await store().start('a');
-    fake.runner.mockResolvedValue({ status: 'completed', summary: 'Activity note', sources: [], usage: null, costUsd: null });
+    fake.runner.mockImplementation(completeWithoutUsage);
     await store().runNow('a');
     expect(document.activities.a.status).toBe('budget-exhausted');
 
     await store().configure('a', { dailyTokenLimit: 60_000_000 });
     expect(document.activities.a).toMatchObject({
       status: 'scheduled', nextRunAt: NOW + 3_600_000,
-      budget: { usedTokens: CHARACTER_ACTIVITY_MAX_RUN_TOKENS, limitTokens: 60_000_000 },
+      budget: { usedTokens: DAILY_TEST_LIMIT, limitTokens: 60_000_000 },
     });
     useCharacterActivityStore.setState({ loaded: false, activities: {} });
     await store().initialize();
     expect(store().activities.a.budget.limitTokens).toBe(60_000_000);
     await store().configure('a', { dailyTokenLimit: 1 });
     expect(document.activities.a).toMatchObject({
-      status: 'budget-exhausted', budget: { usedTokens: CHARACTER_ACTIVITY_MAX_RUN_TOKENS, limitTokens: 1 },
+      status: 'budget-exhausted', budget: { usedTokens: DAILY_TEST_LIMIT, limitTokens: 1 },
     });
     await expect(store().runNow('a')).rejects.toThrow(/daily budget/);
     expect(fake.runner).toHaveBeenCalledOnce();
@@ -177,17 +290,17 @@ describe('character activity scheduling', () => {
   });
 
   it('rolls over usage at local midnight while retaining the chosen limit', async () => {
-    await store().configure('a', { dailyTokenLimit: CHARACTER_ACTIVITY_MAX_RUN_TOKENS });
+    await store().configure('a', { dailyTokenLimit: DAILY_TEST_LIMIT });
     await store().start('a');
-    fake.runner.mockResolvedValue({ status: 'completed', summary: 'Activity note', sources: [], usage: null, costUsd: null });
+    fake.runner.mockImplementation(completeWithoutUsage);
     await store().runNow('a');
     const midnight = new Date(NOW).setHours(24, 0, 0, 0);
     expect(document.activities.a.nextRunAt).toBe(midnight);
     vi.setSystemTime(midnight);
     await store().initialize();
-    expect(store().activities.a.budget).toEqual({ day: dayOf(midnight), usedTokens: 0, limitTokens: CHARACTER_ACTIVITY_MAX_RUN_TOKENS });
+    expect(store().activities.a.budget).toEqual({ day: dayOf(midnight), usedTokens: 0, limitTokens: DAILY_TEST_LIMIT });
     await store().runNow('a');
-    expect(document.activities.a.budget).toEqual({ day: dayOf(midnight), usedTokens: CHARACTER_ACTIVITY_MAX_RUN_TOKENS, limitTokens: CHARACTER_ACTIVITY_MAX_RUN_TOKENS });
+    expect(document.activities.a.budget).toEqual({ day: dayOf(midnight), usedTokens: DAILY_TEST_LIMIT, limitTokens: DAILY_TEST_LIMIT });
     expect(fake.runner).toHaveBeenCalledTimes(2);
   });
 
@@ -197,7 +310,7 @@ describe('character activity scheduling', () => {
     await expect(store().configure('a', { dailyTokenLimit: Number.MAX_SAFE_INTEGER + 1 })).rejects.toThrow('Invalid');
     await store().configure('a', { dailyTokenLimit: Number.MAX_SAFE_INTEGER });
     await store().start('a');
-    document.activities.a.budget.usedTokens = Number.MAX_SAFE_INTEGER - CHARACTER_ACTIVITY_MAX_RUN_TOKENS + 1;
+    document.activities.a.budget.usedTokens = Number.MAX_SAFE_INTEGER;
     await expect(store().runNow('a')).rejects.toThrow(/daily budget/);
     expect(fake.runner).not.toHaveBeenCalled();
   });

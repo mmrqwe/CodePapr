@@ -1,29 +1,31 @@
 import { invoke } from '@tauri-apps/api/core';
 import { generateUUID } from '@codepapr/common';
 import { create } from 'zustand';
-import { runCharacterActivity, type CharacterActivityResult } from '../utils/characterActivityRunner';
+import { activeActivityChat, postActivityMessage, sameActivityChat } from '../utils/characterActivityChat';
+import { runCharacterActivity, type CharacterActivityAccounting, type CharacterActivityResult } from '../utils/characterActivityRunner';
 import { loadCharactersState } from '../utils/characterStorage';
 import type { CharacterProfile } from '../utils/characterTypes';
 import { useAgentStore } from './agentStore';
 import { getCharacterById, useCharactersStore } from './charactersStore';
 import {
   CHARACTER_ACTIVITY_CLAIM_MS,
-  CHARACTER_ACTIVITY_MAX_INPUT_TOKENS,
+  CHARACTER_ACTIVITY_JOURNAL_STEPS,
   CHARACTER_ACTIVITY_MAX_OBJECTIVE_LENGTH,
-  CHARACTER_ACTIVITY_MAX_OUTPUT_TOKENS,
-  CHARACTER_ACTIVITY_MAX_RUN_TOKENS,
-  CHARACTER_ACTIVITY_RUN_TIMEOUT_MS,
+  CHARACTER_ACTIVITY_MIN_RESPONSE_TOKENS,
+  CHARACTER_ACTIVITY_SUMMARY_LENGTH,
   MAX_ACTIVITIES,
   MAX_CHARACTER_ACTIVITY_INTERVAL_MINUTES,
   MIN_CHARACTER_ACTIVITY_INTERVAL_MINUTES,
   budgetOnDate,
-  canReserveRun,
   configuredActivityCount,
   limitedText,
+  memoryTextKey,
   newActivity,
   normalizeActivitySteps,
   normalizeSources,
   readActivityDocument,
+  remainingTokens,
+  updateActivityMemory,
   validId,
   validDailyTokenLimit,
   validTokenCount,
@@ -33,6 +35,7 @@ import {
   type CharacterActivity,
   type CharacterActivityConfig,
   type CharacterActivityLog,
+  type CharacterActivityMemory,
   type CharacterActivityStep,
 } from './characterActivityState';
 
@@ -51,6 +54,7 @@ const CONFLICT = 'character-activity-conflict';
 
 interface ActivityStore {
   activities: Record<string, CharacterActivity>;
+  liveRun: (RunTrace & { id: string }) | null;
   loaded: boolean;
   error: string | null;
   initialize(): Promise<void>;
@@ -59,6 +63,7 @@ interface ActivityStore {
   pause(id: string): Promise<void>;
   runNow(id: string): Promise<void>;
   clearHistory(id: string): Promise<void>;
+  forgetMemory(id: string, memoryId: string): Promise<void>;
   tick(): Promise<void>;
 }
 
@@ -74,6 +79,7 @@ let stateQueue = Promise.resolve();
 let localRun: LocalRun | undefined;
 let shuttingDown = false;
 let ticking = false;
+let delivering = false;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : typeof error === 'string' ? error : 'Character activity failed';
@@ -105,9 +111,13 @@ function timedIpc<T>(method: string, args?: Record<string, unknown>): Promise<T>
 
 function publish(document: ActivityDocument): void {
   const now = Date.now();
-  const activities = Object.fromEntries(Object.entries(document.activities).map(([id, activity]) => [
-    id, { ...activity, budget: budgetOnDate(activity.budget, now) },
-  ]));
+  const activities = Object.fromEntries(Object.entries(document.activities).map(([id, activity]) => {
+    const budget = budgetOnDate(activity.budget, now);
+    const claim = document.claim;
+    const pendingTokens = claim?.characterId === id && claim.day === budget.day && claim.expiresAt > now
+      ? claim.reservedTokens ?? 0 : 0;
+    return [id, { ...activity, budget: { ...budget, usedTokens: Math.max(0, budget.usedTokens - pendingTokens) } }];
+  }));
   useCharacterActivityStore.setState({ activities, loaded: true, error: null });
 }
 
@@ -250,13 +260,13 @@ async function claimRun(
         continue;
       }
       const budget = budgetOnDate(activity.budget, now);
-      if (!canReserveRun(budget)) {
+      if (!remainingTokens(budget)) {
         document = withActivity(document, characterId, {
           ...activity, budget, status: 'budget-exhausted', nextRunAt: nextLocalDay(now),
         });
         continue;
       }
-      const claim = { id: generateUUID(), characterId, day: budget.day, expiresAt: now + CHARACTER_ACTIVITY_CLAIM_MS };
+      const claim = { id: generateUUID(), characterId, day: budget.day, expiresAt: now + CHARACTER_ACTIVITY_CLAIM_MS, reservedTokens: 0 };
       run.characterId = characterId;
       run.allowWeb = activity.allowWeb;
       const log: CharacterActivityLog = { id: claim.id, trigger: id ? 'manual' : 'scheduled', status: 'running',
@@ -264,7 +274,7 @@ async function claimRun(
       return {
         document: withActivity({ ...document, claim }, characterId, withLog({
           ...activity, status: 'running', nextRunAt: now + activity.intervalMinutes * MINUTE_MS,
-          budget: { ...budget, usedTokens: budget.usedTokens + CHARACTER_ACTIVITY_MAX_RUN_TOKENS },
+          budget,
         }, log)),
         value: claim,
       };
@@ -275,11 +285,64 @@ async function claimRun(
   return result ?? undefined;
 }
 
+function accountForRun(run: LocalRun, id: string): CharacterActivityAccounting {
+  const signal = run.controller.signal;
+  const lostClaim = () => new DOMException('Character activity claim is no longer active', 'AbortError');
+
+  function withActiveClaim<T>(plan: (document: ActivityDocument, claim: ActivityClaim, activity: CharacterActivity, now: number) => ActivityChange<T>) {
+    return transact((document) => {
+      signal.throwIfAborted();
+      const claim = document.claim;
+      const now = Date.now();
+      if (!featureEnabled() || claim?.id !== id || claim.revoked || claim.expiresAt <= now
+        || !document.activities[claim.characterId]?.enabled) throw lostClaim();
+      return plan(document, { ...claim, expiresAt: Math.max(claim.expiresAt, now + CHARACTER_ACTIVITY_CLAIM_MS) },
+        document.activities[claim.characterId], now);
+    });
+  }
+
+  return {
+    reserve: async (inputTokens, requestedOutput, leaveTokens) => {
+      const result = await withActiveClaim((document, claim, activity, now) => {
+        if (claim.reservedTokens) throw new Error('Previous character activity model call is still reserved');
+        const budget = budgetOnDate(activity.budget, now);
+        const remaining = remainingTokens(budget);
+        const outputTokens = Math.min(requestedOutput, remaining - inputTokens - leaveTokens);
+        const reserve = outputTokens >= CHARACTER_ACTIVITY_MIN_RESPONSE_TOKENS ? inputTokens + outputTokens : 0;
+        return {
+          document: withActivity({ ...document, claim: { ...claim, day: budget.day, reservedTokens: reserve } },
+            claim.characterId, { ...activity, budget: { ...budget, usedTokens: budget.usedTokens + reserve } }),
+          value: { outputTokens: reserve ? outputTokens : 0, remaining },
+        };
+      });
+      if (!result) throw lostClaim();
+      return result;
+    },
+    settle: async (totalTokens) => {
+      const result = await transact((document) => {
+        const claim = document.claim;
+        if (claim?.id !== id || claim.removed || !claim.reservedTokens) throw lostClaim();
+        const activity = document.activities[claim.characterId];
+        let budget = activity.budget;
+        if (budget.day === claim.day && validTokenCount(totalTokens)) {
+          const priorUsage = Math.max(0, budget.usedTokens - claim.reservedTokens);
+          budget = { ...budget, usedTokens: priorUsage + Math.min(totalTokens, Number.MAX_SAFE_INTEGER - priorUsage) };
+        }
+        budget = budgetOnDate(budget, Date.now());
+        return { document: withActivity({ ...document, claim: { ...claim, reservedTokens: 0 } },
+          claim.characterId, { ...activity, budget }), value: remainingTokens(budget) };
+      });
+      if (result === undefined) throw lostClaim();
+      return result;
+    },
+    renew: async () => { await withActiveClaim((document, claim) => ({ document: { ...document, claim }, value: undefined })); },
+  };
+}
+
 interface RunOutcome {
   result?: CharacterActivityResult;
   interrupted?: boolean;
   timedOut?: boolean;
-  notDispatched?: boolean;
   error?: string;
 }
 
@@ -288,6 +351,8 @@ interface RunTrace {
   model?: string;
   modelCalls: number;
   steps: CharacterActivityStep[];
+  activeStep?: Omit<CharacterActivityStep, 'status'>;
+  sources?: CharacterActivityLog['sources'];
 }
 
 async function finishRun(claim: ActivityClaim, outcome: RunOutcome, roleExists: boolean, trace: RunTrace): Promise<void> {
@@ -300,48 +365,108 @@ async function finishRun(claim: ActivityClaim, outcome: RunOutcome, roleExists: 
     const cleared = { ...document, claim: null };
     if (!activity || !pending) return { document: cleared, value: undefined };
     const enabled = activity.enabled;
-    const active = enabled && roleExists && featureEnabled() && !document.claim.revoked && now < claim.expiresAt;
+    const active = enabled && roleExists && featureEnabled() && !document.claim.revoked && now < document.claim.expiresAt;
     const result = active ? outcome.result : undefined;
-    const status = result ? result.status === 'resting' ? 'resting' : 'succeeded'
+    const status = result ? result.status === 'completed' ? 'succeeded' : result.status
       : outcome.interrupted || !active ? 'interrupted' : 'failed';
-    const stopReason = status !== 'interrupted' ? result?.stopReason
+    const stopReason = result || status !== 'interrupted' ? result?.stopReason
       : !enabled ? 'paused'
       : document.claim.revoked || !featureEnabled() ? 'authorization-changed'
       : outcome.timedOut ? 'timeout' : 'interrupted';
     const usage = outcome.result?.usage;
-    const trustedTotal = usage && validTokenCount(usage.totalTokens) && usage.calls > 0
-      && validTokenCount(usage.inputTokens) && validTokenCount(usage.outputTokens)
-      && usage.inputTokens <= usage.totalTokens - usage.outputTokens ? usage.totalTokens : null;
-    const chargedTokens = outcome.notDispatched ? 0 : trustedTotal;
-    const priorUsage = Math.max(0, activity.budget.usedTokens - CHARACTER_ACTIVITY_MAX_RUN_TOKENS);
-    const budget = chargedTokens !== null && activity.budget.day === claim.day ? {
-      ...activity.budget,
-      usedTokens: priorUsage + Math.min(chargedTokens, Number.MAX_SAFE_INTEGER - priorUsage),
-    } : activity.budget;
-    const summary = limitedText(result?.summary, 700);
+    const budget = budgetOnDate(activity.budget, now);
+    const summary = limitedText(result?.summary, CHARACTER_ACTIVITY_SUMMARY_LENGTH);
+    const memories = status === 'succeeded' && result?.memoryUpdate
+      ? updateActivityMemory(activity.memories ?? [], result.memoryUpdate, pending.id, now, result.sources)
+      : undefined;
+    const candidate = status === 'succeeded' && memories?.isNewFinding !== false ? limitedText(result?.chatMessage, 700) : '';
+    const chatKey = memoryTextKey(candidate);
+    const chatText = chatKey && !activity.logs.some((entry) => entry.chat && memoryTextKey(entry.chat.text) === chatKey)
+      ? candidate : '';
     const followUp = limitedText(result?.followUp, 300);
-    const requestedDelay = result?.nextIntervalMinutes;
-    const delay = Math.max(activity.intervalMinutes, typeof requestedDelay === 'number' && Number.isFinite(requestedDelay)
-      ? Math.min(MAX_CHARACTER_ACTIVITY_INTERVAL_MINUTES, Math.ceil(requestedDelay)) : 0);
-    const exhausted = !canReserveRun(budgetOnDate(budget, now));
+    const hasOutcome = result && result.status !== 'interrupted';
+    const steps = trace.activeStep ? [...trace.steps, { ...trace.activeStep, status: 'interrupted' }] : trace.steps;
+    const exhausted = !remainingTokens(budget);
     return { document: withActivity(cleared, claim.characterId, withLog({
       ...activity, enabled, status: enabled ? exhausted ? 'budget-exhausted' : status : 'paused', lastRunAt: now, budget,
-      nextRunAt: enabled ? exhausted ? nextLocalDay(now) : now + delay * MINUTE_MS : null,
-      summary: result ? summary || null : activity.summary,
-      followUp: result ? followUp || null : activity.followUp,
+      nextRunAt: enabled ? exhausted ? nextLocalDay(now) : now + activity.intervalMinutes * MINUTE_MS : null,
+      summary: hasOutcome ? summary || null : activity.summary,
+      followUp: hasOutcome ? followUp || null : activity.followUp,
+      memories: memories?.memories ?? activity.memories,
     }, {
       ...pending, status, finishedAt: now, summary: summary || undefined, followUp: followUp || undefined,
       objective: trace.objective ?? pending.objective,
+      task: limitedText(result?.task, 160) || undefined,
       model: limitedText(trace.model, 160) || undefined,
       modelCalls: trace.modelCalls,
-      steps: normalizeActivitySteps(trace.steps), stopReason,
-      sources: normalizeSources(result?.sources), error: status === 'failed' ? outcome.error : undefined,
+      steps: normalizeActivitySteps(steps), stopReason,
+      sources: normalizeSources(result?.sources.length ? result.sources : trace.sources),
+      error: status === 'failed' ? outcome.error : undefined,
       inputTokens: usage?.inputTokens, outputTokens: usage?.outputTokens, costUsd: result?.costUsd,
+      chat: chatText ? { text: chatText } : undefined,
     })), value: undefined };
   });
 }
 
-async function runWithDeadline(run: LocalRun, work: () => Promise<CharacterActivityResult>): Promise<CharacterActivityResult> {
+function latestChatReport(activity: CharacterActivity | undefined): CharacterActivityLog | undefined {
+  return activity?.enabled ? activity.logs.find((entry) => entry.chat) : undefined;
+}
+
+async function deliverActivityMessage(): Promise<void> {
+  if (!featureEnabled() || delivering) return;
+  const active = activeActivityChat();
+  if (!active) return;
+  const { characterId, target } = active;
+  const character = getCharacterById(characterId);
+  const latest = latestChatReport(useCharacterActivityStore.getState().activities[characterId]);
+  if (!character || !latest?.chat || latest.chat.delivered
+    || (latest.chat.target && !sameActivityChat(latest.chat.target, target))) return;
+
+  delivering = true;
+  try {
+    const report = await transact((document) => {
+      const current = activeActivityChat();
+      const activity = document.activities[characterId];
+      const entry = latestChatReport(activity);
+      if (!current || current.characterId !== characterId || !sameActivityChat(current.target, target)
+        || !entry?.chat || entry.chat.delivered) return null;
+      if (entry.chat.target) {
+        return sameActivityChat(entry.chat.target, target) ? { document, value: entry } : null;
+      }
+      const claimed = { ...entry, chat: { ...entry.chat, target } };
+      return {
+        document: withActivity(document, characterId, {
+          ...activity, logs: activity.logs.map((log) => log.id === claimed.id ? claimed : log),
+        }),
+        value: claimed,
+      };
+    });
+    if (!report?.chat || !featureEnabled() || !getCharacterById(characterId)
+      || latestChatReport(useCharacterActivityStore.getState().activities[characterId])?.id !== report.id
+      || !await postActivityMessage(target, character, report.id, report.chat.text)) return;
+    await transact((document) => {
+      const activity = document.activities[characterId];
+      const entry = activity?.logs.find((item) => item.id === report.id);
+      const chat = entry?.chat;
+      if (!chat?.target || chat.delivered || !sameActivityChat(chat.target, target)) return null;
+      return {
+        document: withActivity(document, characterId, {
+          ...activity,
+          logs: activity.logs.map((log) => log.id === report.id ? { ...log, chat: { ...chat, delivered: true } } : log),
+        }),
+        value: undefined,
+      };
+    });
+  } finally {
+    delivering = false;
+  }
+}
+
+function checkActivityMessages(): void {
+  void deliverActivityMessage().catch((error) => console.warn('Failed to deliver character activity message:', error));
+}
+
+async function runUntilCancelled(run: LocalRun, work: () => Promise<CharacterActivityResult>): Promise<CharacterActivityResult> {
   const { signal } = run.controller;
   signal.throwIfAborted();
   let rejectAbort: () => void = () => undefined;
@@ -349,11 +474,9 @@ async function runWithDeadline(run: LocalRun, work: () => Promise<CharacterActiv
     rejectAbort = () => reject(signal.reason);
     signal.addEventListener('abort', rejectAbort, { once: true });
   });
-  const timeout = setTimeout(() => run.controller.abort(new DOMException('Character activity timed out', 'TimeoutError')), CHARACTER_ACTIVITY_RUN_TIMEOUT_MS);
   try {
     return await Promise.race([work(), cancelled]);
   } finally {
-    clearTimeout(timeout);
     signal.removeEventListener('abort', rejectAbort);
   }
 }
@@ -363,7 +486,7 @@ async function performRun(run: LocalRun, id?: string): Promise<void> {
   const claim = await claimRun(run, id);
   if (!claim) return;
   run.claim = claim;
-  let outcome: RunOutcome = { interrupted: true, notDispatched: true };
+  let outcome: RunOutcome = { interrupted: true };
   const trace: RunTrace = { modelCalls: 0, steps: [] };
   let character: CharacterProfile | undefined;
   let activity: CharacterActivity | undefined;
@@ -373,15 +496,14 @@ async function performRun(run: LocalRun, id?: string): Promise<void> {
       // commits, while its receipt is still in transit.
       character = (await loadRoles()).get(claim.characterId);
       const { document } = await queue(reload);
-      if (document.claim?.id === claim.id && !document.claim.revoked) {
+      if (document.claim?.id === claim.id && !document.claim.revoked && document.claim.expiresAt > Date.now()) {
         activity = document.activities[claim.characterId];
       }
     } catch (error) {
-      outcome = { notDispatched: true, error: limitedText(errorMessage(error), 160) };
+      outcome = { error: limitedText(errorMessage(error), 160) };
     }
   }
-  if (character && activity?.enabled && featureEnabled() && !run.controller.signal.aborted
-    && claim.expiresAt - Date.now() >= CHARACTER_ACTIVITY_RUN_TIMEOUT_MS) {
+  if (character && activity?.enabled && featureEnabled() && !run.controller.signal.aborted) {
     const { objective, allowWeb } = activity;
     trace.objective = objective || undefined;
     run.allowWeb = allowWeb;
@@ -389,18 +511,26 @@ async function performRun(run: LocalRun, id?: string): Promise<void> {
       && log.summary && log.finishedAt !== null
       ? [{ summary: log.summary, completedAt: log.finishedAt, followUp: log.followUp }] : []).slice(0, 3).reverse();
     try {
-      const result = await runWithDeadline(run, () => runCharacterActivity({
-        character, settings: useAgentStore.getState().settings, history,
+      const result = await runUntilCancelled(run, () => runCharacterActivity({
+        character, settings: useAgentStore.getState().settings, history, memories: activity.memories,
+        lastSharedMessage: activity.logs.find((entry) => entry.chat?.delivered)?.chat?.text,
         objective, allowWeb, signal: run.controller.signal,
-        maxInputTokens: CHARACTER_ACTIVITY_MAX_INPUT_TOKENS, maxOutputTokens: CHARACTER_ACTIVITY_MAX_OUTPUT_TOKENS,
-        maxTotalTokens: CHARACTER_ACTIVITY_MAX_RUN_TOKENS, maxWallClockMs: CHARACTER_ACTIVITY_RUN_TIMEOUT_MS,
+        remainingDailyTokens: remainingTokens(budgetOnDate(activity.budget, Date.now())),
+        accounting: accountForRun(run, claim.id),
         onProgress: (event) => {
+          if (localRun !== run) return;
           if (event.kind === 'model') {
             trace.model = event.model;
             trace.modelCalls++;
+          } else if (event.kind === 'web-start') {
+            trace.activeStep = event.step;
           } else {
+            trace.activeStep = undefined;
             trace.steps.push(event.step);
+            if (trace.steps.length > CHARACTER_ACTIVITY_JOURNAL_STEPS) trace.steps.shift();
+            trace.sources = event.sources ?? trace.sources;
           }
+          useCharacterActivityStore.setState({ liveRun: { ...trace, id: claim.id, steps: [...trace.steps] } });
         },
       }));
       outcome = run.controller.signal.aborted ? { interrupted: true } : { result };
@@ -413,6 +543,7 @@ async function performRun(run: LocalRun, id?: string): Promise<void> {
   const roleExists = outcome.result ? await loadRoles().then((fresh) => fresh.has(claim.characterId), () => false) : true;
   const finalOutcome = run.controller.signal.aborted && outcome.result ? { interrupted: true } : outcome;
   await finishRun(claim, finalOutcome, roleExists, trace);
+  checkActivityMessages();
   if (id && outcome.error && !outcome.interrupted) throw new Error(outcome.error);
 }
 
@@ -421,7 +552,11 @@ function requestRun(id?: string): Promise<void> {
   if (localRun) return id ? Promise.reject(new Error('Another character activity is running')) : Promise.resolve();
   const run: LocalRun = { controller: new AbortController(), characterId: id };
   localRun = run;
-  run.done = performRun(run, id).finally(() => { if (localRun === run) localRun = undefined; });
+  run.done = performRun(run, id).finally(() => {
+    if (localRun !== run) return;
+    localRun = undefined;
+    useCharacterActivityStore.setState({ liveRun: null });
+  });
   return run.done;
 }
 
@@ -448,7 +583,7 @@ function configureActivity(id: string, patch: Partial<CharacterActivityConfig>):
       const budget = { ...budgetOnDate(current.budget, now), limitTokens };
       let { status, nextRunAt } = current;
       if (current.enabled && status !== 'running') {
-        if (!canReserveRun(budget)) {
+        if (!remainingTokens(budget)) {
           status = 'budget-exhausted';
           nextRunAt = nextLocalDay(now);
         } else if (status === 'budget-exhausted') {
@@ -476,6 +611,12 @@ export function removeCharacterActivity(id: string): Promise<void> {
   });
 }
 
+export async function readCharacterActivityMemories(id: string): Promise<readonly CharacterActivityMemory[]> {
+  if (!validId(id)) return [];
+  if (!useCharacterActivityStore.getState().loaded) await queue(reload);
+  return useCharacterActivityStore.getState().activities[id]?.memories ?? [];
+}
+
 async function tick(current: () => boolean = () => true): Promise<void> {
   if (!featureEnabled() || !current() || ticking) return;
   ticking = true;
@@ -501,7 +642,7 @@ async function tick(current: () => boolean = () => true): Promise<void> {
 }
 
 export const useCharacterActivityStore = create<ActivityStore>(() => ({
-  activities: {}, loaded: false, error: null,
+  activities: {}, liveRun: null, loaded: false, error: null,
   initialize: () => reported(async () => {
     await transact(async (document) => {
       if (!Object.keys(document.activities).length) return null;
@@ -546,13 +687,30 @@ export const useCharacterActivityStore = create<ActivityStore>(() => ({
       }), value: undefined };
     });
   }),
+  forgetMemory: (id, memoryId) => reported(async () => {
+    if (!validId(id) || !validId(memoryId)) throw new Error('Invalid character memory');
+    abortLocal(id, 'Character memory forgotten');
+    await transact((document) => {
+      const activity = document.activities[id];
+      if (!activity?.memories?.some((memory) => memory.id === memoryId)) return null;
+      return { document: withActivity(revokeClaim(document, id), id, {
+        ...activity, memories: activity.memories.filter((memory) => memory.id !== memoryId),
+      }), value: undefined };
+    });
+  }),
   tick: () => reported(() => tick()),
 }));
 
 export function startCharacterActivityScheduler(): () => void {
   let active = true;
-  const runTick = () => { void reported(() => tick(() => active)).catch(() => undefined); };
+  const runTick = () => {
+    void reported(() => tick(() => active)).catch(() => undefined).then(() => { if (active) checkActivityMessages(); });
+  };
   const timer = setInterval(runTick, TICK_MS);
+  const unsubscribeChat = useAgentStore.subscribe((state, previous) => {
+    if (state.activeSessionId !== previous.activeSessionId || state.sessionMessagesLoading !== previous.sessionMessagesLoading
+      || state.loadingSessionId !== previous.loadingSessionId || state.sessions !== previous.sessions) checkActivityMessages();
+  });
   const unsubscribe = useCharactersStore.subscribe((state) => {
     if (state.loaded && localRun?.characterId && !getCharacterById(localRun.characterId)) {
       abortLocal(localRun.characterId, 'Character removed');
@@ -562,6 +720,7 @@ export function startCharacterActivityScheduler(): () => void {
   return () => {
     active = false;
     clearInterval(timer);
+    unsubscribeChat();
     unsubscribe();
     localRun?.controller.abort(new DOMException('Character scheduler stopped', 'AbortError'));
   };

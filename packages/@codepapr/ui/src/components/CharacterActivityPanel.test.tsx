@@ -19,7 +19,7 @@ vi.mock('../store/characterActivityStore', async () => {
     MAX_CHARACTER_ACTIVITY_DAILY_TOKEN_LIMIT: Number.MAX_SAFE_INTEGER,
     MAX_CHARACTER_ACTIVITY_INTERVAL_MINUTES: 1_440,
     MIN_CHARACTER_ACTIVITY_DAILY_TOKEN_LIMIT: 1,
-    MIN_CHARACTER_ACTIVITY_INTERVAL_MINUTES: 15,
+    MIN_CHARACTER_ACTIVITY_INTERVAL_MINUTES: 1,
     useCharacterActivityStore: create(() => ({ activities: {}, loaded: true, error: null, configure, start, pause, runNow, clearHistory })),
   };
 });
@@ -158,7 +158,7 @@ describe('CharacterActivityPanel', () => {
       budget: { day: '2027-01-15', usedTokens: 2_100, limitTokens: 10_000_000 },
       logs: [{
         id: 'previous', status: 'resting', trigger: 'scheduled', startedAt: 1_799_000_000_000, finishedAt: 1_799_000_000_100,
-        summary: 'Reviewed the release notes. There is no new release.', followUp: 'Check the next release.',
+        task: 'Check the release notes', summary: 'Reviewed the release notes. There is no new release.', followUp: 'Check the next release.',
         objective: 'Track releases', model: 'test-model', modelCalls: 2, inputTokens: 312, outputTokens: 48,
         stopReason: 'allowance', steps: [{ kind: 'search', target: 'latest release', status: 'succeeded', resultCount: 1 }],
         sources: [{ url: 'https://example.org/releases', title: 'Release notes' }, { url: 'javascript:alert(1)' }],
@@ -167,7 +167,9 @@ describe('CharacterActivityPanel', () => {
     await render();
 
     expect(container.querySelector('dl')?.textContent).toContain('Waiting to run');
+    expect(container.querySelector('details summary')?.textContent).toContain('Check the release notes');
     expect(container.querySelector('details summary')?.textContent).toContain('Chose to rest');
+    expect(container.querySelector('details')?.textContent).toContain('Outcome');
     expect(metric('Daily token usage')).toBe('2,100');
     expect(metric('Daily token limit')).toBe('10,000,000');
     expect(container.textContent).toContain('Check the next release.');
@@ -175,7 +177,7 @@ describe('CharacterActivityPanel', () => {
     expect(container.textContent).toContain('test-model · 2 calls');
     expect(container.textContent).toContain('Searched · latest release');
     expect(container.textContent).toContain('input 312 · output 48');
-    expect(container.textContent).toContain('Run allowance reached');
+    expect(container.textContent).toContain('Insufficient daily tokens');
     expect([...container.querySelectorAll('a')].map((link) => link.href)).toEqual(['https://example.org/releases']);
   });
 

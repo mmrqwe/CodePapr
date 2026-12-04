@@ -1,18 +1,20 @@
 import { redactSecrets } from '@codepapr/core';
 
 export const DEFAULT_CHARACTER_ACTIVITY_INTERVAL_MINUTES = 60;
-export const MIN_CHARACTER_ACTIVITY_INTERVAL_MINUTES = 15;
+export const MIN_CHARACTER_ACTIVITY_INTERVAL_MINUTES = 1;
 export const MAX_CHARACTER_ACTIVITY_INTERVAL_MINUTES = 24 * 60;
 export const CHARACTER_ACTIVITY_MAX_OBJECTIVE_LENGTH = 600;
-export const CHARACTER_ACTIVITY_MAX_INPUT_TOKENS = 2_048;
-export const CHARACTER_ACTIVITY_MAX_OUTPUT_TOKENS = 512;
-export const CHARACTER_ACTIVITY_MAX_RUN_TOKENS = 2_560;
+export const CHARACTER_ACTIVITY_MIN_RESPONSE_TOKENS = 32;
+export const CHARACTER_ACTIVITY_SUMMARY_LENGTH = 2_400;
+export const CHARACTER_ACTIVITY_JOURNAL_STEPS = 12;
 export const CHARACTER_ACTIVITY_DAILY_TOKEN_LIMIT = 10_000_000;
 export const MIN_CHARACTER_ACTIVITY_DAILY_TOKEN_LIMIT = 1;
 export const MAX_CHARACTER_ACTIVITY_DAILY_TOKEN_LIMIT = Number.MAX_SAFE_INTEGER;
-export const CHARACTER_ACTIVITY_RUN_TIMEOUT_MS = 120_000;
+export const CHARACTER_ACTIVITY_OPERATION_TIMEOUT_MS = 120_000;
 export const CHARACTER_ACTIVITY_CLAIM_MS = 180_000;
 const MAX_LOGS = 8;
+const MAX_MEMORY_TOPICS = 16;
+const MAX_MEMORY_FINDINGS = 3;
 export const MAX_ACTIVITIES = 16;
 
 export type CharacterActivityRunStatus = 'running' | 'succeeded' | 'resting' | 'failed' | 'interrupted';
@@ -32,6 +34,29 @@ export interface CharacterActivityConfig {
   dailyTokenLimit: number;
 }
 
+export interface CharacterActivityChatTarget {
+  workspacePath: string;
+  sessionId: string;
+  createdAt: number;
+}
+
+export interface CharacterActivityMemoryUpdate {
+  topicId?: string;
+  topic: string;
+  finding: string;
+  interest?: string;
+  nextStep?: string;
+}
+
+export interface CharacterActivityMemory {
+  id: string;
+  topic: string;
+  interest?: string;
+  nextStep?: string;
+  updatedAt: number;
+  findings: { text: string; recordedAt: number; sources: { url: string; title?: string }[] }[];
+}
+
 export interface CharacterActivityLog {
   id: string;
   status: CharacterActivityRunStatus;
@@ -39,6 +64,7 @@ export interface CharacterActivityLog {
   startedAt: number;
   finishedAt: number | null;
   objective?: string;
+  task?: string;
   model?: string;
   modelCalls?: number;
   steps?: CharacterActivityStep[];
@@ -50,6 +76,7 @@ export interface CharacterActivityLog {
   inputTokens?: number;
   outputTokens?: number;
   costUsd?: number | null;
+  chat?: { text: string; target?: CharacterActivityChatTarget; delivered?: boolean };
 }
 
 export interface CharacterActivity extends Omit<CharacterActivityConfig, 'dailyTokenLimit'> {
@@ -60,6 +87,7 @@ export interface CharacterActivity extends Omit<CharacterActivityConfig, 'dailyT
   summary: string | null;
   followUp: string | null;
   logs: CharacterActivityLog[];
+  memories?: CharacterActivityMemory[];
   budget: { day: string; usedTokens: number; limitTokens: number };
 }
 
@@ -68,6 +96,7 @@ export interface ActivityClaim {
   characterId: string;
   day: string;
   expiresAt: number;
+  reservedTokens?: number;
   revoked?: boolean;
   removed?: boolean;
 }
@@ -89,8 +118,8 @@ export function budgetOnDate(budget: CharacterActivity['budget'], now: number): 
   return budget.day === day ? budget : { ...budget, day, usedTokens: 0 };
 }
 
-export function canReserveRun(budget: CharacterActivity['budget']): boolean {
-  return budget.usedTokens <= budget.limitTokens - CHARACTER_ACTIVITY_MAX_RUN_TOKENS;
+export function remainingTokens(budget: CharacterActivity['budget']): number {
+  return Math.max(0, budget.limitTokens - budget.usedTokens);
 }
 
 export function newActivity(now: number): CharacterActivity {
@@ -136,6 +165,67 @@ function timeOrNull(value: unknown): number | null {
     ? value : null;
 }
 
+export function normalizeMemoryUpdate(raw: unknown): CharacterActivityMemoryUpdate | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const value = raw as Partial<CharacterActivityMemoryUpdate>;
+  const topic = limitedText(value.topic, 100);
+  const finding = limitedText(value.finding, 320);
+  if (!topic || !finding) return undefined;
+  const interest = limitedText(value.interest, 180);
+  const nextStep = limitedText(value.nextStep, 180);
+  return { topic, finding, ...(validId(value.topicId) ? { topicId: value.topicId } : {}),
+    ...(interest ? { interest } : {}), ...(nextStep ? { nextStep } : {}) };
+}
+
+function memorySources(sources: unknown): CharacterActivityMemory['findings'][number]['sources'] {
+  return normalizeSources(sources).filter(({ url }) => url.length <= 512).slice(0, 2);
+}
+
+function readMemories(raw: unknown): CharacterActivityMemory[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, MAX_MEMORY_TOPICS).flatMap((entry): CharacterActivityMemory[] => {
+    if (!entry || !validId(entry.id) || !Array.isArray(entry.findings)) return [];
+    const topic = limitedText(entry.topic, 100);
+    const updatedAt = timeOrNull(entry.updatedAt);
+    if (!topic || updatedAt === null) return [];
+    const findings = entry.findings.slice(0, MAX_MEMORY_FINDINGS).flatMap((finding: unknown) => {
+      if (!finding || typeof finding !== 'object') return [];
+      const value = finding as Partial<CharacterActivityMemory['findings'][number]>;
+      const text = limitedText(value.text, 320);
+      const recordedAt = timeOrNull(value.recordedAt);
+      return text && recordedAt !== null ? [{ text, recordedAt, sources: memorySources(value.sources) }] : [];
+    });
+    return findings.length ? [{ id: entry.id, topic, updatedAt, findings,
+      interest: limitedText(entry.interest, 180) || undefined, nextStep: limitedText(entry.nextStep, 180) || undefined }] : [];
+  });
+}
+
+export function memoryTextKey(value: string): string {
+  return value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+export function updateActivityMemory(
+  memories: readonly CharacterActivityMemory[], update: CharacterActivityMemoryUpdate, id: string, now: number,
+  sources: CharacterActivityLog['sources'],
+): { memories: CharacterActivityMemory[]; isNewFinding: boolean } {
+  const previous = memories.find((entry) => entry.id === update.topicId)
+    ?? memories.find((entry) => memoryTextKey(entry.topic) === memoryTextKey(update.topic));
+  const isNewFinding = !previous?.findings.some((entry) => memoryTextKey(entry.text) === memoryTextKey(update.finding));
+  const nextStep = update.nextStep ?? previous?.nextStep;
+  if (previous && !isNewFinding && nextStep === previous.nextStep) return { memories: [...memories], isNewFinding };
+  const next: CharacterActivityMemory = {
+    id: previous?.id ?? id,
+    topic: previous?.topic ?? update.topic,
+    interest: previous && isNewFinding ? update.interest ?? previous.interest : previous?.interest,
+    nextStep,
+    updatedAt: now,
+    findings: isNewFinding
+      ? [{ text: update.finding, recordedAt: now, sources: memorySources(sources) }, ...(previous?.findings ?? [])].slice(0, MAX_MEMORY_FINDINGS)
+      : previous?.findings ?? [],
+  };
+  return { memories: [next, ...memories.filter((entry) => entry.id !== next.id)].slice(0, MAX_MEMORY_TOPICS), isNewFinding };
+}
+
 export function validTokenCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
@@ -154,7 +244,7 @@ const STOP_REASONS: readonly CharacterActivityStopReason[] = ['allowance', 'paus
 
 export function normalizeActivitySteps(raw: unknown): CharacterActivityStep[] {
   if (!Array.isArray(raw)) return [];
-  return raw.slice(0, 2).flatMap((entry): CharacterActivityStep[] => {
+  return raw.slice(-CHARACTER_ACTIVITY_JOURNAL_STEPS).flatMap((entry): CharacterActivityStep[] => {
     if (!entry || (entry.kind !== 'search' && entry.kind !== 'read') ||
         !['succeeded', 'failed', 'interrupted'].includes(entry.status)) return [];
     return [{ kind: entry.kind, target: limitedText(entry.target, 240) || undefined, status: entry.status,
@@ -168,21 +258,28 @@ function readLog(raw: unknown): CharacterActivityLog {
   if (!validId(log.id) || startedAt === null
     || !RUN_STATES.includes(log.status as CharacterActivityRunStatus)
     || (log.trigger !== 'scheduled' && log.trigger !== 'manual')) throw new Error('Invalid activity history');
+  const chat = log.chat as CharacterActivityLog['chat'];
+  const text = limitedText(chat?.text, 700);
+  const target = chat?.target;
+  const validTarget = target && typeof target.workspacePath === 'string' && target.workspacePath.trim()
+    && target.workspacePath.length <= 4_096 && validId(target.sessionId) && timeOrNull(target.createdAt) !== null;
   return {
     id: log.id, startedAt, status: log.status as CharacterActivityRunStatus, trigger: log.trigger,
     finishedAt: timeOrNull(log.finishedAt),
     objective: limitedText(log.objective, CHARACTER_ACTIVITY_MAX_OBJECTIVE_LENGTH) || undefined,
+    task: limitedText(log.task, 160) || undefined,
     model: limitedText(log.model, 160) || undefined,
     modelCalls: validTokenCount(log.modelCalls) ? log.modelCalls : undefined,
     steps: normalizeActivitySteps(log.steps),
     stopReason: STOP_REASONS.includes(log.stopReason as CharacterActivityStopReason)
       ? log.stopReason as CharacterActivityStopReason : undefined,
-    summary: limitedText(log.summary, 700) || undefined,
+    summary: limitedText(log.summary, CHARACTER_ACTIVITY_SUMMARY_LENGTH) || undefined,
     followUp: limitedText(log.followUp, 300) || undefined,
     sources: normalizeSources(log.sources), error: limitedText(log.error, 160) || undefined,
     inputTokens: validTokenCount(log.inputTokens) ? log.inputTokens : undefined,
     outputTokens: validTokenCount(log.outputTokens) ? log.outputTokens : undefined,
     costUsd: typeof log.costUsd === 'number' && Number.isFinite(log.costUsd) && log.costUsd >= 0 ? log.costUsd : null,
+    ...(text && log.status === 'succeeded' ? { chat: { text, ...(validTarget ? { target } : {}), delivered: chat?.delivered === true } } : {}),
   };
 }
 
@@ -202,17 +299,19 @@ function readActivity(raw: unknown, legacy: boolean): CharacterActivity {
     || typeof budget.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(budget.day)
     || !validTokenCount(budget.usedTokens) || !validDailyTokenLimit(limit)) throw new Error('Invalid character activity');
   const updatedBudget = { day: budget.day, usedTokens: budget.usedTokens, limitTokens: limit };
-  const resumesAfterUpgrade = legacy && value.enabled && value.status === 'budget-exhausted'
-    && canReserveRun(updatedBudget);
+  const memories = readMemories(value.memories);
+  const resumesAfterUpgrade = value.enabled && value.status === 'budget-exhausted'
+    && remainingTokens(updatedBudget) > 0;
   return {
     enabled: value.enabled, status: resumesAfterUpgrade ? 'scheduled' : value.status as CharacterActivityStatus,
     objective, intervalMinutes: interval, allowWeb: value.allowWeb === true,
-    nextRunAt: resumesAfterUpgrade && nextRunAt !== null && lastRunAt !== null
-      ? Math.min(nextRunAt, lastRunAt + interval * 60_000) : nextRunAt,
+    nextRunAt: resumesAfterUpgrade && nextRunAt !== null
+      ? Math.min(nextRunAt, (lastRunAt ?? Date.now()) + interval * 60_000) : nextRunAt,
     lastRunAt,
-    summary: limitedText(value.summary, 700) || null,
+    summary: limitedText(value.summary, CHARACTER_ACTIVITY_SUMMARY_LENGTH) || null,
     followUp: limitedText(value.followUp, 300) || null,
     logs: value.logs.map(readLog),
+    ...(memories.length ? { memories } : {}),
     budget: updatedBudget,
   };
 }
@@ -230,10 +329,12 @@ export function readActivityDocument(json: string | null): ActivityDocument {
   }
   const claim = asRecord(parsed.claim);
   const expiresAt = timeOrNull(claim.expiresAt);
+  const reserved = claim.reservedTokens;
   const removed = claim.removed === true;
   if (!validId(claim.id) || !validId(claim.characterId) || expiresAt === null
+    || (reserved !== undefined && !validTokenCount(reserved))
     || typeof claim.day !== 'string' || !activities[claim.characterId]?.logs.some((log) =>
-      log.id === claim.id && log.status === 'running' && expiresAt - log.startedAt === CHARACTER_ACTIVITY_CLAIM_MS)) {
+      log.id === claim.id && log.status === 'running' && expiresAt - log.startedAt >= CHARACTER_ACTIVITY_CLAIM_MS)) {
     throw new Error('Invalid activity claim');
   }
   if ((entries.length > MAX_ACTIVITIES && !removed)
@@ -242,6 +343,7 @@ export function readActivityDocument(json: string | null): ActivityDocument {
   }
   return { version: 2, activities, claim: {
     id: claim.id, characterId: claim.characterId, day: claim.day, expiresAt,
+    ...(reserved === undefined ? {} : { reservedTokens: reserved }),
     revoked: claim.revoked === true,
     ...(removed ? { removed: true } : {}),
   } };

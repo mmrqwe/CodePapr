@@ -3831,9 +3831,19 @@ describe('useAgentStore.sendMessage', () => {
       }
     });
 
-    it('keeps roleplay in chat without loading shared project memory', async () => {
+    it('recalls only the bound role’s activity memory without loading shared project memory', async () => {
       const character = { ...createEmptyCharacter(), name: 'Fable Voice', interactionMode: 'roleplay' as const };
       const characterState = useCharactersStore.getState();
+      const { useCharacterActivityStore } = await import('./characterActivityStore');
+      const { newActivity } = await import('./characterActivityState');
+      const activityState = useCharacterActivityStore.getState();
+      const memory = (id: string, text: string) => ({ ...newActivity(1), memories: [{
+        id, topic: 'Moonlit tower', updatedAt: 1, findings: [{ text, recordedAt: 1, sources: [] }],
+      }] });
+      useCharacterActivityStore.setState({ loaded: true, activities: {
+        [character.id]: memory('tower', 'Found the tower’s original plans.'),
+        'other-character': memory('other-tower', 'Other role’s private tower plans.'),
+      } });
       const chat = vi.fn(async (_input: string) => createAgentResponse('The tower is silver.'));
       const agent = createMockAgent({ chat });
       setCrashRecoveryState(agent);
@@ -3861,6 +3871,8 @@ describe('useAgentStore.sendMessage', () => {
         expect(loadCharacters).toHaveBeenCalledOnce();
         const bootstrap = createAgentMock.mock.calls[0]?.[5]?.sessionBootstrapPrompt;
         expect(bootstrap).toContain('Fable Voice');
+        expect(bootstrap).toContain('Found the tower’s original plans.');
+        expect(bootstrap).not.toContain('Other role’s private tower plans.');
         expect(bootstrap).not.toContain('Workspace secrets fixture');
         expect(chat.mock.calls[0]?.[0]).toContain('Remember the tower');
         const messages = useAgentStore.getState().sessionMessages[sessionId];
@@ -3872,6 +3884,7 @@ describe('useAgentStore.sendMessage', () => {
       } finally {
         invokeMock.mockImplementation(invoke);
         useCharactersStore.setState(characterState);
+        useCharacterActivityStore.setState(activityState);
       }
     });
 
