@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use codepapr_core::shell::process_tree::background_command;
 use crate::browser::types::{
     BrowserDomContentType, BrowserPageActionResult, BrowserPageCloseResult, BrowserPageDomResult,
@@ -9,11 +10,12 @@ use codepapr_core::shared::{
     resolve_existing_path, run_blocking_workspace_task, unix_millis,
 };
 use headless_chrome::{Browser, LaunchOptionsBuilder, Tab};
+#[cfg(unix)]
+use std::process::Stdio;
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -322,14 +324,27 @@ fn open_target_in_browser(target: &str) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        background_command("cmd")
-            .args(["/C", "start", "", target])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|err| format!("打开浏览器失败: {err}"))?;
-        return Ok(());
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let target: Vec<u16> = target.encode_utf16().chain([0]).collect();
+        // The target is NUL-terminated and kept alive for the duration of the call.
+        let result = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                windows_sys::w!("open"),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        return if result > 32 {
+            Ok(())
+        } else {
+            Err(format!("打开浏览器失败: Windows Shell 错误 {result}"))
+        };
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -425,7 +440,7 @@ fn open_or_navigate_browser_page_session(
 
 #[tauri::command]
 pub(crate) fn open_browser_target(
-    workspace_path: String,
+    workspace_path: Option<String>,
     url: Option<String>,
     relative_path: Option<String>,
 ) -> Result<OpenBrowserResult, String> {
@@ -439,6 +454,7 @@ pub(crate) fn open_browser_target(
     }
 
     if let Some(raw_relative_path) = relative_path {
+        let workspace_path = workspace_path.ok_or("打开项目文件需要 workspacePath")?;
         let (workspace, path) = resolve_existing_path(&workspace_path, Some(&raw_relative_path))?;
         if !path.is_file() {
             return Err("relativePath 必须指向项目内文件".to_string());

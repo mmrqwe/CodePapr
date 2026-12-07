@@ -1,4 +1,5 @@
-import { memo, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useState, type MouseEvent, type ReactNode } from 'react';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import * as monaco from 'monaco-editor/esm/vs/editor/editor.api';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -9,6 +10,17 @@ import { normalizeMarkdownCodeLanguage } from '../utils/markdownCodeLanguage';
 import { configureMonacoLanguageServices } from './MonacoTextEditor';
 import { applyActiveMonacoTheme } from '../theme/monacoThemes';
 import { useThemeStore } from '../store/themeStore';
+import { toast } from '../store/toastStore';
+
+function openDesktopWebLink(event: MouseEvent<HTMLAnchorElement>) {
+  const link = event.currentTarget;
+  if (!/^https?:\/\//i.test(link.getAttribute('href') ?? '') || !isTauri() || event.button > 1) {
+    return;
+  }
+
+  event.preventDefault();
+  void invoke('open_browser_target', { url: link.href }).catch((error) => toast.error(String(error)));
+}
 
 function decodeWorkspaceFileHref(href: string | undefined): string | null {
   if (!href || !href.startsWith('codepapr-file:')) {
@@ -212,6 +224,8 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
             href={href}
             target="_blank"
             rel="noreferrer"
+            onClick={openDesktopWebLink}
+            onAuxClick={openDesktopWebLink}
             className="text-info underline decoration-sky-500/40 underline-offset-2 hover:text-info"
           >
             {children}
