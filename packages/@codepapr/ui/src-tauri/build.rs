@@ -12,6 +12,7 @@ use std::{
 
 #[path = "../../../../crates/codepapr-core/src/download_verification.rs"]
 mod download_verification;
+use download_verification::NODE_RUNTIME_VERSION;
 mod build_lsp_packs;
 #[cfg(not(windows))]
 use std::{io::Write, time::Instant};
@@ -32,21 +33,12 @@ const CLANGD_VERSION: &str = "22.1.6";
 const JDTLS_DOWNLOAD_URL: &str =
     "https://download.eclipse.org/jdtls/milestones/1.54.0/jdt-language-server-1.54.0-202511261751.tar.gz";
 const JAVA_RUNTIME_VERSION: &str = "21";
-const NODE_RUNTIME_VERSION: &str = "v20.12.2";
 // 钉死版本 + 锁定哈希（见 src/download_verification.rs），禁止使用 latest 浮动 URL。
 const SQLS_VERSION: &str = "0.2.48";
 const MARKSMAN_VERSION: &str = "2026-02-08";
 #[cfg(not(windows))]
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_DOWNLOAD_BYTES: usize = 600_000_000;
-const NODE_LSP_PACKAGES: &[&str] = &[
-    "typescript-language-server",
-    "typescript",
-    "vscode-langservers-extracted",
-    "yaml-language-server",
-    "pyright",
-    "bash-language-server",
-];
 
 fn main() {
     register_build_inputs();
@@ -91,8 +83,8 @@ fn register_build_inputs() {
     );
 
     for path in [
-        repo_root().join("package.json"),
-        repo_root().join("package-lock.json"),
+        manifest_dir().join("../lsp-node/package.json"),
+        manifest_dir().join("../lsp-node/package-lock.json"),
         ui_generated_lsp_resource_dir().join("bundle-manifest.json"),
     ] {
         if path.exists() {
@@ -245,14 +237,14 @@ fn maybe_publish_csharp_analyzer() {
 fn ensure_bundled_node_runtime() -> Result<(), String> {
     let install_root = ui_generated_lsp_resource_dir();
     let runtime_dir = install_root.join("node-runtime");
-    if managed_node_executable(&runtime_dir).is_some() {
-        return Ok(());
-    }
-
-    if try_copy_from_managed_cache("node-runtime", &runtime_dir)?
-        && managed_node_executable(&runtime_dir).is_some()
-    {
-        return Ok(());
+    if let Some(node) = managed_node_executable(&runtime_dir) {
+        let version = Command::new(node).arg("--version").output();
+        if version.is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).trim() == NODE_RUNTIME_VERSION
+        }) {
+            return Ok(());
+        }
     }
 
     let (url, archive_kind) = managed_node_download()?;
@@ -266,9 +258,7 @@ fn ensure_bundled_node_runtime() -> Result<(), String> {
 fn ensure_bundled_node_packages() -> Result<(), String> {
     let install_root = ui_generated_lsp_resource_dir();
     let packages_root = install_root.join("node-packages");
-    if !packages_root.join("node_modules").is_dir() {
-        let _ = try_copy_from_managed_cache("node-packages", &packages_root)?;
-    }
+    let package_config = manifest_dir().join("../lsp-node");
 
     let node_runtime_root = install_root.join("node-runtime");
     let node = managed_node_executable(&node_runtime_root)
@@ -279,23 +269,15 @@ fn ensure_bundled_node_packages() -> Result<(), String> {
     fs::create_dir_all(&packages_root)
         .map_err(|err| format!("create bundled node-packages dir: {err}"))?;
 
-    let manifest = json!({
-        "name": "codepapr-bundled-lsp-packages",
-        "private": true,
-        "description": "Bundled desktop LSP packages for CodePapr desktop release",
-        "dependencies": bundled_node_package_versions()?,
-    });
-    let manifest_path = packages_root.join("package.json");
-    fs::write(
-        &manifest_path,
-        serde_json::to_vec_pretty(&manifest)
-            .map_err(|err| format!("serialize package.json: {err}"))?,
-    )
-    .map_err(|err| format!("write bundled node package.json: {err}"))?;
+    for filename in ["package.json", "package-lock.json"] {
+        fs::copy(package_config.join(filename), packages_root.join(filename))
+            .map_err(|err| format!("stage bundled Node {filename}: {err}"))?;
+    }
 
     let status = Command::new(&node)
         .arg(&npm_cli)
-        .arg("install")
+        .arg("ci")
+        .arg("--prefer-offline")
         .arg("--omit=dev")
         .arg("--no-audit")
         .arg("--no-fund")
@@ -303,16 +285,16 @@ fn ensure_bundled_node_packages() -> Result<(), String> {
         .status()
         .map_err(|err| {
             format!(
-                "run npm install for bundled node packages with {} {}: {err}",
+                "run npm ci for bundled node packages with {} {}: {err}",
                 node.display(),
                 npm_cli.display()
             )
         })?;
     if !status.success() {
-        return Err("npm install failed for bundled node packages".to_string());
+        return Err("npm ci failed for bundled node packages".to_string());
     }
 
-    for package_name in NODE_LSP_PACKAGES {
+    for package_name in bundled_node_package_versions()?.keys() {
         let package_dir = packages_root.join("node_modules").join(package_name);
         if !package_dir.join("package.json").is_file() {
             return Err(format!(
@@ -839,31 +821,15 @@ fn managed_marksman_download() -> Result<(String, ArchiveKind), String> {
 }
 
 fn bundled_node_package_versions() -> Result<serde_json::Map<String, Value>, String> {
-    let lock_path = repo_root().join("package-lock.json");
-    let lock = fs::read_to_string(&lock_path)
-        .map_err(|err| format!("read package-lock.json for bundled node packages: {err}"))?;
-    let parsed: Value =
-        serde_json::from_str(&lock).map_err(|err| format!("parse package-lock.json: {err}"))?;
-    let packages = parsed
-        .get("packages")
+    let manifest = fs::read_to_string(manifest_dir().join("../lsp-node/package.json"))
+        .map_err(|err| format!("read bundled Node package.json: {err}"))?;
+    let parsed: Value = serde_json::from_str(&manifest)
+        .map_err(|err| format!("parse bundled Node package.json: {err}"))?;
+    parsed
+        .get("dependencies")
         .and_then(Value::as_object)
-        .ok_or_else(|| "package-lock.json missing packages section".to_string())?;
-
-    let mut dependencies = serde_json::Map::new();
-    for package_name in NODE_LSP_PACKAGES {
-        let key = format!("node_modules/{package_name}");
-        let version = packages
-            .get(&key)
-            .and_then(|value| value.get("version"))
-            .and_then(Value::as_str)
-            .unwrap_or("latest");
-        dependencies.insert(
-            (*package_name).to_string(),
-            Value::String(version.to_string()),
-        );
-    }
-
-    Ok(dependencies)
+        .cloned()
+        .ok_or_else(|| "bundled Node package.json missing dependencies".to_string())
 }
 
 fn write_bundle_manifest() -> Result<(), String> {
@@ -1656,19 +1622,6 @@ fn move_path_with_fallback(source: &Path, destination: &Path) -> Result<(), Stri
 
 fn manifest_dir() -> PathBuf {
     PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("missing CARGO_MANIFEST_DIR"))
-}
-
-fn repo_root() -> PathBuf {
-    manifest_dir()
-        .parent()
-        .expect("src-tauri should have a parent ui directory")
-        .parent()
-        .expect("ui directory should have a parent scope directory")
-        .parent()
-        .expect("scope directory should have a parent packages directory")
-        .parent()
-        .expect("packages directory should have a parent repo root")
-        .to_path_buf()
 }
 
 fn ui_generated_lsp_resource_dir() -> PathBuf {

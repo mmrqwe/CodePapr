@@ -1,0 +1,20 @@
+{
+  "name": "codepapr-bundled-lsp-packages",
+  "private": true,
+  "dependencies": {
+    "bash-language-server": "5.8.1",
+    "pyright": "1.1.410",
+    "typescript": "5.9.3",
+    "typescript-language-server": "5.3.0",
+    "vscode-langservers-extracted": "4.10.0",
+    "yaml-language-server": "1.23.0"
+  },
+  "overrides": {
+    "brace-expansion": "^5.0.12",
+    "css-select": "^7.0.0",
+    "css-what": "^8.1.0",
+    "fast-uri": "^3.1.9",
+    "minimatch": "^11.0.8",
+    "zod": "^4.6.6"
+  }
+}

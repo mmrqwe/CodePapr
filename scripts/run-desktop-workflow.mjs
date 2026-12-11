@@ -133,12 +133,6 @@ function runCommand(command, args, options = {}) {
   });
 }
 
-/** Hide the auto-generated .VolumeIcon.icns file inside the DMG bundle so
- *  the icon is still used as the volume's icon, but the file itself doesn't
- *  show up in Finder. This logic now lives in
- *  packages/@codepapr/ui/scripts/tauri-cli.mjs (hideDmgVolumeIcons) and runs
- *  before the DMG is staged into Release/. */
-
 async function runNpm(args, cwd, envOverride) {
   const invocation = resolveNpmInvocation(args);
   await runCommand(invocation.command, invocation.args, {

@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256, Sha512};
 use std::{fs, io::Read, path::Path, time::Duration};
 
 const CHECKSUM_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+pub const NODE_RUNTIME_VERSION: &str = "v22.24.0";
 
 /// 计算文件的 SHA-256（`use_sha512 = false`）或 SHA-512 哈希，输出小写十六进制。
 pub fn compute_file_hash(path: &Path, use_sha512: bool) -> Result<String, String> {
@@ -198,6 +199,37 @@ fn fetch_dotnet_checksum(url: &str) -> Result<Option<String>, String> {
 /// 升级工具版本时必须同步更新此表（哈希可由 `shasum -a 256 <文件>` 计算）。
 pub fn pinned_checksum(url: &str) -> Option<(&'static str, bool)> {
     const PINNED: &[(&str, &str, bool)] = &[
+        // Node.js 22.24.0 (official SHASUMS256.txt).
+        (
+            "https://nodejs.org/dist/v22.24.0/node-v22.24.0-darwin-arm64.tar.gz",
+            "3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b",
+            false,
+        ),
+        (
+            "https://nodejs.org/dist/v22.24.0/node-v22.24.0-darwin-x64.tar.gz",
+            "c31d8e8e0312aa534472f9bbc08745cc00df11ec32038a29a52c34a486478741",
+            false,
+        ),
+        (
+            "https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-arm64.tar.xz",
+            "2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152",
+            false,
+        ),
+        (
+            "https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.xz",
+            "d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2",
+            false,
+        ),
+        (
+            "https://nodejs.org/dist/v22.24.0/node-v22.24.0-win-arm64.zip",
+            "05f458a6f16a9f035b1ee8e007416892b081fc3e3ce89f8f60feba99a8efae61",
+            false,
+        ),
+        (
+            "https://nodejs.org/dist/v22.24.0/node-v22.24.0-win-x64.zip",
+            "4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366",
+            false,
+        ),
         // clangd 22.1.6（GitHub release 无官方校验和，锁定哈希）
         (
             "https://github.com/clangd/clangd/releases/download/22.1.6/clangd-mac-22.1.6.zip",

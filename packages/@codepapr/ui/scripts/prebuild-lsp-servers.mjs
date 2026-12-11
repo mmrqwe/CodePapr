@@ -2,28 +2,25 @@
 import { fileURLToPath } from 'url';
 import { dirname, join, resolve, sep } from 'path';
 import {
-  createWriteStream, mkdirSync, existsSync, writeFileSync, readFileSync,
+  createWriteStream, mkdirSync, mkdtempSync, existsSync, writeFileSync, readFileSync, renameSync,
   createReadStream, readdirSync, statSync, copyFileSync, rmSync, cpSync
 } from 'fs';
 import { finished } from 'stream/promises';
-import { execSync, spawnSync } from 'child_process';
+import { execFileSync, execSync, spawnSync } from 'child_process';
 import { createHash } from 'crypto';
 import os from 'os';
 import zlib from 'zlib';
 import https from 'https';
-import { createRequire } from 'module';
 import { unzipSync } from 'fflate';
-
-const require = createRequire(import.meta.url);
-const tar = require('tar');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const GENERATED_DIR = join(__dirname, '..', 'generated', 'lsp-tools');
 const NODE_PACKAGES_DIR = join(GENERATED_DIR, 'node-packages');
+const NODE_PACKAGES_CONFIG = join(__dirname, '..', 'lsp-node');
 
-const NODE_RUNTIME_VERSION = 'v20.12.2';
+const NODE_RUNTIME_VERSION = 'v22.24.0';
 const CLANGD_VERSION = '22.1.6';
 const JAVA_RUNTIME_VERSION = '21.0.12.1';
 // 钉死到 milestone 版本：快照 URL（jdt-language-server-latest）浮动且无法锁定哈希。
@@ -32,17 +29,6 @@ const JAVA_RUNTIME_VERSION = '21.0.12.1';
 const JDTLS_VERSION = '1.54.0';
 const JDTLS_DOWNLOAD_URL =
   'https://download.eclipse.org/jdtls/milestones/1.54.0/jdt-language-server-1.54.0-202511261751.tar.gz';
-
-// 与 src/lsp_managed_tools.rs 的托管安装语义一致：钉死版本，禁止 latest 浮动。
-// 升级任一包时同步更新版本号；完整性由 npm 的 registry 签名 + 本清单兜底。
-const NODE_PACKAGES = [
-  { name: 'typescript-language-server', version: '5.3.0' },
-  { name: 'typescript', version: '5.9.3' },
-  { name: 'vscode-langservers-extracted', version: '4.10.0' },
-  { name: 'yaml-language-server', version: '1.23.0' },
-  { name: 'pyright', version: '1.1.410' },
-  { name: 'bash-language-server', version: '5.6.0' },
-];
 
 // ── 锁定校验和清单 ────────────────────────────────────────────────────
 // 标准与 src-tauri/src/download_verification.rs 一致：钉死版本 + 锁定哈希，
@@ -81,19 +67,19 @@ const TEMURIN_JRE_DOWNLOADS = {
 
 // 其余下载按「完整 URL → sha256」锁定。
 const PINNED_CHECKSUMS = {
-  // Node.js v20.12.2（官方来源：nodejs.org SHASUMS256.txt）
-  'https://nodejs.org/dist/v20.12.2/node-v20.12.2-darwin-arm64.tar.gz':
-    '98eb624b52efec2530079e1d11296ec0ac20771b94b087d21649250339cf5332',
-  'https://nodejs.org/dist/v20.12.2/node-v20.12.2-darwin-x64.tar.gz':
-    'cd5e9a80a38ccffc036a87b232a5402339c7bf8fa9a494ae0731a1a671687718',
-  'https://nodejs.org/dist/v20.12.2/node-v20.12.2-linux-arm64.tar.xz':
-    'b5fc7983fb9506b8c3de53dfa85ff63f9f49cedc94984e29e4c89328536ba4b9',
-  'https://nodejs.org/dist/v20.12.2/node-v20.12.2-linux-x64.tar.xz':
-    '595272130310cbe12301430756f23d153f7ab95d00174c02adc11a2e3703d183',
-  'https://nodejs.org/dist/v20.12.2/node-v20.12.2-win-arm64.zip':
-    '010d488af3adad98e44b2d3f61afb7e3d87b5a620f7a406fe75ab0909b72e7ca',
-  'https://nodejs.org/dist/v20.12.2/node-v20.12.2-win-x64.zip':
-    '66dda1717cae30a13be6bb17ad96ee54b69f2c23c85acd9c3299b095fa26b452',
+  // Node.js v22.24.0（官方来源：nodejs.org SHASUMS256.txt）
+  'https://nodejs.org/dist/v22.24.0/node-v22.24.0-darwin-arm64.tar.gz':
+    '3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b',
+  'https://nodejs.org/dist/v22.24.0/node-v22.24.0-darwin-x64.tar.gz':
+    'c31d8e8e0312aa534472f9bbc08745cc00df11ec32038a29a52c34a486478741',
+  'https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-arm64.tar.xz':
+    '2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152',
+  'https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.xz':
+    'd97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2',
+  'https://nodejs.org/dist/v22.24.0/node-v22.24.0-win-arm64.zip':
+    '05f458a6f16a9f035b1ee8e007416892b081fc3e3ce89f8f60feba99a8efae61',
+  'https://nodejs.org/dist/v22.24.0/node-v22.24.0-win-x64.zip':
+    '4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366',
   // clangd 22.1.6（GitHub release 无官方校验和，锁定哈希；与
   // src/download_verification.rs 的锁定清单一致）
   'https://github.com/clangd/clangd/releases/download/22.1.6/clangd-mac-22.1.6.zip':
@@ -207,15 +193,15 @@ function rmDirRecursive(dir) {
 
 // ── extraction ───────────────────────────────────────────────────────
 
-async function extractTarGz(filePath, targetDir) {
+function extractTar(filePath, targetDir) {
   mkdirSync(targetDir, { recursive: true });
-  await tar.extract({ file: filePath, cwd: targetDir, strip: 1 });
+  execFileSync('tar', ['-xf', filePath, '-C', targetDir, '--strip-components', '1'], { stdio: 'inherit' });
 }
 
-async function extractTarGzKeepRoot(filePath, targetDir) {
+function extractTarKeepRoot(filePath, targetDir) {
   const staging = join(GENERATED_DIR, `.stage-${Date.now()}`);
   mkdirSync(staging, { recursive: true });
-  await tar.extract({ file: filePath, cwd: staging });
+  execFileSync('tar', ['-xf', filePath, '-C', staging], { stdio: 'inherit' });
   // tar may extract into a single top-level directory
   const entries = readdirSync(staging);
   if (entries.length === 1) {
@@ -290,17 +276,18 @@ async function downloadNodeRuntime() {
     extractFn = extractZip;
   } else if (nodePlatform === 'linux') {
     extension = 'tar.xz';
-    extractFn = extractTarGz; // tar module handles .tar.xz transparently
+    extractFn = extractTar;
   } else {
     extension = 'tar.gz';
-    extractFn = extractTarGz;
+    extractFn = extractTar;
   }
 
   const url = `https://nodejs.org/dist/${NODE_RUNTIME_VERSION}/node-${NODE_RUNTIME_VERSION}-${nodePlatform}-${nodeArch}.${extension}`;
   const tempFile = join(GENERATED_DIR, `node-${NODE_RUNTIME_VERSION}.${extension}`);
   const targetDir = join(GENERATED_DIR, 'node-runtime');
+  const nodePath = join(targetDir, os.platform() === 'win32' ? 'node.exe' : 'bin/node');
 
-  if (existsSync(targetDir) && existsSync(join(targetDir, os.platform() === 'win32' ? 'node.exe' : 'bin/node'))) {
+  if (spawnSync(nodePath, ['--version'], { encoding: 'utf8' }).stdout?.trim() === NODE_RUNTIME_VERSION) {
     console.log(`Node.js ${NODE_RUNTIME_VERSION} already exists, skipping download.`);
     return targetDir;
   }
@@ -310,83 +297,31 @@ async function downloadNodeRuntime() {
   await verifyPinnedChecksum(url, tempFile);
 
   console.log(`Extracting Node.js...`);
-  mkdirSync(targetDir, { recursive: true });
-  await extractFn(tempFile, targetDir);
-
-  // Clean up archive
-  try { rmSync(tempFile, { force: true }); } catch {}
+  const staging = mkdtempSync(join(GENERATED_DIR, '.node-runtime-'));
+  try {
+    await extractFn(tempFile, staging);
+    rmDirRecursive(targetDir);
+    renameSync(staging, targetDir);
+  } finally {
+    rmDirRecursive(staging);
+    rmSync(tempFile, { force: true });
+  }
   return targetDir;
 }
 
-async function installNodePackages(nodeRuntimeDir) {
+function installNodePackages(nodeRuntimeDir) {
   mkdirSync(NODE_PACKAGES_DIR, { recursive: true });
-
-  const packageJsonPath = join(NODE_PACKAGES_DIR, 'package.json');
-  if (!existsSync(packageJsonPath)) {
-    writeFileSync(
-      packageJsonPath,
-      JSON.stringify({ name: 'codepapr-managed-node-packages', private: true }, null, 2)
-    );
+  for (const filename of ['package.json', 'package-lock.json']) {
+    copyFileSync(join(NODE_PACKAGES_CONFIG, filename), join(NODE_PACKAGES_DIR, filename));
   }
 
-  // Check if all packages already installed at the pinned versions.
-  const allInstalled = NODE_PACKAGES.every((pkg) => {
-    const pkgJsonPath = join(NODE_PACKAGES_DIR, 'node_modules', pkg.name, 'package.json');
-    if (!existsSync(pkgJsonPath)) return false;
-    try {
-      const installed = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
-      return installed.version === pkg.version;
-    } catch {
-      return false;
-    }
+  const windows = os.platform() === 'win32';
+  const nodePath = join(nodeRuntimeDir, windows ? 'node.exe' : 'bin/node');
+  const npmCli = join(nodeRuntimeDir, windows ? '' : 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+  execFileSync(nodePath, [npmCli, 'ci', '--prefer-offline', '--no-audit', '--no-fund', '--omit=dev'], {
+    cwd: NODE_PACKAGES_DIR,
+    stdio: 'inherit',
   });
-  if (allInstalled) {
-    console.log('Node LSP packages already installed at pinned versions, skipping.');
-    return;
-  }
-
-  let nodePath, npmCli;
-  if (os.platform() === 'win32') {
-    nodePath = join(nodeRuntimeDir, 'node.exe');
-    npmCli = join(nodeRuntimeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js');
-    if (!existsSync(npmCli)) {
-      npmCli = join(nodeRuntimeDir, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
-    }
-  } else {
-    nodePath = join(nodeRuntimeDir, 'bin', 'node');
-    npmCli = join(nodeRuntimeDir, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
-    if (!existsSync(npmCli)) {
-      npmCli = join(nodeRuntimeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js');
-    }
-  }
-
-  if (!existsSync(nodePath)) {
-    throw new Error(`Node executable not found at ${nodePath}`);
-  }
-
-  // 钉死版本安装：`name@version` 精确规范，杜绝 latest 浮动。
-  const installSpecs = NODE_PACKAGES.map((pkg) => `${pkg.name}@${pkg.version}`);
-  console.log(`Installing Node packages: ${installSpecs.join(', ')}...`);
-
-  if (existsSync(npmCli)) {
-    const result = spawnSync(
-      nodePath,
-      [npmCli, 'install', '--no-audit', '--no-fund', '--omit=dev', '--save-exact', ...installSpecs],
-      { cwd: NODE_PACKAGES_DIR, stdio: 'inherit', shell: true }
-    );
-    if (result.status !== 0) {
-      throw new Error(`npm install failed with code ${result.status}`);
-    }
-  } else {
-    const result = spawnSync(
-      'npm',
-      ['install', '--no-audit', '--no-fund', '--omit=dev', '--save-exact', ...installSpecs],
-      { cwd: NODE_PACKAGES_DIR, stdio: 'inherit', shell: true }
-    );
-    if (result.status !== 0) {
-      throw new Error(`npm install failed with code ${result.status}`);
-    }
-  }
 
   // Prune deeply nested paths that cause NSIS bundling failures on Windows
   pruneDeepPaths(NODE_PACKAGES_DIR);
@@ -463,7 +398,7 @@ async function downloadJavaRuntime() {
   if (isZip) {
     await extractZip(tempFile, targetDir);
   } else {
-    await extractTarGzKeepRoot(tempFile, targetDir);
+    extractTarKeepRoot(tempFile, targetDir);
   }
 
   try { rmSync(tempFile, { force: true }); } catch {}
@@ -486,7 +421,7 @@ async function downloadJdtls() {
 
   console.log('Extracting JDTLS...');
   mkdirSync(targetDir, { recursive: true });
-  await extractTarGzKeepRoot(tempFile, targetDir);
+  extractTarKeepRoot(tempFile, targetDir);
 
   try { rmSync(tempFile, { force: true }); } catch {}
   return targetDir;

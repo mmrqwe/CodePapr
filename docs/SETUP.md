@@ -386,6 +386,12 @@ npm run publish
 
 桌面端打包现在会在 `tauri build` 前自动清理 `target/*/bundle/macos` 与 `target/*/bundle/dmg` 中残留的 `.dmg` / `rw.*.dmg` 临时产物，避免上一次失败或中断后，下一次 macOS DMG 构建继续被旧产物污染。构建成功后，最终运行文件和安装包会从 Tauri 默认 target 目录同步到仓库根目录 `Release/`，作为统一对外输出目录。
 
+macOS 的 `npm run publish` 和 `npm run build:desktop` 先构建应用，再让 Finder 设置 660 × 400 的安装窗口。CodePapr 位于左边，Applications 快捷方式位于右边。Finder 无法响应或超过 25 秒时，打包脚本会写入预先保存的同款布局。磁盘使用系统默认卷图标，应用保留 CodePapr 图标。
+
+发布前脚本会只读挂载成品 DMG，检查根目录仅含 `CodePapr.app`、指向 `/Applications` 的快捷方式和 Finder 布局文件 `.DS_Store`，并比对应用图标与原始 `icon.icns`。检查失败会中止发布。
+
+`npm run audit` 会检查工作区和 `packages/@codepapr/ui/lsp-node` 的锁文件。桌面安装包从该锁文件安装 Node 语言工具，并附带 Node.js 22.24.0 LTS。单独运行 `npm run prebuild:lsp --workspace=@codepapr/ui` 时使用系统的 `tar` 解压经校验的归档。
+
 Windows MSI 随包提供语言工具，仅在缺少 WebView2 时下载运行时。完全离线打包可通过 `--config` 加载 [Windows 离线配置](../packages/@codepapr/ui/src-tauri/tauri.windows-offline.conf.json)。相同版本的已展开语言工具可跨升级复用。
 
 ### 7.4 发布前人工检查建议

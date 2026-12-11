@@ -113,6 +113,8 @@ npm run publish    # Generate installer (.dmg/.msi)
 
 All three go through `scripts/run-desktop-workflow.mjs`, which auto-installs missing `node_modules`, repairs a broken Rust toolchain, and (for release/publish) checks the .NET SDK.
 
+On macOS, `npm run publish` uses Finder to position CodePapr and Applications in the installer window and writes the DMG to `Release/`.
+
 ### Host and CLI directly
 
 ```bash

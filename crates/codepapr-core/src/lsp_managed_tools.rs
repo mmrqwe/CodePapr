@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::download_verification::NODE_RUNTIME_VERSION;
 use flate2::read::GzDecoder;
 use reqwest::blocking::Client;
 use serde::Serialize;
@@ -55,7 +56,6 @@ const CLANGD_VERSION: &str = "22.1.6";
 const JDTLS_DOWNLOAD_URL: &str =
     "https://download.eclipse.org/jdtls/milestones/1.54.0/jdt-language-server-1.54.0-202511261751.tar.gz";
 const JAVA_RUNTIME_VERSION: &str = "21";
-const NODE_RUNTIME_VERSION: &str = "v20.12.2";
 // 钉死版本 + 锁定哈希（见 src/download_verification.rs），禁止使用 latest 浮动 URL。
 const SQLS_VERSION: &str = "0.2.48";
 const MARKSMAN_VERSION: &str = "2026-02-08";

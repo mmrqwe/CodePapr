@@ -382,6 +382,12 @@ In `tauri.conf.json`, `codepapr-server` is an `externalBin` and `agent-runtime.m
 
 Desktop packaging now auto-cleans leftover `.dmg` / `rw.*.dmg` artifacts in `target/*/bundle/macos` and `target/*/bundle/dmg` before `tauri build`, preventing contamination from previous failed or interrupted builds. After a successful build, the final runtime files and installers are synced from Tauri's default target directory to the repo root `Release/` directory as the unified output directory.
 
+On macOS, `npm run publish` and `npm run build:desktop` build the app and use Finder to arrange a 660 × 400 installer window with CodePapr on the left and Applications on the right. If Finder is unavailable or takes over 25 seconds, the build applies a saved copy of the same layout. The disk uses the default volume icon and the app retains its CodePapr icon.
+
+Before staging the release, the script mounts the finished DMG read-only. It checks that the root contains only `CodePapr.app`, a shortcut to `/Applications`, and the Finder layout file `.DS_Store`. It also compares the bundled app icon with the original `icon.icns`. Any mismatch stops the release.
+
+`npm run audit` checks the workspace and the lockfile in `packages/@codepapr/ui/lsp-node`. The desktop installer uses that lockfile for the Node language tools and bundles Node.js 22.24.0 LTS. When run separately, `npm run prebuild:lsp --workspace=@codepapr/ui` uses the system `tar` to extract checksum-verified archives.
+
 The Windows MSI includes language tools and downloads WebView2 only when needed. For a fully offline package, pass the [Windows offline configuration](../packages/@codepapr/ui/src-tauri/tauri.windows-offline.conf.json) to `--config`.
 
 ### 7.4 Pre-Release Manual Check Suggestions

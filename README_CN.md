@@ -113,6 +113,8 @@ npm run publish    # 生成安装包 (.dmg/.msi)
 
 三条都走 `scripts/run-desktop-workflow.mjs`：缺 `node_modules` 自动装，Rust toolchain 坏了自动修，release / publish 额外检查 .NET SDK。
 
+在 macOS 上，`npm run publish` 会通过 Finder 排列安装窗口里的 CodePapr 和 Applications 图标，并将 DMG 输出到 `Release/`。
+
 ### 直接跑宿主与 CLI
 
 ```bash
