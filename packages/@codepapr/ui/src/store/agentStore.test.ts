@@ -2154,6 +2154,29 @@ describe('useAgentStore.sendMessage', () => {
     expect(statusDuringEmpty).toContain('(2)');
   });
 
+  it.each([
+    { reason: 'limit' as const, rounds: 500, notice: '500 轮工具调用上限' },
+    { reason: 'repetition' as const, rounds: 6, notice: '第 6 轮停止调用' },
+  ])('shows the $reason notice before the summary without ending the turn', async ({ reason, rounds, notice }) => {
+    const chat = vi.fn(async (_input: string, onEvent?: (event: IChatStreamEvent) => void) => {
+      onEvent?.({ type: 'assistant-round-complete', round: rounds, content: '查询数据', hasToolCalls: true });
+      onEvent?.({ type: 'tool-rounds-stopped', reason, rounds });
+      expect(useAgentStore.getState().isLoading).toBe(true);
+      onEvent?.({ type: 'assistant-round-start', round: rounds + 1 });
+      onEvent?.({ type: 'assistant-round-complete', round: rounds + 1, content: '分析结论', hasToolCalls: false });
+      return createAgentResponse('分析结论');
+    });
+    useAgentStore.setState({ _agent: createMockAgent({ chat }), _agentModel: 'deepseek-v4-pro' });
+    await useAgentStore.getState().sendMessage('分析数据', '分析数据', 'ask');
+    const state = useAgentStore.getState();
+    expect(state.isLoading).toBe(false);
+    expect(state.sessionMessages['session-1']?.filter(m => m.role === 'assistant')).toMatchObject([
+      { content: '查询数据', isStreaming: false },
+      { content: expect.stringContaining(notice), synthetic: true, carryForwardInContext: false },
+      { content: '分析结论', isStreaming: false },
+    ]);
+  });
+
   it('shows the final truncation notice alongside the partial reply and logs the request limit', async () => {
     const chat = vi.fn(async (_input: string, onEvent?: (event: IChatStreamEvent) => void) => {
       onEvent?.({ type: 'content-delta', delta: '准备写入 TerrainDemo.cs' });

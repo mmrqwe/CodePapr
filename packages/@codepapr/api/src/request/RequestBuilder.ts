@@ -37,6 +37,8 @@ interface BuildOptions {
   topP?: number;
   maxTokens?: number;
   tools?: IToolDefinition[];
+  /** Omit tools only on the terminal answer request. Keep the frozen prefix intact. */
+  answerOnly?: boolean;
   /** 仅影响本次请求的临时尾部消息（不写入 appendLog、不参与 logHash）。
    *  用于输出被 max_tokens 截断后的自动续写：把已输出的部分 assistant 内容 +
    *  「继续」指令追加到请求尾部，让模型从截断处续写。 */
@@ -76,6 +78,7 @@ export class RequestBuilder {
     const prefixTools = opts.prefix.getToolDefinitions();
     this.validateToolsImmutable(prefixTools);
     this.validateRuntimeToolsMatchPrefix(opts.tools, prefixTools);
+    const requestTools = opts.answerOnly ? [] : prefixTools;
 
     // ✅ 检查 3: 日志只追加
     this.validateAppendOnly(opts.appendLog);
@@ -101,24 +104,19 @@ export class RequestBuilder {
     messages = stripConsumedImages(messages);
 
     // Tool context mode: replace tool messages carrying a frozen summary
-    // (metadata.toolSummary) with that summary, EXCEPT the latest tool batch
-    // (which the LLM just received and is reasoning about). The full content
+    // (metadata.toolSummary) except the latest tool batch and recent web pages. The full content
     // stays in the AppendOnlyLog; only this request copy is rewritten.
     //
     // The rule is a pure function of the message array (no build-history
     // state), so the live path and the rebuild path produce byte-identical
-    // requests. Each tool message flips exactly once (the round after it
-    // leaves the latest batch), so this costs one prefix-cache invalidation
-    // per message — not the per-round break the old sliding-window prune
-    // caused (its flip point sat N rounds back, invalidating the whole
-    // protected window every round).
+    // requests.
     messages = applyHistoryToolSummaries(messages);
 
     // ✅ 检查 6: 确定性序列化
     const cacheRelevantMessages = this.toCacheRelevantMessages(messages);
     const serialized = Serializer.stringify({
       messages: cacheRelevantMessages,
-      tools: prefixTools,
+      tools: requestTools,
     });
     const expectedPrefixHash = sha256(
       Serializer.stringify(this.toCacheRelevantMessages(prefixMessages))
@@ -147,7 +145,7 @@ export class RequestBuilder {
       temperature: opts.temperature ?? 0.7,
       topP: opts.topP ?? 0.9,
       maxTokens: sanitizeMaxTokens(opts.maxTokens ?? DEFAULT_MAX_TOKENS, opts.provider),
-      tools: prefixTools.length > 0 ? [...prefixTools] : undefined,
+      tools: requestTools.length > 0 ? [...requestTools] : undefined,
       cacheControl: buildProviderCacheControl(opts.provider, budgetTokens),
       metadata: {
         prefixHash: opts.prefix.computeHash(),

@@ -4,9 +4,8 @@
  * 语义（与「发给 LLM 的内容」解耦）：
  *  - 工具结果产生时永远把全文发给 LLM（由截断管线 truncateToolOutput 约束大小）；
  *  - 若模式判定需要摘要，写入时一次性计算「冻结摘要」，存入 message.metadata.toolSummary；
- *  - 构建请求时 applyHistoryToolSummaries 把「最新一批」之外的工具消息替换为冻结摘要。
- *    该替换是消息数组的纯函数：实时路径与重建路径字节一致；每条消息只翻转一次，
- *    只在翻转那轮产生一次性前缀缓存失效，稳定摘要区随后照常命中。
+ *  - 构建请求时保留最新一批及有限的近期网页全文，其他工具结果使用冻结摘要。
+ *    该替换是消息数组的纯函数，实时路径与重建路径字节一致。
  *
  * 三种模式（写入时一次性冻结，缓存安全）：
  *  - full:    不产生冻结摘要，历史永远保留全文（等价于关闭本机制）。
@@ -233,11 +232,22 @@ function summarizeBrowser(args: Record<string, unknown>, result: unknown, succes
   ].join('\n');
 }
 
-function summarizeWebfetch(args: Record<string, unknown>, result: unknown, success: boolean): string {
+function summarizeWebfetch(args: Record<string, unknown>, result: unknown, success: boolean, maxChars: number): string {
   const url = arg(args, 'url');
   const status = success ? '✓' : '✗';
   const output = str(result);
-  return `[webfetch] ${status} | ${url} | ${output.length.toLocaleString()} 字符`;
+  const header = `[webfetch] ${status} | ${url} | ${output.length} 字符`;
+  const body = result && typeof result === 'object' && 'content' in result
+    ? str(result.content) : output;
+  const text = body.replace(/\s+/g, ' ').trim();
+  const available = maxChars - header.length - 1;
+  if (available < 8) return header;
+  // 网页通常只有一行，导航和页脚之间的正文也要留下可核对的片段。
+  const n = Math.floor((available - 2) / 3);
+  const middle = Math.floor((text.length - n) / 2);
+  const preview = text.length <= available ? text :
+    [text.slice(0, n), text.slice(middle, middle + n), text.slice(-n)].join('…');
+  return header + '\n' + preview;
 }
 
 function summarizeGit(args: Record<string, unknown>, result: unknown, success: boolean): string {
@@ -284,7 +294,7 @@ function summarizeGeneric(toolName: string, args: Record<string, unknown>, resul
 
 const SUMMARIZERS: Record<
   string,
-  (args: Record<string, unknown>, result: unknown, success: boolean) => string
+  (args: Record<string, unknown>, result: unknown, success: boolean, maxChars: number) => string
 > = {
   bash: summarizeBash,
   read: summarizeRead,
@@ -308,7 +318,7 @@ export function summarizeToolOutput(
 ): string {
   const summarizer = SUMMARIZERS[toolName];
   const raw = summarizer
-    ? summarizer(args, result, success)
+    ? summarizer(args, result, success, maxChars)
     : summarizeGeneric(toolName, args, result, success);
   return truncatePreview(raw, maxChars);
 }
@@ -348,8 +358,31 @@ export function prepareHistorySummary(
   return lines.join('\n');
 }
 
+// 从持久化的卡片识别网页，旧版只含 URL 和字数的摘要也适用。
+export function webPageInfo(msg: IMessage) {
+  const summary = msg.metadata?.[TOOL_SUMMARY_METADATA_KEY];
+  if (msg.role !== 'tool' || typeof summary !== 'string' || !summary.startsWith('[webfetch] ✓ | ')) return;
+  return { url: summary.split(' | ', 2)[1], chars: msg.content.length };
+}
+
+/** 请求构建与预算计量共享规则。相同 URL 只保留最近一次，避免重复消耗上下文。 */
+export function recentWebPages<T>(items: readonly T[], info: (item: T) => ReturnType<typeof webPageInfo>) {
+  const keep = new Set<number>();
+  const seen = new Set<string>();
+  let remaining = 48_000;
+  for (let i = items.length - 1; i >= 0 && seen.size < 4; i--) {
+    const page = info(items[i]!);
+    if (!page?.url || seen.has(page.url)) continue;
+    seen.add(page.url);
+    if (page.chars > remaining) continue;
+    remaining -= page.chars;
+    keep.add(i);
+  }
+  return keep;
+}
+
 /**
- * 历史上下文摘要：构建 LLM 请求时，把「最新一批」之外的工具消息替换为冻结摘要。
+ * 历史上下文摘要：保护最新一批和近期网页。
  *
  * 纯函数（只依赖消息数组），实时路径与重建路径共用，字节一致：
  *  - 最新一批 = 从尾部数第一个带 toolCalls 的 assistant 轮的工具结果，保持全文
@@ -371,11 +404,12 @@ export function applyHistoryToolSummaries(messages: IMessage[]): IMessage[] {
   const protectedIds = latestBatch ?? new Set<string>();
 
   let changed = false;
-  const result = messages.map((msg) => {
+  const pages = recentWebPages(messages, webPageInfo);
+  const result = messages.map((msg, index) => {
     if (msg.role !== 'tool' || !msg.toolResult) return msg;
     const summary = msg.metadata?.[TOOL_SUMMARY_METADATA_KEY];
     if (typeof summary !== 'string') return msg;
-    if (protectedIds.has(msg.toolResult.toolCallId)) return msg;
+    if (protectedIds.has(msg.toolResult.toolCallId) || pages.has(index)) return msg;
     changed = true;
     return {
       ...msg,

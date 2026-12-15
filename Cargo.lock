@@ -764,6 +764,7 @@ dependencies = [
  "base64 0.22.1",
  "bitflags 2.11.1",
  "dirs 6.0.0",
+ "dunce",
  "encoding_rs",
  "flate2",
  "futures-util",

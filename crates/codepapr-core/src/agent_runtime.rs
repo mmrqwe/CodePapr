@@ -499,7 +499,9 @@ pub fn agent_runtime_start(
     let script = resolve_sidecar_script(resource_dir.as_deref())?;
     let mut command = background_command(&node);
     command
-        .arg(&script)
+        // Node 22 fails before loading the entry point for verbatim drive paths
+        // returned by the Windows resource resolver (EISDIR on the drive).
+        .arg(dunce::simplified(&script))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

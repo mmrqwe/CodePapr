@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { IMessage } from '@codepapr/types';
 import { Serializer } from '../cache/Serializer';
+import { applyHistoryToolSummaries, summarizeToolOutput } from '../tool/toolOutputSummary';
 import {
   IMAGE_WIRE_TOKEN_WEIGHT,
   clearConsumedImageData,
@@ -33,6 +34,29 @@ function toolMsg(content: string, id = 't1', summary?: string): IMessage {
 function footprintOf(messages: IMessage[]) {
   return measureLogWireFootprint(messages.map((m) => describeLogWireMeta(m)));
 }
+
+describe('recent web pages', () => {
+  it('keeps data from the middle of a single-line page in the frozen summary', () => {
+    const content = 'start' + 'x'.repeat(4000) + 'salary 42' + 'x'.repeat(4000) + 'end';
+    const summary = summarizeToolOutput('webfetch', { url: 'test' }, { content }, true, 500);
+    expect(summary).toMatch(/start.*salary 42.*end/);
+    expect(summary.length).toBeLessThanOrEqual(500);
+  });
+
+  it.each([[8000, 4], [15000, 3], [50000, 1]])('accounts for the retained %i-char pages exactly', (length, count) => {
+    const messages: IMessage[] = [];
+    for (const id of ['a', 'b', 'c', 'd', 'e', 'f']) {
+      messages.push({
+        ...assistantMsg('', 'call-' + id),
+        toolCalls: [{ id, name: 'webfetch', arguments: { url: id } }],
+      }, toolMsg(id.repeat(length), id, `[webfetch] ✓ | ${id} | ${length} 字符`));
+    }
+    const shaped = applyHistoryToolSummaries(messages);
+    expect(shaped.filter(m => m.content.length === length)).toHaveLength(count);
+    expect(shaped.at(-1)?.content).toBe('f'.repeat(length));
+    expect(footprintOf(messages).wireBytes).toBe(shaped.reduce((n, m) => n + Serializer.getByteLength(m), 0));
+  });
+});
 
 describe('measureLogWireFootprint：图片只按上线形态计费', () => {
   const imageMessage = userMsg('[Image from tool read_image]', 'u-img', [

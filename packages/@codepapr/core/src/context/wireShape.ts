@@ -6,7 +6,7 @@
  *     assistant 回复消费」的图片消息，其余整段 base64 从请求副本里剥离；但
  *     AppendOnlyLog 的 totalBytes 永久记着它们（一张 read_image 截图就是数百
  *     KB base64）。
- *  2. 「最新一批」之外的工具全文——`applyHistoryToolSummaries` 在请求副本里把
+ *  2. 最新一批及近期网页之外的工具全文——`applyHistoryToolSummaries` 在请求副本里把
  *     它们换成写入时冻结的摘要；log 里仍是全文。
  *
  * 预算决策若按 log 全量字节估算，会把这两块永久计入，系统性高估一个数量级：
@@ -26,7 +26,7 @@
 
 import { IMessage, IToolCall } from '@codepapr/types';
 import { Serializer } from '../cache/Serializer';
-import { TOOL_SUMMARY_METADATA_KEY } from '../tool/toolOutputSummary';
+import { recentWebPages, TOOL_SUMMARY_METADATA_KEY, webPageInfo } from '../tool/toolOutputSummary';
 
 /** 一张实际进入请求的图片按多少 token 计价（vision 口径，与 base64 体积无关）。 */
 export const IMAGE_WIRE_TOKEN_WEIGHT = 2048;
@@ -44,6 +44,7 @@ export interface LogWireMeta {
   /** 该工具结果被冻结摘要替换时可省下的字节（0 = 无摘要 / 摘要不更短）。 */
   summarySavingsBytes: number;
   hasToolCalls: boolean;
+  webPage?: ReturnType<typeof webPageInfo>;
   /** 预算分解阶段归属（与 Agent.computeBudgetBreakdown 的 7 阶段口径一致）。 */
   stage: 'bootstrap' | 'checkpoint' | 'other';
 }
@@ -105,6 +106,7 @@ export function describeLogWireMeta(message: IMessage, serialized?: string): Log
     hasImages: images.length > 0,
     imageWireTokens,
     summarySavingsBytes,
+    webPage: webPageInfo(message),
     hasToolCalls: Boolean(message.toolCalls && message.toolCalls.length > 0),
     stage:
       metadata.sessionBootstrap === true
@@ -159,12 +161,14 @@ export function measureLogWireFootprint(
     ? Math.max(0, lastUserMeta.bytes - lastUserMeta.imageBytes)
     : 0;
 
-  // 工具摘要：最后一条带 toolCalls 的 assistant 之后的那一批保持全文。
+  // 与请求副本相同，近期网页和最后一批的交集只计一次。
+  const pages = recentWebPages(metas, meta => meta.webPage);
   let protectedSavings = 0;
+  let latest = true;
   for (let i = metas.length - 1; i >= 0; i--) {
     const meta = metas[i]!;
-    if (meta.role === 'assistant' && meta.hasToolCalls) break;
-    protectedSavings += meta.summarySavingsBytes;
+    if (meta.role === 'assistant' && meta.hasToolCalls) latest = false;
+    if (latest || pages.has(i)) protectedSavings += meta.summarySavingsBytes;
   }
 
   // 图片一律不按字节计入（在线的那张改按 vision 权重计）；offWireImageBytes 只是

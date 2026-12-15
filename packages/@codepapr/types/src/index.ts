@@ -408,6 +408,7 @@ export type IChatStreamEvent =
    *  自动续写（length-continue）。消费方仅需更新状态提示，不清空已有内容
    *  （length-continue 的已输出片段保留并继续拼接）。 */
   | { type: 'round-retry'; reason: 'empty' | 'length-continue'; attempt: number }
+  | { type: 'tool-rounds-stopped'; reason: 'repetition' | 'limit'; rounds: number }
   | {
       type: 'tool-call-start';
       toolCallId: string;

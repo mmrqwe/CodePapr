@@ -39,6 +39,7 @@ import {
 } from '@codepapr/types';
 import { Logger, estimateTokens } from '@codepapr/common';
 import { PARALLEL_SAFE_TOOL_NAMES } from './agentConfig';
+import { ToolLoopGuard } from './toolLoopGuard';
 import { prioritizeTodoProgress } from './todoList';
 import { Session, mergeOptionalTokenCount } from './Session';
 import { MessageFactory, redactTranscriptOutputString } from '../message/Message';
@@ -442,6 +443,7 @@ export interface IRequestBuilder {
     topP?: number;
     maxTokens?: number;
     tools?: IToolDefinition[];
+    answerOnly?: boolean;
     /** 仅影响本次请求的临时尾部消息（不落日志）：用于 max_tokens 截断后的自动续写。 */
     suffixMessages?: IMessage[];
   }): IChatRequest;
@@ -866,7 +868,10 @@ export class Agent {
 
       this.session.partition.validate();
 
-    roundLoop: for (let round = 0; round < this.maxToolRounds; round++) {
+    const guard = new ToolLoopGuard();
+    let toolRounds = 0;
+    let stopReason: 'repetition' | 'limit' | undefined;
+    roundLoop: for (let round = 0; ; round++) {
       if (effectiveSignal?.aborted) {
         break;
       }
@@ -993,7 +998,7 @@ export class Agent {
         // 续写尾部：已合并的部分输出（assistant）+ 续写指令（user）。仅存在于
         // 本次请求，不写入日志；reasoning 不回填（续写已关 thinking，且截断的
         // 思考对续写无价值，回填还可能触发 round-trip 校验问题）。
-        const suffixMessages: IMessage[] | undefined =
+        const suffixMessages: IMessage[] =
           continuationAttempt > 0
             ? [
                 {
@@ -1009,7 +1014,13 @@ export class Agent {
                   timestamp: Date.now(),
                 },
               ]
-            : undefined;
+            : [];
+        if (stopReason) {
+          const reason = stopReason === 'limit' ? '已达工具轮数上限' : '工具重复返回相同结果';
+          suffixMessages.unshift(MessageFactory.user(
+            `${reason}。工具现已关闭。请用用户的语言直接回答原始问题，综合已有资料给出结论，说明缺失的证据和未完成的工作。不要编造或再次请求工具。`
+          ));
+        }
 
         const requestLogLength = this.session.logStore.length();
         request = this.requestBuilder.build({
@@ -1022,7 +1033,8 @@ export class Agent {
           topP: params.topP,
           maxTokens: params.maxTokens,
           tools: [...this.session.prefix.getToolDefinitions()],
-          suffixMessages,
+          answerOnly: !!stopReason,
+          suffixMessages: suffixMessages.length ? suffixMessages : undefined,
         });
 
         onStreamEvent?.({
@@ -1147,6 +1159,13 @@ export class Agent {
         if (!choice) throw new Error('No choices in response');
         const segment = choice.message;
 
+        // A provider may ignore the missing tool definitions. Never dispatch
+        // another call or start the normal empty-response backoff at this point.
+        if (stopReason && choice.finishReason !== 'length') {
+          assistant = { ...segment, toolCalls: undefined };
+          break;
+        }
+
         if (choice.finishReason === 'length') {
           // 输出预算耗尽（思考 token 通常计入 max_tokens）：此段的 toolCalls
           // JSON 大概率被截断，绝不能执行；合并已输出内容，关 thinking 续写。
@@ -1218,7 +1237,11 @@ export class Agent {
       }
 
       // 合并续写片段后整体落日志（日志中每回合仍只有一条 assistant 消息）。
-      const roundContent = mergedContent + (assistant.content ?? '');
+      let roundContent = mergedContent + (assistant.content ?? '');
+      if (stopReason && !roundContent.trim()) {
+        const cause = stopReason === 'limit' ? `已达到 ${toolRounds} 轮工具调用上限` : '检测到重复工具调用';
+        roundContent = `${cause}，已停止调用工具。模型未返回总结，任务尚未完成。`;
+      }
       const roundReasoning = mergedReasoning
         ? mergedReasoning + (assistant.reasoningContent ?? '')
         : assistant.reasoningContent;
@@ -1401,6 +1424,7 @@ export class Agent {
         const contextResult = consumed.contextResult;
         const subagentToolInvocations = consumed.subagentToolInvocations;
         const toolMsg = await this.buildToolMessage(call, contextResult, success, toolDurationMs);
+        guard.record(call, toolMsg.content, success);
         await this.session.logStore.append(toolMsg);
         onStreamEvent?.({
           type: 'tool-call-end',
@@ -1440,8 +1464,14 @@ export class Agent {
         await this.session.logStore.append(imageMsg);
       }
 
-      if (question) {
+      if (question || effectiveSignal.aborted) {
         break;
+      }
+      toolRounds++;
+      if (toolRounds >= this.maxToolRounds) stopReason = 'limit';
+      else if (guard.endRound()) stopReason = 'repetition';
+      if (stopReason) {
+        onStreamEvent?.({ type: 'tool-rounds-stopped', reason: stopReason, rounds: toolRounds });
       }
     }
     } finally {

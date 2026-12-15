@@ -1733,6 +1733,12 @@ export function createSendMessage(
             passToolRuntimeMs = 0;
             const response = await agent!.chat(passInput, (event) => {
               armStoreIdle();
+              if (event.type === 'tool-rounds-stopped') {
+                const t = getTranslation(normalizedSettings.lang);
+                const notice = event.reason === 'limit' ? t.toolRoundLimit : t.toolRoundRepetition;
+                appendInfoMessage(set, notice.replace('{n}', String(event.rounds)), activeSessionId, { resetLoading: false });
+                return;
+              }
               if (event.type === 'tool-call-start' || event.type === 'tool-call-end') {
                 passStartedTools = true;
               }
