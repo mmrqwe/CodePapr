@@ -103,7 +103,8 @@ const LEGACY_STATE_FILE: &str = ".CodePapr/state.json";
 const MAX_SETTINGS_JSON_BYTES: usize = 200_000;
 const MAX_CHARACTERS_JSON_BYTES: usize = 50_000_000;
 const MAX_CHARACTER_ACTIVITY_JSON_BYTES: usize = 2_000_000;
-const MAX_PROJECT_STATE_JSON_BYTES: usize = 20_000_000;
+// Only for reading a legacy workspace file. SQLite snapshots grow with chat history.
+const MAX_LEGACY_STATE_FILE_BYTES: usize = 20_000_000;
 
 // 缓存带 TTL：本进程内所有写入都走 save_external_access_policy 同步刷新，
 // 但跨进程/外部 DB 写入（第二个实例、直接改库）无法触发本进程失效。加
@@ -1071,12 +1072,6 @@ fn migrate_project_db_v1(conn: &Connection, workspace: &Path) -> Result<(), Stri
 }
 
 fn validate_project_state_json(state_json: &str) -> Result<(), String> {
-    if state_json.len() > MAX_PROJECT_STATE_JSON_BYTES {
-        return Err(format!(
-            "项目状态内容超过上限 {MAX_PROJECT_STATE_JSON_BYTES} bytes"
-        ));
-    }
-
     let value: serde_json::Value =
         serde_json::from_str(state_json).map_err(|err| format!("项目状态不是合法 JSON: {err}"))?;
     if !value.is_object() {
@@ -1167,7 +1162,7 @@ fn import_legacy_project_state(
         }
     };
 
-    if validate_project_state_json(&legacy_json).is_err() {
+    if legacy_json.len() > MAX_LEGACY_STATE_FILE_BYTES || validate_project_state_json(&legacy_json).is_err() {
         return Ok(None);
     }
 
@@ -3948,6 +3943,19 @@ mod tests {
         assert!(!workspace.file_path(LEGACY_STATE_FILE).exists());
         assert!(!workspace.file_path(LEGACY_PROJECT_FILE).exists());
         assert!(workspace.file_path(".CodePapr/project.sqlite").exists());
+    }
+
+    #[test]
+    fn large_project_snapshot_round_trips_and_invalid_updates_preserve_it() {
+        let workspace = TestWorkspace::new("large-project-state");
+        let json = format!(r#"{{"sessionMessages":{{"s":[{{"content":"{}末尾"}}]}}}}"#, "记录".repeat(3_500_000));
+        assert!(json.len() > 20_000_000);
+        save_project_state(workspace.workspace_arg(), json.clone(), Some(false)).unwrap();
+        for invalid in ["[1]", "{"] {
+            assert!(save_project_state(workspace.workspace_arg(), invalid.to_owned(), None).is_err());
+        }
+        let loaded = load_project_state(workspace.workspace_arg()).unwrap();
+        assert!(loaded.state_json.as_deref() == Some(json.as_str()));
     }
 
     #[test]

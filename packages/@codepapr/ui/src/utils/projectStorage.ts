@@ -463,16 +463,12 @@ async function saveProjectStateWithOptions(
 }
 
 function serializeProjectState(state: ProjectStateSnapshot): string {
-  return JSON.stringify(
-    {
-      ...state,
-      sessions: state.sessions.map(withoutSessionCharacterBinding),
-      version: 1,
-      updatedAt: Date.now(),
-    },
-    null,
-    2
-  );
+  return JSON.stringify({
+    ...state,
+    sessions: state.sessions.map(withoutSessionCharacterBinding),
+    version: 1,
+    updatedAt: Date.now(),
+  });
 }
 
 async function invokeProjectStateSave(
@@ -480,7 +476,7 @@ async function invokeProjectStateSave(
   serializedState: string,
   options: SaveProjectStateOptions
 ): Promise<void> {
-  await invoke<ProjectStateStorageResult>('save_project_state', {
+  await invoke('save_project_state', {
     workspacePath,
     stateJson: serializedState,
     purgeDeletedContent: options.purgeDeletedContent ?? false,

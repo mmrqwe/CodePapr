@@ -28,19 +28,8 @@ function reportProjectStateSaveError(label: string, err: unknown, lang?: AgentSt
     toast.error(guidance);
     return;
   }
-  if (COMPAT_OVERFLOW_RE.test(detail)) {
-    // 兼容快照只是旧版本回退用的全量副本（新格式表才是 source of truth），
-    // 超限后每次保存都会复发同一错误——toast 只提示一次，之后仅记 console，
-    // 避免每回合刷屏。转录图片引用化后正常不会再触发；仍触发说明纯文本
-    // 会话过长，考虑清理旧会话。
-    if (toastShownForOverflow) return;
-    toastShownForOverflow = true;
-  }
   toast.error(message, { title: '项目状态保存失败' });
 }
-
-const COMPAT_OVERFLOW_RE = /项目状态内容超过上限/;
-let toastShownForOverflow = false;
 
 export function toProjectSnapshot(state: AgentState): ProjectStateSnapshot {
   const todoContexts = getAllTodoListContexts();
@@ -60,11 +49,21 @@ export function toProjectSnapshot(state: AgentState): ProjectStateSnapshot {
     )
   );
 
+  const sessionMessages = sanitizeSessionMessagesForPersistence(liveSessionMessages);
+  // 只改兼容副本。重建工具消息时，缺省的 contextContent 会从 output 原样恢复。
+  for (const messages of Object.values(sessionMessages)) {
+    for (const message of messages) {
+      for (const tool of message.toolInvocations ?? []) {
+        if (tool.contextContent === tool.output) delete tool.contextContent;
+      }
+    }
+  }
+
   return {
     version: 1,
     sessions: state.sessions,
     activeSessionId: state.activeSessionId,
-    sessionMessages: sanitizeSessionMessagesForPersistence(liveSessionMessages),
+    sessionMessages,
     skillEnabledById: { ...state.skillEnabledById },
     sessionTodoLists,
     conversationStats: state.conversationStats,

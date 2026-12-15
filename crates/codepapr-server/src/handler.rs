@@ -434,11 +434,21 @@ pub async fn handle_request(ctx: &Arc<ServerContext>, method: &str, params: Valu
             Ok(json!({ "revision": revision }))
         }
         "db/loadProjectState" => json_ok(codepapr_core::db::load_project_state(require_workspace(ctx, &params)?)?),
-        "db/saveProjectState" => json_ok(codepapr_core::db::save_project_state(
-            require_workspace(ctx, &params)?,
-            require_string(&params, "stateJson")?,
-            opt_bool(&params, "purgeDeletedContent"),
-        )?),
+        "db/saveProjectState" => {
+            let workspace = require_workspace(ctx, &params)?;
+            let state = require_string(&params, "stateJson")?;
+            let purge = opt_bool(&params, "purgeDeletedContent");
+            let return_state = opt_bool(&params, "returnState").unwrap_or(true);
+            let saved = codepapr_core::shared::run_blocking_workspace_task(move || {
+                codepapr_core::db::save_project_state(workspace, state, purge)
+            }).await?;
+            // Desktop saves only need an acknowledgement, not a full snapshot round trip.
+            if return_state {
+                json_ok(saved)
+            } else {
+                Ok(json!({ "ok": true }))
+            }
+        }
         "db/saveSession" => { codepapr_core::db::save_session(require_workspace(ctx, &params)?, require_string(&params, "sessionJson")?)?; Ok(json!({ "ok": true })) }
         "db/updateSession" => {
             let workspace = require_workspace(ctx, &params)?;

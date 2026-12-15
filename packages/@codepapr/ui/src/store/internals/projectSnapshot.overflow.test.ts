@@ -2,9 +2,7 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import type { AgentState } from './types';
 
 vi.mock('../../utils/projectStorage', () => ({
-  saveProjectStateDirect: vi.fn(async () => {
-    throw new Error('RPC error [-32603]: 项目状态内容超过上限 20000000 bytes');
-  }),
+  saveProjectStateDirect: vi.fn(async () => undefined),
   saveSession: vi.fn(async () => undefined),
   saveMessageBatch: vi.fn(async () => ({ revision: 'history-revision', changed: true })),
   captureMessageBatchBaseline: vi.fn(() => ({})),
@@ -40,23 +38,37 @@ const state = {
   settings: {},
 } as unknown as AgentState;
 
-describe('saveCurrentProjectState 兼容快照超限降级', () => {
+describe('saveCurrentProjectState 兼容快照', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it('超限错误只 toast 一次，重复保存不再刷屏，新格式路径照常落盘', async () => {
-    saveCurrentProjectState(state);
-    await flush();
-    saveCurrentProjectState(state);
-    await flush();
-    saveCurrentProjectState(state);
-    await flush();
-
+  it('兼容快照写入失败时显示真实错误，新格式路径照常落盘', async () => {
+    vi.mocked(saveProjectStateDirect).mockRejectedValueOnce(new Error('disk full'));
+    await saveCurrentProjectState(state);
     expect(toast.error).toHaveBeenCalledTimes(1);
-    expect((toast.error as ReturnType<typeof vi.fn>).mock.calls[0][0]).toContain('超过上限');
-    // 新格式表是 source of truth：兼容写失败不影响消息批写
-    expect(saveMessageBatch).toHaveBeenCalledTimes(3);
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('disk full'), expect.anything());
+    expect(saveMessageBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('只在兼容副本去掉相同的工具正文，保留截断后的上下文及完整主表', async () => {
+    const tool = { name: 'webfetch', arguments: {}, status: 'success' as const, output: '完整网页' };
+    const message = {
+      id: 'm', role: 'assistant' as const, content: '', timestamp: 1,
+      toolInvocations: [
+        { ...tool, id: 'a', contextContent: '完整网页' },
+        { ...tool, id: 'b', contextContent: '截断' },
+      ],
+    };
+    await saveCurrentProjectState({ ...state, sessionMessages: { s1: [message] } });
+    const snapshot = vi.mocked(saveProjectStateDirect).mock.calls[0]![1];
+    const saved = snapshot.sessionMessages.s1![0] as typeof message;
+    expect(saved.toolInvocations[0]).not.toHaveProperty('contextContent');
+    expect(saved.toolInvocations[0]?.output).toBe('完整网页');
+    expect(saved.toolInvocations[1]?.contextContent).toBe('截断');
+    expect(message.toolInvocations[0]?.contextContent).toBe('完整网页');
+    expect(vi.mocked(saveMessageBatch).mock.calls[0]![2]).toMatchObject([message]);
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });
 

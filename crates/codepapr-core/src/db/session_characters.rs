@@ -98,7 +98,7 @@ fn backfill(conn: &Connection, workspace: &Path) -> Result<(), String> {
 fn read_legacy_state_file(workspace: &Path) -> Option<String> {
     let path = workspace.join(super::LEGACY_STATE_FILE);
     let metadata = fs::symlink_metadata(&path).ok()?;
-    if !metadata.is_file() || metadata.len() > super::MAX_PROJECT_STATE_JSON_BYTES as u64 {
+    if !metadata.is_file() || metadata.len() > super::MAX_LEGACY_STATE_FILE_BYTES as u64 {
         return None;
     }
     let resolved = path.canonicalize().ok()?;
@@ -108,10 +108,10 @@ fn read_legacy_state_file(workspace: &Path) -> Option<String> {
     let mut content = String::new();
     fs::File::open(resolved)
         .ok()?
-        .take((super::MAX_PROJECT_STATE_JSON_BYTES + 1) as u64)
+        .take((super::MAX_LEGACY_STATE_FILE_BYTES + 1) as u64)
         .read_to_string(&mut content)
         .ok()?;
-    (content.len() <= super::MAX_PROJECT_STATE_JSON_BYTES).then_some(content)
+    (content.len() <= super::MAX_LEGACY_STATE_FILE_BYTES).then_some(content)
 }
 
 fn normalize_id(value: &str) -> Option<&str> {

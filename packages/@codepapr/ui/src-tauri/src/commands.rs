@@ -87,6 +87,7 @@ pub async fn save_project_state(
     rpc(&app, "db/saveProjectState", json!({
         "workspacePath": workspace_path,
         "stateJson": state_json,
+        "returnState": false,
         "purgeDeletedContent": purge_deleted_content,
     })).await
 }
