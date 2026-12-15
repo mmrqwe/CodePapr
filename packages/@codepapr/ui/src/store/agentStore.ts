@@ -575,7 +575,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
           settings = normalizeSettings(storedSettings ?? get().settings);
           disposeWorkspaceAgents(get);
            set({ settings, settingsLoaded: true, _settingsPersistable: true, _agent: null, _agentModel: null, _agentPromptKey: null, _agentSessionId: null, _appAgent: null });
-           void applyBrowserEngine(settings.browserEngine);
+           await applyBrowserEngine(settings.browserEngine, settings.browserSoftwareRendering);
            void invoke('set_external_access_yolo', { enabled: settings.folderAccessYolo }).catch(() => undefined);
            void invoke('lsp_set_disabled_families', { families: settings.lspDisabledFamilies }).catch(() => undefined);
 
@@ -626,7 +626,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
       },
 
       setSettings: (partial, options) => {
-        const previousEngine = get().settings.browserEngine;
+        const previous = get().settings;
         const settings = normalizeSettings({ ...get().settings, ...partial });
         // N7：运行中的回合必须保留（继续用回合启动时的配置跑完），保存设置
         // 不得静默杀掉它；仅在回合空闲时销毁 agent（旧配置不得复用）。
@@ -657,8 +657,9 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
         }
         void invoke('set_external_access_yolo', { enabled: settings.folderAccessYolo }).catch(() => undefined);
         void invoke('lsp_set_disabled_families', { families: settings.lspDisabledFamilies }).catch(() => undefined);
-        if (settings.browserEngine !== previousEngine) {
-          void applyBrowserEngine(settings.browserEngine);
+        if (settings.browserEngine !== previous.browserEngine ||
+            settings.browserSoftwareRendering !== previous.browserSoftwareRendering) {
+          void applyBrowserEngine(settings.browserEngine, settings.browserSoftwareRendering);
         }
       },
 

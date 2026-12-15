@@ -102,6 +102,17 @@ describe('headlessToolCatalog ↔ desktop registry parity', () => {
     });
   }
 
+  it('Ask schemas only advertise read operations and leave writable sessions intact', () => {
+    const fields = (mode: Case['mode'], name: string) =>
+      desktopVisibleTools({ mode, multimodalEnabled: false }).find(t => t.name === name)!.parameters.properties;
+    expect(fields('ask', 'webfetch')).not.toHaveProperty('save');
+    expect(fields('ask', 'git').action).toMatchObject({ enum: ['status', 'diff', 'log'] });
+    expect(fields('ask', 'browser').action).toMatchObject({ enum: ['get', 'read'] });
+    expect(fields('agent', 'webfetch')).toHaveProperty('save');
+    expect(fields('agent', 'git').action).toMatchObject({ enum: expect.arrayContaining(['commit']) });
+    expect(fields('agent', 'browser').action).toMatchObject({ enum: expect.arrayContaining(['screenshot']) });
+  });
+
   it('harness 永不暴露 app-only 工具（评测边界）', () => {
     for (const mode of ['ask', 'plan', 'agent'] as const) {
       const names = catalogNames({ mode, multimodalEnabled: true });

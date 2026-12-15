@@ -25,7 +25,7 @@ export function buildAgentRuntimeSystemPrompt(
   mode: WorkMode,
   workspacePath: string,
   rulesSection?: string,
-  runtime?: { agentDefinitions?: AgentDefinition[]; model?: string }
+  runtime?: { agentDefinitions?: AgentDefinition[]; model?: string; toolNames?: readonly string[]; memoryEnabled?: boolean }
 ): string {
   const effectiveModel = (runtime?.model ?? settings.model).trim();
   const multimodalEnabled = shouldExposeReadImage(settings, effectiveModel);
@@ -33,7 +33,7 @@ export function buildAgentRuntimeSystemPrompt(
   const mcpSearchEnabled = mcpSearchHidesNativeWeb(settings.mcp, settings.agentToolProfile);
   // 与工具注册层（registerWorkspaceTools / FilteringToolRegistry）的可见性条件保持对齐，
   // 避免系统提示词提及模型实际不可用的工具。mode ∩ profile：极简工具面只列举 allowlist。
-  const toolNames = DEFAULT_PROMPT_TOOL_NAMES.filter((name) =>
+  const toolNames = runtime?.toolNames ?? DEFAULT_PROMPT_TOOL_NAMES.filter((name) =>
     isPromptToolVisible(name, mode, { multimodalEnabled, mcpSearchEnabled }))
     .filter((name) => settings.agentToolProfile !== 'minimal' || isMinimalAgentToolName(name));
 
@@ -50,6 +50,7 @@ export function buildAgentRuntimeSystemPrompt(
     lang: settings.lang ?? 'zh-CN',
     rulesSection,
     toolNames,
+    memoryEnabled: runtime?.memoryEnabled,
     mentorEnabled: settings.mentorEnabled,
     delegableAgents,
     toolProfile: settings.agentToolProfile,

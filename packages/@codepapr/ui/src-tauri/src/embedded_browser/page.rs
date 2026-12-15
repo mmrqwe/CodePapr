@@ -20,7 +20,7 @@ use crate::browser::types::{
     BrowserPageScreenshotResult, BrowserPageSessionResult,
 };
 use crate::embedded_browser::{
-    find_session_by_label, get_session, insert_session, js, remove_session, screenshot,
+    close_session, find_session_by_label, get_session, insert_session, js, screenshot,
     workspace_key, EmbeddedPageState, EmbeddedSession,
 };
 use codepapr_core::shared::{parse_browser_url, unix_millis};
@@ -37,6 +37,8 @@ const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)
 
 static LABEL_COUNTER: AtomicU64 = AtomicU64::new(1);
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+// 仅保护「查询 → 创建 → 登记」，不持锁等待网络或页面回调。
+static CREATE_SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn next_label() -> String {
     format!(
@@ -164,11 +166,29 @@ fn arm_load_waiter(session: &EmbeddedSession) -> tokio::sync::oneshot::Receiver<
 async fn wait_for_load(
     rx: tokio::sync::oneshot::Receiver<String>,
     timeout: Duration,
-) -> Option<String> {
+) -> Result<String, String> {
     tokio::time::timeout(timeout, rx)
         .await
-        .ok()
-        .and_then(|inner| inner.ok())
+        .map_err(|_| format!("内置浏览器加载超时（{} 秒）", timeout.as_secs()))?
+        .map_err(|_| "页面已关闭或导航已被替换".to_string())
+}
+
+async fn finish_navigation(
+    session: &EmbeddedSession,
+    rx: tokio::sync::oneshot::Receiver<String>,
+    timeout: Duration,
+) -> Result<BrowserPageSessionResult, String> {
+    if let Err(error) = wait_for_load(rx, timeout).await {
+        // 仅超时的接收端会留下已断开的发送端。被后续导航替换时不能误关新页面。
+        let timed_out = session.load_waiter.lock().is_ok_and(|waiter| {
+            waiter.as_ref().is_some_and(|tx| tx.is_closed())
+        });
+        if timed_out {
+            close_session(&session.workspace_path, Some(&session.label));
+        }
+        return Err(error);
+    }
+    session_result(session)
 }
 
 fn parse_url(raw: &str) -> Result<url::Url, String> {
@@ -194,20 +214,21 @@ async fn open_or_navigate(
     app: AppHandle,
     workspace_path: String,
     url: String,
+    timeout_seconds: Option<u64>,
 ) -> Result<BrowserPageSessionResult, String> {
     let key = workspace_key(&workspace_path)?;
     let target = parse_url(&url)?;
+    let timeout = navigation_timeout(timeout_seconds);
+    let creating = CREATE_SESSION.lock().await;
 
     if let Some(session) = get_session(&key) {
+        drop(creating);
         let rx = arm_load_waiter(&session);
         session
             .webview
             .navigate(target)
             .map_err(|err| format!("内置浏览器跳转失败: {err}"))?;
-        wait_for_load(rx, LOAD_WAIT_TIMEOUT).await;
-        let result = session_result(&session)?;
-        emit_state_changed(&app, &session);
-        return Ok(result);
+        return finish_navigation(&session, rx, timeout).await;
     }
 
     let window = app
@@ -219,9 +240,9 @@ async fn open_or_navigate(
         url: target.to_string(),
         title: String::new(),
     }));
-    let load_waiter: std::sync::Arc<
-        std::sync::Mutex<Option<tokio::sync::oneshot::Sender<String>>>,
-    > = std::sync::Arc::new(std::sync::Mutex::new(None));
+    // add_child 返回前，本地页面可能已经触发 Finished。
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let load_waiter = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
 
     let page_load_state = std::sync::Arc::clone(&state);
     let page_load_waiter = std::sync::Arc::clone(&load_waiter);
@@ -231,6 +252,7 @@ async fn open_or_navigate(
     let download_workspace = key.clone();
 
     let builder = WebviewBuilder::new(&label, WebviewUrl::External(target.clone()))
+        .focused(false)
         .user_agent(CHROME_USER_AGENT)
         .initialization_script(js::HELPER_INIT_SCRIPT)
         .zoom_hotkeys_enabled(true)
@@ -316,6 +338,21 @@ async fn open_or_navigate(
             true
         });
 
+    // WebView2 按数据目录复用浏览器进程。两种模式分别隔离，避免与
+    // 主窗口或尚未退出的旧进程共用启动参数。默认由 Chromium 判断 GPU 兼容性。
+    #[cfg(windows)]
+    let builder = {
+        let root = app.path().app_local_data_dir()
+            .map_err(|err| format!("获取内置浏览器目录失败: {err}"))?;
+        if super::software_rendering() {
+            builder
+                .data_directory(root.join("embedded-browser-software"))
+                .additional_browser_args("--disable-gpu")
+        } else {
+            builder.data_directory(root.join("embedded-browser"))
+        }
+    };
+
     let webview = window
         .add_child(
             builder,
@@ -327,11 +364,6 @@ async fn open_or_navigate(
     // 默认隐藏：面板打开时由前端 show + set_bounds。
     let _ = webview.hide();
 
-    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
-    if let Ok(mut guard) = load_waiter.lock() {
-        *guard = Some(tx);
-    }
-
     let session = EmbeddedSession {
         label,
         workspace_path: key,
@@ -339,23 +371,17 @@ async fn open_or_navigate(
         webview,
         state,
         load_waiter,
+        capture: Default::default(),
     };
-    insert_session(&session.workspace_path, session_clone_for_insert(&session));
-    wait_for_load(rx, LOAD_WAIT_TIMEOUT).await;
-    let result = session_result(&session)?;
+    insert_session(&session);
+    drop(creating);
+    let result = finish_navigation(&session, rx, timeout).await?;
     emit_state_changed(&app, &session);
     Ok(result)
 }
 
-fn session_clone_for_insert(session: &EmbeddedSession) -> EmbeddedSession {
-    EmbeddedSession {
-        label: session.label.clone(),
-        workspace_path: session.workspace_path.clone(),
-        started_at: session.started_at,
-        webview: session.webview.clone(),
-        state: std::sync::Arc::clone(&session.state),
-        load_waiter: std::sync::Arc::clone(&session.load_waiter),
-    }
+fn navigation_timeout(seconds: Option<u64>) -> Duration {
+    browser_action_timeout(seconds.or(Some(LOAD_WAIT_TIMEOUT.as_secs())))
 }
 
 fn require_session(workspace_path: &str) -> Result<(String, EmbeddedSession), String> {
@@ -372,8 +398,9 @@ pub(crate) async fn embedded_browser_open(
     app: AppHandle,
     workspace_path: String,
     url: String,
+    timeout_seconds: Option<u64>,
 ) -> Result<BrowserPageSessionResult, String> {
-    open_or_navigate(app, workspace_path, url).await
+    open_or_navigate(app, workspace_path, url, timeout_seconds).await
 }
 
 #[tauri::command]
@@ -381,14 +408,16 @@ pub(crate) async fn embedded_browser_navigate(
     app: AppHandle,
     workspace_path: String,
     url: String,
+    timeout_seconds: Option<u64>,
 ) -> Result<BrowserPageSessionResult, String> {
-    open_or_navigate(app, workspace_path, url).await
+    open_or_navigate(app, workspace_path, url, timeout_seconds).await
 }
 
 #[tauri::command]
 pub(crate) async fn embedded_browser_reload(
     _app: AppHandle,
     workspace_path: String,
+    timeout_seconds: Option<u64>,
 ) -> Result<BrowserPageSessionResult, String> {
     let (_, session) = require_session(&workspace_path)?;
     let rx = arm_load_waiter(&session);
@@ -396,8 +425,7 @@ pub(crate) async fn embedded_browser_reload(
         .webview
         .eval("location.reload()")
         .map_err(|err| format!("内置浏览器刷新失败: {err}"))?;
-    wait_for_load(rx, LOAD_WAIT_TIMEOUT).await;
-    session_result(&session)
+    finish_navigation(&session, rx, navigation_timeout(timeout_seconds)).await
 }
 
 #[tauri::command]
@@ -416,7 +444,7 @@ pub(crate) async fn embedded_browser_history(
         .webview
         .eval(script)
         .map_err(|err| format!("内置浏览器历史导航失败: {err}"))?;
-    wait_for_load(rx, LOAD_WAIT_TIMEOUT).await;
+    wait_for_load(rx, LOAD_WAIT_TIMEOUT).await?;
     session_result(&session)
 }
 
@@ -440,12 +468,12 @@ pub(crate) async fn embedded_browser_click(
         timeout.as_millis() as u64,
     );
 
+    let waiter = wait_for_navigation.unwrap_or(false).then(|| arm_load_waiter(&session));
     let result = run_wait_action(&session.webview, &script, &token, timeout).await?;
-
-    if wait_for_navigation.unwrap_or(false) {
-        let rx = arm_load_waiter(&session);
-        wait_for_load(rx, timeout).await;
-    }
+    let navigation_warning = match waiter {
+        Some(rx) => wait_for_load(rx, timeout).await.err(),
+        None => None,
+    };
 
     let (url, title) = state_from_result(&result).unwrap_or_else(|| state_snapshot(&session));
     Ok(BrowserPageActionResult {
@@ -454,7 +482,7 @@ pub(crate) async fn embedded_browser_click(
         title,
         selector: Some(selector),
         selector_type: Some(selector_kind.label().to_string()),
-        navigation_warning: None,
+        navigation_warning,
     })
 }
 
@@ -485,12 +513,12 @@ pub(crate) async fn embedded_browser_input(
         timeout.as_millis() as u64,
     );
 
+    let waiter = wait_for_navigation.unwrap_or(false).then(|| arm_load_waiter(&session));
     let result = run_wait_action(&session.webview, &script, &token, timeout).await?;
-
-    if wait_for_navigation.unwrap_or(false) {
-        let rx = arm_load_waiter(&session);
-        wait_for_load(rx, timeout).await;
-    }
+    let navigation_warning = match waiter {
+        Some(rx) => wait_for_load(rx, timeout).await.err(),
+        None => None,
+    };
 
     let (url, title) = state_from_result(&result).unwrap_or_else(|| state_snapshot(&session));
     Ok(BrowserPageActionResult {
@@ -499,7 +527,7 @@ pub(crate) async fn embedded_browser_input(
         title,
         selector: Some(selector),
         selector_type: Some(selector_kind.label().to_string()),
-        navigation_warning: None,
+        navigation_warning,
     })
 }
 
@@ -557,10 +585,12 @@ pub(crate) async fn embedded_browser_screenshot(
     timeout_seconds: Option<u64>,
 ) -> Result<BrowserPageScreenshotResult, String> {
     let (key, session) = require_session(&workspace_path)?;
+    let _capture = session.capture.try_lock().map_err(|_| "内置浏览器正在截图")?;
     let screenshot_format = parse_browser_screenshot_format(format.as_deref())?;
     let selector_kind = parse_browser_selector_kind(selector_type.as_deref())?;
     let timeout = browser_action_timeout(timeout_seconds);
 
+    let mut capturing = false;
     let bytes = tokio::time::timeout(timeout, async {
         // 元素截图保留内置浏览器语义：滚动到视口中央，然后捕获可见视口。
         if let Some(sel) = selector.as_ref() {
@@ -571,10 +601,19 @@ pub(crate) async fn embedded_browser_screenshot(
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+        capturing = true;
         screenshot::capture_webview_screenshot(session.webview.clone(), screenshot_format).await
     })
     .await
-    .map_err(|_| "内置浏览器截图超时，请确认页面已加载并可见后重试".to_string())??;
+    .map_err(|_| {
+        // CapturePreview 没有取消接口，超时后销毁该实例，防止反复堆积原生请求。
+        if capturing {
+            close_session(&key, Some(&session.label));
+            "内置浏览器截图超时，请重新打开页面".to_string()
+        } else {
+            "内置浏览器截图前定位元素超时".to_string()
+        }
+    })??;
 
     let workspace = codepapr_core::shared::canonical_workspace(&key)?;
     let path = write_browser_binary_file(
@@ -602,16 +641,10 @@ pub(crate) async fn embedded_browser_close(
     workspace_path: String,
 ) -> Result<BrowserPageCloseResult, String> {
     let key = workspace_key(&workspace_path)?;
-    let Some(session) = remove_session(&key) else {
-        return Ok(BrowserPageCloseResult {
-            workspace_path: key,
-            closed: false,
-        });
-    };
-    let _ = session.webview.close();
+    let closed = close_session(&key, None);
     Ok(BrowserPageCloseResult {
         workspace_path: key,
-        closed: true,
+        closed,
     })
 }
 
@@ -689,8 +722,11 @@ pub(crate) async fn embedded_browser_hide(
 // ──── 引擎开关 ────
 
 #[tauri::command]
-pub(crate) fn set_browser_engine(engine: String) -> Result<(), String> {
-    crate::embedded_browser::set_engine_by_label(&engine)
+pub(crate) fn set_browser_engine(
+    engine: String,
+    software_rendering: Option<bool>,
+) -> Result<(), String> {
+    super::set_engine_by_label(&engine, software_rendering)
 }
 
 #[tauri::command]
@@ -718,4 +754,34 @@ fn truncate_dom(content: String) -> (String, bool) {
         end -= 1;
     }
     (content[..end].to_string(), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn early_completion_is_preserved() {
+        let (tx, rx) = oneshot::channel();
+        tx.send("loaded".to_string()).unwrap();
+        assert_eq!(wait_for_load(rx, LOAD_WAIT_TIMEOUT).await.unwrap(), "loaded");
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_stalled_loads_are_not_successes() {
+        let (tx, rx) = oneshot::channel();
+        drop(tx);
+        assert!(wait_for_load(rx, LOAD_WAIT_TIMEOUT).await.unwrap_err().contains("关闭"));
+        let (tx, rx) = oneshot::channel();
+        assert!(wait_for_load(rx, Duration::ZERO).await.unwrap_err().contains("超时"));
+        assert!(tx.is_closed());
+    }
+
+    #[test]
+    fn navigation_uses_the_requested_timeout_with_limits() {
+        assert_eq!(navigation_timeout(None), LOAD_WAIT_TIMEOUT);
+        assert_eq!(navigation_timeout(Some(2)), Duration::from_secs(2));
+        assert_eq!(navigation_timeout(Some(u64::MAX)), Duration::from_secs(120));
+    }
 }

@@ -244,7 +244,7 @@ export function buildAgentSessionBootstrapPrompt(
     pluginsSection: resolvedPluginsSection || undefined,
     memorySection: minimalSurface || character?.roleplay ? undefined : memorySection,
     customPromptSection: customPromptSection || undefined,
-    toolSurfaceSection: minimalSurface ? buildMinimalToolSurfaceSection(lang) : undefined,
+    toolSurfaceSection: minimalSurface ? buildMinimalToolSurfaceSection(lang, workMode) : undefined,
   });
   if (!character?.prompt) return bootstrap;
 

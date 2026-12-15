@@ -1,4 +1,5 @@
 import { FieldCard, SelectField, TextField } from '../forms';
+import { detectPlatform } from '../../utils/pathComparison';
 import type { SettingsTabProps } from './types';
 
 export function SettingsAdvancedTab({ local, update, t, currentLang }: SettingsTabProps) {
@@ -97,6 +98,20 @@ export function SettingsAdvancedTab({ local, update, t, currentLang }: SettingsT
           <option value="embedded">{t.embeddedBrowserEngineEmbedded}</option>
           <option value="headless">{t.embeddedBrowserEngineHeadless}</option>
         </select>
+        {(detectPlatform() === 'win32' || local.browserEngine === 'headless') && (
+          <div className="mt-4">
+            <SelectField
+              label={t.browserRendering}
+              aria-label={t.browserRendering}
+              value={local.browserSoftwareRendering ? 'software' : 'auto'}
+              onChange={(e) => update({ browserSoftwareRendering: e.target.value === 'software' })}
+              hint={t.browserRenderingHint}
+            >
+              <option value="auto">{t.browserRenderingAuto}</option>
+              <option value="software">{t.browserRenderingSoftware}</option>
+            </SelectField>
+          </div>
+        )}
       </FieldCard>
 
       <FieldCard padding="loose">

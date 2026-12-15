@@ -40,10 +40,10 @@ export const useBrowserViewStore = create<BrowserViewState>()((set) => ({
 }));
 
 /** 把浏览器引擎同步到 Rust 后端与本地 store（启动与设置变更时调用）。 */
-export async function applyBrowserEngine(engine: BrowserEngine): Promise<void> {
+export async function applyBrowserEngine(engine: BrowserEngine, softwareRendering = false): Promise<void> {
   useBrowserViewStore.getState().setEngine(engine);
   try {
-    await invoke('set_browser_engine', { engine });
+    await invoke('set_browser_engine', { engine, softwareRendering });
   } catch {
     // 后端尚未就绪时忽略；下次设置变更会重试。
   }

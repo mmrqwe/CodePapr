@@ -94,12 +94,21 @@ export const LEGACY_SYSTEM_PROMPT_MARKERS = [
  *  truth, so eviction never loses data. */
 export const SESSION_MESSAGE_CACHE_LIMIT = 5;
 
+// Only migrate the exact previous built-in text. Preserve edited copies.
+const PREVIOUS_DEFAULT_PROMPT = `你是一名资深软件工程师。遇到架构决策、技术选型、复杂 Bug 排查时，先自行分析上下文并做出判断。
+
+核心原则：
+- 准确率优先，缓存稳定性第二；若两者冲突，先保证事实和执行正确，再尽量保持系统提示词、工具边界和执行路径稳定。
+- 只有在破坏性操作、凭据/密钥、需求冲突或权限/工具真实阻塞时，才停下来向用户解释原因。
+- 如果可以合理假设，就写明假设并继续；不要把可以自己验证的事情再甩回给用户。
+- 如果工具失败或不可用，必须明确说明阻塞原因，不要假装已经完成。`;
+
 export function normalizeCustomSystemPrompt(prompt: string | undefined): string {
   const trimmed = prompt?.trim() ?? '';
   if (!trimmed) {
     return '';
   }
-  if (trimmed === DEFAULT_CODING_SYSTEM_PROMPT.trim()) {
+  if (trimmed === DEFAULT_CODING_SYSTEM_PROMPT.trim() || trimmed === PREVIOUS_DEFAULT_PROMPT) {
     return '';
   }
   if (LEGACY_SYSTEM_PROMPT_MARKERS.every((marker) => trimmed.includes(marker))) {
@@ -244,6 +253,7 @@ export const DEFAULT_SETTINGS: Settings = {
   toolIpcTimeoutMs: 120_000,
   streamIdleTimeoutMs: 300_000,
   browserEngine: 'embedded',
+  browserSoftwareRendering: false,
   folderAccessYolo: false,
   lspDisabledFamilies: [],
 };

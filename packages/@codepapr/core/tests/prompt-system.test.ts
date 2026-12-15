@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildModeSystemPrompt,
+  buildMinimalToolSurfaceSection,
+  BUILTIN_AGENTS,
+  resolveAgentPrompt,
   buildSkillsSection,
   buildSessionBootstrapPrompt,
   buildRuntimeSystemPrompt,
@@ -40,7 +43,7 @@ describe('promptSystem', () => {
       toolNames: ['edit', 'graph', 'exec'],
     });
 
-    expect(prompt).toContain('你是一名资深软件工程师');
+    expect(prompt).toContain('资深软件工程师');
     expect(prompt).toContain('## 项目规则');
     expect(prompt).toContain('你处于 Agent 模式');
     expect(prompt).not.toContain('项目 Skills');
@@ -70,7 +73,7 @@ describe('promptSystem', () => {
       toolNames: ['graph'],
     });
     expect(prompt).toContain('graph');
-    expect(prompt).toContain('先拿地图再行动');
+    expect(prompt).toContain('查源码核实');
   });
 
   it('includes bash constraint when present', () => {
@@ -104,7 +107,7 @@ describe('promptSystem', () => {
       toolNames: ['diagnostics'],
     });
     expect(prompt).toContain('diagnostics');
-    expect(prompt).toContain('lint/typecheck/build');
+    expect(prompt).toContain('诊断不能替代测试和编译');
   });
 
   it('includes write/edit/patch parameter guidance', () => {
@@ -112,7 +115,7 @@ describe('promptSystem', () => {
       mode: 'agent',
       workspacePath: '/tmp/project',
       lang: 'zh-CN',
-      toolNames: ['write', 'edit'],
+      toolNames: ['write', 'edit', 'patch'],
     });
     expect(prompt).toContain('relativePath');
     expect(prompt).toContain('SEARCH/REPLACE');
@@ -384,8 +387,8 @@ describe('promptSystem', () => {
       mentorEnabled: true,
     });
     expect(prompt).toContain('架构师');
-    expect(prompt).toContain('必须先向架构师汇报');
-    expect(prompt).toContain('如果架构师调用失败');
+    expect(prompt).not.toContain('必须先向架构师汇报');
+    expect(prompt).toContain('主代理负责复核和交付');
   });
 
   it('excludes architect references when mentorEnabled is false', () => {
@@ -423,7 +426,7 @@ describe('promptSystem', () => {
       ],
     });
     expect(prompt).toContain('reviewer — 代码审查');
-    expect(prompt).toContain('agent: "reviewer"');
+    expect(prompt).not.toContain('mentor —');
     expect(prompt).not.toContain('只有文件写入');
     expect(prompt).toContain('并行');
   });
@@ -466,26 +469,17 @@ describe('promptSystem', () => {
     });
     expect(prompt).toContain('app_render');
     expect(prompt).toContain('应用渲染');
-    expect(prompt).toContain('应用管理');
+    expect(prompt).not.toContain('app_start');
   });
 
-  it('app mode teaches in-window plugin overlays', () => {
+  it('keeps plugin constraints without loading unrelated manifest examples', () => {
     for (const lang of ['zh-CN', 'zh-TW', 'en'] as const) {
-      const prompt = buildRuntimeSystemPrompt({
-        mode: 'app',
-        workspacePath: '/tmp/project',
-        lang,
-        toolNames: ['app_render'],
-      });
-      expect(prompt).toContain('kind:"plugin"');
-      expect(prompt).toContain('stock-ticker');
-      expect(prompt).toContain('arch-canvas');
+      const prompt = buildRuntimeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang });
+      for (const token of ['kind:"plugin"', 'overlay', 'panel', 'inbox', 'papr.events.on', 'papr.window.setSize', 'guide="sdk"']) {
+        expect(prompt).toContain(token);
+      }
+      expect(prompt).not.toMatch(/stock-ticker|arch-canvas|AI Todo App|readme-dashboard/);
     }
-    const zhCN = buildRuntimeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'zh-CN' });
-    expect(zhCN).toContain('插件默认只要 index.html');
-    expect(zhCN).toContain('自刷新小组件不要声明');
-    const en = buildRuntimeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'en' });
-    expect(en).toContain('Plugins default to index.html');
   });
 
   it('app_publish points at session catalog, with app_list as discovery fallback', () => {
@@ -494,7 +488,7 @@ describe('promptSystem', () => {
         mode: 'agent',
         workspacePath: '/tmp/project',
         lang,
-        toolNames: ['app_publish'],
+        toolNames: ['app_publish', 'app_list'],
       });
       expect(prompt).toContain('app_publish');
       // 目录为空时不再硬死锁：app_publish 文案引导用 app_list 兜底发现（T1/T6）。
@@ -508,6 +502,7 @@ describe('promptSystem', () => {
     });
     expect(zhCN).toContain('已启用插件');
     expect(zhCN).toContain('停用');
+    expect(zhCN).not.toContain('app_list');
     const en = buildRuntimeSystemPrompt({
       mode: 'agent',
       workspacePath: '/tmp/project',
@@ -547,141 +542,71 @@ describe('promptSystem', () => {
     }
   });
 
-  it('app mode workflow teaches exploration with list/read/grep', () => {
-    const zhCN = buildRuntimeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'zh-CN' });
-    expect(zhCN).toContain('探索数据：用 list');
-    const zhTW = buildRuntimeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'zh-TW' });
-    expect(zhTW).toContain('探索資料：用 list');
-    const en = buildRuntimeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'en' });
-    expect(en).toContain('Explore data: use list');
+  it('preserves App SDK, sandbox, layout, permissions and lifecycle contracts in every locale', () => {
+    for (const lang of ['zh-CN', 'zh-TW', 'en'] as const) {
+      const prompt = buildRuntimeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang });
+      for (const token of [
+        '.CodePapr/apps/<appId>/', 'kebab-case', 'manifest.json', 'papr/0.1', 'css/theme.css',
+        'script type="module" src="js/main.js"', 'window.papr', 'papr.agent.run', 'manifest.agents',
+        'papr.http.request', 'papr.fs', 'base64', 'papr.db', 'network:false', 'CSP', 'local:"write"',
+        'server/index.js', 'process.env.PORT', 'process.env.HOST', '127.0.0.1', 'window.__PAPR_BACKEND_URL',
+        'html[data-mode="light"]', 'html[data-mode="dark"]', '--bg', '#0a0c12', '#f7f4ef', '#d9673e', '#6366f1',
+        'app_render', 'app_list', 'app_start', 'app_stop', 'app_delete',
+      ]) expect(prompt).toContain(token);
+      expect(prompt).not.toMatch(/prefers-color-scheme|skill_load/);
+      expect(prompt.length).toBeLessThan(lang === 'en' ? 9000 : 5000);
+    }
+    const zh = buildRuntimeSystemPrompt({ mode: 'app', workspacePath: '.' });
+    expect(zh).toContain('保留现有功能和数据');
+    expect(zh).toContain('持久化默认用 papr.db');
+    expect(zh).toContain('自动创建子目录');
+    expect(zh).toContain('Agent 读不到 papr.db');
+    expect(zh).toContain('创建后不要自动启动');
+    expect(zh).toContain('挂载成功不代表交互通过');
   });
 
-  it('app mode examples include the app name AI Todo App in all languages', () => {
-    for (const lang of ['zh-CN', 'zh-TW', 'en'] as const) {
-      const prompt = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang });
-      expect(prompt).toContain('AI Todo App');
+  it('keeps intent, approval and verification separate from tool hints', () => {
+    const opts = { workspacePath: '.', toolNames: [] };
+    const agent = buildRuntimeSystemPrompt({ ...opts, mode: 'agent' });
+    expect(agent).toContain('先思考');
+    expect(agent).toContain('保持只读');
+    expect(agent).toContain('重大改动运行相关测试和编译');
+    expect(agent).toContain('记忆候选：');
+    expect(agent).not.toMatch(/每改完一个文件|必须先向架构师|\[task\]/);
+    const plan = buildRuntimeSystemPrompt({ ...opts, mode: 'plan' });
+    expect(plan).toContain('获明确实施授权前保持只读');
+    expect(plan).toContain('无需再次确认');
+    expect(plan).not.toContain('question');
+    for (const mode of ['ask', 'plan', 'agent', 'app'] as const) {
+      const prompt = buildRuntimeSystemPrompt({ ...opts, mode, mentorEnabled: true });
+      expect([...collectPromptToolRefs(prompt)]).toEqual([]);
     }
   });
 
-  it('app mode documents PORT/HOST loopback listen template in all languages', () => {
-    for (const lang of ['zh-CN', 'zh-TW', 'en'] as const) {
-      const prompt = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang });
-      expect(prompt).toContain('process.env.PORT');
-      expect(prompt).toContain('process.env.HOST');
-      expect(prompt).toContain('127.0.0.1');
-      expect(prompt).toContain('.listen(port, host)');
-      expect(prompt).not.toContain('}).listen(<port>)');
+  it('does not add delivery instructions to internal output protocols', () => {
+    const prompt = buildRuntimeSystemPrompt({
+      subagent: true, mode: 'agent', workspacePath: '.', toolNames: [], extraSections: ['JSON_ONLY'],
+    });
+    expect(prompt).toContain('JSON_ONLY');
+    expect(prompt).not.toMatch(/记忆候选|codepapr-file|Agent 模式|\[task\]|diagnostics/);
+    for (const name of ['explore', 'scout', 'mentor']) {
+      const agent = BUILTIN_AGENTS.find(a => a.name === name)!;
+      const prompts = ['zh-CN', 'zh-TW', 'en'].map(lang => resolveAgentPrompt(agent, lang));
+      expect(new Set(prompts).size).toBe(3);
+      for (const text of prompts) {
+        expect(text.toLowerCase()).toContain(name);
+        expect([...collectPromptToolRefs(text)]).toEqual([]);
+      }
     }
   });
 
-  it('app mode documents backend cwd as the app directory, not the workspace root', () => {
+  it('restricts the minimal bootstrap to the active mode', () => {
     for (const lang of ['zh-CN', 'zh-TW', 'en'] as const) {
-      const prompt = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang });
-      expect(prompt).toContain('.CodePapr/apps/<appId>/');
+      const ask = buildMinimalToolSurfaceSection(lang, 'ask');
+      expect(ask).toContain('read / grep / websearch / webfetch');
+      expect(ask).not.toMatch(/edit|write|bash/);
+      expect(buildMinimalToolSurfaceSection(lang, 'agent')).toContain('bash');
     }
-    const en = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'en' });
-    expect(en).not.toMatch(/backend process runs in the workspace directory/i);
-    const zhCN = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'zh-CN' });
-    expect(zhCN).not.toContain('后端进程运行在工作区目录下');
-  });
-
-  it('app mode mandates papr.db as default in-app persistence', () => {
-    const zhCN = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'zh-CN' });
-    expect(zhCN).toContain('持久化默认用 papr.db');
-    expect(zhCN).toContain('无需权限（app 自有沙箱');
-    expect(zhCN).not.toContain('需要权限：storage');
-    const en = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'en' });
-    expect(en).toContain('default in-app persistence');
-    expect(en).toContain('No permission needed (app-owned sandbox');
-    expect(en).not.toContain('Permissions: storage');
-  });
-
-  it('app mode warns about the network:false CSP hard block', () => {
-    for (const lang of ['zh-CN', 'zh-TW', 'en'] as const) {
-      const prompt = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang });
-      expect(prompt).toContain('network:false');
-      expect(prompt).toMatch(/CSP|Content-Security/i);
-    }
-  });
-
-  it('app mode includes the high-quality-app methodology and self-check', () => {
-    const zhCN = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'zh-CN' });
-    expect(zhCN).toContain('构建高质量 App');
-    expect(zhCN).toContain('生成后自检');
-    const zhTW = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'zh-TW' });
-    expect(zhTW).toContain('構建高品質 App');
-    const en = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'en' });
-    expect(en).toContain('Building a High-Quality App');
-    expect(en).toContain('Self-check');
-  });
-
-  it('app mode includes a project-data-exploration example', () => {
-    for (const lang of ['zh-CN', 'zh-TW', 'en'] as const) {
-      const prompt = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang });
-      expect(prompt).toContain('readme-dashboard');
-      expect(prompt).toContain('local: "read"');
-    }
-  });
-
-  it('app mode mandates themed dual dark/light UI matching the CodePapr palette in all languages', () => {
-    for (const lang of ['zh-CN', 'zh-TW', 'en'] as const) {
-      const prompt = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang });
-      expect(prompt).toContain('data-mode');
-      expect(prompt).toContain('--bg');
-      expect(prompt).not.toContain('prefers-color-scheme');
-      expect(prompt).toContain('#0a0c12');
-      expect(prompt).toContain('#f7f4ef');
-      expect(prompt).toContain('#d9673e');
-      expect(prompt).toContain('#6366f1');
-    }
-  });
-
-  it('app mode documents papr.fs subdirectory auto-creation and agent-cannot-read-db', () => {
-    const zhCN = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'zh-CN' });
-    expect(zhCN).toContain('自动创建子目录');
-    expect(zhCN).toContain('Agent 读不到 papr.db');
-    const en = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'en' });
-    expect(en).toContain('auto-creates subdirectories');
-    expect(en).toContain('Agents cannot read papr.db');
-  });
-
-  it('tells app mode not to regenerate an existing app on follow-up fixes', () => {
-    const zhCN = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'zh-CN' });
-    expect(zhCN).toContain('已有应用且用户未要求重做时');
-    expect(zhCN).toContain('禁止再走一遍全量生成');
-    const zhTW = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'zh-TW' });
-    expect(zhTW).toContain('已有應用且用戶未要求重做時');
-    const en = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'en' });
-    expect(en).toContain('If an app already exists and the user did not ask to rebuild it');
-  });
-
-  it('app mode documents multi-file frontend, http.request, and fs encoding', () => {
-    for (const lang of ['zh-CN', 'zh-TW', 'en'] as const) {
-      const prompt = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang });
-      expect(prompt).toContain('css/theme.css');
-      expect(prompt).toContain('js/main.js');
-      expect(prompt).toContain('type="module"');
-      expect(prompt).toContain('papr.http.request');
-      expect(prompt).toContain('base64');
-      expect(prompt).toContain('exists');
-    }
-  });
-
-  it('app mode forbids a single html/js monolith', () => {
-    const zhCN = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'zh-CN' });
-    expect(zhCN).toContain('文件拆分');
-    expect(zhCN).toContain('200 行');
-    expect(zhCN).toContain('js/db.js');
-    expect(zhCN).toContain('script type="module" src="js/main.js"');
-    expect(zhCN).toContain('server/index.js');
-    expect(zhCN).toContain('禁止只写两个大单文件');
-    expect(zhCN).not.toContain('在此实现路由');
-    const en = buildModeSystemPrompt({ mode: 'app', workspacePath: '/tmp/project', lang: 'en' });
-    expect(en).toContain('File layout (required)');
-    expect(en).toContain('one giant app.js');
-    expect(en).toContain('Do not ship two giant files');
-    expect(en).toContain('server/index.js');
-    expect(en).not.toContain('implement routes here');
   });
 
   it('all mode prompts pass the ImmutablePrefix static-content guard', () => {
@@ -715,7 +640,7 @@ describe('promptSystem', () => {
     expect(prompt).not.toContain('lsp_edit');
     // T4：ask 保留 git，但只暴露只读 action，不提 stage/commit。
     expect(prompt).toContain('git(action: status/diff/log)');
-    expect(prompt).toContain('只读模式');
+    expect(prompt).toContain('只读解答');
     expect(prompt).not.toContain('action: commit');
   });
 });

@@ -1098,7 +1098,7 @@ name: 'web_download_file',
   {
     name: 'app_render',
     description:
-      '打开已写入磁盘的 .papr 应用：读取 `.CodePapr/apps/<appId>/manifest.json` 和入口 HTML，挂到应用管理面板（plugin 会钉在主窗口 overlay）。只传 appId。不要传 html/title/files/kind/agents/local/network/command——那些必须用 write/edit/patch 先写到应用目录。找不到文件时会报错，提示先 write。应用源码必须拆分：index.html 只做约十几行骨架，css/theme.css + js/main.js 及 js/db.js、js/ui.js、js/agent.js、js/api.js 按职责拆开（原生 ES module）。禁止巨型 index.html、巨型 app.js、巨型 server.js（后端用 server/index.js + server/routes.js）。\n\n📦 应用 HTML 可通过 window.papr 调用 CodePapr 能力（权限以 manifest 的 local/network 为准）：\n  • papr.db.get/set/delete/keys — 键值持久化（永远可用）\n  • papr.agent.run({agent, task}) — 调用 AI Agent（工具集由 local/network 决定）\n  • papr.http.request/get/post — HTTP（需 network: true）\n  • papr.fs.readFile/writeFile/exists/list/delete — 应用 data 目录（永远可用）\n  • papr.events.on(channel, cb) — 接收编程 Agent 经 app_publish 推送的频道事件（历史用 papr.db.get("inbox:<channel>")）\n  • papr.app.info() — 应用信息\n  • papr.window.getBounds/setSize/onBounds — 插件 overlay 尺寸（仅 kind:plugin；默认改内容区，宿主加顶栏）\n⚠️ kind=plugin 时禁止 local:write 和 command 后端。需要看板/面板接收 Agent 推送时，在 manifest 声明 inbox 频道（如 "inbox":{"cards":{"description":"...","example":{...}}}）。修改应用请 edit/patch 对应小文件后再 app_render({ appId }) 刷新。',
+      '读取 .CodePapr/apps/<appId>/manifest.json 和入口 HTML，打开或刷新已落盘的应用或插件。只传 appId。此操作不写入源码、不启动后端。',
     parameters: {
       type: 'object',
       properties: {
@@ -1113,7 +1113,7 @@ name: 'web_download_file',
   {
     name: 'app_publish',
     description:
-      '向 .papr 应用/插件的频道推送内容。用法 app_publish({ appId, channel, payload })。优先按会话上下文「已启用插件」列出的目标推送（已启用且声明了 inbox），payload 严格按其中的 description/example；上下文未列出但不确定有无目标时，先 app_list 查目录与启用态，只推 enabled 且声明了该频道的应用，不要 invent 频道。事件追加到应用 db（key: inbox:<channel>，最近 200 条）；已挂载时实时送达（papr.events.on）。传错频道会被拒绝并列出可用频道；推给已停用的插件会落库但返回 disabledTarget 告警（当前无人消费，应提示用户启用）。相关工作结束后主动更新对应面板。',
+      '向已启用应用或插件的 inbox 频道推送符合 description/example 的 payload。事件保留最近 200 条，挂载时实时送达。disabledTarget 表示只落库，当前无人消费。',
     parameters: {
       type: 'object',
       properties: {

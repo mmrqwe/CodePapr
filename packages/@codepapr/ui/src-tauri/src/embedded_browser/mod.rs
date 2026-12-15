@@ -10,9 +10,11 @@
 pub(crate) mod js;
 pub(crate) mod page;
 pub(crate) mod screenshot;
+#[cfg(all(test, windows))]
+mod windows_tests;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use codepapr_core::shared::canonical_workspace;
@@ -21,6 +23,11 @@ const ENGINE_EMBEDDED: u8 = 0;
 const ENGINE_HEADLESS: u8 = 1;
 
 static BROWSER_ENGINE: AtomicU8 = AtomicU8::new(ENGINE_EMBEDDED);
+static SOFTWARE_RENDERING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn software_rendering() -> bool {
+    SOFTWARE_RENDERING.load(Ordering::Relaxed)
+}
 
 pub(crate) fn is_embedded_engine() -> bool {
     BROWSER_ENGINE.load(Ordering::Relaxed) == ENGINE_EMBEDDED
@@ -34,7 +41,7 @@ pub(crate) fn engine_label() -> &'static str {
     }
 }
 
-pub(crate) fn set_engine_by_label(label: &str) -> Result<(), String> {
+fn set_engine_by_label(label: &str, software: Option<bool>) -> Result<(), String> {
     let value = match label.trim().to_lowercase().as_str() {
         "embedded" => ENGINE_EMBEDDED,
         "headless" => ENGINE_HEADLESS,
@@ -44,6 +51,9 @@ pub(crate) fn set_engine_by_label(label: &str) -> Result<(), String> {
             ))
         }
     };
+    if let Some(enabled) = software {
+        SOFTWARE_RENDERING.store(enabled, Ordering::Relaxed);
+    }
     BROWSER_ENGINE.store(value, Ordering::Relaxed);
     Ok(())
 }
@@ -55,6 +65,7 @@ pub(crate) struct EmbeddedPageState {
     pub title: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct EmbeddedSession {
     pub label: String,
     pub workspace_path: String,
@@ -63,6 +74,7 @@ pub(crate) struct EmbeddedSession {
     pub state: Arc<Mutex<EmbeddedPageState>>,
     /// navigate/reload 后等待页面加载完成的一次性信号。
     pub load_waiter: Arc<Mutex<Option<tokio::sync::oneshot::Sender<String>>>>,
+    pub capture: Arc<tokio::sync::Mutex<()>>,
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<String, EmbeddedSession>>> = OnceLock::new();
@@ -77,22 +89,45 @@ pub(crate) fn workspace_key(workspace_path: &str) -> Result<String, String> {
         .to_string())
 }
 
-pub(crate) fn insert_session(key: &str, session: EmbeddedSession) {
-    // 并发两次 open 同一工作区时，新会话会顶掉旧会话；必须显式关闭旧的
-    // webview，否则旧实例泄漏（窗口仍在、CDP 连接不断）。
-    if let Ok(mut map) = sessions().lock() {
-        if let Some(old) = map.insert(key.to_string(), session) {
-            let _ = old.webview.close();
-        }
+pub(crate) fn insert_session(session: &EmbeddedSession) {
+    let old = sessions().lock().ok().and_then(|mut map| {
+        map.insert(session.workspace_path.clone(), session.clone())
+    });
+    // WebView 回调也需要会话锁，不能持锁调用原生 close。
+    if let Some(old) = old {
+        old.close();
     }
 }
 
 pub(crate) fn get_session(key: &str) -> Option<EmbeddedSession> {
-    sessions().lock().ok()?.get(key).map(clone_session)
+    sessions().lock().ok()?.get(key).cloned()
 }
 
-pub(crate) fn remove_session(key: &str) -> Option<EmbeddedSession> {
-    sessions().lock().ok()?.remove(key)
+impl EmbeddedSession {
+    fn close(self) {
+        if let Ok(mut waiter) = self.load_waiter.lock() {
+            waiter.take();
+        }
+        let _ = self.webview.close();
+    }
+}
+
+/// 旧请求超时不能关闭同一工作区后来重建的页面。
+pub(crate) fn close_session(key: &str, expected_label: Option<&str>) -> bool {
+    let session = {
+        let Ok(mut map) = sessions().lock() else {
+            return false;
+        };
+        if expected_label.is_some_and(|label| map.get(key).is_none_or(|s| s.label != label)) {
+            return false;
+        }
+        map.remove(key)
+    };
+    if let Some(session) = session {
+        session.close();
+        return true;
+    }
+    false
 }
 
 /// 按 webview label 反查会话（on_page_load / title 回调使用）。
@@ -100,7 +135,7 @@ pub(crate) fn find_session_by_label(label: &str) -> Option<(String, EmbeddedSess
     let map = sessions().lock().ok()?;
     map.iter()
         .find(|(_, session)| session.label == label)
-        .map(|(key, session)| (key.clone(), clone_session(session)))
+        .map(|(key, session)| (key.clone(), session.clone()))
 }
 
 /// 关闭所有嵌入式浏览器会话（应用退出时调用）。
@@ -108,25 +143,10 @@ pub(crate) fn close_all_sessions() {
     let Ok(mut map) = sessions().lock() else {
         return;
     };
-    let webviews: Vec<tauri::Webview<tauri::Wry>> = map
-        .values()
-        .map(|session| session.webview.clone())
-        .collect();
-    map.clear();
+    let old = std::mem::take(&mut *map);
     drop(map);
-    for webview in webviews {
-        let _ = webview.close();
-    }
-}
-
-fn clone_session(session: &EmbeddedSession) -> EmbeddedSession {
-    EmbeddedSession {
-        label: session.label.clone(),
-        workspace_path: session.workspace_path.clone(),
-        started_at: session.started_at,
-        webview: session.webview.clone(),
-        state: Arc::clone(&session.state),
-        load_waiter: Arc::clone(&session.load_waiter),
+    for session in old.into_values() {
+        session.close();
     }
 }
 
@@ -136,12 +156,18 @@ mod tests {
 
     #[test]
     fn engine_switch_roundtrip() {
-        set_engine_by_label("headless").unwrap();
+        assert!(!software_rendering());
+        set_engine_by_label("headless", Some(true)).unwrap();
+        assert!(software_rendering());
         assert!(!is_embedded_engine());
         assert_eq!(engine_label(), "headless");
-        set_engine_by_label("embedded").unwrap();
+        set_engine_by_label("embedded", None).unwrap();
         assert!(is_embedded_engine());
         assert_eq!(engine_label(), "embedded");
-        assert!(set_engine_by_label("unknown").is_err());
+        assert!(software_rendering());
+        assert!(set_engine_by_label("unknown", Some(false)).is_err());
+        assert!(software_rendering());
+        set_engine_by_label("embedded", Some(false)).unwrap();
+        assert!(!software_rendering());
     }
 }

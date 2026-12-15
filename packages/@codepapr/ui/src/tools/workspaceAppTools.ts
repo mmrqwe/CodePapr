@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { asString } from '@codepapr/core';
+import { APP_REFERENCE } from './appReference';
 import { toolByName } from './workspaceToolDefinitions';
 import {
   type BackgroundProcessExitInfo,
@@ -456,7 +457,24 @@ export function registerWorkspaceAppTools(ctx: WorkspaceToolContext): void {
     };
   });
 
-  registry.register(toolByName('app_list'), async () => {
+  const list = toolByName('app_list');
+  const appMode = ctx.options.mode === 'app';
+  const definition = appMode ? {
+    ...list,
+    description: list.description + ' 传 guide 时仅返回指定参考资料，不扫描应用。',
+    parameters: {
+      ...list.parameters,
+      properties: { guide: { type: 'string', enum: Object.keys(APP_REFERENCE) } },
+    },
+  } : list;
+  registry.register(definition, async (args: Record<string, unknown>) => {
+    if (args.guide !== undefined) {
+      const { guide } = args;
+      if (!appMode || (guide !== 'sdk' && guide !== 'backend' && guide !== 'examples')) {
+        throw new Error('App 模式支持 guide: sdk / backend / examples');
+      }
+      return APP_REFERENCE[guide];
+    }
     const storeApps = useAppRuntimeStore.getState().apps;
     const storeIds = new Set(storeApps.map((a) => a.appId));
 

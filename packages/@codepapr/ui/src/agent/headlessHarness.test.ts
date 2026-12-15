@@ -141,7 +141,8 @@ describe('harness mediator handshake', () => {
     const toolNames = chat.payload.toolDefinitions.map((tool) => tool.name);
     expect(toolNames).toEqual(expect.arrayContaining(['websearch', 'webfetch']));
     expect(toolNames.some((name) => name.startsWith('mcp__'))).toBe(false);
-    expect(chat.payload.systemPrompt).toContain('`websearch`');
+    expect(chat.payload.systemPrompt).toContain('websearch');
+    expect(chat.payload.systemPrompt).not.toMatch(/\[browser\]|app_publish|app_list|\[task\]|记忆候选|Memory candidate/);
     const request = toolRequest({ toolName: 'websearch', arguments: { query: 'example' } });
     expect(harness.mediator.handleOutgoing(request)).toEqual([request]);
   });

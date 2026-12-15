@@ -7,6 +7,8 @@
 import type { IToolDefinition } from '@codepapr/types';
 import type { ToolHandler, ToolRegistry } from '../ToolRegistry';
 import { MERGE_TOOL_DEFINITIONS } from './mergeToolDefs';
+import { toolDefinitionForMode } from '../../agent/agentConfig';
+import type { PromptMode } from '../../agent/promptSystem';
 import { asString } from './toolArgHelpers';
 
 function unknownActionError(tool: string, action: string, allowed: readonly string[]): Error {
@@ -27,6 +29,7 @@ function forward(registry: ToolRegistry, target: string): ToolHandler {
 
 export interface SharedToolDispatcherOptions {
   registry: ToolRegistry;
+  mode?: PromptMode;
 
   /** graph 工具 handler（平台特有——CLI 直接执行查询，UI 分发到细粒度工具） */
   graphHandler?: ToolHandler;
@@ -110,7 +113,7 @@ export function registerSharedToolDispatchers(options: SharedToolDispatcherOptio
   });
 
   // ──── Git ────
-  registry.register(findTool('git'), async (args, context) => {
+  registry.register(toolDefinitionForMode(findTool('git'), options.mode), async (args, context) => {
     const a = asString(args.action, 'action');
     const m: Record<string, string> = {
       status: 'workspace_git_status',
@@ -150,11 +153,11 @@ export function registerSharedToolDispatchers(options: SharedToolDispatcherOptio
   });
 
   // ──── 浏览器 ────
-  registry.register(findTool('browser'), options.browserHandler ?? createDefaultBrowserHandler());
+  registry.register(toolDefinitionForMode(findTool('browser'), options.mode), options.browserHandler ?? createDefaultBrowserHandler());
 
   // ──── Web ────
   // websearch 是原生细粒度工具，直接对 LLM 可见，不需要额外分发器
-  registry.register(findTool('webfetch'), async (args, context) => {
+  registry.register(toolDefinitionForMode(findTool('webfetch'), options.mode), async (args, context) => {
     if (args.save === true) {
       // save 分支是写盘操作：ask 只读模式下 web_download_file 的 handler 未注册
       // （MUTATING_TOOL_NAMES 硬拦），这里给出明确报错而非 "tool not found"。
@@ -268,6 +271,7 @@ function globToRegex(glob: string): string {
 /** @deprecated Use registerSharedToolDispatchers */
 export function registerSharedMergeToolDispatchers(options: {
   registry: ToolRegistry;
+  mode?: PromptMode;
   projectGraphHandler?: ToolHandler;
   lspHandler?: ToolHandler;
   questionHandler?: ToolHandler;
@@ -276,6 +280,7 @@ export function registerSharedMergeToolDispatchers(options: {
 }): void {
   registerSharedToolDispatchers({
     registry: options.registry,
+    mode: options.mode,
     graphHandler: options.projectGraphHandler,
     lspHandler: options.lspHandler,
     browserHandler: options.browserHandler,

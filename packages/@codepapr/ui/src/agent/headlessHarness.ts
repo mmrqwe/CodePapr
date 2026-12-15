@@ -247,7 +247,7 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
       memorySection,
       customPromptSection: (harness.settings.systemPrompt ?? '').trim() || undefined,
       toolSurfaceSection: harness.settings.agentToolProfile === 'minimal'
-        ? buildMinimalToolSurfaceSection(lang) : undefined,
+        ? buildMinimalToolSurfaceSection(lang, harness.mode) : undefined,
     });
   }
 
@@ -284,7 +284,11 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
       settings,
       mode,
       payload.workspacePath,
-      payload.rulesSection
+      payload.rulesSection,
+      {
+        toolNames: toolDefinitions.map(tool => tool.name),
+        memoryEnabled: payload.memoryMaintenance === true,
+      }
     );
     if (assembled?.workspacePath !== payload.workspacePath) sessions.clear();
     if (payload.memorySection !== undefined && !payload.memorySection?.trim()) {

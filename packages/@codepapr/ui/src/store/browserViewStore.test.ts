@@ -62,7 +62,18 @@ describe('browserViewStore', () => {
   it('applyBrowserEngine syncs the engine to the backend and store', async () => {
     await applyBrowserEngine('headless');
     expect(useBrowserViewStore.getState().engine).toBe('headless');
-    expect(invokeMock).toHaveBeenCalledWith('set_browser_engine', { engine: 'headless' });
+    expect(invokeMock).toHaveBeenCalledWith('set_browser_engine', {
+      engine: 'headless', softwareRendering: false,
+    });
+  });
+
+  it('applies compatibility mode without closing the current page', async () => {
+    useBrowserViewStore.getState().openPanel();
+    await applyBrowserEngine('embedded', true);
+    expect(invokeMock).toHaveBeenCalledWith('set_browser_engine', {
+      engine: 'embedded', softwareRendering: true,
+    });
+    expect(useBrowserViewStore.getState().panelOpen).toBe(true);
   });
 
   it('applyBrowserEngine swallows backend errors', async () => {

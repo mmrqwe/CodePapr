@@ -492,6 +492,23 @@ describe('useAgentStore.sendMessage', () => {
     expect(useAgentStore.getState()._persistenceError).toBeTruthy();
   });
 
+  it('restores the rendering preference and syncs a mode change without switching engines', async () => {
+    expect(normalizeSettings({}).browserSoftwareRendering).toBe(false);
+    loadAppSettingsMock.mockResolvedValueOnce({ browserSoftwareRendering: true });
+    await useAgentStore.getState().loadSettings();
+    expect(invokeMock).toHaveBeenCalledWith('set_browser_engine', {
+      engine: 'embedded', softwareRendering: true,
+    });
+    invokeMock.mockClear();
+    useAgentStore.getState().setSettings({ browserSoftwareRendering: false });
+    expect(invokeMock).toHaveBeenCalledWith('set_browser_engine', {
+      engine: 'embedded', softwareRendering: false,
+    });
+    expect(saveAppSettingsMock).toHaveBeenCalledWith(
+      expect.objectContaining({ browserSoftwareRendering: false }),
+    );
+  });
+
   it('persists settings when the initial settings load succeeded', async () => {
     await useAgentStore.getState().loadSettings();
     useAgentStore.setState({ _persistenceError: null });

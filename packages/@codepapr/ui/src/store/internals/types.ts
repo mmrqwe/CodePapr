@@ -189,6 +189,7 @@ export interface Settings {
   toolIpcTimeoutMs: number;
   streamIdleTimeoutMs: number;
   browserEngine: 'embedded' | 'headless';
+  browserSoftwareRendering: boolean;
   folderAccessYolo: boolean;
   /** 关闭的 LSP family。空数组 = 全部启用（默认）。 */
   lspDisabledFamilies: string[];

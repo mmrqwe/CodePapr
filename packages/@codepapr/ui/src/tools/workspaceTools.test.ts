@@ -466,6 +466,22 @@ describe('app_render agent tools validation', () => {
     return build({ mode: 'app', ...options });
   }
 
+  it('exposes SDK and manifest references on demand in App mode only', async () => {
+    const app = appRegistry();
+    const schema = (registry: ToolRegistry) => registry.getLlmTools().find(t => t.name === 'app_list')!.parameters;
+    expect(schema(app).properties).toHaveProperty('guide');
+    expect(schema(build()).properties).not.toHaveProperty('guide');
+    await expect(build().execute('app_list', { guide: 'sdk' })).rejects.toThrow(/guide/);
+    await expect(app.execute('app_list', { guide: 'unknown' })).rejects.toThrow(/guide/);
+    await expect(app.execute('app_list', { guide: 'sdk' })).resolves.toContain('papr.agent.run');
+    await expect(app.execute('app_list', { guide: 'backend' })).resolves.toContain('.listen(port, host)');
+    const examples = await app.execute('app_list', { guide: 'examples' }) as Record<string, Record<string, unknown>>;
+    expect(examples['todo-app'].name).toBe('AI Todo App');
+    expect(examples['readme-dashboard'].local).toBe('read');
+    expect(examples['stock-ticker']).not.toHaveProperty('inbox');
+    expect(examples['arch-canvas']).toHaveProperty('inbox.scene.example');
+  });
+
   function demoManifest(overrides: Record<string, unknown> = {}): Record<string, unknown> {
     return {
       spec: 'papr/0.1',

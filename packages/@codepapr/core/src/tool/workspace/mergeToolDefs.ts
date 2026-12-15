@@ -40,7 +40,7 @@ export const NEW_TOOL_DEFINITIONS: IToolDefinition[] = [
   // ──── 3. edit ────
   {
     name: 'edit',
-    description: '单文件精确 SEARCH/REPLACE 修改。search 必须精确匹配源文件内容；多文件原子修改请用 patch。',
+    description: '单文件精确 SEARCH/REPLACE 修改。search 必须精确匹配当前源文件内容。',
     parameters: {
       type: 'object',
       properties: {
@@ -201,7 +201,7 @@ export const NEW_TOOL_DEFINITIONS: IToolDefinition[] = [
   // ──── 11. diagnostics ────
   {
     name: 'diagnostics',
-    description: '代码诊断。project:true 运行项目级 lint/typecheck（验证整体是否改坏；write/edit/patch 的自动反馈不含项目级）；传 relativePath 按需查单文件 LSP 诊断（不修改文件）。注意：write/edit/patch 改完已自动返回该单文件诊断，无需紧接着再调本工具复查同一文件。',
+    description: '传 relativePath 获取单文件 LSP 诊断，project:true 运行项目级 lint/typecheck。编辑结果已有当前文件诊断时无需重复查询。',
     parameters: {
       type: 'object',
       properties: {
@@ -239,12 +239,12 @@ export const NEW_TOOL_DEFINITIONS: IToolDefinition[] = [
   // ──── 13. bash ────
   {
     name: 'bash',
-    description: '在项目环境中执行 shell 命令（穿过 shell 解释，支持管道、&&、变量展开等）。默认阻塞等待并返回完整输出；background:true 后台运行并返回 pid。action: run(默认，执行命令)|list(列出后台进程及日志尾部)|stop(停止指定 pid)|stop_all(停止全部后台进程)。长命令（dev server、构建、测试）建议用 background:true。更换工作目录请用 workdir 参数，不要在命令里 cd（不跨调用保留）。进程/端口排查：ps/top 在 macOS 沙箱内被系统禁止 exec（用 action: list、pgrep -fl、lsof -iTCP 代替）。破坏性命令（git push --force / git reset --hard / find -delete / 管道喂 sh 解释器 / rm 目标含变量等）会弹用户一次性确认并在批准后自动建检查点，被拒时勿改写命令绕过，改用 --force-with-lease、内置检查点回滚或 question 工具说明理由。',
+    description: '在项目 shell 中执行命令。action: run（默认，等待结果，background:true 时返回 pid）|list（后台进程与日志尾部）|stop（指定 pid）|stop_all（全部后台进程）。目录用 workdir 指定，不跨调用保留。进程启动不代表成功完成。破坏性操作可能要求确认，被拒后不要绕过。',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['run', 'list', 'stop', 'stop_all'], description: '操作，默认 run。' },
-        command: { type: 'string', description: 'run 时必填。要执行的 shell 命令，如 npm install、git status、ls -la。搜索文件内容请用 grep 工具，不要用 bash grep/rg。' },
+        command: { type: 'string', description: 'run 时必填。要执行的 shell 命令，如 npm test、git status。' },
         workdir: { type: 'string', description: 'run 时可选。命令的工作目录（相对项目根或绝对路径），默认项目根。' },
         timeout: { type: 'number', description: 'run 阻塞执行的超时秒数，默认 30，最大 600。' },
         background: { type: 'boolean', description: 'run 时设为 true 则后台运行并返回 pid。' },
@@ -256,7 +256,7 @@ export const NEW_TOOL_DEFINITIONS: IToolDefinition[] = [
   // ──── 16. browser ────
   {
     name: 'browser',
-    description: '内置浏览器交互。action: open(打开URL)|navigate(导航)|reload(刷新)|close(关闭)|click(点击元素)|type(输入文本)|read(读取DOM)|screenshot(截图，默认存 .CodePapr/screenshots 且 read_image 可读)|get(读状态：预览会话+浏览页真实会话)。open/navigate 需 url；click/type 需 selector；type 需 text。open/navigate/reload 默认等页面 load 完成（timeoutSeconds 可调，最长 120s）；加载超时但页面已可响应时不报错，返回 navigationWarning。',
+    description: '内置浏览器。open/navigate/reload 等待加载，超时可能返回错误或 navigationWarning。get 查会话状态，read 读 DOM，click/type 交互，screenshot 返回截图路径，close 关闭。页面无响应时避免循环刷新或截图。',
     parameters: {
       type: 'object',
       properties: {
@@ -301,7 +301,7 @@ export const NEW_TOOL_DEFINITIONS: IToolDefinition[] = [
   // ──── 21. read_image ────
   {
     name: 'read_image',
-    description: '读取项目中的图片文件（PNG、JPEG、WebP、GIF、SVG、ICO、AVIF 等），返回 base64 编码的图片数据供多模态模型识别分析。支持 maxBytes 限制。如需查看网页/Canvas/游戏等前端渲染画面，请使用 browser(action: "open") 打开页面，再用 browser(action: "screenshot") 截屏后再读取。',
+    description: '读取项目图片或截图（PNG、JPEG、WebP、GIF、SVG、ICO、AVIF 等），返回图片数据供识别。可用 maxBytes 限制大小。',
     parameters: {
       type: 'object',
       properties: {
@@ -314,7 +314,7 @@ export const NEW_TOOL_DEFINITIONS: IToolDefinition[] = [
   // ──── 22. app_list ────
   {
     name: 'app_list',
-    description: '列出当前工作区中所有已注册的 .papr 应用（只读）。返回 appId、标题、kind、pinned、是否有后端、是否运行中、端口、inbox 频道契约、插件启用态。App 模式创建前调用检查重复；编程 Agent 在会话上下文「已启用插件」缺失或不确定目标时，用本工具发现可推送目标（只推 enabled 且声明 inbox 的），不要 invent 频道。',
+    description: '只读列出工作区 .papr 应用、运行状态、启用状态和 inbox 频道契约。',
     parameters: {
       type: 'object',
       properties: {},
@@ -359,7 +359,7 @@ export const NEW_TOOL_DEFINITIONS: IToolDefinition[] = [
   // ──── 22. question ────
   {
     name: 'question',
-    description: '向用户提出明确的问题以收集需求、确认决策或消除歧义。仅在 Plan 模式下使用，且只用于会改变实施方向、无法从上下文推断的关键分歧；不要用作常规审批或逐步骤确认的门禁，用户已明确决策或已下令执行时禁止就同一问题重复提问。可以提供预定义选项供用户选择，用户也可输入自定义想法；如果不提供 options 则为开放式文本回答。用户选中带批准语义的选项（如「批准实施」「开始执行」）即为执行授权，收到后应立即实施，不要再提问或重复输出 Plan。',
+    description: '仅在 Plan 模式澄清无法推断、会改变实施方向的关键决策。可给选项或留空供自由回答。用户已授权实施时直接执行，不重复审批。',
     parameters: {
       type: 'object',
       properties: {

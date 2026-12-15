@@ -105,6 +105,7 @@ export function registerWorkspaceTools(
 
   registerSharedMergeToolDispatchers({
     registry,
+    mode: options.mode,
     terminalActionName: 'bash',
     projectGraphHandler: async (args: Record<string, unknown>, context) => {
       const a = asString(args.action, 'action');

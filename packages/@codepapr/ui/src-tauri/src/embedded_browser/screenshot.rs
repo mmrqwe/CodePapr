@@ -119,6 +119,27 @@ fn encode_snapshot(
 }
 
 #[cfg(windows)]
+fn restore_hidden_view(webview: &tauri::Webview<tauri::Wry>) {
+    use windows::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE, WS_VISIBLE};
+
+    let _ = webview.with_webview(|view| {
+        let controller = view.controller();
+        let mut hwnd = HWND::default();
+        // Wry 的 show/hide 同时切换容器 HWND 和控制器。截图期间用户可能
+        // 已打开面板，只对仍处于隐藏状态的子窗口恢复停止渲染。
+        unsafe {
+            if controller.ParentWindow(&mut hwnd).is_ok()
+                && !hwnd.0.is_null()
+                && GetWindowLongW(hwnd.0, GWL_STYLE) as u32 & WS_VISIBLE == 0
+            {
+                let _ = controller.SetIsVisible(false);
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
 pub(crate) async fn capture_webview_screenshot(
     webview: tauri::Webview<tauri::Wry>,
     format: BrowserScreenshotFormat,
@@ -181,6 +202,10 @@ pub(crate) async fn capture_webview_screenshot(
                     BrowserScreenshotFormat::Png => COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
                     BrowserScreenshotFormat::Jpeg => COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
                 };
+                // 仅唤醒渲染，不显示容器 HWND、不抢焦点。隐藏状态下
+                // CapturePreview 可能一直等待下一帧，直到面板重新打开。
+                unsafe { controller.SetIsVisible(true) }
+                    .map_err(|error| format!("无法启动 WebView2 截图渲染: {error}"))?;
                 // WebView2 retains the stream and handler for the asynchronous operation.
                 unsafe { core.CapturePreview(image_format, &stream, &callback) }
                     .map_err(|error| format!("无法启动 WebView2 截图，请确认页面已加载: {error}"))
@@ -193,7 +218,9 @@ pub(crate) async fn capture_webview_screenshot(
         })
         .map_err(|err| format!("访问平台 WebView 失败: {err}"))?;
 
-    await_screenshot(rx).await
+    let result = await_screenshot(rx).await;
+    restore_hidden_view(&webview);
+    result
 }
 
 #[cfg(windows)]

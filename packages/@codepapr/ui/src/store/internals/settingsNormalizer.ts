@@ -1118,6 +1118,7 @@ export function normalizeSettings(
     toolIpcTimeoutMs,
     streamIdleTimeoutMs,
     browserEngine,
+    browserSoftwareRendering: input.browserSoftwareRendering === true,
     folderAccessYolo,
     lspDisabledFamilies,
     mcp,

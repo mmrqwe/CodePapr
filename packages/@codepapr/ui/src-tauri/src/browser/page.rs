@@ -109,24 +109,18 @@ fn capture_screenshot_with_timeout(
         .map_err(|_| format!("截图超时（最长 {} 秒），页面可能过于复杂", timeout.as_secs()))?
 }
 
-fn build_browser_launch_options() -> Result<headless_chrome::LaunchOptions<'static>, String> {
+fn build_browser_launch_options(
+    software_rendering: bool,
+) -> Result<headless_chrome::LaunchOptions<'static>, String> {
     let mut builder = LaunchOptionsBuilder::default();
     builder
         .headless(false)
-        .enable_gpu(true)
+        // true 只让 headless_chrome 省略 --disable-gpu，保留 Chromium 的兼容性判断。
+        .enable_gpu(!software_rendering)
         .enable_logging(false)
         .window_size(Some((1440, 900)))
         .idle_browser_timeout(Duration::from_secs(120))
-        .args(vec![
-            std::ffi::OsStr::new("--headless=new"),
-            std::ffi::OsStr::new("--enable-webgl"),
-            std::ffi::OsStr::new("--ignore-gpu-blocklist"),
-            // Chrome 137+ 默认禁用了 SwiftShader 回退：headless（无 GPU 设备 /
-            // 远程会话）下 WebGL 上下文直接拿不到，页面 JS 崩溃或 GPU 进程
-            // 挂死，表现为等待导航超时 + 会话失联。允许不安全的软件 GL，
-            // 保证 WebGL/c2d 双模式渲染对比可自动化。
-            std::ffi::OsStr::new("--enable-unsafe-swiftshader"),
-        ]);
+        .args(vec![std::ffi::OsStr::new("--headless=new")]);
 
     builder
         .build()
@@ -150,6 +144,16 @@ fn browser_page_state(
 }
 
 const NAVIGATION_SETTLE_GRACE: Duration = Duration::from_secs(3);
+
+#[cfg(test)]
+#[test]
+fn chrome_respects_rendering_mode_and_driver_compatibility() {
+    for software in [false, true] {
+        let options = build_browser_launch_options(software).unwrap();
+        assert_eq!(options.enable_gpu, !software);
+        assert_eq!(options.args, [std::ffi::OsStr::new("--headless=new")]);
+    }
+}
 
 /// 探活 tab：能读到 document.readyState 即页面对象仍可用。
 fn tab_ready_state(tab: &Arc<Tab>) -> Option<String> {
@@ -369,7 +373,8 @@ fn launch_browser_page_session(
     parsed_url: &str,
     timeout_seconds: Option<u64>,
 ) -> Result<BrowserPageSessionResult, String> {
-    let browser = Browser::new(build_browser_launch_options()?)
+    let options = build_browser_launch_options(crate::embedded_browser::software_rendering())?;
+    let browser = Browser::new(options)
         .map_err(|err| format!("启动浏览器自动化会话失败: {err}"))?;
     let tab = browser
         .new_tab()
@@ -479,7 +484,9 @@ pub(crate) async fn open_browser_page(
     timeout_seconds: Option<u64>,
 ) -> Result<BrowserPageSessionResult, String> {
     if crate::embedded_browser::is_embedded_engine() {
-        return crate::embedded_browser::page::embedded_browser_open(app, workspace_path, url).await;
+        return crate::embedded_browser::page::embedded_browser_open(
+            app, workspace_path, url, timeout_seconds,
+        ).await;
     }
     run_blocking_workspace_task(move || {
         open_or_navigate_browser_page_session(&workspace_path, &url, timeout_seconds)
@@ -494,7 +501,9 @@ pub(crate) async fn navigate_browser_page(
     timeout_seconds: Option<u64>,
 ) -> Result<BrowserPageSessionResult, String> {
     if crate::embedded_browser::is_embedded_engine() {
-        return crate::embedded_browser::page::embedded_browser_navigate(app, workspace_path, url).await;
+        return crate::embedded_browser::page::embedded_browser_navigate(
+            app, workspace_path, url, timeout_seconds,
+        ).await;
     }
     run_blocking_workspace_task(move || {
         open_or_navigate_browser_page_session(&workspace_path, &url, timeout_seconds)
@@ -530,7 +539,9 @@ pub(crate) async fn reload_browser_page(
     timeout_seconds: Option<u64>,
 ) -> Result<BrowserPageSessionResult, String> {
     if crate::embedded_browser::is_embedded_engine() {
-        return crate::embedded_browser::page::embedded_browser_reload(app, workspace_path).await;
+        return crate::embedded_browser::page::embedded_browser_reload(
+            app, workspace_path, timeout_seconds,
+        ).await;
     }
     run_blocking_workspace_task(move || {
         let workspace_key = browser_workspace_key(&workspace_path)?;

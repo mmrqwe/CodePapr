@@ -516,13 +516,14 @@ describe('GoalRunner', () => {
   it('plan-first 模式第 1 轮跳过条件评估和 Verifier', async () => {
     const condition = parseGoalCondition('--plan-first exec:npm test');
     let evalCount = 0;
+    const runWorkerTurn = vi.fn().mockResolvedValue(makeWorkerResult('plan'));
 
     const runner = new GoalRunner({
       condition,
       userGoalText: '',
       limits: { maxIterations: 5, planFirst: true },
       callbacks: {
-        runWorkerTurn: vi.fn().mockResolvedValue(makeWorkerResult('plan')),
+        runWorkerTurn,
         runVerifier: vi.fn().mockImplementation(async (_transcript, conditionResult) => {
           return makeVerdict(conditionResult.met ? 'SATISFIED' : 'NOT_MET');
         }),
@@ -540,6 +541,11 @@ describe('GoalRunner', () => {
     // 第 1 轮跳过评估，evaluateCondition 从第 2 轮开始调用
     // 第 2 轮 evalCount=1 (false), 第 3 轮 evalCount=2 (true) → satisfied
     expect(result.iteration).toBe(3);
+    expect(runWorkerTurn.mock.calls[0][0]).toContain('本轮只读规划');
+    expect(runWorkerTurn.mock.calls[1][0]).toContain('本轮开始执行');
+    expect(runWorkerTurn.mock.calls[1][0]).not.toContain('只读规划');
+    expect(runWorkerTurn.mock.calls[1][0]).toContain('npm test');
+    expect(runWorkerTurn.mock.calls[2][0]).toContain('本轮之后还可执行 2 轮');
     // feedbackHistory 只有 2 条（第 1 轮被跳过）
     expect(result.feedbackHistory).toHaveLength(2);
   });

@@ -204,13 +204,8 @@ describe('buildAgentRuntimeSystemPrompt', () => {
     expect(prompt).not.toContain('[git]');
     expect(prompt).not.toContain('[list]');
     expect(prompt).not.toContain('[browser]');
-    // 含陈旧交叉引用的行整行剔除（[read] 教用已移除的 list/glob、[edit/patch/write]
-    // 教用已移除的 patch）；allowlist 工具的正确用法仍随 schema description 下发。
-    expect(prompt).not.toContain('[read]');
-    // [项目记忆] 不是工具提示，而是写作纪律：write 在极简 allowlist 内，
-    // 模型仍可能试图直写 MEMORY.md（会被拦截），因此该行保留。
-    expect(prompt).toContain('[项目记忆]');
-    // 无陈旧引用的行保留。
+    expect(prompt).not.toContain('记忆候选');
+    expect(prompt).toContain('[edit]');
     expect(prompt).toContain('[bash]');
     expect(prompt).toContain('[web]');
   });

@@ -16,6 +16,7 @@ import {
   DESKTOP_CONTROL_TOOL_NAME,
   isMinimalAgentToolName,
   isPromptToolVisible,
+  toolDefinitionForMode,
   type AgentToolProfile,
   type PromptMode,
 } from '@codepapr/core';
@@ -59,7 +60,7 @@ export function buildHeadlessToolDefinitions(
     if (name === 'task' && agentDefinitionsCount === 0) continue;
     if (!isPromptToolVisible(name, mode, { multimodalEnabled, mcpSearchEnabled: false })) continue;
     if (minimal && !isMinimalAgentToolName(name)) continue;
-    definitions.push(resolveToolDefinition(name));
+    definitions.push(toolDefinitionForMode(resolveToolDefinition(name), mode));
   }
   return definitions;
 }
