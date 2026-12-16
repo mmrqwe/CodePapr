@@ -26,7 +26,7 @@ export function AboutModal({ lang, onClose }: AboutModalProps) {
         <div className="overflow-y-auto px-5 py-5 text-sm leading-relaxed text-fg-muted">
           <div className="mb-4">
             <p className="text-lg font-bold text-fg">CodePapr</p>
-            <p className="text-xs text-fg-muted">v0.1.0</p>
+            <p className="text-xs text-fg-muted">v0.1.3</p>
           </div>
           <p className="mb-4">
             {lang === 'en'

@@ -1,6 +1,6 @@
 {
   "name": "codepapr",
-  "version": "0.1.0",
+  "version": "0.1.3",
   "license": "MIT",
   "description": "Local-first coding agent with Tauri desktop workbench. Multi-agent collaboration with built-in Explore/Scout/Mentor sub-agents.",
   "private": true,

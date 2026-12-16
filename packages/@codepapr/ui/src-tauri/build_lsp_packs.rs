@@ -170,6 +170,13 @@ fn collect_files(
 ) -> io::Result<()> {
     for entry in fs::read_dir(current)? {
         let entry = entry?;
+        // Older JDT LS runs left workspace indexes and logs beside the runtime.
+        if current == root
+            && root.ends_with("java")
+            && !matches!(entry.file_name().to_str(), Some("jre" | "jdtls"))
+        {
+            continue;
+        }
         let kind = entry.file_type()?;
         let file = entry.path();
         if kind.is_dir() {
@@ -206,6 +213,29 @@ fn file_hash(path: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn java_pack_excludes_local_workspace_data() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("tools");
+        let destination = fixture.path().join("packs");
+        for relative in [
+            "jre/bin/java.exe",
+            "jdtls/config_win/config.ini",
+            "workspaces/local/.metadata/.log",
+            "workspace.json",
+        ] {
+            let path = source.join("java").join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "fixture").unwrap();
+        }
+        prepare(&source, &destination).unwrap();
+        let file = File::open(destination.join("java.zip")).unwrap();
+        let mut pack = zip::ZipArchive::new(file).unwrap();
+        assert_eq!(pack.len(), 2);
+        assert!(pack.by_name("java/jre/bin/java.exe").is_ok());
+        assert!(pack.by_name("java/jdtls/config_win/config.ini").is_ok());
+    }
 
     #[test]
     fn offline_pack_preserves_nested_node_dependency_versions() {

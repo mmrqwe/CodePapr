@@ -596,7 +596,7 @@ fn ensure_bundled_gopls() -> Result<(), String> {
     }
 
     match std::process::Command::new(&go_bin)
-        .args(["install", "golang.org/x/tools/gopls@latest"])
+        .args(["install", "-trimpath", "golang.org/x/tools/gopls@latest"])
         .env(
             "GOBIN",
             gopls_root.join("bin").to_string_lossy().to_string(),
