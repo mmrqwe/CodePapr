@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CodePapr 教程 — 本地编程 Agent 工作台</title>
+<meta name="description" content="安装 CodePapr，配置模型，跟着示例完成第一次代码修改。也可以直接查看搜索、桌面操作和角色后台活动的设置。">
 <link rel="icon" href="data:image/svg+xml,%3Csvg viewBox='0 0 1024 1024' xmlns='http://www.w3.org/2000/svg'%3E%3Cdefs%3E%3ClinearGradient id='a' x1='320' y1='280' x2='720' y2='780'%3E%3Cstop stop-color='%23D9673E'/%3E%3Cstop offset='1' stop-color='%23B84E2A'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M280 170c0-22.1 17.9-40 40-40h292l132 132v552c0 22.1-17.9 40-40 40H320c-22.1 0-40-17.9-40-40V170Z' fill='%23FFF8EF'/%3E%3Cpath d='M612 130 744 262H642c-16.6 0-30-13.4-30-30V130Z' fill='%23F0D5B2'/%3E%3Cpath d='M392 350h244' stroke='url(%23a)' stroke-width='40' stroke-linecap='round'/%3E%3Cpath d='M392 450h156' stroke='url(%23a)' stroke-width='40' stroke-linecap='round' opacity='.86'/%3E%3Cpath d='m432 592-80 80 80 80' stroke='url(%23a)' stroke-width='42' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='m592 592 80 80-80 80' stroke='url(%23a)' stroke-width='42' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M540 560 484 784' stroke='url(%23a)' stroke-width='42' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -256,27 +257,23 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
 /* Comparison table highlight */
 .highlight-cell{color:var(--green)!important;font-weight:500}
 
-  .modal-overlay{position:fixed;inset:0;z-index:200;background:rgba(0,0,0,0.6);backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;opacity:0;pointer-events:none;transition:opacity 0.3s var(--easing)}
-  .modal-overlay.open{opacity:1;pointer-events:auto}
-  .modal-card{background:var(--bg-card);border:1px solid var(--border);border-radius:var(--radius);padding:48px 40px;text-align:center;max-width:420px;width:90%;transform:translateY(20px) scale(0.96);transition:transform 0.35s var(--easing);box-shadow:0 24px 80px rgba(0,0,0,0.6)}
-  [data-theme="light"] .modal-card{box-shadow:0 16px 60px rgba(0,0,0,0.1)}
-  @media (prefers-color-scheme: light){:root:not([data-theme="dark"]) .modal-card{box-shadow:0 16px 60px rgba(0,0,0,0.1)}}
-  .modal-overlay.open .modal-card{transform:translateY(0) scale(1)}
-  .modal-icon{display:inline-flex;width:56px;height:56px;border-radius:50%;align-items:center;justify-content:center;margin-bottom:20px;font-size:1.5rem;background:linear-gradient(135deg,var(--accent-glow),rgba(99,102,241,0.05))}
-  .modal-card h2{font-size:1.3rem;font-weight:700;color:var(--foreground);margin-bottom:10px;letter-spacing:-0.01em}
-  .modal-card p{font-size:0.9rem;color:var(--foreground-muted);line-height:1.65;margin-bottom:24px}
-  .modal-close{display:inline-block;padding:10px 28px;border-radius:var(--radius-xs);background:var(--accent);color:#fff;font-size:0.88rem;font-weight:600;cursor:pointer;border:none;transition:all 0.2s;font-family:var(--font-sans)}
-  .modal-close:hover{box-shadow:0 4px 20px var(--accent-glow);transform:translateY(-1px)}
 
 
 .mobile-nav-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px;padding-top:16px;border-top:1px solid var(--border);align-items:center}
-.mobile-nav-actions a,.mobile-nav-actions button.mobile-cta{
+.mobile-nav-actions a,.mobile-nav-actions a.mobile-cta{
   color:var(--foreground-muted);text-decoration:none;font-size:0.85rem;padding:8px 12px;border:1px solid var(--border);
   border-radius:var(--radius-xs);background:var(--surface);cursor:pointer;font-family:var(--font-sans)
 }
-.mobile-nav-actions a:hover,.mobile-nav-actions button.mobile-cta:hover{color:var(--foreground);border-color:var(--border-hover)}
-.mobile-nav-actions button.mobile-cta{background:var(--accent);color:#fff;border-color:transparent;font-weight:600}
+.mobile-nav-actions a:hover,.mobile-nav-actions a.mobile-cta:hover{color:var(--foreground);border-color:var(--border-hover)}
+.mobile-nav-actions a.mobile-cta{background:var(--accent);color:#fff;border-color:transparent;font-weight:600}
 
+.content pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.content{overflow-wrap:anywhere}
+.content table{display:block;overflow-x:auto;overflow-wrap:normal}
+.content table code{overflow-wrap:anywhere}
+@media(max-width:600px){.content table{font-size:.8rem}.content td,.content th{min-width:100px}.content tbody td:last-child{min-width:170px}}
+.section,.content h3[id]{scroll-margin-top:80px}
+.sidebar-footer{flex-wrap:wrap}
 </style>
 <script>
 (function(){
@@ -286,7 +283,7 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
   var lang = (navigator.language || '').toLowerCase();
   if (!lang.startsWith('zh')) {
     localStorage.setItem(LANG_KEY, 'en');
-    location.replace('tutorial.en.html');
+    location.replace('tutorial.en.html' + location.search + location.hash);
   }
 })();
 </script>
@@ -305,12 +302,13 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
       <a href="#" class="sidebar-logo" onclick="scrollToSection('intro')">
         <span class="l-icon"><svg viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="sip" x1="164" y1="120" x2="876" y2="940"><stop stop-color="#FFF1E0"/><stop offset=".52" stop-color="#F6C58B"/><stop offset="1" stop-color="#E79057"/></linearGradient><linearGradient id="sip2" x1="230" y1="160" x2="790" y2="860"><stop stop-color="#FFF8EF"/><stop offset="1" stop-color="#F3E5D0"/></linearGradient><linearGradient id="sip3" x1="320" y1="280" x2="720" y2="780"><stop stop-color="#D9673E"/><stop offset="1" stop-color="#B84E2A"/></linearGradient></defs><rect x="96" y="96" width="832" height="832" rx="208" fill="url(#sip)"/><rect x="96" y="96" width="832" height="832" rx="208" stroke="#FFF7EF" stroke-opacity=".52" stroke-width="12"/><path d="M280 170c0-22.1 17.9-40 40-40h292l132 132v552c0 22.1-17.9 40-40 40H320c-22.1 0-40-17.9-40-40V170Z" fill="url(#sip2)"/><path d="M612 130 744 262H642c-16.6 0-30-13.4-30-30V130Z" fill="#F0D5B2"/><path d="M392 350h244" stroke="url(#sip3)" stroke-width="40" stroke-linecap="round"/><path d="M392 450h156" stroke="url(#sip3)" stroke-width="40" stroke-linecap="round" opacity=".86"/><path d="m432 592-80 80 80 80" stroke="url(#sip3)" stroke-width="42" stroke-linecap="round" stroke-linejoin="round"/><path d="m592 592 80 80-80 80" stroke="url(#sip3)" stroke-width="42" stroke-linecap="round" stroke-linejoin="round"/><path d="M540 560 484 784" stroke="url(#sip3)" stroke-width="42" stroke-linecap="round"/></svg></span> CodePapr 教程
       </a>
-      <div class="sidebar-version">v0.1.0</div>
+      <div class="sidebar-version">v0.1.3</div>
     </div>
     <nav class="sidebar-nav">
       <div class="nav-section">
         <div class="nav-section-title">入门</div>
-        <a class="nav-item active" onclick="scrollToSection('intro')"><span class="dot"></span>简介</a>
+        <a class="nav-item" onclick="scrollToSection('updates')"><span class="dot"></span>新版变化</a>
+        <a class="nav-item" onclick="scrollToSection('intro')"><span class="dot"></span>简介</a>
         <a class="nav-item" onclick="scrollToSection('install')"><span class="dot"></span>安装与环境配置</a>
         <a class="nav-item" onclick="scrollToSection('api-setup')"><span class="dot"></span>API 设置与模型配置</a>
         <a class="nav-item" onclick="scrollToSection('first-use')"><span class="dot"></span>第一次使用</a>
@@ -355,7 +353,7 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
         <svg class="icon-sun" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
         <svg class="icon-moon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
       </button>
-      <a href="#" onclick="showComingSoon(event)">即将发布</a>
+      <a href="https://github.com/mmrqwe/CodePapr/releases/tag/v0.1.3">发布说明</a>
     </div>
   </aside>
 
@@ -372,6 +370,7 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
       </button>
     </div>
     <div class="mobile-nav" id="mobileNav">
+        <a class="nav-item" onclick="mobileNavTo('updates')">新版变化</a>
       <a class="nav-item" onclick="mobileNavTo('intro')">简介</a>
       <a class="nav-item" onclick="mobileNavTo('install')">安装与环境配置</a>
       <a class="nav-item" onclick="mobileNavTo('api-setup')">API 设置与模型配置</a>
@@ -400,24 +399,36 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
       <div class="mobile-nav-actions">
         <a href="index.html">← 首页</a>
         <a href="tutorial.en.html" onclick="localStorage.setItem('codepapr-lang','en')">EN</a>
-        <button type="button" class="mobile-cta" onclick="showComingSoon(event)">即将发布</button>
+        <a class="mobile-cta" href="https://github.com/mmrqwe/CodePapr/releases/tag/v0.1.3">发布说明</a>
       </div>
 </div>
 
     <!-- Tutorial Hero -->
     <div class="tutorial-hero">
       <div class="badge-group">
-        <span class="badge badge-agent">v0.1.0</span>
+        <span class="badge badge-agent">v0.1.3</span>
         <span class="badge badge-note">macOS + Windows</span>
         <span class="badge badge-ask">Tauri Desktop</span>
         <a href="index.html" style="font-size:0.78rem;color:var(--accent);text-decoration:none;margin-left:4px">← 返回首页</a>
       <a href="tutorial.en.html" style="font-size:0.78rem;color:var(--accent);text-decoration:none;margin-left:8px" onclick="localStorage.setItem('codepapr-lang','en')">EN</a>
       </div>
       <h1><span class="gradient">CodePapr 教程</span></h1>
-      <p>本地编码 Agent 工作台：读项目、改文件、跑命令、预览结果。为 LLM 前缀缓存做逐字节优化。</p>
+      <p>安装 CodePapr，配置模型，跟着示例完成第一次代码修改。也可以直接查看搜索、桌面操作和角色后台活动的设置。</p>
     </div>
 
-    <!-- 1. Intro -->
+    <section class="section" id="updates">
+      <div class="section-header"><h2>开始使用 0.1.3</h2></div>
+      <div class="content">
+        <p>第一次使用？先<a href="#install">安装桌面端</a>，再跟着<a href="#first-use">示例练习</a>，从读懂项目到验证一次修改。</p>
+        <ul>
+          <li><a href="#web-search">网页搜索</a>遇到上游引擎故障且结果为空时，会保留筛选条件重试一次。</li>
+          <li>Windows 安装包自带语言工具，打包时会跳过 Java 语言服务器的工作区缓存和日志。</li>
+          <li>SQLite 可保存超过 20 MB 的项目快照。<a href="#restore">恢复对话</a>前可预览受影响的文件。</li>
+        </ul>
+        <p>常用设置 &nbsp; <a href="#desktop-tools">桌面操作与媒体</a> · <a href="#character-background-activity">角色后台活动</a> · <a href="#cli-host">CLI</a></p>
+      </div>
+    </section>
+
     <section class="section" id="intro">
       <div class="section-header"><h2>CodePapr 简介</h2></div>
       <div class="content">
@@ -443,7 +454,17 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
     <section class="section" id="install">
       <div class="section-header"><h2>安装与环境配置</h2></div>
       <div class="content">
-        <h3>环境要求</h3>
+        <h3>Windows x64 · 安装桌面端</h3>
+        <ol>
+          <li><a href="https://github.com/mmrqwe/CodePapr/releases/download/v0.1.3/CodePapr_0.1.3_x64_zh-CN.msi">下载 CodePapr 0.1.3 简体中文安装包</a> (MSI · 855 MiB) </li>
+          <li>此安装包没有 Windows 代码签名。在下载目录打开 PowerShell，运行下方命令，核对输出与<a href="https://github.com/mmrqwe/CodePapr/releases/tag/v0.1.3">发布页</a>的 SHA-256。若不一致，请勿安装。</li>
+        </ol>
+        <pre><code>(Get-FileHash .\CodePapr_0.1.3_x64_zh-CN.msi -Algorithm SHA256).Hash</code></pre>
+        <p class="checksum"><code>9287083493e0a8b4cecd064e5269e0a867a232fc940dfe419a94ca15289a4389</code></p>
+        <p>核对后双击 MSI，按向导安装。若系统缺少 WebView2，安装时需要联网。启动 CodePapr 后直接跳到<a href="#first-use">第一次使用</a>。</p>
+
+        <h3 id="source-build">从源码构建 · macOS 与 Windows</h3>
+        <p>以下依赖仅用于源码构建。macOS 用户可以在 Apple Silicon 机器上按下面的步骤构建。</p>
         <table>
           <thead><tr><th>组件</th><th>最低版本</th><th>用途</th></tr></thead>
           <tbody>
@@ -459,7 +480,8 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
         </div>
 
         <h3>标准安装</h3>
-        <pre><code><span class="hl-comment"># 克隆仓库</span>
+        <pre><code>git clone --branch v0.1.3 https://github.com/mmrqwe/CodePapr.git
+cd CodePapr
 <span class="hl-keyword">npm</span> install
 <span class="hl-keyword">npm</span> run build</code></pre>
         <p>桌面端构建（<code>cargo check</code> / <code>npm run debug</code> / <code>release</code> / <code>publish</code>）从 crates.io 拉取 tree-sitter 及各语言 grammar 的最新兼容版本，不再依赖 <code>.cargo-vendor/*</code> 子模块。<code>npm run build</code> 已经包含 <code>codepapr-server</code> 宿主进程的编译，跑完这两步本机就有一个可用的宿主二进制；桌面端启动时会把它当 Tauri <code>externalBin</code> sidecar 拉起。</p>
@@ -476,7 +498,7 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
             <tr><td>Windows</td><td>x64</td><td>支持（输出 .msi 安装包）</td></tr>
           </tbody>
         </table>
-        <p>两个平台共用同一套 Rust 后端与前端代码，发布流程会同时输出 dmg / msi 安装包。</p>
+        <p>在目标系统运行 <code>npm run publish</code>，从 <code>Release/</code> 取得当前平台的安装包。</p>
 
         <h3>外部依赖</h3>
         <p>根据你要执行的操作，可能还需要：</p>
@@ -583,26 +605,21 @@ https://api.deepseek.com/v1</code></pre>
     <section class="section" id="first-use">
       <div class="section-header"><h2>第一次使用</h2></div>
       <div class="content">
-        <h3>三步启动</h3>
+        <h3>练习：为 README 补上一条验证命令</h3>
+        <p>在<a href="#api-setup">设置</a>里填写服务商、模型和 API 密钥。选择一个包含 <code>package.json</code>、测试脚本和 README 的练习项目，先保存手头的改动。</p>
         <ol>
-          <li>设置里填 API key、provider、模型</li>
-          <li>选项目文件夹</li>
-          <li>Ask / Plan / Agent / App</li>
+          <li><strong>Ask</strong> · 先查项目约定。</li>
         </ol>
-
-        <h3>最短路径</h3>
-        <pre><code><span class="hl-keyword">npm</span> install
-<span class="hl-keyword">npm</span> run build
-<span class="hl-keyword">npm</span> run debug</code></pre>
-
-        <h3>首次使用流程</h3>
-        <ol>
-          <li>打开设置，填写 provider、model 和 API key</li>
-          <li>选择项目文件夹</li>
-          <li>在 Ask、Plan、Agent、App 中选择当前任务模式</li>
-          <li>输入任务描述，让代理执行或分析</li>
-          <li>在文件树、编辑器、Git、预览面板中复核结果</li>
-        </ol>
+        <pre><code>读 README 和 package.json。这个项目用什么命令跑测试？给出依据，先别修改文件。</code></pre>
+        <ol start="2"><li><strong>Plan</strong> · 确定改动范围。</li></ol>
+        <pre><code>找出 README 里适合放测试命令的位置。已有说明就检查它是否正确，列出验证步骤。</code></pre>
+        <ol start="3"><li><strong>Agent</strong> · 核对命令后执行。</li></ol>
+        <pre><code>只在必要时改 README。运行确认过的测试命令，汇报退出码和改动。如果失败，先解释原因。</code></pre>
+        <div class="callout success">在 Git 面板查看差异。如果原说明正确，文件应保持不变。若有修改，确认只涉及 README。测试退出码为 0 表示命令成功。</div>
+        <h3 id="cli-host">用 CLI 检查本地宿主</h3>
+        <p>已完成<a href="#source-build">源码环境配置</a>的用户可在 CodePapr 仓库根目录执行以下命令。省略 <code>--server</code> 时，CLI 会自行启动 stdio 宿主。</p>
+        <pre><code>cargo run -p codepapr-cli -- ping
+cargo run -p codepapr-cli -- doctor</code></pre>
 
         <div class="callout success">
           <strong>自动恢复：</strong>桌面端会记住你上次打开的项目目录，并在下次启动时自动恢复该项目及其项目级聊天记录。只有当项目路径失效或你改为打开其它目录时，才会看到空工作区。
@@ -827,7 +844,7 @@ https://api.deepseek.com/v1</code></pre>
           <li><strong>自动初始化：</strong>如果当前工作区还没有 Git 仓库，面板可直接初始化（通过内置 libgit2，无需系统 Git）</li>
         </ul>
 
-        <h3>对话重置（Shadow Git 快照）</h3>
+        <h3 id="restore">对话重置（Shadow Git 快照）</h3>
         <p>每条用户消息进入对话历史<strong>之前</strong>，CodePapr 会通过独立的 Shadow Git 仓库（<code>.CodePapr/git/</code>，基于 <code>libgit2</code> — <strong>无需系统 Git CLI</strong>）抓取代码快照：</p>
         <ul>
           <li><strong>IgnoreResolver</strong> 扫描工作区文件树，遵守 <code>.gitignore</code> 并自动排除 <code>node_modules/</code>、<code>dist/</code>、<code>.next/</code>、大文件（&gt;100MB）等</li>
@@ -850,8 +867,8 @@ https://api.deepseek.com/v1</code></pre>
       <div class="content">
         <p>Agent 注册了 <strong>全面的工具集</strong>，覆盖文件操作、ProjectGraph 分析、Git、预览、浏览器、Shell、LSP 等全部本地开发场景。以下是按能力分组的关键工具。</p>
 
-        <h3>graph — 项目理解核心</h3>
-        <p>统一的项目语义图工具，通过 <code>action</code> 参数选择操作。同时返回目录树、代码结构骨架和文件/符号关系图，是所有符号查找、依赖分析、影响分析的基础。</p>
+        <h3>graph · Explore</h3>
+        <p>需要追踪跨文件依赖时，请主 Agent 委派 Explore。Explore 可用 <code>graph</code> 分析符号关系，主 Agent 可直接用 <code>list</code> 和 <code>lsp</code> 定位代码。</p>
         <table>
           <thead><tr><th>工具 / Action</th><th>能力</th></tr></thead>
           <tbody>
@@ -936,7 +953,7 @@ https://api.deepseek.com/v1</code></pre>
           </tbody>
         </table>
 
-        <h3>网络工具</h3>
+        <h3 id="web-search">网页搜索与 SearXNG</h3>
         <table>
           <thead><tr><th>工具</th><th>能力</th></tr></thead>
           <tbody>
@@ -944,6 +961,17 @@ https://api.deepseek.com/v1</code></pre>
             <tr><td><code>webfetch</code></td><td>读取网页内容，自动提取正文并转为纯文本；<code>save: true</code> 下载原始内容到项目并返回路径</td></tr>
           </tbody>
         </table>
+
+        <ol>
+          <li>在「设置 → 搜索」填写自部署的 SearXNG 服务地址，例如 <code>http://localhost:8080</code>，省略 <code>/search</code>。</li>
+          <li>点击「测试连接」。连接成功后启用 SearXNG，按需选择分类、时间范围和语言，保存设置。</li>
+          <li>试着问“查找 Rust 最近的稳定版发布公告，给出官方链接”。点击聊天中的链接，用系统浏览器核对来源。</li>
+        </ol>
+        <div class="callout">如果连接测试提示上游引擎异常，请检查实例的引擎配置。搜索时若结果为空且有引擎报错，CodePapr 会按原条件重试一次。仍无结果时使用内置搜索，此时分类、时间和语言筛选不生效。</div>
+        <h3 id="desktop-tools">桌面窗口与媒体工具</h3>
+        <p>在 Windows 或 macOS 上打开目标应用，切到 Agent 模式，输入“查看记事本当前窗口，概括文字，不做修改”。在系统授权提示中核对窗口后再确认。切换会话后如果再次提示，请重新核对。</p>
+        <p>生图、转写和朗读需要桌面 Agent、已打开的项目，以及带 API 密钥的官方 OpenAI 配置（<code>https://api.openai.com/v1</code>）。极简工具模式不提供 <code>media</code>。</p>
+        <p>例如，把有权上传的录音放到项目里，输入“转写 <code>audio/demo.mp3</code>，列出三条要点”。音频将发送给 OpenAI。生成图片或语音时，可在聊天中查看文件。</p>
 
         <h3>其他工具</h3>
         <table>
@@ -964,7 +992,7 @@ https://api.deepseek.com/v1</code></pre>
         <p>单次 <code>read</code> / <code>write</code> / <code>edit</code> / <code>patch</code> 操作的上限为 <strong>20MB</strong>，可覆盖大多数源码和二进制资源文件，但大文件会显著增加 token 消耗。</p>
 
         <div class="callout success">
-          <strong>工具设计原则：</strong>LLM 看到的工具名是精简的"合并工具"（共 30 个），底层委托给 40+ 独立工具。Agent 可同时使用所有工具，子代理按 <code>tools</code> 配置白名单限制权限。代码修改优先用 <code>edit</code>/<code>patch</code> 走 Search/Replace Diff，新建文件才用 <code>write</code>。命令执行统一用 <code>bash</code>：短命令直接 <code>bash(command: ...)</code>，长驻进程用 <code>bash(command: ..., background: true)</code>，后台进程用 <code>bash(action: list/stop)</code> 管理。网络访问用 <code>websearch</code>（搜索）和 <code>webfetch</code>（读网页；<code>save: true</code> 下载文件）；在系统浏览器打开用 <code>bash</code>。
+          可用工具取决于工作模式、工具配置和授权。子代理还有单独的工具白名单。参阅<a href="tool-inventory.html">工具全景</a>。
         </div>
       </div>
     </section>
@@ -1015,7 +1043,12 @@ https://api.deepseek.com/v1</code></pre>
         </ol>
 
         <h3 id="character-background-activity" style="scroll-margin-top:72px">后台活动</h3>
-        <p>在已保存角色的<strong>后台活动</strong>页单独开启。CodePapr 打开时，角色按设定间隔使用已配置的模型，可选择是否允许读取公开网页。展开运行日志，可查看目标、实际操作、来源、模型用量和停止原因。每日令牌上限可调整，默认 10,000,000。</p>
+        <ol>
+          <li>打开已保存角色的「后台活动」，设定目标，例如“跟踪我关注的开源项目的发布说明”。需要查资料时再允许访问公开网页。</li>
+          <li>填写检查间隔和每日令牌上限（默认 10,000,000）。点击「保存活动设置」，启用后台活动，再点「运行一次」检查效果。</li>
+          <li>展开日志，核对实际操作、来源、模型用量和停止原因。在「角色记忆」中可以查看持续兴趣，也可以选择「忘记话题」清除相关发现。</li>
+        </ol>
+        <p>保持 CodePapr 打开。角色会按间隔判断是否需要行动，调用模型会消耗配额。绑定该角色的当前会话空闲时，角色可以主动分享新发现。</p>
 
         <h3>导入角色卡（CCv3 / SillyTavern 兼容）</h3>
         <p>CodePapr 兼容 chara-card-v3 规范，可从其他工具导入角色：</p>
@@ -1749,7 +1782,7 @@ window.papr.events.<span class="hl-func">on</span>(<span class="hl-string">'card
       <div class="content">
         <h3>什么是 MCP</h3>
         <p><strong>Model Context Protocol</strong>（MCP）是一种开放协议，允许 Agent 通过外部工具服务器扩展能力。CodePapr 内置 MCP host，可同时连接多个 MCP 服务器，把外部工具透出给主 Agent 调用。</p>
-        <p>每个 MCP 工具会以 <code>mcp__&lt;serverId&gt;__&lt;toolName&gt;</code> 形式注册，与内置 30 个工具并列出现在 ToolRegistry 中。</p>
+        <p>每个 MCP 工具会以 <code>mcp__&lt;serverId&gt;__&lt;toolName&gt;</code> 形式注册，与内置工具并列出现在 ToolRegistry 中。</p>
 
         <h3>三种传输模式</h3>
         <table>
@@ -1805,7 +1838,7 @@ stdio
 <span class="hl-comment"># 环境变量（每行一个 KEY=value）</span>
 <span class="hl-keyword">env:</span>
 HTTP_PROXY=http://127.0.0.1:7890
-USER_AGENT=CodePapr/0.1.0
+USER_AGENT=CodePapr/0.1.3
 
 <span class="hl-comment"># 工具过滤</span>
 <span class="hl-keyword">allowedTools:</span> duckduckgo_web_search</code></pre>
@@ -2259,7 +2292,7 @@ MEMORY.md 保存之后（或压缩之后）：
 
     <hr>
     <p style="color:var(--foreground-dim);font-size:0.8rem;text-align:center;padding:20px 0">
-      CodePapr v0.1.0 · 本教程基于项目源码及文档编写 · 内容持续更新中
+      CodePapr v0.1.3 · 本教程基于项目源码及文档编写 · 内容持续更新中
     </p>
   </main>
 </div>
@@ -2343,32 +2376,13 @@ updateActiveNav();
   else if(stored==='dark'){html.setAttribute('data-theme','dark')}
   window.toggleTheme=function(){
     const cur=html.getAttribute('data-theme');
-    const next=(!cur||cur==='dark')?'light':'dark';
+    const light=cur==='light'||(!cur&&matchMedia('(prefers-color-scheme: light)').matches);
+    const next=light?'dark':'light';
     html.setAttribute('data-theme',next);
     localStorage.setItem('codepapr-theme',next);
   };
 })();
-
-  window.showComingSoon=function(e){
-    e&&e.preventDefault();
-    document.getElementById('comingSoonModal').classList.add('open');
-  };
-  window.closeComingSoon=function(e){
-    if(e&&e.target!==e.currentTarget)return;
-    document.getElementById('comingSoonModal').classList.remove('open');
-  };
-  document.addEventListener('keydown',function(e){if(e.key==='Escape')closeComingSoon()});
-
 </script>
-
-<div class="modal-overlay" id="comingSoonModal" onclick="closeComingSoon(event)">
-  <div class="modal-card" onclick="event.stopPropagation()">
-    <div class="modal-icon">🚀</div>
-    <h2>敬请期待</h2>
-    <p>CodePapr 正在紧锣密鼓地完善中，即将正式发布。感谢你的关注！</p>
-    <button class="modal-close" onclick="closeComingSoon()">我知道了</button>
-  </div>
-</div>
 
 </body>
 </html>

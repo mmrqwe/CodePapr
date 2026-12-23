@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Tool Inventory · CodePapr</title>
+<meta name="description" content="Explore the CodePapr 0.1.3 tools for code navigation, web search, desktop control and media. Availability depends on your mode and settings.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg viewBox='0 0 1024 1024' xmlns='http://www.w3.org/2000/svg'%3E%3Cdefs%3E%3ClinearGradient id='a' x1='320' y1='280' x2='720' y2='780'%3E%3Cstop stop-color='%23D9673E'/%3E%3Cstop offset='1' stop-color='%23B84E2A'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M280 170c0-22.1 17.9-40 40-40h292l132 132v552c0 22.1-17.9 40-40 40H320c-22.1 0-40-17.9-40-40V170Z' fill='%23FFF8EF'/%3E%3Cpath d='M612 130 744 262H642c-16.6 0-30-13.4-30-30V130Z' fill='%23F0D5B2'/%3E%3Cpath d='M392 350h244' stroke='url(%23a)' stroke-width='40' stroke-linecap='round'/%3E%3Cpath d='M392 450h156' stroke='url(%23a)' stroke-width='40' stroke-linecap='round' opacity='.86'/%3E%3Cpath d='m432 592-80 80 80 80' stroke='url(%23a)' stroke-width='42' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='m592 592 80 80-80 80' stroke='url(%23a)' stroke-width='42' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M540 560 484 784' stroke='url(%23a)' stroke-width='42' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -261,7 +262,7 @@
   <div class="container">
     <div class="section-label"><span class="dot"></span> TOOL SURFACE · LSP / AST ARCHITECTURE</div>
     <h1>Tool Inventory · <span class="gradient">Two-Layer Dispatch × Language Intelligence</span></h1>
-    <p>CodePapr exposes <strong>25 merged tools</strong> to the LLM, routed to <strong>61 fine-grained execution engines</strong>. Code intelligence tightly integrates <strong>LSP semantic analysis and AST syntax trees</strong>, offering automated fallback tolerance, pre-write syntax checks, and post-write diagnostic feedback for high-precision autonomous coding.</p>
+    <p>Explore the CodePapr 0.1.3 tools for code navigation, web search, desktop control and media. Availability depends on your mode and settings.</p>
     <div class="legend">
       <span class="lg"><i style="background:var(--green)"></i>LSP-backed</span>
       <span class="lg"><i style="background:var(--amber)"></i>AST-backed</span>
@@ -270,8 +271,8 @@
       <span class="lg"><i style="background:var(--violet)"></i>Multimodal / Reasoning</span>
     </div>
     <div class="stats">
-      <div class="stat-card"><div class="num n-green">25</div><div class="cap">LLM-Visible Merged Tools<br>graph subagent-only</div></div>
-      <div class="stat-card"><div class="num n-accent">61</div><div class="cap">Fine-Grained Handlers<br>workspace / shell / browser</div></div>
+      <div class="stat-card"><div class="num n-green">4</div><div class="cap">Modes<br>Ask / Plan / Agent / App</div></div>
+      <div class="stat-card"><div class="num n-accent">3</div><div class="cap">Built-in subagents<br>Explore / Scout / Mentor</div></div>
       <div class="stat-card"><div class="num n-amber">15</div><div class="cap">Native LSP Languages<br>Rust backend drivers</div></div>
       <div class="stat-card"><div class="num n-violet">17</div><div class="cap">AST Syntax Support<br>tree-sitter parsers</div></div>
       <div class="stat-card"><div class="num n-teal">11</div><div class="cap">Regex Fallback Langs</div></div>
@@ -471,8 +472,8 @@
         <div class="tierhead">
           <div class="idx">05</div>
           <div class="tt">
-            <h3>Web &amp; Browser <span>External Data &amp; DOM</span></h3>
-            <div class="tags"><span class="tag">webfetch / websearch / browser</span></div>
+            <h3>Web &amp; Desktop <span>Search, apps and media</span></h3>
+            <div class="tags"><span class="tag">webfetch / websearch / browser / computer_use / media</span></div>
           </div>
           <div class="hz"><b>Embedded Browser</b>DOM interactions &amp; screenshots</div>
         </div>
@@ -483,7 +484,7 @@
             <div class="name">webfetch / websearch <small>Web Scraping &amp; Search</small><span class="cchip c-text">Network I/O</span><span class="exp"></span></div>
           </div>
           <div class="desc"><b>webfetch</b>: Fetches webpage content and converts it into clean Markdown; setting <code>save: true</code> downloads raw or binary resources to <code>.CodePapr/downloads/</code>. <b>websearch</b>: Connects to SearXNG for real-time technical search.</div>
-          <div class="more"><div class="mbox"><code>webfetch</code> routes to <code>web_fetch_url</code> or <code>web_download_file</code>; <code>websearch</code> queries the backend search aggregator directly.</div></div>
+          <div class="more"><div class="mbox">An empty SearXNG response with engine failures triggers one retry with the original filters. If still empty, CodePapr uses built-in search. <a href="tutorial.en.html#web-search">SearXNG</a></div></div>
         </div>
 
         <div class="item">
@@ -493,6 +494,22 @@
           </div>
           <div class="desc">Desktop sandboxed browser automation: <code>open</code>, <code>navigate</code>, <code>reload</code>, <code>close</code>, <code>click</code>, <code>type</code>, <code>read</code> (DOM extraction), <code>screenshot</code>, and <code>get</code> (state retrieval).</div>
           <div class="more"><div class="mbox">Built on Tauri embedded Webviews, supporting selector-based clicks, form fills, and visual page verification for automated web debugging.</div></div>
+        </div>
+        <div class="item">
+          <div class="row">
+            <div class="addr">WIN</div>
+            <div class="name">computer_use <small>Window access</small><span class="cchip c-text">Agent</span><span class="exp"></span></div>
+          </div>
+          <div class="desc">Name the app and check the window in the permission prompt before allowing the desktop Agent to inspect or operate it.</div>
+          <div class="more"><div class="mbox">A session change may require fresh permission. <a href="tutorial.en.html#desktop-tools">Setup guide</a></div></div>
+        </div>
+        <div class="item">
+          <div class="row">
+            <div class="addr">AV</div>
+            <div class="name">media <small>Images and audio</small><span class="cchip c-text">Agent</span><span class="exp"></span></div>
+          </div>
+          <div class="desc">Generate images, transcribe project audio or synthesize speech using an OpenAI profile. Unavailable in the minimal tool profile.</div>
+          <div class="more"><div class="mbox">Transcription sends the selected recording to OpenAI. <a href="tutorial.en.html#desktop-tools">Setup guide</a></div></div>
         </div>
       </section>
 
@@ -635,9 +652,9 @@
       <div class="railcard reveal">
         <h4>Two-Layer Dispatch</h4>
         <ul class="wire">
-          <li class="wnode"><b>LLM Surface</b> 25 Merged Tools<span class="wtag">Clean abstraction, reduced cognitive load</span></li>
+          <li class="wnode"><b>LLM Surface</b> Mode-specific tools<span class="wtag">Clean abstraction, reduced cognitive load</span></li>
           <li class="wnode"><b>Dispatch Router</b> Parameter Remapping<span class="wtag">registerSharedWorkspaceTools</span></li>
-          <li class="wnode"><b>Fine-Grained</b> 61 Backend Handlers<span class="wtag">workspaceTools state management</span></li>
+          <li class="wnode"><b>Fine-Grained</b> Backend handlers<span class="wtag">workspaceTools state management</span></li>
           <li class="wnode"><b>Tauri Commands</b> Thin Client<span class="wtag">host.rs sends JSON-RPC requests</span></li>
           <li class="wnode"><b>codepapr-server</b> JSON-RPC Host<span class="wtag">handler.rs routes 159 methods</span></li>
           <li class="wnode"><b>codepapr-core</b> Domain Subsystems<span class="wtag">symbol_provider LSP / AST fallback engine</span></li>
@@ -695,7 +712,7 @@
 
 <footer>
   <div class="container">
-    CodePapr Tool Inventory Architecture · 25 LLM-facing tools → 61 fine-grained backend handlers → Tauri command → JSON-RPC → codepapr-server → codepapr-core. Comprehensive coverage across LSP semantics, AST syntax trees, and regex fallbacks for determinism and safety.
+    CodePapr v0.1.3 · Local host calls · Tauri → JSON-RPC → codepapr-server → codepapr-core
   </div>
 </footer>
 
@@ -707,7 +724,8 @@
   else if(stored==='dark'){html.setAttribute('data-theme','dark')}
   window.toggleTheme=function(){
     const cur=html.getAttribute('data-theme');
-    const next=(!cur||cur==='dark')?'light':'dark';
+    const light=cur==='light'||(!cur&&matchMedia('(prefers-color-scheme: light)').matches);
+    const next=light?'dark':'light';
     html.setAttribute('data-theme',next);
     localStorage.setItem('codepapr-theme',next);
   };

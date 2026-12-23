@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>工具全景 · CodePapr</title>
+<meta name="description" content="CodePapr 0.1.3 按模式和配置提供工具。查看 Agent 如何定位代码、搜索网页、操作桌面窗口，以及何时会调用外部媒体服务。">
 <link rel="icon" href="data:image/svg+xml,%3Csvg viewBox='0 0 1024 1024' xmlns='http://www.w3.org/2000/svg'%3E%3Cdefs%3E%3ClinearGradient id='a' x1='320' y1='280' x2='720' y2='780'%3E%3Cstop stop-color='%23D9673E'/%3E%3Cstop offset='1' stop-color='%23B84E2A'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M280 170c0-22.1 17.9-40 40-40h292l132 132v552c0 22.1-17.9 40-40 40H320c-22.1 0-40-17.9-40-40V170Z' fill='%23FFF8EF'/%3E%3Cpath d='M612 130 744 262H642c-16.6 0-30-13.4-30-30V130Z' fill='%23F0D5B2'/%3E%3Cpath d='M392 350h244' stroke='url(%23a)' stroke-width='40' stroke-linecap='round'/%3E%3Cpath d='M392 450h156' stroke='url(%23a)' stroke-width='40' stroke-linecap='round' opacity='.86'/%3E%3Cpath d='m432 592-80 80 80 80' stroke='url(%23a)' stroke-width='42' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='m592 592 80 80-80 80' stroke='url(%23a)' stroke-width='42' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M540 560 484 784' stroke='url(%23a)' stroke-width='42' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -261,7 +262,7 @@
   <div class="container">
     <div class="section-label"><span class="dot"></span> TOOL SURFACE · LSP / AST 架构</div>
     <h1>工具全景 · <span class="gradient">两层分发架构 × 语言智能</span></h1>
-    <p>CodePapr 面向 Agent 暴露 <strong>25 个合并工具</strong>，底层路由至 <strong>61 个细粒度执行引擎</strong>。代码智能深度融合 <strong>LSP 语义分析与 AST 语法树</strong>，提供自动降级容灾、写前语法预检与写后诊断反馈，兼顾大模型调用的简洁性与本地执行的确定性。</p>
+    <p>CodePapr 0.1.3 按模式和配置提供工具。查看 Agent 如何定位代码、搜索网页、操作桌面窗口，以及何时会调用外部媒体服务。</p>
     <div class="legend">
       <span class="lg"><i style="background:var(--green)"></i>LSP 接入</span>
       <span class="lg"><i style="background:var(--amber)"></i>AST 接入</span>
@@ -270,8 +271,8 @@
       <span class="lg"><i style="background:var(--violet)"></i>多模态/推理</span>
     </div>
     <div class="stats">
-      <div class="stat-card"><div class="num n-green">25</div><div class="cap">LLM 暴露合并工具<br>graph 专属子代理</div></div>
-      <div class="stat-card"><div class="num n-accent">61</div><div class="cap">底层细粒度实现<br>workspace / shell / browser</div></div>
+      <div class="stat-card"><div class="num n-green">4</div><div class="cap">工作模式<br>Ask / Plan / Agent / App</div></div>
+      <div class="stat-card"><div class="num n-accent">3</div><div class="cap">内置可委派子代理<br>Explore / Scout / Mentor</div></div>
       <div class="stat-card"><div class="num n-amber">15</div><div class="cap">原生 LSP 语言<br>Rust 后端驱动</div></div>
       <div class="stat-card"><div class="num n-violet">17</div><div class="cap">AST 语法支持<br>tree-sitter 引擎</div></div>
       <div class="stat-card"><div class="num n-teal">11</div><div class="cap">Regex 兜底语言</div></div>
@@ -471,8 +472,8 @@
         <div class="tierhead">
           <div class="idx">05</div>
           <div class="tt">
-            <h3>网络与浏览器 <span>Web &amp; Browser</span></h3>
-            <div class="tags"><span class="tag">webfetch / websearch / browser</span></div>
+            <h3>联网与桌面工具 <span>Web &amp; Desktop</span></h3>
+            <div class="tags"><span class="tag">webfetch / websearch / browser / computer_use / media</span></div>
           </div>
           <div class="hz"><b>内置浏览器</b>支持 DOM 交互与页面截图</div>
         </div>
@@ -483,7 +484,7 @@
             <div class="name">webfetch / websearch <small>网页抓取与搜索</small><span class="cchip c-text">网络请求</span><span class="exp"></span></div>
           </div>
           <div class="desc"><b>webfetch</b>：抓取网页正文并转换为清洗后的 Markdown 文本；传 <code>save: true</code> 可将原始资源或二进制文件下载至 <code>.CodePapr/downloads/</code>。<b>websearch</b>：接入聚合搜索引擎提供实时技术检索。</div>
-          <div class="more"><div class="mbox"><code>webfetch</code> 路由至 <code>web_fetch_url</code> 或 <code>web_download_file</code>；<code>websearch</code> 直接通过后端 SearXNG 引擎发起并发检索。</div></div>
+          <div class="more"><div class="mbox">SearXNG 返回空结果且报告上游故障时，按原筛选条件重试一次。仍无结果时使用内置搜索。 <a href="tutorial.html#web-search">SearXNG</a></div></div>
         </div>
 
         <div class="item">
@@ -493,6 +494,22 @@
           </div>
           <div class="desc">桌面端内置沙箱浏览器交互：<code>open</code>、<code>navigate</code>、<code>reload</code>、<code>close</code>、<code>click</code>、<code>type</code>、<code>read</code>（读取 DOM 结构）、<code>screenshot</code>（页面截图）、<code>get</code>（获取状态）。</div>
           <div class="more"><div class="mbox">基于 Tauri 内嵌 Webview 实现，支持选择器点击、表单输入与实时页面截屏，服务于 Web 页面自动化调试与视觉验证。</div></div>
+        </div>
+        <div class="item">
+          <div class="row">
+            <div class="addr">WIN</div>
+            <div class="name">computer_use <small>按窗口授权</small><span class="cchip c-text">Agent</span><span class="exp"></span></div>
+          </div>
+          <div class="desc">在桌面 Agent 中指定应用，核对授权提示中的目标窗口，再允许读取或操作。</div>
+          <div class="more"><div class="mbox">切换会话后可能需要重新授权。 <a href="tutorial.html#desktop-tools">查看教程</a></div></div>
+        </div>
+        <div class="item">
+          <div class="row">
+            <div class="addr">AV</div>
+            <div class="name">media <small>图片与音频</small><span class="cchip c-text">Agent</span><span class="exp"></span></div>
+          </div>
+          <div class="desc">支持生图、转写项目内音频和朗读文本。需要官方 OpenAI 配置，极简工具模式下不可用。</div>
+          <div class="more"><div class="mbox">转写会把指定录音发送给 OpenAI。 <a href="tutorial.html#desktop-tools">查看教程</a></div></div>
         </div>
       </section>
 
@@ -635,9 +652,9 @@
       <div class="railcard reveal">
         <h4>两层分发架构</h4>
         <ul class="wire">
-          <li class="wnode"><b>LLM 视图</b> 25 个合并工具<span class="wtag">简洁抽象，降低决策成本</span></li>
+          <li class="wnode"><b>LLM 视图</b> 按模式提供工具<span class="wtag">简洁抽象，降低决策成本</span></li>
           <li class="wnode"><b>分发路由器</b> 参数重映射<span class="wtag">registerSharedWorkspaceTools</span></li>
-          <li class="wnode"><b>细粒度实现</b> 61 个底层 Handler<span class="wtag">workspaceTools 状态管理</span></li>
+          <li class="wnode"><b>细粒度实现</b> 底层处理器<span class="wtag">workspaceTools 状态管理</span></li>
           <li class="wnode"><b>Tauri 命令</b> 瘦客户端<span class="wtag">host.rs 发起 JSON-RPC 请求</span></li>
           <li class="wnode"><b>codepapr-server</b> JSON-RPC 宿主<span class="wtag">handler.rs 路由 159 个方法</span></li>
           <li class="wnode"><b>codepapr-core</b> 领域库子系统<span class="wtag">symbol_provider LSP / AST 降级引擎</span></li>
@@ -695,7 +712,7 @@
 
 <footer>
   <div class="container">
-    CodePapr 工具全景架构 · 25 个大模型暴露工具 → 61 个细粒度底层 Handler → Tauri 命令 → JSON-RPC → codepapr-server → codepapr-core。全链路覆盖 LSP 语义、AST 语法树与正则兜底，提供确定性与安全保障。
+    CodePapr v0.1.3 · 本地宿主调用链 · Tauri → JSON-RPC → codepapr-server → codepapr-core
   </div>
 </footer>
 
@@ -707,7 +724,8 @@
   else if(stored==='dark'){html.setAttribute('data-theme','dark')}
   window.toggleTheme=function(){
     const cur=html.getAttribute('data-theme');
-    const next=(!cur||cur==='dark')?'light':'dark';
+    const light=cur==='light'||(!cur&&matchMedia('(prefers-color-scheme: light)').matches);
+    const next=light?'dark':'light';
     html.setAttribute('data-theme',next);
     localStorage.setItem('codepapr-theme',next);
   };

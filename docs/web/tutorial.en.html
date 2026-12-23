@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CodePapr Tutorial — Local Coding Agent Workbench</title>
+<meta name="description" content="Install CodePapr, connect a model and make your first edit. Learn how to configure search, desktop controls and character activity.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg viewBox='0 0 1024 1024' xmlns='http://www.w3.org/2000/svg'%3E%3Cdefs%3E%3ClinearGradient id='a' x1='320' y1='280' x2='720' y2='780'%3E%3Cstop stop-color='%23D9673E'/%3E%3Cstop offset='1' stop-color='%23B84E2A'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M280 170c0-22.1 17.9-40 40-40h292l132 132v552c0 22.1-17.9 40-40 40H320c-22.1 0-40-17.9-40-40V170Z' fill='%23FFF8EF'/%3E%3Cpath d='M612 130 744 262H642c-16.6 0-30-13.4-30-30V130Z' fill='%23F0D5B2'/%3E%3Cpath d='M392 350h244' stroke='url(%23a)' stroke-width='40' stroke-linecap='round'/%3E%3Cpath d='M392 450h156' stroke='url(%23a)' stroke-width='40' stroke-linecap='round' opacity='.86'/%3E%3Cpath d='m432 592-80 80 80 80' stroke='url(%23a)' stroke-width='42' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='m592 592 80 80-80 80' stroke='url(%23a)' stroke-width='42' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M540 560 484 784' stroke='url(%23a)' stroke-width='42' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -256,27 +257,23 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
 /* Comparison table highlight */
 .highlight-cell{color:var(--green)!important;font-weight:500}
 
-  .modal-overlay{position:fixed;inset:0;z-index:200;background:rgba(0,0,0,0.6);backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;opacity:0;pointer-events:none;transition:opacity 0.3s var(--easing)}
-  .modal-overlay.open{opacity:1;pointer-events:auto}
-  .modal-card{background:var(--bg-card);border:1px solid var(--border);border-radius:var(--radius);padding:48px 40px;text-align:center;max-width:420px;width:90%;transform:translateY(20px) scale(0.96);transition:transform 0.35s var(--easing);box-shadow:0 24px 80px rgba(0,0,0,0.6)}
-  [data-theme="light"] .modal-card{box-shadow:0 16px 60px rgba(0,0,0,0.1)}
-  @media (prefers-color-scheme: light){:root:not([data-theme="dark"]) .modal-card{box-shadow:0 16px 60px rgba(0,0,0,0.1)}}
-  .modal-overlay.open .modal-card{transform:translateY(0) scale(1)}
-  .modal-icon{display:inline-flex;width:56px;height:56px;border-radius:50%;align-items:center;justify-content:center;margin-bottom:20px;font-size:1.5rem;background:linear-gradient(135deg,var(--accent-glow),rgba(99,102,241,0.05))}
-  .modal-card h2{font-size:1.3rem;font-weight:700;color:var(--foreground);margin-bottom:10px;letter-spacing:-0.01em}
-  .modal-card p{font-size:0.9rem;color:var(--foreground-muted);line-height:1.65;margin-bottom:24px}
-  .modal-close{display:inline-block;padding:10px 28px;border-radius:var(--radius-xs);background:var(--accent);color:#fff;font-size:0.88rem;font-weight:600;cursor:pointer;border:none;transition:all 0.2s;font-family:var(--font-sans)}
-  .modal-close:hover{box-shadow:0 4px 20px var(--accent-glow);transform:translateY(-1px)}
 
 
 .mobile-nav-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px;padding-top:16px;border-top:1px solid var(--border);align-items:center}
-.mobile-nav-actions a,.mobile-nav-actions button.mobile-cta{
+.mobile-nav-actions a,.mobile-nav-actions a.mobile-cta{
   color:var(--foreground-muted);text-decoration:none;font-size:0.85rem;padding:8px 12px;border:1px solid var(--border);
   border-radius:var(--radius-xs);background:var(--surface);cursor:pointer;font-family:var(--font-sans)
 }
-.mobile-nav-actions a:hover,.mobile-nav-actions button.mobile-cta:hover{color:var(--foreground);border-color:var(--border-hover)}
-.mobile-nav-actions button.mobile-cta{background:var(--accent);color:#fff;border-color:transparent;font-weight:600}
+.mobile-nav-actions a:hover,.mobile-nav-actions a.mobile-cta:hover{color:var(--foreground);border-color:var(--border-hover)}
+.mobile-nav-actions a.mobile-cta{background:var(--accent);color:#fff;border-color:transparent;font-weight:600}
 
+.content pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.content{overflow-wrap:anywhere}
+.content table{display:block;overflow-x:auto;overflow-wrap:normal}
+.content table code{overflow-wrap:anywhere}
+@media(max-width:600px){.content table{font-size:.8rem}.content td,.content th{min-width:100px}.content tbody td:last-child{min-width:170px}}
+.section,.content h3[id]{scroll-margin-top:80px}
+.sidebar-footer{flex-wrap:wrap}
 </style>
 <script>
 (function(){
@@ -286,7 +283,7 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
   var lang = (navigator.language || '').toLowerCase();
   if (lang.startsWith('zh')) {
     localStorage.setItem(LANG_KEY, 'zh');
-    location.replace('tutorial.html');
+    location.replace('tutorial.html' + location.search + location.hash);
   }
 })();
 </script>
@@ -305,12 +302,13 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
       <a href="#" class="sidebar-logo" onclick="scrollToSection('intro')">
         <span class="l-icon"><svg viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="sip" x1="164" y1="120" x2="876" y2="940"><stop stop-color="#FFF1E0"/><stop offset=".52" stop-color="#F6C58B"/><stop offset="1" stop-color="#E79057"/></linearGradient><linearGradient id="sip2" x1="230" y1="160" x2="790" y2="860"><stop stop-color="#FFF8EF"/><stop offset="1" stop-color="#F3E5D0"/></linearGradient><linearGradient id="sip3" x1="320" y1="280" x2="720" y2="780"><stop stop-color="#D9673E"/><stop offset="1" stop-color="#B84E2A"/></linearGradient></defs><rect x="96" y="96" width="832" height="832" rx="208" fill="url(#sip)"/><rect x="96" y="96" width="832" height="832" rx="208" stroke="#FFF7EF" stroke-opacity=".52" stroke-width="12"/><path d="M280 170c0-22.1 17.9-40 40-40h292l132 132v552c0 22.1-17.9 40-40 40H320c-22.1 0-40-17.9-40-40V170Z" fill="url(#sip2)"/><path d="M612 130 744 262H642c-16.6 0-30-13.4-30-30V130Z" fill="#F0D5B2"/><path d="M392 350h244" stroke="url(#sip3)" stroke-width="40" stroke-linecap="round"/><path d="M392 450h156" stroke="url(#sip3)" stroke-width="40" stroke-linecap="round" opacity=".86"/><path d="m432 592-80 80 80 80" stroke="url(#sip3)" stroke-width="42" stroke-linecap="round" stroke-linejoin="round"/><path d="m592 592 80 80-80 80" stroke="url(#sip3)" stroke-width="42" stroke-linecap="round" stroke-linejoin="round"/><path d="M540 560 484 784" stroke="url(#sip3)" stroke-width="42" stroke-linecap="round"/></svg></span> CodePapr Tutorial
       </a>
-      <div class="sidebar-version">v0.1.0</div>
+      <div class="sidebar-version">v0.1.3</div>
     </div>
     <nav class="sidebar-nav">
       <div class="nav-section">
         <div class="nav-section-title">Getting Started</div>
-        <a class="nav-item active" onclick="scrollToSection('intro')"><span class="dot"></span>Introduction</a>
+        <a class="nav-item" onclick="scrollToSection('updates')"><span class="dot"></span>What’s new</a>
+        <a class="nav-item" onclick="scrollToSection('intro')"><span class="dot"></span>Introduction</a>
         <a class="nav-item" onclick="scrollToSection('install')"><span class="dot"></span>Installation &amp; Environment Setup</a>
         <a class="nav-item" onclick="scrollToSection('api-setup')"><span class="dot"></span>API Setup &amp; Model Configuration</a>
         <a class="nav-item" onclick="scrollToSection('first-use')"><span class="dot"></span>First Use</a>
@@ -355,7 +353,7 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
         <svg class="icon-sun" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
         <svg class="icon-moon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
       </button>
-      <a href="#" onclick="showComingSoon(event)">Coming Soon</a>
+      <a href="https://github.com/mmrqwe/CodePapr/releases/tag/v0.1.3">Release</a>
     </div>
   </aside>
 
@@ -372,6 +370,7 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
       </button>
     </div>
     <div class="mobile-nav" id="mobileNav">
+        <a class="nav-item" onclick="mobileNavTo('updates')">What’s new</a>
       <a class="nav-item" onclick="mobileNavTo('intro')">Introduction</a>
       <a class="nav-item" onclick="mobileNavTo('install')">Installation &amp; Environment Setup</a>
       <a class="nav-item" onclick="mobileNavTo('api-setup')">API Setup &amp; Model Configuration</a>
@@ -400,24 +399,36 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
       <div class="mobile-nav-actions">
         <a href="index.en.html">← Home</a>
         <a href="tutorial.html" onclick="localStorage.setItem('codepapr-lang','zh')">中</a>
-        <button type="button" class="mobile-cta" onclick="showComingSoon(event)">Coming Soon</button>
+        <a class="mobile-cta" href="https://github.com/mmrqwe/CodePapr/releases/tag/v0.1.3">Release</a>
       </div>
 </div>
 
     <!-- Tutorial Hero -->
     <div class="tutorial-hero">
       <div class="badge-group">
-        <span class="badge badge-agent">v0.1.0</span>
+        <span class="badge badge-agent">v0.1.3</span>
         <span class="badge badge-note">macOS + Windows</span>
         <span class="badge badge-ask">Tauri Desktop</span>
         <a href="index.en.html" style="font-size:0.78rem;color:var(--accent);text-decoration:none;margin-left:4px">← Home</a>
         <a href="tutorial.html" style="font-size:0.78rem;color:var(--accent);text-decoration:none;margin-left:4px;font-weight:600" onclick="localStorage.setItem('codepapr-lang','zh')">中</a>
       </div>
       <h1><span class="gradient">CodePapr Tutorial</span></h1>
-      <p>Local coding agent workbench: read the project, edit files, run commands, preview results — with byte-level optimization for the LLM prefix cache.</p>
+      <p>Install CodePapr, connect a model and make your first edit. Learn how to configure search, desktop controls and character activity.</p>
     </div>
 
-    <!-- 1. Intro -->
+    <section class="section" id="updates">
+      <div class="section-header"><h2>Get started with 0.1.3</h2></div>
+      <div class="content">
+        <p>Start with <a href="#install">installation</a>, then follow the <a href="#first-use">guided example</a> to explore a project and verify an edit.</p>
+        <ul>
+          <li><a href="#web-search">Web search</a> retries an empty response once when upstream engines fail, keeping your filters.</li>
+          <li>The Windows installer includes language tools and skips Java language server workspace caches and logs.</li>
+          <li>SQLite can store project snapshots larger than 20 MB. Preview affected files before you <a href="#restore">restore a chat</a>.</li>
+        </ul>
+        <p>Quick links &nbsp; <a href="#desktop-tools">Desktop and media</a> · <a href="#character-background-activity">Character activity</a> · <a href="#cli-host">CLI</a></p>
+      </div>
+    </section>
+
     <section class="section" id="intro">
       <div class="section-header"><h2>CodePapr Introduction</h2></div>
       <div class="content">
@@ -443,7 +454,17 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
     <section class="section" id="install">
       <div class="section-header"><h2>Installation &amp; Environment Setup</h2></div>
       <div class="content">
-        <h3>Requirements</h3>
+        <h3>Windows x64 · Desktop installer</h3>
+        <ol>
+          <li><a href="https://github.com/mmrqwe/CodePapr/releases/download/v0.1.3/CodePapr_0.1.3_x64_zh-CN.msi">Download the CodePapr 0.1.3 installer (Simplified Chinese)</a> (MSI · 855 MiB) </li>
+          <li>This MSI is unsigned. Open PowerShell in the download folder and compare the result below with the SHA-256 on the <a href="https://github.com/mmrqwe/CodePapr/releases/tag/v0.1.3">release page</a>. Stop if they differ.</li>
+        </ol>
+        <pre><code>(Get-FileHash .\CodePapr_0.1.3_x64_zh-CN.msi -Algorithm SHA256).Hash</code></pre>
+        <p class="checksum"><code>9287083493e0a8b4cecd064e5269e0a867a232fc940dfe419a94ca15289a4389</code></p>
+        <p>After verification, run the MSI. Setup needs internet access if WebView2 is missing. Open CodePapr and skip to <a href="#first-use">your first task</a>.</p>
+
+        <h3 id="source-build">Build from source · macOS and Windows</h3>
+        <p>These prerequisites apply to source builds. On macOS, follow these steps on Apple Silicon.</p>
         <table>
           <thead><tr><th>Component</th><th>Minimum Version</th><th>Purpose</th></tr></thead>
           <tbody>
@@ -459,7 +480,8 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
         </div>
 
         <h3>Standard Installation</h3>
-        <pre><code><span class="hl-comment"># After cloning the repository</span>
+        <pre><code>git clone --branch v0.1.3 https://github.com/mmrqwe/CodePapr.git
+cd CodePapr
 <span class="hl-keyword">npm</span> install
 <span class="hl-keyword">npm</span> run build</code></pre>
         <p>The desktop build (<code>cargo check</code> / <code>npm run debug</code> / <code>release</code> / <code>publish</code>) pulls tree-sitter and language grammars from crates.io; it no longer depends on <code>.cargo-vendor/*</code> submodules. <code>npm run build</code> already compiles the <code>codepapr-server</code> host, leaving a usable host binary on disk; when the desktop starts, it launches that binary as a Tauri <code>externalBin</code> sidecar.</p>
@@ -476,7 +498,7 @@ hr{border:none;border-top:1px solid var(--border);margin:40px 0}
             <tr><td>Windows</td><td>x64</td><td>Supported (outputs .msi installer)</td></tr>
           </tbody>
         </table>
-        <p>Both platforms share the same Rust backend and frontend codebase; the release pipeline outputs dmg/msi installers simultaneously.</p>
+        <p>Run <code>npm run publish</code> on the target platform. Find its installer in <code>Release/</code>.</p>
 
         <h3>External Dependencies</h3>
         <p>Depending on your operations, you may also need:</p>
@@ -583,26 +605,21 @@ https://api.deepseek.com/v1</code></pre>
     <section class="section" id="first-use">
       <div class="section-header"><h2>First Use</h2></div>
       <div class="content">
-        <h3>Three Steps to Start</h3>
+        <h3>Exercise · Document a verification command</h3>
+        <p>Choose a provider and model and enter your API key in <a href="#api-setup">Settings</a>. Open a practice project with a README, a <code>package.json</code> and a test script. Save any pending work.</p>
         <ol>
-          <li>API key, provider, model in settings</li>
-          <li>Pick a project folder</li>
-          <li>Ask / Plan / Agent / App</li>
+          <li><strong>Ask</strong> · Inspect the project.</li>
         </ol>
-
-        <h3>Shortest Path</h3>
-        <pre><code><span class="hl-keyword">npm</span> install
-<span class="hl-keyword">npm</span> run build
-<span class="hl-keyword">npm</span> run debug</code></pre>
-
-        <h3>First Use Workflow</h3>
-        <ol>
-          <li>Open settings, fill in provider, model, and API key</li>
-          <li>Select a project folder</li>
-          <li>Choose the current task mode among Ask, Plan, Agent, and App</li>
-          <li>Enter a task description and let the agent execute or analyze</li>
-          <li>Review results in the file tree, editor, Git, and preview panels</li>
-        </ol>
+        <pre><code>Read the README and package.json. Which command runs tests? Cite the script and leave files unchanged.</code></pre>
+        <ol start="2"><li><strong>Plan</strong> · Define the scope.</li></ol>
+        <pre><code>Find where to document the test command in the README. Check any existing instructions and suggest how to verify them.</code></pre>
+        <ol start="3"><li><strong>Agent</strong> · Review the command, then run it.</li></ol>
+        <pre><code>Update only the README if needed. Run the agreed test command and report the exit code and diff. Explain any failure before making further changes.</code></pre>
+        <div class="callout success">Check the Git diff. Correct instructions should remain unchanged. Otherwise only the README should differ. Exit code 0 means the test command succeeded.</div>
+        <h3 id="cli-host">Check the local host with the CLI</h3>
+        <p>After <a href="#source-build">source setup</a>, run these commands from the CodePapr repository root. Without <code>--server</code>, the CLI starts a host over stdio.</p>
+        <pre><code>cargo run -p codepapr-cli -- ping
+cargo run -p codepapr-cli -- doctor</code></pre>
 
         <div class="callout success">
           <strong>Auto-recovery:</strong> The desktop app remembers your last opened project directory and automatically restores that project and its project-level chat history on next launch. You will only see an empty workspace if the project path is invalid or you open a different directory.
@@ -827,7 +844,7 @@ After the change, at least run verification for the affected scope; if no narrow
           <li><strong>Auto-init:</strong> If the workspace doesn't have a Git repo yet, the panel can initialize one via built-in libgit2 (no system git required)</li>
         </ul>
 
-        <h3>Conversation Reset (Shadow Git Snapshot)</h3>
+        <h3 id="restore">Conversation Reset (Shadow Git Snapshot)</h3>
         <p><strong>Before</strong> each user message, CodePapr captures a code snapshot via its own internal Shadow Git repo at <code>.CodePapr/git/</code> (powered by <code>libgit2</code> — <strong>no system Git CLI required</strong>):</p>
         <ul>
           <li><strong>IgnoreResolver</strong> scans the workspace file tree, respecting <code>.gitignore</code> and auto-excluding <code>node_modules/</code>, <code>dist/</code>, <code>.next/</code>, large files (&gt;100MB), etc.</li>
@@ -850,8 +867,8 @@ After the change, at least run verification for the affected scope; if no narrow
       <div class="content">
         <p>The Agent registers a <strong>comprehensive toolset</strong> covering file operations, ProjectGraph analysis, Git, preview, browser, Shell, LSP, and all local development scenarios. Below are the key tools grouped by capability.</p>
 
-        <h3>graph — Core Project Understanding</h3>
-        <p>A unified project semantic graph tool that selects operations via the <code>action</code> parameter. Simultaneously returns a directory tree, code structure skeleton, and file/symbol relationship graph, serving as the foundation for all symbol lookup, dependency analysis, and impact analysis.</p>
+        <h3>graph · Explore</h3>
+        <p>Ask the agent to delegate cross-file dependency analysis to Explore. Explore can inspect symbol relationships with <code>graph</code>. The main agent can navigate with <code>list</code> and <code>lsp</code>.</p>
         <table>
           <thead><tr><th>Tool / Action</th><th>Capability</th></tr></thead>
           <tbody>
@@ -936,7 +953,7 @@ After the change, at least run verification for the affected scope; if no narrow
           </tbody>
         </table>
 
-        <h3>Web Tools</h3>
+        <h3 id="web-search">Web search and SearXNG</h3>
         <table>
           <thead><tr><th>Tool</th><th>Capability</th></tr></thead>
           <tbody>
@@ -944,6 +961,17 @@ After the change, at least run verification for the affected scope; if no narrow
             <tr><td><code>webfetch</code></td><td>Read web page content, auto-extracting body text and converting to plain text; <code>save: true</code> downloads raw content to the project and returns the path</td></tr>
           </tbody>
         </table>
+
+        <ol>
+          <li>Open Settings → Search and enter your SearXNG base URL, such as <code>http://localhost:8080</code>. Omit <code>/search</code>.</li>
+          <li>Select <strong>Test Connection</strong>. Once connected, enable SearXNG, choose any category, time and language filters, then save.</li>
+          <li>Try “Find the latest stable Rust release announcement and link to the official source.” Open the link in your default browser to check it.</li>
+        </ol>
+        <div class="callout">If the connection test reports upstream failures, check the engines on your instance. An empty response with engine errors triggers one retry with the original filters. If that still returns nothing, built-in search takes over without category, time or language filters.</div>
+        <h3 id="desktop-tools">Desktop windows and media</h3>
+        <p>Open an app on Windows or macOS. In Agent mode, try “Read the current Notepad window and summarize the text without editing it.” Check the target in the permission prompt before granting access. Check again if a new session requests access.</p>
+        <p>For image generation, transcription or speech, open a project in the desktop Agent and configure an OpenAI profile with an API key at <code>https://api.openai.com/v1</code>. The minimal tool profile omits <code>media</code>.</p>
+        <p>For example, place a recording you can share in the project and ask “Transcribe <code>audio/demo.mp3</code> and list three key points.” The audio is sent to OpenAI. Generated images and speech appear in chat.</p>
 
         <h3>Other Tools</h3>
         <table>
@@ -964,7 +992,7 @@ After the change, at least run verification for the affected scope; if no narrow
         <p>A single <code>read</code> / <code>write</code> / <code>edit</code> / <code>patch</code> operation is capped at <strong>20MB</strong>, covering most source code and binary resource files, though large files will significantly increase token consumption.</p>
 
         <div class="callout success">
-          <strong>Tool Design Principle:</strong> The LLM sees simplified "merged tools" (30 total), which delegate to 40+ independent tools under the hood. The Agent can use all tools simultaneously; sub-agents are restricted by <code>tools</code> config allowlists. For code modifications, prefer <code>edit</code>/<code>patch</code> via Search/Replace Diff; use <code>write</code> only for new files. For command execution, use <code>bash</code> uniformly: short commands via <code>bash(command: ...)</code>, long-lived processes via <code>bash(command: ..., background: true)</code>, and manage background processes via <code>bash(action: list/stop)</code>. For web access, use <code>websearch</code> (search) and <code>webfetch</code> (read pages; <code>save: true</code> to download files); opening in the system browser uses <code>bash</code>.
+          Available tools depend on mode, settings and permissions. Subagents have separate allowlists. See the <a href="tool-inventory.en.html">tool inventory</a>.
         </div>
       </div>
     </section>
@@ -1015,7 +1043,12 @@ After the change, at least run verification for the affected scope; if no narrow
         </ol>
 
         <h3 id="character-background-activity" style="scroll-margin-top:72px">Background activity</h3>
-        <p>Open a saved character's <strong>Background activity</strong> tab to opt in. While CodePapr is open, the character uses the configured model and can optionally consult public pages. Expand a journal entry for the objective, actions, sources, model usage, and stop reason. The daily token limit is editable and defaults to 10,000,000.</p>
+        <ol>
+          <li>Open <strong>Background activity</strong> on a saved character. Set a goal such as “Follow the release notes for my open-source project.” Allow public web access if needed.</li>
+          <li>Choose a check interval and a daily token limit (default 10,000,000). Select <strong>Save activity settings</strong>, enable background activity and choose <strong>Run once</strong>.</li>
+          <li>Expand a journal entry to inspect actions, sources, model usage and the stop reason. Review interests in character memory or forget a topic to remove related findings.</li>
+        </ol>
+        <p>Keep CodePapr open. The character decides whether to act at each interval. Model calls consume your allowance. The character can share findings when its linked chat is active and idle.</p>
 
         <h3>Importing Character Cards (CCv3 / SillyTavern Compatible)</h3>
         <p>CodePapr is compatible with the chara-card-v3 specification and can import characters from other tools:</p>
@@ -1748,7 +1781,7 @@ window.papr.events.<span class="hl-func">on</span>(<span class="hl-string">'card
       <div class="content">
         <h3>What is MCP</h3>
         <p>The <strong>Model Context Protocol</strong> (MCP) is an open protocol that allows Agents to extend their capabilities through external tool servers. CodePapr includes a built-in MCP host that can connect to multiple MCP servers simultaneously, exposing external tools to the main Agent for invocation.</p>
-        <p>Each MCP tool is registered in the form <code>mcp__&lt;serverId&gt;__&lt;toolName&gt;</code>, appearing alongside the 30 built-in tools in the ToolRegistry.</p>
+        <p>Each MCP tool is registered in the form <code>mcp__&lt;serverId&gt;__&lt;toolName&gt;</code>, appearing alongside the built-in tools in the ToolRegistry.</p>
 
         <h3>Three Transport Modes</h3>
         <table>
@@ -1804,7 +1837,7 @@ stdio
 <span class="hl-comment"># Environment variables (one KEY=value per line)</span>
 <span class="hl-keyword">env:</span>
 HTTP_PROXY=http://127.0.0.1:7890
-USER_AGENT=CodePapr/0.1.0
+USER_AGENT=CodePapr/0.1.3
 
 <span class="hl-comment"># Tool filtering</span>
 <span class="hl-keyword">allowedTools:</span> duckduckgo_web_search</code></pre>
@@ -2258,7 +2291,7 @@ First locate the statistics aggregation logic, then make a minimal fix, and fina
 
     <hr>
     <p style="color:var(--foreground-dim);font-size:0.8rem;text-align:center;padding:20px 0">
-      CodePapr v0.1.0 · This tutorial is based on the project source code and documentation · Content is continuously updated
+      CodePapr v0.1.3 · This tutorial is based on the project source code and documentation · Content is continuously updated
     </p>
   </main>
 </div>
@@ -2342,32 +2375,13 @@ updateActiveNav();
   else if(stored==='dark'){html.setAttribute('data-theme','dark')}
   window.toggleTheme=function(){
     const cur=html.getAttribute('data-theme');
-    const next=(!cur||cur==='dark')?'light':'dark';
+    const light=cur==='light'||(!cur&&matchMedia('(prefers-color-scheme: light)').matches);
+    const next=light?'dark':'light';
     html.setAttribute('data-theme',next);
     localStorage.setItem('codepapr-theme',next);
   };
 })();
-
-  window.showComingSoon=function(e){
-    e&&e.preventDefault();
-    document.getElementById('comingSoonModal').classList.add('open');
-  };
-  window.closeComingSoon=function(e){
-    if(e&&e.target!==e.currentTarget)return;
-    document.getElementById('comingSoonModal').classList.remove('open');
-  };
-  document.addEventListener('keydown',function(e){if(e.key==='Escape')closeComingSoon()});
-
 </script>
-
-<div class="modal-overlay" id="comingSoonModal" onclick="closeComingSoon(event)">
-  <div class="modal-card" onclick="event.stopPropagation()">
-    <div class="modal-icon">🚀</div>
-    <h2>Coming Soon</h2>
-    <p>CodePapr is being actively refined and will be officially released soon. Thank you for your interest!</p>
-    <button class="modal-close" onclick="closeComingSoon()">Got it</button>
-  </div>
-</div>
 
 </body>
 </html>

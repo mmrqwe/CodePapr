@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en" class="scroll-smooth">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Host–Client Architecture · CodePapr</title>
+<meta name="description" content="The desktop app and CLI call codepapr-server over JSON-RPC. Follow a file read and locate settings, chat history and project memory.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg viewBox='0 0 1024 1024' xmlns='http://www.w3.org/2000/svg'%3E%3Cdefs%3E%3ClinearGradient id='a' x1='320' y1='280' x2='720' y2='780'%3E%3Cstop stop-color='%23D9673E'/%3E%3Cstop offset='1' stop-color='%23B84E2A'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M280 170c0-22.1 17.9-40 40-40h292l132 132v552c0 22.1-17.9 40-40 40H320c-22.1 0-40-17.9-40-40V170Z' fill='%23FFF8EF'/%3E%3Cpath d='M612 130 744 262H642c-16.6 0-30-13.4-30-30V130Z' fill='%23F0D5B2'/%3E%3Cpath d='M392 350h244' stroke='url(%23a)' stroke-width='40' stroke-linecap='round'/%3E%3Cpath d='M392 450h156' stroke='url(%23a)' stroke-width='40' stroke-linecap='round' opacity='.86'/%3E%3Cpath d='m432 592-80 80 80 80' stroke='url(%23a)' stroke-width='42' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='m592 592 80 80-80 80' stroke='url(%23a)' stroke-width='42' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M540 560 484 784' stroke='url(%23a)' stroke-width='42' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*::before,*::after{animation-duration:0.01ms!important;transition-duration:0.01ms!important}}
+  :root{
+    --bg-deep:#06070a;--bg-base:#0a0c12;--bg-elevated:#0f121a;--bg-card:rgba(15,18,26,0.8);
+    --surface:rgba(255,255,255,0.04);--surface-hover:rgba(255,255,255,0.06);
+    --border:rgba(255,255,255,0.07);--border-hover:rgba(99,102,241,0.25);
+    --foreground:#edeff5;--foreground-muted:#8b90a0;--foreground-dim:#5c6170;
+    --accent:#6366f1;--accent-glow:rgba(99,102,241,0.18);--accent-soft:rgba(99,102,241,0.09);
+    --green:#22c55e;--green-glow:rgba(34,197,94,0.15);--amber:#f59e0b;--orange:#d9673e;
+    --radius:16px;--radius-sm:10px;--radius-xs:6px;
+    --font-mono:'JetBrains Mono','Cascadia Code','SF Mono',monospace;
+    --font-sans:'IBM Plex Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;
+    --easing:cubic-bezier(0.16,1,0.3,1);--texture-opacity:0;
+  }
+  [data-theme="light"]{
+    --bg-deep:#f7f4ef;--bg-base:#fffdf9;--bg-elevated:#f5f0e9;--bg-card:rgba(245,241,236,0.85);
+    --surface:rgba(54,32,17,0.05);--surface-hover:rgba(54,32,17,0.08);
+    --border:rgba(27,18,10,0.08);--border-hover:rgba(217,103,62,0.35);
+    --foreground:#1e1b18;--foreground-muted:#544d44;--foreground-dim:#6e665e;
+    --accent:#d9673e;--accent-glow:rgba(217,103,62,0.15);--accent-soft:rgba(217,103,62,0.1);
+    --green:#15803d;--green-glow:rgba(21,128,61,0.1);--amber:#a56a1d;--orange:#c25a35;
+    --texture-opacity:1;
+  }
+  @media (prefers-color-scheme: light){
+    :root:not([data-theme="dark"]){
+      --bg-deep:#f7f4ef;--bg-base:#fffdf9;--bg-elevated:#f5f0e9;--bg-card:rgba(245,241,236,0.85);
+      --surface:rgba(54,32,17,0.05);--surface-hover:rgba(54,32,17,0.08);
+      --border:rgba(27,18,10,0.08);--border-hover:rgba(217,103,62,0.35);
+      --foreground:#1e1b18;--foreground-muted:#544d44;--foreground-dim:#6e665e;
+      --accent:#d9673e;--accent-glow:rgba(217,103,62,0.15);--accent-soft:rgba(217,103,62,0.1);
+      --green:#15803d;--green-glow:rgba(21,128,61,0.1);--amber:#a56a1d;--orange:#c25a35;
+      --texture-opacity:1;
+    }
+  }
+  body{font-family:var(--font-sans);background:var(--bg-deep);color:var(--foreground);line-height:1.6;overflow-x:hidden;-webkit-font-smoothing:antialiased;transition:background-color 0.4s,color 0.4s}
+  body::after{content:'';position:fixed;inset:0;pointer-events:none;z-index:0;opacity:calc(var(--texture-opacity) * 0.035);background-image:url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");background-size:256px 256px}
+  code{font-family:var(--font-mono);font-size:0.86em;color:var(--accent)}
+  .ambient{position:fixed;inset:0;pointer-events:none;z-index:0;overflow:hidden}
+  .ambient::before{content:'';position:absolute;inset:0;background:radial-gradient(ellipse 80% 60% at 30% 10%,rgba(99,102,241,0.06) 0%,transparent 60%),radial-gradient(ellipse 60% 50% at 70% 85%,rgba(34,197,94,0.04) 0%,transparent 60%)}
+  [data-theme="light"] .ambient::before{background:radial-gradient(ellipse 80% 60% at 30% 10%,rgba(217,103,62,0.06) 0%,transparent 60%),radial-gradient(ellipse 60% 50% at 70% 85%,rgba(21,128,61,0.04) 0%,transparent 60%)}
+  @media (prefers-color-scheme: light){:root:not([data-theme="dark"]) .ambient::before{background:radial-gradient(ellipse 80% 60% at 30% 10%,rgba(217,103,62,0.06) 0%,transparent 60%),radial-gradient(ellipse 60% 50% at 70% 85%,rgba(21,128,61,0.04) 0%,transparent 60%)}}
+  .container{max-width:920px;margin:0 auto;padding:0 32px;position:relative;z-index:1}
+  @media(max-width:768px){.container{padding:0 20px}}
+
+  nav{position:fixed;top:0;left:0;right:0;z-index:100;background:rgba(6,7,10,0.82);backdrop-filter:blur(24px) saturate(180%);border-bottom:1px solid var(--border)}
+  [data-theme="light"] nav{background:rgba(245,241,236,0.88)}
+  @media (prefers-color-scheme: light){:root:not([data-theme="dark"]) nav{background:rgba(245,241,236,0.88)}}
+  nav .container{display:flex;align-items:center;justify-content:space-between;height:64px;max-width:1200px}
+  .logo{display:flex;align-items:center;gap:12px;text-decoration:none;font-weight:700;font-size:1.1rem;color:var(--foreground)}
+  .logo-icon{width:34px;height:34px;flex-shrink:0}
+  .logo-icon svg{width:100%;height:100%}
+  .nav-links{display:flex;gap:28px;list-style:none}
+  .nav-links a{color:var(--foreground-muted);text-decoration:none;font-size:0.875rem;font-weight:500}
+  .nav-links a:hover{color:var(--foreground)}
+  .nav-right{display:flex;align-items:center;gap:6px}
+  .theme-toggle,.lang-toggle{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;border-radius:var(--radius-xs);border:1px solid var(--border);background:var(--surface);color:var(--foreground-muted);cursor:pointer;text-decoration:none;font-size:0.73rem;font-weight:700;font-family:var(--font-mono)}
+  .theme-toggle:hover,.lang-toggle:hover{color:var(--foreground);border-color:var(--border-hover)}
+  .theme-toggle svg{width:17px;height:17px}
+  .theme-toggle .icon-sun{display:none}.theme-toggle .icon-moon{display:block}
+  [data-theme="light"] .theme-toggle .icon-sun{display:block}[data-theme="light"] .theme-toggle .icon-moon{display:none}
+  @media (prefers-color-scheme: light){:root:not([data-theme="dark"]) .theme-toggle .icon-sun{display:block}:root:not([data-theme="dark"]) .theme-toggle .icon-moon{display:none}}
+
+
+  .hero{padding:120px 0 36px}
+  .kicker{display:inline-flex;align-items:center;gap:8px;font-family:var(--font-mono);font-size:0.75rem;color:var(--foreground-dim);letter-spacing:.08em;margin-bottom:16px}
+  .kicker i{width:6px;height:6px;border-radius:50%;background:var(--green)}
+  .hero h1{font-size:clamp(1.9rem,4vw,2.8rem);font-weight:700;letter-spacing:-0.03em;line-height:1.15;margin-bottom:14px}
+  .hero h1 em{font-style:normal;color:var(--accent)}
+  .hero p{color:var(--foreground-muted);font-size:1.05rem;max-width:640px}
+  .hero p strong{color:var(--foreground);font-weight:600}
+
+  .sec{padding:48px 0 8px}
+  .sec h2{font-size:1.35rem;font-weight:700;letter-spacing:-0.02em;margin-bottom:8px}
+  .lead{color:var(--foreground-muted);margin-bottom:22px;max-width:640px}
+
+  .stack{border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;background:var(--bg-card)}
+  .slot{display:grid;grid-template-columns:52px 1fr 168px;gap:12px;align-items:center;padding:16px 20px;border-bottom:1px solid var(--border);border-left:4px solid var(--slot)}
+  .slot:last-child{border-bottom:none}
+  .slot .n{font-family:var(--font-mono);font-weight:700;font-size:0.95rem;color:var(--slot)}
+  .slot h3{font-size:0.98rem;font-weight:600}
+  .slot p{font-size:0.8rem;color:var(--foreground-muted);margin-top:2px}
+  .slot .when{font-family:var(--font-mono);font-size:0.7rem;color:var(--slot);text-align:right;line-height:1.4}
+  @media(max-width:640px){.slot{grid-template-columns:40px 1fr}.slot .when{grid-column:2;text-align:left;margin-top:4px}}
+
+  .layers{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+  @media(max-width:900px){.layers{grid-template-columns:1fr}}
+  .planes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+  @media(max-width:800px){.planes{grid-template-columns:1fr}}
+  .pcard{padding:20px 22px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg-card)}
+  .pcard .k{font-family:var(--font-mono);font-size:0.68rem;letter-spacing:.1em;color:var(--accent);font-weight:700}
+  .pcard h3{font-size:1.05rem;margin:6px 0 8px}
+  .pcard p,.pcard ul{color:var(--foreground-muted);font-size:0.86rem}
+  .pcard ul{margin:0;padding-left:1.1em}
+  .pcard li{margin:4px 0}
+  .pcard li strong{color:var(--foreground);font-weight:600}
+  .ascii{margin:16px 0 0;padding:16px 18px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-elevated);font-family:var(--font-mono);font-size:0.72rem;line-height:1.55;color:var(--foreground-muted);white-space:pre;overflow-x:auto}
+  .layer{padding:20px 22px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg-card);border-top:3px solid var(--c)}
+  .layer .tag{font-family:var(--font-mono);font-size:0.68rem;letter-spacing:.1em;color:var(--c);font-weight:700}
+  .layer h3{font-size:1.05rem;margin:6px 0 10px}
+  .layer ul{margin:0;padding-left:1.1em;color:var(--foreground-muted);font-size:0.86rem}
+  .layer li{margin:4px 0}
+  .layer li strong{color:var(--foreground);font-weight:600}
+
+  .dest{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+  @media(max-width:800px){.dest{grid-template-columns:1fr}}
+  .dcard{padding:20px 22px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg-card)}
+  .dcard .k{font-family:var(--font-mono);font-size:0.68rem;letter-spacing:.1em;color:var(--accent);font-weight:700}
+  .dcard h3{font-size:1.05rem;margin:6px 0 8px}
+  .dcard p{color:var(--foreground-muted);font-size:0.86rem}
+  .dcard .cap{margin-top:10px;font-family:var(--font-mono);font-size:0.72rem;color:var(--foreground-dim)}
+
+  .flow{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0}
+  @media(max-width:800px){.flow{grid-template-columns:1fr}}
+  .step{padding:18px 18px 20px;border:1px solid var(--border);background:var(--bg-card);position:relative}
+  .step:first-child{border-radius:var(--radius) 0 0 var(--radius)}
+  .step:last-child{border-radius:0 var(--radius) var(--radius) 0}
+  @media(max-width:800px){.step:first-child,.step:last-child{border-radius:var(--radius-sm)}}
+  .step + .step{border-left:none}
+  @media(max-width:800px){.step + .step{border-left:1px solid var(--border);border-top:none}}
+  .step .n{font-family:var(--font-mono);font-size:0.72rem;color:var(--accent);font-weight:700}
+  .step h3{font-size:0.95rem;margin:6px 0 6px}
+  .step p{font-size:0.82rem;color:var(--foreground-muted)}
+
+  .clocks{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+  @media(max-width:800px){.clocks{grid-template-columns:1fr}}
+  .clock{padding:20px 22px;border:1px solid var(--border);border-radius:var(--radius);background:var(--bg-card)}
+  .clock h3{font-size:1rem;margin-bottom:8px}
+  .clock p{font-size:0.86rem;color:var(--foreground-muted)}
+
+  .tlist{margin-top:16px;border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;background:var(--bg-card)}
+  .trow{display:grid;grid-template-columns:188px 1fr;gap:12px;padding:14px 20px;border-bottom:1px solid var(--border);align-items:start}
+  .trow:last-child{border-bottom:none}
+  .trow .tn{font-family:var(--font-mono);font-size:0.82rem;color:var(--accent);font-weight:600;word-break:break-all}
+  .trow p{font-size:0.82rem;color:var(--foreground-muted)}
+  @media(max-width:640px){.trow{grid-template-columns:1fr}}
+
+  .note{margin-top:22px;padding:16px 18px;border:1px dashed var(--border);border-radius:var(--radius-sm);color:var(--foreground-muted);font-size:0.88rem}
+  .note strong{color:var(--foreground)}
+
+  footer{border-top:1px solid var(--border);margin-top:56px;padding:28px 0 44px;color:var(--foreground-dim);font-size:0.8rem}
+  footer a{color:var(--foreground-muted)}
+  .reveal{opacity:0;transform:translateY(16px);transition:opacity 0.6s var(--easing),transform 0.6s var(--easing)}
+  .reveal.visible{opacity:1;transform:none}
+
+  .nav-toggle{display:none;align-items:center;justify-content:center;width:36px;height:36px;border-radius:var(--radius-xs);border:1px solid var(--border);background:var(--surface);color:var(--foreground-muted);cursor:pointer;margin-left:8px;flex-shrink:0}
+  .nav-toggle:hover{border-color:var(--border-hover);color:var(--foreground)}
+  .nav-toggle svg{width:18px;height:18px}
+  .nav-toggle .icon-close{display:none}
+  body.nav-open .nav-toggle .icon-open{display:none}
+  body.nav-open .nav-toggle .icon-close{display:block}
+  @media(max-width:768px){
+    .nav-toggle{display:inline-flex}
+    nav .container{flex-wrap:wrap}
+    .nav-links{display:none;order:10;width:100%;flex-direction:column;gap:0;padding:12px 0 8px;border-top:1px solid var(--border);margin-top:8px}
+    body.nav-open .nav-links{display:flex}
+    body.nav-open .nav-links a{display:block;padding:12px 4px;font-size:0.95rem;border-bottom:1px solid var(--border)}
+  }
+
+.sec{scroll-margin-top:80px;overflow-wrap:anywhere}
+</style>
+</head>
+
+<body>
+<div class="ambient"></div>
+
+<nav>
+  <div class="container">
+    <a href="index.en.html" class="logo"><span class="logo-icon"><svg viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="lip" x1="164" y1="120" x2="876" y2="940"><stop stop-color="#FFF1E0"/><stop offset=".52" stop-color="#F6C58B"/><stop offset="1" stop-color="#E79057"/></linearGradient><linearGradient id="lip2" x1="230" y1="160" x2="790" y2="860"><stop stop-color="#FFF8EF"/><stop offset="1" stop-color="#F3E5D0"/></linearGradient><linearGradient id="lip3" x1="320" y1="280" x2="720" y2="780"><stop stop-color="#D9673E"/><stop offset="1" stop-color="#B84E2A"/></linearGradient></defs><rect x="96" y="96" width="832" height="832" rx="208" fill="url(#lip)"/><path d="M280 170c0-22.1 17.9-40 40-40h292l132 132v552c0 22.1-17.9 40-40 40H320c-22.1 0-40-17.9-40-40V170Z" fill="url(#lip2)"/><path d="M612 130 744 262H642c-16.6 0-30-13.4-30-30V130Z" fill="#F0D5B2"/><path d="M392 350h244" stroke="url(#lip3)" stroke-width="40" stroke-linecap="round"/><path d="M392 450h156" stroke="url(#lip3)" stroke-width="40" stroke-linecap="round" opacity=".86"/><path d="m432 592-80 80 80 80" stroke="url(#lip3)" stroke-width="42" stroke-linecap="round" stroke-linejoin="round"/><path d="m592 592 80 80-80 80" stroke="url(#lip3)" stroke-width="42" stroke-linecap="round" stroke-linejoin="round"/><path d="M540 560 484 784" stroke="url(#lip3)" stroke-width="42" stroke-linecap="round"/></svg></span>CodePapr</a>
+    <ul class="nav-links" id="primary-nav">
+      <li><a href="index.en.html">Home</a></li>
+      <li><a href="tutorial.en.html">Tutorial</a></li>
+      <li><a href="#planes">Roles</a></li>
+      <li><a href="#cqe">Protocol</a></li>
+      <li><a href="#clients">Clients</a></li>
+      <li><a href="#state">Storage</a></li>
+      <li><a href="#extend">Source</a></li>
+      <li><a href="#optimize">Troubleshooting</a></li>
+    </ul>
+    <div class="nav-right">
+      <button type="button" class="nav-toggle" aria-label="Open menu" data-label-open="Open menu" data-label-close="Close menu" aria-expanded="false" aria-controls="primary-nav" onclick="toggleMobileNav()">
+      <svg class="icon-open" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      <svg class="icon-close" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+    </button>
+      <button class="theme-toggle" onclick="toggleTheme()" aria-label="Toggle theme">
+        <svg class="icon-sun" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+        <svg class="icon-moon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+      </button>
+      <a href="host-architecture.html" class="lang-toggle" onclick="localStorage.setItem('codepapr-lang','zh')">中</a>
+    </div>
+  </div>
+</nav>
+
+<section class="hero">
+  <div class="container">
+    <div class="kicker"><i></i>CodePapr v0.1.3 · JSON-RPC 2.0</div>
+    <h1>One <em>local host</em> for desktop and CLI</h1>
+    <p>The desktop app and CLI call codepapr-server over JSON-RPC. Follow a file read and locate settings, chat history and project memory.</p>
+  </div>
+</section>
+
+<div class="container">
+  <section class="sec reveal" id="planes">
+    <h2>How a file read works</h2>
+    <div class="tlist">
+      <div class="trow"><div class="tn">01 · Client</div><p>When you select a file, React requests its contents through Tauri. CLI file commands can reach the same host.</p></div>
+      <div class="trow"><div class="tn">02 · Server</div><p><code>codepapr-server</code> identifies the workspace and dispatches the request to the shared Rust library.</p></div>
+      <div class="trow"><div class="tn">03 · Core</div><p><code>codepapr-core</code> checks the path and reads the file. The host returns the result for display in Monaco.</p></div>
+    </div>
+  </section>
+  <section class="sec reveal" id="cqe">
+    <h2>Connecting to the host</h2>
+    <div class="tlist">
+      <div class="trow"><div class="tn">TCP</div><p>Desktop starts the server with <code>--port 0</code> and reads the assigned port from a file. Set <code>CODEPAPR_SERVER_URL</code> to use an existing host.</p></div>
+      <div class="trow"><div class="tn">stdio</div><p>The CLI starts a child process over standard input and output by default. Both transports use one JSON-RPC 2.0 object per line.</p></div>
+      <div class="trow"><div class="tn">initialize</div><p>The client initiates a handshake. IDs match requests to responses, and <code>event</code> notifications carry asynchronous updates.</p></div>
+    </div>
+  </section>
+  <section class="sec reveal" id="clients">
+    <h2>Choosing a client</h2>
+    <div class="tlist">
+      <div class="trow"><div class="tn">Desktop</div><p>Use the desktop app to inspect diffs, preview web pages, manage apps and approve window access.</p></div>
+      <div class="trow"><div class="tn">CLI</div><p>Run <code>ping</code> and <code>doctor</code> from a terminal or use <code>--json</code> for scripts.</p></div>
+    </div>
+  </section>
+  <section class="sec reveal" id="state">
+    <h2>Where data lives</h2>
+    <div class="tlist">
+      <div class="trow"><div class="tn">Settings</div><p><code>~/.codepapr/codepapr.sqlite</code> stores settings, characters and recent workspaces.</p></div>
+      <div class="trow"><div class="tn">Project</div><p>The workspace database <code>.CodePapr/project.sqlite</code> stores sessions, messages, project state and checkpoints.</p></div>
+      <div class="trow"><div class="tn">Memory</div><p><code>.CodePapr/MEMORY.md</code> holds project preferences and constraints across sessions. Edit it in the memory panel.</p></div>
+    </div>
+  </section>
+  <section class="sec reveal" id="extend">
+    <h2>Trace a request in source</h2>
+    <div class="tlist">
+      <div class="trow"><div class="tn">Tauri</div><p>Inspect desktop startup in <code>src-tauri/src/host.rs</code> and find calls in <code>commands.rs</code>.</p></div>
+      <div class="trow"><div class="tn">Rust</div><p>Find the method in <code>crates/codepapr-server/src/handler.rs</code> and follow it into <code>crates/codepapr-core</code>.</p></div>
+    </div>
+  </section>
+  <section class="sec reveal" id="optimize">
+    <h2>Troubleshooting</h2>
+    <div class="tlist">
+      <div class="trow"><div class="tn">ping</div><p>Follow the <a href="tutorial.en.html#cli-host">CLI tutorial</a> to test the default connection. For an existing server pass <code>--server 127.0.0.1:9090</code> with its actual port.</p></div>
+      <div class="trow"><div class="tn">doctor</div><p>Check the environment, service and Git status. If the workspace is missing, check the working directory or supply the project path with <code>--workspace</code>.</p></div>
+    </div>
+  </section>
+  <p class="note"><a href="https://github.com/mmrqwe/CodePapr/blob/v0.1.3/docs/ARCHITECTURE.en.md">Read the architecture guide ↗</a></p>
+</div>
+
+<footer>
+  <div class="container">
+    CodePapr · Host–Client · <a href="context-architecture.en.html">Context layering</a> · <a href="tutorial.en.html">Tutorial</a> · <a href="index.en.html">Home</a>
+  </div>
+</footer>
+
+<script>
+(function(){
+  const html=document.documentElement;
+  const stored=localStorage.getItem('codepapr-theme');
+  if(stored==='light') html.setAttribute('data-theme','light');
+  else if(stored==='dark') html.setAttribute('data-theme','dark');
+  window.toggleTheme=function(){
+    const cur=html.getAttribute('data-theme');
+    const light=cur==='light'||(!cur&&matchMedia('(prefers-color-scheme: light)').matches);
+    const next=light?'dark':'light';
+    html.setAttribute('data-theme',next);
+    localStorage.setItem('codepapr-theme',next);
+  };
+  const observer=new IntersectionObserver((entries)=>{
+    entries.forEach(e=>{if(e.isIntersecting){e.target.classList.add('visible');observer.unobserve(e.target)}})
+  },{threshold:0.08,rootMargin:'0px 0px -40px 0px'});
+  document.querySelectorAll('.reveal').forEach(el=>observer.observe(el));
+})();
+</script>
+<script>
+(function(){
+  function setOpen(open){
+    document.body.classList.toggle('nav-open', open);
+    var btn=document.querySelector('.nav-toggle');
+    if(btn){btn.setAttribute('aria-expanded', open?'true':'false'); btn.setAttribute('aria-label', open?(btn.getAttribute('data-label-close')||'Close menu'):(btn.getAttribute('data-label-open')||'Open menu'));}
+  }
+  window.toggleMobileNav=function(){ setOpen(!document.body.classList.contains('nav-open')); };
+  document.addEventListener('click', function(e){
+    var a=e.target.closest && e.target.closest('.nav-links a');
+    if(a) setOpen(false);
+  });
+  document.addEventListener('keydown', function(e){ if(e.key==='Escape') setOpen(false); });
+})();
+</script>
+</body>
+</html>

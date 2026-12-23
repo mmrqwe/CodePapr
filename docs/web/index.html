@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>CodePapr — 全武汉最好的Harness</title>
+<meta name="description" content="打开项目，让 Agent 找到报错的源头、修改代码、运行测试。你可以在同一个窗口里查看改动、预览页面，决定保留哪些结果。">
 <link rel="icon" href="data:image/svg+xml,%3Csvg viewBox='0 0 1024 1024' xmlns='http://www.w3.org/2000/svg'%3E%3Cdefs%3E%3ClinearGradient id='a' x1='320' y1='280' x2='720' y2='780'%3E%3Cstop stop-color='%23D9673E'/%3E%3Cstop offset='1' stop-color='%23B84E2A'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M280 170c0-22.1 17.9-40 40-40h292l132 132v552c0 22.1-17.9 40-40 40H320c-22.1 0-40-17.9-40-40V170Z' fill='%23FFF8EF'/%3E%3Cpath d='M612 130 744 262H642c-16.6 0-30-13.4-30-30V130Z' fill='%23F0D5B2'/%3E%3Cpath d='M392 350h244' stroke='url(%23a)' stroke-width='40' stroke-linecap='round'/%3E%3Cpath d='M392 450h156' stroke='url(%23a)' stroke-width='40' stroke-linecap='round' opacity='.86'/%3E%3Cpath d='m432 592-80 80 80 80' stroke='url(%23a)' stroke-width='42' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='m592 592 80 80-80 80' stroke='url(%23a)' stroke-width='42' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M540 560 484 784' stroke='url(%23a)' stroke-width='42' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -121,7 +122,7 @@
   .section-label .dot{width:5px;height:5px;border-radius:50%;background:var(--accent)}
 
   /* Hero */
-  .hero{padding:180px 0 100px;text-align:center}
+  .hero{padding:136px 0 64px;text-align:center}
   .hero .status{display:inline-flex;align-items:center;gap:8px;padding:5px 16px;border-radius:100px;border:1px solid rgba(34,197,94,0.25);background:var(--green-glow);font-size:0.8rem;color:#4ade80;margin-bottom:36px;font-family:var(--font-mono);font-weight:500}
   .hero .status .live{width:6px;height:6px;border-radius:50%;background:var(--green);animation:pulse 2s ease-in-out infinite}
   @keyframes pulse{0%,100%{opacity:1;box-shadow:0 0 6px var(--green)}50%{opacity:0.3;box-shadow:none}}
@@ -141,8 +142,16 @@
   .btn-secondary:hover{border-color:var(--border-hover);background:var(--surface-hover)}
   .btn svg{width:18px;height:18px;flex-shrink:0}
 
+  .release-links{display:flex;flex-wrap:wrap;justify-content:center;gap:8px 20px;margin:20px auto 0;font-size:.84rem}
+  .release-links a{color:var(--foreground-muted);text-underline-offset:4px}
+  .release-links a:hover{color:var(--foreground)}
+  .hero .status{color:var(--foreground)}
+  .hero h1{font-size:clamp(2.2rem,5.1vw,4.35rem);max-width:1100px;text-wrap:balance}
+  .hero h1 .gradient{display:inline-block}
+  .hero p{text-wrap:pretty}
+  @media(max-width:600px){.hero h1 .gradient{display:block;margin-top:10px;font-size:clamp(1.5rem,7.5vw,2.2rem)}}
   /* Demo Window */
-  .demo-window{max-width:750px;margin:72px auto 0;border-radius:var(--radius);overflow:hidden;border:1px solid var(--border);background:var(--bg-base);box-shadow:0 30px 80px rgba(0,0,0,0.5),0 0 0 1px rgba(99,102,241,0.06);transition:box-shadow 0.4s}
+  .demo-window{max-width:750px;margin:46px auto 0;border-radius:var(--radius);overflow:hidden;border:1px solid var(--border);background:var(--bg-base);box-shadow:0 30px 80px rgba(0,0,0,0.5),0 0 0 1px rgba(99,102,241,0.06);transition:box-shadow 0.4s}
   [data-theme="light"] .demo-window{box-shadow:0 20px 60px rgba(0,0,0,0.08),0 0 0 1px rgba(99,102,241,0.08)}
   @media (prefers-color-scheme: light){:root:not([data-theme="dark"]) .demo-window{box-shadow:0 20px 60px rgba(0,0,0,0.08),0 0 0 1px rgba(99,102,241,0.08)}}
   .demo-bar{display:flex;align-items:center;gap:8px;padding:13px 18px;background:var(--bg-elevated);border-bottom:1px solid var(--border)}
@@ -285,17 +294,6 @@
     .cmd-table td,.cmd-table th{padding:10px 14px;font-size:0.78rem}
   }
 
-  .modal-overlay{position:fixed;inset:0;z-index:200;background:rgba(0,0,0,0.6);backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;opacity:0;pointer-events:none;transition:opacity 0.3s var(--easing)}
-  .modal-overlay.open{opacity:1;pointer-events:auto}
-  .modal-card{background:var(--bg-card);border:1px solid var(--border);border-radius:var(--radius);padding:48px 40px;text-align:center;max-width:420px;width:90%;transform:translateY(20px) scale(0.96);transition:transform 0.35s var(--easing);box-shadow:0 24px 80px rgba(0,0,0,0.6)}
-  [data-theme="light"] .modal-card{box-shadow:0 16px 60px rgba(0,0,0,0.1)}
-  @media (prefers-color-scheme: light){:root:not([data-theme="dark"]) .modal-card{box-shadow:0 16px 60px rgba(0,0,0,0.1)}}
-  .modal-overlay.open .modal-card{transform:translateY(0) scale(1)}
-  .modal-icon{display:inline-flex;width:56px;height:56px;border-radius:50%;align-items:center;justify-content:center;margin-bottom:20px;font-size:1.5rem;background:linear-gradient(135deg,var(--accent-glow),rgba(99,102,241,0.05))}
-  .modal-card h2{font-size:1.3rem;font-weight:700;color:var(--foreground);margin-bottom:10px;letter-spacing:-0.01em}
-  .modal-card p{font-size:0.9rem;color:var(--foreground-muted);line-height:1.65;margin-bottom:24px}
-  .modal-close{display:inline-block;padding:10px 28px;border-radius:var(--radius-xs);background:var(--accent);color:#fff;font-size:0.88rem;font-weight:600;cursor:pointer;border:none;transition:all 0.2s;font-family:var(--font-sans)}
-  .modal-close:hover{box-shadow:0 4px 20px var(--accent-glow);transform:translateY(-1px)}
 
 
   .nav-toggle{display:none;align-items:center;justify-content:center;width:36px;height:36px;border-radius:var(--radius-xs);border:1px solid var(--border);background:var(--surface);color:var(--foreground-muted);cursor:pointer;margin-left:8px;flex-shrink:0}
@@ -325,7 +323,7 @@
   var lang = (navigator.language || '').toLowerCase();
   if (!lang.startsWith('zh')) {
     localStorage.setItem(LANG_KEY, 'en');
-    location.replace('index.en.html');
+    location.replace('index.en.html' + location.search + location.hash);
   }
 })();
 </script>
@@ -367,15 +365,20 @@
 
 <section class="hero">
   <div class="container">
-    <div class="status"><span class="live"></span>开源 · 本地优先 · Tauri 桌面 · codepapr-server 宿主 · 插件市场 · MCP · 前缀缓存</div>
-    <h1>CodePapr — <span class="gradient">全武汉最好的Harness</span></h1>
-    <p>一个跑在本机的编码 Agent：搜索、修改、执行、验证都在本地 codepapr-server 宿主完成。主 Agent 协调 Explore / Scout / Mentor 三个子代理，并为 LLM 前缀缓存做逐字节优化。</p>
+    <div class="status"><span class="live"></span>CodePapr v0.1.3 · 开源 · 本地优先</div>
+    <h1>CodePapr <span class="gradient">全武汉最好的Harness</span></h1>
+    <p>打开项目，让 Agent 找到报错的源头、修改代码、运行测试。你可以在同一个窗口里查看改动、预览页面，决定保留哪些结果。</p>
     <div class="hero-actions">
-      <a href="https://github.com/mmrqwe/CodePapr" target="_blank" rel="noopener" class="btn btn-primary">
-        <svg fill="currentColor" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
-        GitHub 仓库
+      <a href="https://github.com/mmrqwe/CodePapr/releases/download/v0.1.3/CodePapr_0.1.3_x64_zh-CN.msi" class="btn btn-primary">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+        下载 Windows x64 版
       </a>
-      <a href="#modes" class="btn btn-secondary">了解更多 &rarr;</a>
+      <a href="tutorial.html#first-use" class="btn btn-secondary">第一次使用 &rarr;</a>
+    </div>
+    <div class="release-links">
+      <a href="tutorial.html#install">简体中文 MSI · 855 MiB · 安装与校验</a>
+      <a href="tutorial.html#source-build">macOS 源码构建</a>
+      <a href="tutorial.html#updates">新版变化</a>
     </div>
 
     <div class="demo-window">
@@ -450,7 +453,7 @@
       </div>
       <div class="feature reveal">
         <div class="ficon ficon-rose"><svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></div>
-        <div><h4>浏览器联动</h4><p>启动预览、页面交互、截图。前端联调一个窗口搞定。</p></div>
+        <div><h4>网页搜索与预览</h4><p>用 <a href="tutorial.html#web-search">SearXNG</a> 查资料，在内置浏览器里验证页面。点击聊天中的网页链接会打开系统浏览器。</p></div>
       </div>
       <div class="feature reveal">
         <div class="ficon ficon-indigo"><svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 14l2 2 4-4"/></svg></div>
@@ -462,11 +465,11 @@
       </div>
       <div class="feature reveal">
         <div class="ficon ficon-cyan"><svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg></div>
-        <div><h4>对话重置（Git）</h4><p>每条用户消息前自动 commit。消息上可 reset --hard，代码和对话一起回退。</p></div>
+        <div><h4>回到历史消息</h4><p>选中一条历史消息，先预览受影响的文件，再决定是否一起恢复项目和对话。<a href="tutorial.html#restore">恢复步骤</a></p></div>
       </div>
       <div class="feature reveal">
         <div class="ficon ficon-indigo"><svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg></div>
-        <div><h4>对话轮次导航</h4><p>右侧轮次条，点击跳转到对应轮。</p></div>
+        <div><h4>桌面操作与媒体</h4><p>授权 Agent 操作指定窗口，或用官方 OpenAI 配置生成图片、转写音频和朗读文本。<a href="tutorial.html#desktop-tools">配置方法</a></p></div>
       </div>
       <div class="feature reveal">
         <div class="ficon ficon-amber"><svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M9 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2h-4"/><path d="M9 3v4a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1V3"/><path d="M8 13h8"/><path d="M8 17h5"/></svg></div>
@@ -486,7 +489,7 @@
       </div>
       <div class="feature reveal">
         <div class="ficon ficon-rose"><svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></div>
-        <div><h4>角色 <span class="badge-model badge-fast">实验</span></h4><p>创建或导入角色卡（PNG/JSON）并用于对话。可为各角色开启<a href="tutorial.html#character-background-activity">后台活动</a>，调整每日令牌上限，并在日志中查看每轮操作和结果。</p></div>
+        <div><h4>角色 <span class="badge-model badge-fast">实验</span></h4><p>创建或导入角色卡（PNG/JSON）并用于对话。可为各角色开启<a href="tutorial.html#character-background-activity">后台活动</a>，设置每日令牌上限。角色可记住发现，在绑定的会话中主动分享。</p></div>
       </div>
       <div class="feature reveal">
         <div class="ficon ficon-violet"><svg fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M11 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-5m-1.414-9.414a2 2 0 1 1 2.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/></svg></div>
@@ -644,7 +647,8 @@
   else if(stored==='dark'){html.setAttribute('data-theme','dark')}
   window.toggleTheme=function(){
     const cur=html.getAttribute('data-theme');
-    const next=(!cur||cur==='dark')?'light':'dark';
+    const light=cur==='light'||(!cur&&matchMedia('(prefers-color-scheme: light)').matches);
+    const next=light?'dark':'light';
     html.setAttribute('data-theme',next);
     localStorage.setItem('codepapr-theme',next);
   };
@@ -654,27 +658,7 @@
   },{threshold:0.1,rootMargin:'0px 0px -40px 0px'});
   document.querySelectorAll('.reveal').forEach(el=>observer.observe(el));
 })();
-
-  window.showComingSoon=function(e){
-    e&&e.preventDefault();
-    document.getElementById('comingSoonModal').classList.add('open');
-  };
-  window.closeComingSoon=function(e){
-    if(e&&e.target!==e.currentTarget)return;
-    document.getElementById('comingSoonModal').classList.remove('open');
-  };
-  document.addEventListener('keydown',function(e){if(e.key==='Escape')closeComingSoon()});
-
 </script>
-
-<div class="modal-overlay" id="comingSoonModal" onclick="closeComingSoon(event)">
-  <div class="modal-card" onclick="event.stopPropagation()">
-    <div class="modal-icon">🚀</div>
-    <h2>即将发布</h2>
-    <p>CodePapr 正在完善中，即将正式发布。感谢关注！</p>
-    <button class="modal-close" onclick="closeComingSoon()">确定</button>
-  </div>
-</div>
 
 
 <script>
