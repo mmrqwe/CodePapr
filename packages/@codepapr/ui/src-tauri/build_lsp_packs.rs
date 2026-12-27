@@ -18,6 +18,11 @@ pub const PACKS: &[(&str, &[&str])] = &[
         "node-packages",
         &[
             "node_modules/typescript-language-server/lib/cli.mjs",
+            "node_modules/typescript/lib/tsserver.js",
+            "node_modules/typescript/lib/lib.d.ts",
+            "node_modules/typescript/lib/lib.es5.d.ts",
+            "node_modules/typescript/lib/lib.es2022.full.d.ts",
+            "node_modules/typescript/lib/lib.dom.d.ts",
             "node_modules/vscode-langservers-extracted/bin/vscode-html-language-server",
             "node_modules/yaml-language-server/bin/yaml-language-server",
             "node_modules/pyright/langserver.index.js",
@@ -36,6 +41,8 @@ pub fn prune_node_module_extras(root: &Path) {
     let mut dirs_to_prune = Vec::new();
 
     while let Some(dir) = stack.pop() {
+        // tsserver reads the standard library declarations at runtime.
+        let typescript_lib = dir.ends_with("typescript/lib");
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -52,6 +59,7 @@ pub fn prune_node_module_extras(root: &Path) {
                     stack.push(entry.path());
                 }
             } else if file_type.is_file()
+                && !(typescript_lib && name.starts_with("lib.") && name.ends_with(".d.ts"))
                 && (extensions_to_remove.iter().any(|ext| name.ends_with(ext))
                     || files_to_remove.contains(&name.as_ref()))
             {
@@ -238,14 +246,57 @@ mod tests {
     }
 
     #[test]
+    fn typescript_runtime_keeps_standard_libraries_in_the_archive() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("tools");
+        let destination = fixture.path().join("packs");
+        let root = source.join("node-packages/node_modules");
+        let directory = root.join("typescript/lib");
+        fs::create_dir_all(&directory).unwrap();
+        let required = [
+            "lib.d.ts",
+            "lib.es5.d.ts",
+            "lib.es2022.full.d.ts",
+            "lib.dom.d.ts",
+        ];
+        for name in
+            required
+                .into_iter()
+                .chain(["tsserver.js", "lib.es5.d.ts.map", "typescript.d.ts"])
+        {
+            fs::write(directory.join(name), "fixture").unwrap();
+        }
+
+        prune_node_module_extras(&root);
+        prepare(&source, &destination).unwrap();
+        let file = File::open(destination.join("node-packages.zip")).unwrap();
+        let mut pack = zip::ZipArchive::new(file).unwrap();
+        let prefix = "node-packages/node_modules/typescript/lib/";
+        for name in required {
+            assert!(
+                pack.by_name(&format!("{prefix}{name}")).is_ok(),
+                "missing {name}"
+            );
+        }
+        assert!(pack.by_name(&format!("{prefix}lib.es5.d.ts.map")).is_err());
+        assert!(pack.by_name(&format!("{prefix}typescript.d.ts")).is_err());
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(destination.join("packs.json")).unwrap()).unwrap();
+        let probes = manifest["node-packages"]["probes"].as_array().unwrap();
+        assert!(probes.contains(&json!("node_modules/typescript/lib/lib.es5.d.ts")));
+    }
+
+    #[test]
     fn offline_pack_preserves_nested_node_dependency_versions() {
         let fixture = tempfile::tempdir().unwrap();
         let source = fixture.path().join("tools");
         let destination = fixture.path().join("packs");
         let node_modules = source.join("node-packages/node_modules");
         let root_package = "vscode-json-languageservice/package.json";
-        let nested_package = "yaml-language-server/node_modules/vscode-json-languageservice/package.json";
-        let nested_types = "yaml-language-server/node_modules/vscode-json-languageservice/index.d.ts";
+        let nested_package =
+            "yaml-language-server/node_modules/vscode-json-languageservice/package.json";
+        let nested_types =
+            "yaml-language-server/node_modules/vscode-json-languageservice/index.d.ts";
 
         for (relative, payload) in [
             (root_package, r#"{"version":"5.7.2"}"#),
@@ -267,6 +318,8 @@ mod tests {
             let manifest: Value = serde_json::from_reader(pack.by_name(&name).unwrap()).unwrap();
             assert_eq!(manifest["version"], version);
         }
-        assert!(pack.by_name(&format!("node-packages/node_modules/{nested_types}")).is_err());
+        assert!(pack
+            .by_name(&format!("node-packages/node_modules/{nested_types}"))
+            .is_err());
     }
 }

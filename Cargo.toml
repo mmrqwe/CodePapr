@@ -23,3 +23,10 @@ version = "0.1.3"
 edition = "2021"
 authors = ["CodePapr"]
 license = "MIT"
+
+# Keep the vault usable in debug builds without changing its work factors.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3

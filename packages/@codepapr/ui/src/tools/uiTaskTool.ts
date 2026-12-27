@@ -3,11 +3,13 @@
  *
  * 主代理可把一个子任务委派给某个在 .CodePapr/agents 中声明的子代理。
  * 子代理拥有独立的 Session、ToolRegistry 与（按声明过滤的）工具集，
- * 复用主代理的 Provider，执行结束后把最终回答返回给主代理。
+ * 按实际模型档位建立独立的 Provider 会话，执行结束后把最终回答返回给主代理。
  */
 
 import {
   buildSkillsSection,
+  DEFAULT_INTERCEPT_CHARS,
+  DEFAULT_CEILING_CHARS,
   resolveSubagentExecution,
   runSubagentSession,
   ToolRegistry,
@@ -17,26 +19,25 @@ import {
   type EditHistory,
   type PromptMode,
   type SkillDefinition,
+  type SubagentSessionDeps,
   type SubagentSessionResult,
   type ToolOutputTruncationOptions,
   withTaskSlot,
 } from '@codepapr/core';
 import { DEFAULT_MAX_TOKENS, RequestBuilder, CacheValidator } from '@codepapr/api';
-import type { ICacheStatistics, ILLMProvider, IToolDefinition, MentorConfig, ThinkingPayload } from '@codepapr/types';
+import type { IToolDefinition, MentorConfig, ThinkingPayload } from '@codepapr/types';
+import { addTierUsage, type UsageByTier } from '../utils/agentUsage';
 import { registerWorkspaceTools } from '../tools/workspaceTools';
-import { buildProviderInstance } from '../store/internals/providerFactory';
-import { resolveProviderName } from '../store/internals/settingsNormalizer';
+import type { SubagentContext } from '../agent/subagentContext';
 import { startSubagentProgress, pushSubagentStep, completeSubagentProgress } from '../utils/subagentProgress';
 
 export interface UiTaskToolContext {
   workspacePath: string;
   /** 主会话 ID：子代理进度条按会话过滤，避免切对话/切项目后串台。 */
   sessionId?: string;
-  provider: ILLMProvider;
-  providerName: 'deepseek' | 'openai' | 'claude' | 'response';
-  /** 快速档 provider（active fast profile 的独立端点/密钥）；缺省回退主 provider。 */
-  fastProvider?: ILLMProvider;
-  fastProviderName?: 'deepseek' | 'openai' | 'claude' | 'response';
+  sessionConfig: (
+    tier: SubagentSessionResult['tier'], runId: string, onUsage?: SubagentSessionDeps['onRequestUsage'],
+  ) => SubagentContext;
   baseModel: string;
   fastModelEnabled: boolean;
   fastModel: string;
@@ -44,16 +45,13 @@ export interface UiTaskToolContext {
   rulesSection: string;
   customPrompt?: string;
   memorySection?: string;
-  projectGraphSummary?: string;
+  readProjectGraphSummary?: (signal?: AbortSignal) => Promise<string | undefined>;
   lang?: 'zh-CN' | 'zh-TW' | 'en';
   skillDefinitions: SkillDefinition[];
   agents: AgentDefinition[];
   editHistory?: EditHistory;
   onWorkspaceMutated?: (paths: string[]) => void;
   mentor?: MentorConfig;
-  baseURL?: string;
-  /** 主 apiKey：mentor 未单独配置 apiKey 时回退使用。 */
-  apiKey?: string;
   currentDepth?: number;
   thinkingEnabled?: boolean;
   /** 主模型思考强度：explore/scout 及普通子代理继承（与主代理共用模型）。 */
@@ -72,32 +70,25 @@ export interface UiTaskToolContext {
   scoutTemperature?: number;
   scoutMaxToolRounds?: number;
   scoutMaxDepth?: number;
-  subagentCacheStats?: Array<{ tier: 'primary' | 'fast' | 'mentor'; stats: ICacheStatistics }>;
+  subagentCacheStats?: UsageByTier;
   graphToolTimeoutMs: number;
-  /** 流空闲超时（与主/快速 provider 同源；mentor 档按 profile 重建 provider 时使用）。 */
-  streamIdleTimeoutMs?: number;
   multimodalEnabled: boolean;
-  readImageEnabledForModel?: (model: string) => boolean;
-  transformToolResultForModel?: (result: unknown, model: string) => Promise<unknown>;
+  readImageEnabledForModel?: (model: string, tier: SubagentSessionResult['tier']) => boolean;
+  transformToolResultForModel?: (
+    result: unknown, model: string, tier: SubagentSessionResult['tier'], signal?: AbortSignal
+  ) => Promise<unknown>;
   /** 非 mentor/explore/scout 子代理的 maxTokens 兜底（缺省 DEFAULT_MAX_TOKENS）。
    *  内部子代理（如 verifier）可用克隆上下文覆盖。 */
   defaultMaxTokens?: number;
   toolOutputTruncation?: ToolOutputTruncationOptions;
   /** 主会话工作模式：app 模式下子代理同样需要能搜索 .CodePapr/apps 应用源码。 */
   mode?: PromptMode;
-  /** v4：子代理 headless 压缩（与主会话同一引擎：90% 触发、骨架、轮内折叠、
-   *  一次二级摘要）。internal 代理（compactor/verifier）自动跳过，压缩链
-   *  深度结构上封顶为 1；嵌套子代理通过 context 继承同一配置。 */
-  subagentCompaction?: {
-    windowTokens: number;
-    summarize?: (input: string) => Promise<string | null>;
-  };
 }
 
 /**
  * 在 Tauri UI 中执行一个声明式子代理会话（task 工具与内部子代理共用）。
  * 子代理拥有独立的 Session、ToolRegistry 与（按声明过滤的）工具集，
- * 复用主代理的 Provider，执行结束后把最终回答返回。
+ * 每次执行使用独立的网关会话，执行结束后把最终回答返回。
  * maxWallClockMs 可覆盖默认的 20 分钟墙钟预算（如 verifier 用更紧的预算）。
  */
 export async function runSubagent(
@@ -105,7 +96,8 @@ export async function runSubagent(
   definition: AgentDefinition,
   prompt: string,
   abortSignal?: AbortSignal,
-  maxWallClockMs?: number
+  maxWallClockMs?: number,
+  onRequestUsage?: SubagentSessionDeps['onRequestUsage'],
 ): Promise<SubagentSessionResult> {
   const runId = startSubagentProgress(definition.name, prompt, undefined, context.sessionId);
 
@@ -153,9 +145,13 @@ export async function runSubagent(
       context.onWorkspaceMutated,
       {
         multimodalEnabled: context.readImageEnabledForModel
-          ? context.readImageEnabledForModel(subagentModel)
+          ? context.readImageEnabledForModel(subagentModel, exec.tier)
           : context.multimodalEnabled,
         exposeGraphToLlm: true,
+        graphOutputChars: Math.min(
+          context.toolOutputTruncation?.interceptChars ?? DEFAULT_INTERCEPT_CHARS,
+          context.toolOutputTruncation?.ceilingChars ?? DEFAULT_CEILING_CHARS,
+        ),
         mode: context.mode,
       }
     );
@@ -163,39 +159,10 @@ export async function runSubagent(
       const originalExecute = registry.execute.bind(registry);
       registry.execute = async (name, args, execContext) => {
         const result = await originalExecute(name, args, execContext);
-        return context.transformToolResultForModel!(result, subagentModel);
+        return context.transformToolResultForModel!(result, subagentModel, exec.tier, execContext?.signal);
       };
     }
     const tools = filterToolsForAgent(registry.getAll(), definition.tools);
-
-    let provider = context.provider;
-    let providerName: 'deepseek' | 'openai' | 'claude' | 'response' = context.providerName;
-    // fast 档 → active fast profile 的独立 provider；mentor 档在下方覆盖。
-    if (exec.tier === 'fast' && context.fastProvider) {
-      provider = context.fastProvider;
-      providerName = context.fastProviderName ?? context.providerName;
-    }
-    if (exec.mentor) {
-      const mentorSessionId = context.sessionId ? `${context.sessionId}:mentor` : undefined;
-      // mentor 与主/快速档同构：完整 profile 语义交给共享构建器，
-      // apiMode 决定默认端点（deepseek/local/custom），extraHeaders 一并透传。
-      provider = buildProviderInstance(
-        {
-          apiMode: exec.mentor.apiMode,
-          apiFormat: exec.mentor.apiFormat,
-          apiKey: exec.mentor.apiKey,
-          baseURL: exec.mentor.baseURL ?? '',
-          streamIdleTimeoutMs: context.streamIdleTimeoutMs,
-          ...(exec.mentor.extraHeaders ? { extraHeaders: exec.mentor.extraHeaders } : {}),
-          requestBodyOverrides: exec.mentor.requestBodyOverrides,
-        },
-        mentorSessionId
-      );
-      providerName = resolveProviderName({
-        apiMode: exec.mentor.apiMode,
-        apiFormat: exec.mentor.apiFormat,
-      });
-    }
 
     const result = await runSubagentSession({
       definition,
@@ -205,25 +172,18 @@ export async function runSubagent(
       exec,
       registry,
       tools,
-      provider,
-      providerName,
+      ...context.sessionConfig(exec.tier, runId, onRequestUsage),
       requestBuilder: new RequestBuilder(),
       cacheValidator: new CacheValidator(),
       skillsSection: buildSkillsSection(context.skillDefinitions, context.lang),
       customPromptSection: context.customPrompt,
       memorySection: context.memorySection,
-      projectGraphSummary: context.projectGraphSummary,
+      projectGraphSummary: await context.readProjectGraphSummary?.(abortSignal),
       rulesSection: context.rulesSection,
       graphToolTimeoutMs: context.graphToolTimeoutMs,
       maxWallClockMs,
       abortSignal,
       toolOutputTruncation: context.toolOutputTruncation,
-      compaction: context.subagentCompaction
-        ? {
-            windowTokens: context.subagentCompaction.windowTokens,
-            summarize: context.subagentCompaction.summarize,
-          }
-        : undefined,
       onToolCallEnd: (event) => {
         pushSubagentStep(runId, {
           name: event.toolName,
@@ -270,15 +230,14 @@ export function registerUiTaskTool(
     if (target.internal) {
       throw new Error(`子代理 "${name}" 是内部代理，不能直接委派`);
     }
-    const result = await withTaskSlot(() =>
-      runSubagent(context, target, prompt, execContext?.signal)
+    const result = await withTaskSlot(
+      () => runSubagent(context, target, prompt, execContext?.signal, undefined, (tier, stats) => {
+        addTierUsage(context.subagentCacheStats ??= {}, tier, stats);
+        execContext?.notifyUsage?.();
+      }),
+      execContext?.signal,
+      execContext?.timeoutMs,
     );
-    if (result.cacheStats) {
-      if (!context.subagentCacheStats) {
-        context.subagentCacheStats = [];
-      }
-      context.subagentCacheStats.push({ tier: result.tier, stats: result.cacheStats });
-    }
     return {
       agent: name,
       content: result.content,

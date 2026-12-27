@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import type { AgentState } from './types';
+import { ProjectSaveBaseline } from './projectSaveBaseline';
 
 vi.mock('../../utils/projectStorage', () => ({
   saveProjectStateDirect: vi.fn(async () => undefined),
@@ -21,7 +22,7 @@ vi.mock('../../agent/compactionHandler', () => ({
 }));
 
 import { saveCurrentProjectState } from './projectSnapshot';
-import { deleteSessionById, loadSessions, saveMessageBatch, saveProjectStateDirect } from '../../utils/projectStorage';
+import { deleteSessionById, loadSessions, saveMessageBatch, saveProjectStateDirect, saveSession } from '../../utils/projectStorage';
 import { toast } from '../toastStore';
 import { maintainContextSurface } from './contextSurfaceStore';
 
@@ -32,6 +33,8 @@ const state = {
   sessions: [{ id: 's1', name: 'n', provider: 'deepseek', model: 'm', createdAt: 1, updatedAt: 1 }],
   activeSessionId: 's1',
   sessionMessages: { s1: [] },
+  _saveBaseline: new ProjectSaveBaseline(),
+  _pendingRestoreUndos: [],
   skillEnabledById: {},
   sessionConversationStats: {},
   projectDiagnosticsReport: null,
@@ -41,6 +44,16 @@ const state = {
 describe('saveCurrentProjectState 兼容快照', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('一个会话活跃、500 个未加载时，不逐条回写未变的会话元数据', async () => {
+    const sessions = [state.sessions[0], ...Array.from({ length: 500 }, (_, i) => ({
+      ...state.sessions[0], id: `cold-${i}`,
+    }))];
+    vi.mocked(saveMessageBatch).mockResolvedValueOnce({ revision: 'same', changed: false });
+    await saveCurrentProjectState({ ...state, sessions });
+    expect(saveMessageBatch).toHaveBeenCalledTimes(1);
+    expect(saveSession).toHaveBeenCalledTimes(0);
   });
 
   it('兼容快照写入失败时显示真实错误，新格式路径照常落盘', async () => {
@@ -82,7 +95,7 @@ it('preserves a CLI session created after the desktop snapshot when purging clea
   await flush();
 
   expect(saveProjectStateDirect).toHaveBeenCalledWith('/ws', expect.any(Object), { purgeDeletedContent: true });
-  expect(saveMessageBatch).toHaveBeenCalledWith('/ws', state.sessions[0], [], expect.any(Object));
+  expect(saveMessageBatch).toHaveBeenCalledWith('/ws', state.sessions[0], [], expect.any(Object), undefined, []);
   expect(deleteSessionById).not.toHaveBeenCalledWith('/ws', cliSession.id);
 });
 

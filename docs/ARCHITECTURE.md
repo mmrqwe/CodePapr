@@ -1,11 +1,11 @@
 # CodePapr 系统设计文档
 
-> 本版本围绕**宿主 / 客户端拆分**重写，所有结论均对照 `c4597827c403e59d6ff0ae52f897a70f9feca685` 的树内代码核实。
+> 本文记录当前桌面端、CLI 与本地宿主之间的接口和数据归属。
 > 上下文分层、记忆、缓存分区、TodoList、子代理等 TypeScript 侧主题，见 `docs/adr/ADR-001` … `ADR-014`、`docs/web/context-architecture.html` 与 `docs/USAGE.md`。
 
 ## 1. 定位
 
-CodePapr 是本地优先的编码 Agent 运行时。它**不是**单体 Tauri 应用：
+CodePapr 是本地优先的编码 Agent 运行时，主要由以下部分协作。
 
 - 领域能力（文件系统、Git、Shell、LSP、符号、SQLite、快照、MCP、Web、Agent 运行时）实现在库 crate `codepapr-core`；
 - 唯一对外服务的宿主进程是 `codepapr-server`；
@@ -19,7 +19,7 @@ CodePapr 是本地优先的编码 Agent 运行时。它**不是**单体 Tauri �
   ┌──────────────────────────┐        ┌──────────────────────────┐
   │  桌面客户端 bin: codepapr │        │  CLI bin: codepapr-cli   │
   │  WebView: React + Monaco │        │  ping/doctor/status/git/ │
-  │  @codepapr/core Agent 循环 │       │  fs/shell/lsp/server/chat│
+  │  @codepapr/core Agent 循环 │       │  fs/shell/lsp/chat/run   │
   │  src-tauri/src/host.rs    │        └────────────┬─────────────┘
   └────────────┬─────────────┘                     │
                │   JSON-RPC 2.0（行分隔 JSON）    │
@@ -29,7 +29,7 @@ CodePapr 是本地优先的编码 Agent 运行时。它**不是**单体 Tauri �
          ┌────────────────────────────────────────┐
          │  codepapr-server（宿主）                  │
          │  main.rs   : --port / --port-file / stdio│
-         │  handler.rs: initialize + ping + 159 方法 │
+         │  handler.rs → RPC 路由                  │
          │  tasks.rs  : 串行任务队列                 │
          └──────────────────┬─────────────────────┘
                             ▼
@@ -66,129 +66,62 @@ CodePapr 是本地优先的编码 Agent 运行时。它**不是**单体 Tauri �
 | `@codepapr/editor` | 编辑器类型与工具 |
 | `@codepapr/ui` | Tauri 桌面端（React + Monaco），含 `src-tauri` |
 
-注意：Agent 循环、提示词组装、缓存分区在 **TypeScript 侧**（`@codepapr/core`）；它要的一切副作用（读写文件、跑命令、查符号）都由宿主完成。
+Agent 循环与提示词组装由 TypeScript 运行时负责。文件、Shell、符号等工具主要由宿主执行，涉及桌面界面的操作交回客户端。
 
 ## 4. 宿主协议
 
 ### 4.1 传输
 
-行分隔 JSON-RPC 2.0，一行一个 JSON 对象。`codepapr-server` 两种形态：
+桌面端通过本机 TCP 连接宿主。CLI 默认启动独立的 stdio 宿主，也能连接 TCP 宿主。两者共用 `codepapr-core/src/host_rpc.rs`，每行一个 JSON-RPC 对象，参数采用命名字段。传输和客户端管理分别见 `codepapr-server/src/main.rs`、`client.rs`、`output.rs`。
 
-- `--port <N>` → TCP；`--port 0` 交给内核选端口，`--port-file <path>` 把实际端口写盘；
-- 不传 `--port` → stdio（CLI 默认自动拉起的形态）。
+### 4.2 启动
 
-另有 `--workspace <path>` 提供默认工作区；请求参数里没带 `workspacePath` 时回退到它，两者都没有则报 `workspacePath is required in params or via --workspace flag`。
+- 设置 `CODEPAPR_SERVER_URL` 时同时提供 `CODEPAPR_AUTH_TOKEN`。CLI 还支持 `--server` 和 `--auth-token`。只接受本机回环地址。独立启动和令牌文件用法见[安装指南](SETUP.md)。
+- 桌面默认创建私有宿主。显式路径 `CODEPAPR_SERVER_BIN` 优先，随桌面分发的宿主名为 `codepapr-host`，便于和 Cargo 为 CLI 生成的 `codepapr-server` 共存。
+- 私有宿主使用 `--port 0 --port-file <path> --auth-stdin --exit-on-stdin-close`。桌面通过标准输入发送一行临时令牌并保持管道打开，从端口文件或标准错误输出取得端口。连接完成认证后发送 `initialize`。
+- Node 运行时由宿主按需启动。每个客户端连接可以在多个回合中复用自己的进程。
 
-### 4.2 启动（`src-tauri/src/host.rs`）
+### 4.3 请求与响应
 
-```
-host::start(app)
-  ├─ 有 CODEPAPR_SERVER_URL → connect_tcp(addr, child=None)
-  └─ 否则 spawn_and_connect()
-        ├─ find_server_binary()
-        │    CODEPAPR_SERVER_BIN
-        │  → 与 current_exe 同目录
-        → resourceDir/  、 resourceDir/bin/  、 resourceDir/_up_/
-        │  → target/{debug,release}
-        │  → ../../../../target/{debug,release}
-        │  → PATH
-        ├─ spawn: --port 0 --port-file <temp>/codepapr-server-<pid>.port
-        │        stdin=null, stdout=null, stderr=piped，Windows 加 CREATE_NO_WINDOW
-        ├─ wait_for_bound_port(): 15s 截止、40ms 轮询
-        │        来源 A = port-file 内容
-        │        来源 B = stderr 行 "[codepapr-server] listening on <addr>"
-        └─ connect_tcp("127.0.0.1:<port>", child=Some)
-  └─ invoke("initialize") → 存入 Tauri state + GLOBAL OnceLock
-```
+带 `id` 的请求需要响应，包括显式的 `null`。省略 `id` 表示通知。客户端按请求 ID 匹配回复，在超时、取消或断线时移除等待项。宿主限制并发请求数和待写响应的数量与总字节数，另为取消和权限应答预留处理能力。
 
-拿不到端口报 `Timed out waiting for codepapr-server to bind a TCP port`；找不到二进制报 `Could not locate 'codepapr-server' binary. Build it with 'cargo build -p codepapr-server' or set CODEPAPR_SERVER_BIN.`
-
-`initialize` 返回 `serverInfo`（name / version）、`capabilities`（fs / git / shell / lsp / agent / db / snapshot / mcp / web / harness）与默认 `workspace`。`ping` 返回 `"pong"`。
-
-`codepapr run`（外部 harness 路径）在此之上有独立的 sidecar 帧握手：CLI 先发 `harness/ping`，sidecar（`agentRuntime.sidecar.ts` 里的 headless mediator）以 `harness-pong` 应答，之后 `harness/init` / `harness/run` 在 **sidecar 进程内**用与桌面同源的装配函数（core `isPromptToolVisible`、`buildRuntimeSystemPrompt`、`buildSessionBootstrapPrompt`、`toWorkerAgentSettings`）合成与桌面逐字节同构的 init/chat 帧喂给同一个 `agentRuntimeLoop`。工具执行仍走 `RUST_HOSTED_TOOLS`；UI-bound 工具（question/todo/其余 unsupported）由 mediator 就地应答，绝不依赖 WebView。sidecar 缺少 harness 帧时 CLI 硬失败（exit 1），不降级到旧 REPL 的固定工具表。详见 `docs/USAGE.md`「外部 Harness」。
-
-CLI 侧（`crates/codepapr-cli/src/rpc_client.rs`）同构：`--server` → TCP；`CODEPAPR_SERVER_URL` → TCP；都没有则 spawn stdio 守护进程。
-
-### 4.3 请求 / 响应
-
-客户端自增 `id`（`AtomicU64`，从 1 开始），把 `oneshot::Sender` 放进 `pending` 表，写一行 JSON。读侧单任务逐行 dispatch：
-
-- 带 `id` → 从 `pending` 取出 sender；有 `error` 则回 `RPC error [<code>]: <message>`，否则回 `result`；
-- 无 `id`（或 `id: null`）→ 当作通知处理。
-
-连接断开时所有 pending 请求以 `codepapr-server closed the connection` 失败。**当前不做自动重连**。
+私有宿主断线后，桌面端在后续调用中串行重连。只有确认尚未发出的请求才可自动重试。连接中断时已经提交的写操作可能完成，调用方应先重新读取目标状态。外部宿主由其启动者负责恢复。
 
 ### 4.4 事件
 
-宿主侧的 `codepapr_core::events::EventSink` 发出的事件，以 JSON-RPC 通知回传：
-
-```json
-{ "jsonrpc": "2.0", "method": "event", "params": { "event": "<name>", "payload": <value> } }
-```
-
-客户端 `dispatch_incoming_line` 取出 `event` / `payload` 后直接 `app.emit(event, payload)`，**事件名不变**，前端监听方式与拆分前一致。当前树内的事件名：
-
-| 事件名 | 来源 |
-|---|---|
-| `workspace-files-changed` | `workspace_fs::watcher`（防抖轮询 150ms） |
-| `project-stats-progress` | `workspace_fs::stats` |
-| `codepapr://lsp-managed-status` | `lsp`（托管 LSP 安装 / 启动进度） |
-| `agent-runtime://frame` | `agent_runtime` / `agent_runtime_tools`（流帧） |
-| `agent-runtime://exit` | `agent_runtime`（sidecar 退出） |
-| `agent-runtime://permission-request` | `agent_runtime_tools` |
-| `agent-runtime://permission-cancel` | `agent_runtime_tools` |
-| `agent-runtime://workspace-mutated` | `agent_runtime_tools`（工具写过的文件） |
-| `mcp-confirm-request` | `mcp_host`（变更类工具确认） |
+宿主以 `event` 通知携带 `{ event, payload }`，桌面转发到 Tauri 事件总线。文件变更等共享事件可广播。Agent 帧、权限请求、MCP 确认、前台取消标识和队列结果均有对应的客户端连接。运行时和审批使用跨重启不复用的随机标识。宿主意外断开时，桌面为活跃运行时补发 `agent-runtime://exit`。
 
 ### 4.5 关闭
 
-`HostHandle::shutdown()` 严格按序：
+1. 关闭主窗口或退出应用会触发 `codepapr:flush-settings`。前端先暂停待发队列，等表单、设置、角色、后台活动、对话及各项目的保存操作结束，再发 `codepapr:flush-complete`。桌面异步等待同一请求的回执，最多 5 秒。保存失败或超时可以重试。若仍有未保存的编辑内容、草稿、待发消息或已提交但尚未进入会话历史的输入，回执会带上 `unsent` 标记，请用户确认是否放弃。回执不含草稿或附件内容。
+2. 桌面端关闭私有宿主的标准输入，给宿主清理子进程的时间。超时才终止仍由本进程持有的宿主。连接外部宿主时，退出桌面不会停掉整个宿主。
+3. TCP 断线会结束该连接的前台命令及排队任务。stdio 输入结束后，私有宿主会回收交互终端与 Agent，并允许普通管道命令返回结果。宿主退出时统一处理 LSP、后台任务、文件监听和 MCP 等资源。
 
-1. `lsp/stopAll`
-2. `agent/stopAll`
-3. `fs/stopWatcher`
-4. `shell/stopAllBackground { source: "host-exit" }`
-5. `mcp/disconnectAll`
-6. `child.kill()` + `child.wait()`（仅限自己 spawn 的子进程）
+## 5. 职责划分
 
-`Drop` 会再 `kill()` 一次兜底。连外部宿主（`CODEPAPR_SERVER_URL`）时 `child` 为 `None`，只做会话清理、不杀进程。
+| 模块 | 主要职责 |
+|---|---|
+| React 与 TypeScript | 交互、工作区及对话状态、Agent 调度、工具响应和模型配置 |
+| Tauri 客户端 | 窗口与事件、RPC 代理、浏览器、TTS、文件导出、App 协议与安装、旧版系统钥匙串迁移 |
+| `codepapr-server` | 连接认证、请求分发、连接级生命周期、任务调度与事件投递 |
+| `codepapr-core` | 文件、Git、Shell、语言服务、SQLite、设置保险库、MCP、快照、Node 进程和工具实现 |
 
-桌面端退出前还有一道设置落盘等待：向 UI 发 `codepapr:flush-settings`，轮询 `db/settingsSaveState`（探测窗 500ms，落盘预算 2000ms），然后 `app.exit(0)`；`RunEvent::Exit` 里先 `enter_fast_child_reap()` 再跑上面的 `shutdown()` 与 TTS / 浏览器 / 电源锁清理。
+桌面端通过 `db/loadSettings` 和 `db/saveSettings` 读写设置。宿主使用共享的 `settings_vault` 处理 Stronghold 凭据。兼容方法 `secrets/import` 只写入宿主的内存存储。Papr App 的本地存储接口通过权限校验后，可直接调用核心库的 SQLite 方法。
 
-## 5. 职责矩阵
+## 6. RPC 接口
 
-| 层 | 位置 | 拥有 | 不拥有 |
-|---|---|---|---|
-| **UI（React）** | `packages/@codepapr/ui/src` | 交互、面板、store 编排、Agent 循环驱动、提示词组装 | 任何直接文件 / 进程 / 数据库访问 |
-| **Tauri 客户端** | `src-tauri/src` | `host.rs` RPC 客户端；`commands.rs` 代理；GUI 专属：`codepapr-app://` 协议、内置/无头浏览器、TTS、vault/secrets、`file_export`、`asset_scope`、`character_card`、`power`、App 安装与端口探测 | 文件系统、Git、Shell、LSP、MCP、快照、Web、主 SQLite |
-| **codepapr-server** | `crates/codepapr-server` | 方法路由、参数校验、事件广播、内存态密钥、串行任务队列 | 领域实现（全部委派给 core） |
-| **codepapr-core** | `crates/codepapr-core` | 所有领域实现与子进程生命周期 | UI、协议层 |
+以 `crates/codepapr-server/src/handler.rs` 及同名目录的分发逻辑为准。新增 Tauri 命令时同步检查 `commands.rs` 的字段和 `main.rs` 的注册项。
 
-两个必要的例外（桌面 crate 直接 path 依赖 `codepapr-core`，因此可以不走 RPC）：
+| 方法族 | 职责 |
+|---|---|
+| `initialize`、`ping` | 能力发现和连通性 |
+| `fs/`、`git/`、`snapshot/` | 文件读写、搜索、版本控制和回退 |
+| `shell/`、`task/` | 前台命令、后台服务、交互终端和串行队列 |
+| `agent/`、`mcp/`、`web/` | Agent 生命周期、外部工具和网络操作 |
+| `lsp/`、`symbols/` | 语言服务与符号分析 |
+| `db/`、`secrets/import` | 应用和项目数据、兼容密钥导入 |
 
-1. **Papr App 存储**：`papr_runtime/app_storage.rs` 直接调 `codepapr_core::db::papr_storage_get/set/delete/keys` 与 `papr_inbox_append`，先过 `check_permission`。（宿主也同时暴露 `db/paprStorage*`，供 CLI / agent 侧使用。）
-2. **密钥**：明文只在客户端的 Stronghold vault + keyring；`host::import_vault_secrets` 启动后把 `api_key` / `mentor_api_key` 经 `secrets/import` 单向推给宿主的 `InMemorySecretStorage`。宿主不落盘密钥。
-
-## 6. RPC 面
-
-`crates/codepapr-server/src/handler.rs` 当前路由 `initialize`、`ping` 与 159 个命名空间方法；未命中返回 `Unknown JSON-RPC method: <name>`。
-
-| 命名空间 | 方法数 | 实现位置 | 代表方法 |
-|---|---|---|---|
-| `fs/*` | 23 | `workspace_fs` | `readTextFile` `writeTextFile` `listFiles` `search` `searchPaths` `startWatcher` `stopWatcher` `computeProjectStats` `grantExternalAccess` |
-| `git/*` | 8 | `git_operations` | `status` `diff` `log` `stage` `commit` `branchList` `branchCheckout` `restoreFiles` |
-| `shell/*` | 17 | `shell` | `execute` `executeShell` `startBackground` `stopAllBackground` `openSession` `sendCommand` `readOutput` `listSessions` |
-| `lsp/*` | 12 | `lsp` / `lsp_managed_tools` | `startServer` `request` `openDocument` `diagnostics` `batchSymbols` `queryAvailability` `stopAll` |
-| `symbols/*` | 8 | `symbol_provider` / `lsp_fallback` | `definition` `references` `hover` `resolve` `extractFileSymbols` `checkSyntax` |
-| `db/*` | 45 | `db` | `loadSettings` `saveSettings` `settingsSaveState` `saveMessageBatch` `loadSessions` `saveProjectState` `saveProjectgraphCache` `paprStorage*` |
-| `snapshot/*` | 11 | `snapshot` | `ensure` `create` `list` `diff` `changedFiles` `restorePlan` `restoreExecute` `restoreUndo` |
-| `mcp/*` | 10 | `mcp_host` / `mcp_sse` | `listTools` `callTool` `listStatus` `updateSettings` `confirmResponse` `disconnectAll` |
-| `agent/*` | 5 | `agent_runtime` | `start` `send` `stop` `stopAll` `respondPermission` |
-| `web/*` | 3 | `web` | `search` `fetchUrl` `downloadFile` |
-| `task/*` | 2 | `codepapr-server/src/tasks.rs` | `enqueue` `poll` |
-| `secrets/import` | 1 | `handler.rs` | 写入内存态密钥 |
-
-参数约定：camelCase；`workspacePath` 可省略（回退到 `--workspace`）；文件路径接受 `path` 或 `relativePath`。
+`task/enqueue` 返回 JavaScript 可精确表示的任务 ID。同一连接用 `task/poll` 取一次结果，包含 Rust 的 `{ Ok: value }` 或 `{ Err: message }`。用 `task/cancel` 放弃结果，并中止尚在排队的任务或前台命令。已启动的文件读取可能在后台结束。
 
 ## 7. 数据流
 
@@ -196,7 +129,7 @@ CLI 侧（`crates/codepapr-cli/src/rpc_client.rs`）同构：`--server` → TCP�
 
 ```
 React 组件 / Agent 循环
-   │  invoke("read_text_file", { workspacePath, path })
+   │  invoke("read_text_file", { workspacePath, relativePath })
    ▼
 src-tauri/src/commands.rs   #[tauri::command]
    │  host::call(app, "fs/readTextFile", params)
@@ -207,7 +140,7 @@ codepapr-server  handler.rs → 参数校验 →
    ▼
 codepapr_core::workspace_fs::read::read_text_file(...)
    ▼  原路返回 {"jsonrpc":"2.0","id":N,"result":...}
-host.rs → pending[N].send(Ok(result)) → Tauri 命令返回 → UI
+host_rpc.rs → pending[N].send(Ok(result)) → Tauri 命令返回 → UI
 ```
 
 ### 7.2 一条事件
@@ -220,7 +153,7 @@ codepapr-server 封装为通知
    │  {"jsonrpc":"2.0","method":"event",
    │   "params":{"event":"workspace-files-changed","payload":{}}}\n
    ▼
-host.rs dispatch_incoming_line → app.emit("workspace-files-changed", {})
+host.rs connect_tcp → app.emit("workspace-files-changed", {})
    ▼
 React listen("workspace-files-changed", ...)
 ```
@@ -229,7 +162,7 @@ Agent 流式输出走同一条通道：`agent/start` 拿到 `runtimeId`，之后
 
 ## 8. 持久化与 SQLite 所有权
 
-所有 SQLite 由 `codepapr-core::db` 打开，也就是**宿主进程在写**（App 存储除外，见 §5）。三处位置：
+SQLite 由 `codepapr-core::db` 管理，主要通过宿主读写。下表列出三个数据库以及独立的项目记忆文件。
 
 | 库 | 路径 | 内容 |
 |---|---|---|
@@ -240,9 +173,19 @@ Agent 流式输出走同一条通道：`agent/start` 拿到 `runtimeId`，之后
 
 目录常量（`crates/codepapr-core/src/db/mod.rs`）：`APP_DATA_DIR = ".codepapr"`、`APP_DB_FILE = "codepapr.sqlite"`、`PROJECT_STORAGE_DIR = ".CodePapr"`、`PROJECT_DB_FILE = "project.sqlite"`、`PAPR_APP_DB_FILE = "db.sqlite"`。
 
-旧版 `state.json` / `project.json` 在首次打开或保存时导入 SQLite；旧版记忆账本在 v9 迁移时把 `confirmed + active` 条目导出为 `.CodePapr/MEMORY.md` 种子（文件已存在则跳过）后整表退役（[ADR-016](./adr/ADR-016-memory-v5-memory-md.md)）。
+首次建库时，宿主在同一笔事务中导入旧版 `state.json` 或含会话的 `project.json`。若早期版本已建库却只保存了旧快照，读取会话列表时会先检查会话表（含归档）与项目元数据。两者都为空时才补做导入。导入失败会保留原文件，旧回退点按消息 ID 关联到所属会话。
 
-退出时的设置落盘不靠“盲等”，而是轮询 `db/settingsSaveState` 返回的 requests / epoch 计数（见 §4.5）。
+桌面端按项目串行保存。加载会话取得的 `history_revision` 随写入返回宿主，在 SQLite 写锁下比对。归档、恢复和消息变更都会刷新版本。重置和撤销将对话、撤销记录及回退点清理放在同一笔事务里。删除会话还要核对创建时间和归档状态。主表写入失败时保留原有兼容快照。清理被其他读者阻塞时会提示已保存、待清理，在同一项目下次保存时重试。
+
+文件回退另有确认步骤。预览返回工作区状态标识，执行前会重新校验。校验后仍可能有外部程序写文件，磁盘操作与 SQLite 提交之间也没有跨资源事务。发生保存错误时，先保留需要的消息并核对工作区文件。
+
+桌面端与 CLI 的宿主通过 `shared::atomic_write::StagedFile` 在目标文件旁创建 `.cp-<16 位十六进制数>.tmp`。写入期间宿主持有文件锁，完整写入并同步后才重命名。文件列表、搜索、快照和批量暂存通过文件名与锁识别正在写入的临时文件。切换分支时只改动两次提交间有差异的路径，回滚前也会核对刚写入的内容。
+
+正常取消或失败时，宿主会尝试清理本次写入的临时文件。宿主异常终止后，系统释放文件锁，遗留文件可能含未保存的内容，也可能与用户文件同名。重启时不会按名称删除或忽略它们。批量提交前请先核对这些文件，必要时移到项目外保存。
+
+v9 迁移将仍有效的已确认记忆写入 `.CodePapr/MEMORY.md`，保留已有文件。无法核实完整导出时，会保留可恢复的旧记录。详见 [ADR-016](./adr/ADR-016-memory-v5-memory-md.md)。
+
+退出时前端会等待对话与设置等保存队列，详见 §4.5。
 
 ## 9. 子系统所有权
 
@@ -255,10 +198,10 @@ Agent 流式输出走同一条通道：`agent/start` 拿到 `runtimeId`，之后
 | Agent runtime | 宿主 | `agent_runtime` 拉起 Node `agent-runtime.mjs`；工具实现在 `agent_runtime_tools` / `agent_runtime_lsp`；权限请求以事件上抛，`agent/respondPermission` 回答 |
 | 快照 / 回退 | 宿主 | `snapshot` 提供 shadow git 快照、diff、restore plan / execute / undo |
 | Web | 宿主 | `web` 提供多引擎搜索聚合、抓页、下载 |
-| 任务队列 | 宿主 | `task/enqueue` + `task/poll`，串行执行长任务 |
+| 任务队列 | 宿主 | `task/enqueue`、`task/poll` 与 `task/cancel`，按宿主串行执行，结果归发起连接 |
 | 浏览器（headless / 内置） | 客户端 | `browser/`（headless_chrome）与 `embedded_browser/`（多 WebView，macOS 下 WKWebView 截图） |
 | TTS | 客户端 | `tts/`：GPT-SoVITS server 子进程、rodio 播放、WebSocket 批量合成、安装器、微调 |
-| 密钥 | 客户端 | `vault.rs` / `secrets.rs`（Stronghold + keyring），单向 import 到宿主 |
+| 密钥 | 共享核心库 | `settings_vault.rs` 负责 Stronghold 凭据，桌面端 `vault.rs` 负责旧版钥匙串迁移 |
 | Papr App 运行时 | 客户端 | `app_runtime*.rs` + `papr_runtime/`，见 §10 |
 
 ## 10. Papr App 市场与运行时
@@ -269,7 +212,7 @@ Agent 流式输出走同一条通道：`agent/start` 拿到 `runtimeId`，之后
 
 - 官方注册表：`https://raw.githubusercontent.com/mmrqwe/codepapr-apps/main/registry.json`（`src/tools/marketAppApi.ts`）；
 - 前端 `src/tools/marketAppInstall.ts` 逐文件下载后调 Tauri 命令 `papr_install_app_files` 落盘（`src-tauri/src/app_market_install.rs`）；
-- 作用域类型 `AppInstallScope = 'global' | 'workspace'`（`src/utils/marketAppTypes.ts`）。
+- 安装范围为全局或当前工作区。更新先校验暂存目录的清单和入口，停止对应后台，再替换目录。保留原有 `db.sqlite`、关联文件与 `data/`，替换失败时尝试回滚。
 
 ### 10.2 位置与优先级
 
@@ -308,9 +251,9 @@ manifest 可声明 `command` / `args` / `port`。`app_runtime_pt2.rs` 先探测�
 ### 11.1 宿主与领域层（Rust）
 
 - `crates/codepapr-server/src/main.rs`：CLI 参数、TCP / stdio 两种服务循环、端口写盘与 `listening on` 日志
-- `crates/codepapr-server/src/handler.rs`：RPC 路由与参数校验（`require_workspace` / `require_path` / `opt_*`）
+- `crates/codepapr-server/src/handler.rs` 与 `handler/` 负责 RPC 分发和参数校验，`client.rs` 维护连接级状态
 - `crates/codepapr-server/src/tasks.rs`：串行任务队列
-- `crates/codepapr-core/src/lib.rs`：module 导出与 `version()`
+- `crates/codepapr-core/src/host_rpc.rs` 负责桌面端与 CLI 共用的请求、响应和断线处理
 - `crates/codepapr-core/src/events.rs`：`EventSink` / `FnEventSink` / `NoopEventSink`
 - `crates/codepapr-core/src/workspace_fs/`：读写、搜索、watcher（`watcher.rs`）、项目统计（`stats.rs`）
 - `crates/codepapr-core/src/git_operations/`：git2 封装
@@ -332,7 +275,7 @@ manifest 可声明 `command` / `args` / `port`。`app_runtime_pt2.rs` 先探测�
 - `.../src/app_runtime.rs` 与 `app_runtime_pt1/pt2/pt3.rs`：`codepapr-app://` 协议、端口探测、CSP、App 扫描
 - `.../src/app_market_install.rs`：市场安装 / 卸载落盘
 - `.../src/papr_runtime/`：`manifest.rs`、`permission.rs`、`app_context.rs`、`app_storage.rs`、`services.rs`、`sdk_inject.rs`、`protocol.rs`
-- `.../src/vault.rs`、`secrets.rs`：Stronghold vault 与 keyring
+- `.../src/vault.rs` 负责迁移旧版系统钥匙串
 - `.../src/browser/`、`embedded_browser/`、`tts/`、`file_export.rs`、`asset_scope.rs`、`character_card.rs`、`power.rs`：GUI 专属能力
 - `.../resources/papr-sdk.js`：注入 iframe 的 `window.papr` API
 
@@ -349,11 +292,11 @@ manifest 可声明 `command` / `args` / `port`。`app_runtime_pt2.rs` 先探测�
 
 ### 11.4 构建脚本
 
-- `packages/@codepapr/ui/scripts/prepare-host-server.mjs`：编译并 stage `codepapr-server`
+- `packages/@codepapr/ui/scripts/prepare-host-server.mjs` 编译 `codepapr-server` 并准备 `codepapr-host-<target>`
 - `packages/@codepapr/ui/scripts/build-sidecar.mjs`：esbuild 打包 `agent-runtime.mjs`
 - `packages/@codepapr/ui/scripts/tauri-cli.mjs`：`dev` / `build` 前置钩子
 - `scripts/run-desktop-workflow.mjs`：`debug` / `release` / `publish` / `root-check-tauri` 编排
-- `packages/@codepapr/ui/src-tauri/tauri.conf.json`：`externalBin`（codepapr-server）与 `resources`（agent-runtime.mjs）
+- `packages/@codepapr/ui/src-tauri/tauri.conf.json` 配置 `externalBin`（codepapr-host）与 `resources`（agent-runtime.mjs）
 
 ## 12. 延伸阅读
 

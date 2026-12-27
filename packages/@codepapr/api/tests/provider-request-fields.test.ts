@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { IChatRequest } from '@codepapr/types';
 import { ClaudeProvider } from '../src/providers/ClaudeProvider';
 import { DeepSeekProvider } from '../src/providers/DeepSeekProvider';
-import { LocalProvider } from '../src/providers/LocalProvider';
+import { DEFAULT_LOCAL_BASE_URL, LocalProvider } from '../src/providers/LocalProvider';
 import { OpenAIProvider } from '../src/providers/OpenAIProvider';
 import { ResponseProvider } from '../src/providers/ResponseProvider';
 
@@ -40,6 +40,24 @@ function messageResponse() {
 }
 
 describe('provider request fields', () => {
+  it.each([undefined, '', '   '])('keeps a missing local endpoint on loopback (%j)', async baseURL => {
+    const fetchFn = mockFetch(chatResponse());
+    await new LocalProvider({ baseURL, fetchFn }).chat(request);
+    expect(fetchFn.mock.calls[0][0]).toBe(DEFAULT_LOCAL_BASE_URL + '/chat/completions');
+  });
+
+  it.each([
+    { Provider: DeepSeekProvider, route: 'chat/completions', result: chatResponse },
+    { Provider: OpenAIProvider, route: 'chat/completions', result: chatResponse },
+    { Provider: ClaudeProvider, route: 'messages', result: messageResponse },
+    { Provider: ResponseProvider, route: 'responses', result: () => Response.json({ status: 'completed', output: [] }) },
+  ])('keeps endpoint paths and query parameters for $Provider.name', async ({ Provider, route, result }) => {
+    const fetchFn = mockFetch(result());
+    await new Provider({ apiKey: 'test', fetchFn, baseURL: 'https://example.com/v1/' + route + '/?version=2' })
+      .chat(request);
+    expect(fetchFn.mock.calls[0][0]).toBe('https://example.com/v1/' + route + '?version=2');
+  });
+
   it.each(['chat', 'stream'] as const)('uses the official Chat Completions fields in %s mode', async (mode) => {
     const fetchFn = mockFetch(mode === 'chat' ? chatResponse() : new Response(
       'data: {"id":"chat","choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\n' +
@@ -207,5 +225,32 @@ describe('provider request fields', () => {
       max_tokens: 2048, thinking: { type: 'enabled', budget_tokens: 1024 },
       temperature: 1, top_p: 0.9,
     });
+  });
+
+  it.each([
+    { maxTokens: 1024, temperature: 0.3, topP: 0.98, expected: { temperature: 0.3 } },
+    { maxTokens: 1025, temperature: 0.3, topP: 0.95, expected: { top_p: 0.95 } },
+    { maxTokens: 1025, temperature: 0.3, topP: 0.9, expected: {} },
+    { maxTokens: 1024, temperature: undefined, topP: 0.9, expected: { top_p: 0.9 } },
+  ])('honors official Claude budget and sampling limits at $maxTokens tokens, topP=$topP', async ({
+    maxTokens, temperature, topP, expected,
+  }) => {
+    const fetchFn = mockFetch(messageResponse());
+    await new ClaudeProvider({ apiKey: 'test-key', fetchFn }).chat({
+      ...request, model: 'claude-sonnet-4-6', maxTokens, temperature, topP,
+    });
+    const body = requestBody(fetchFn);
+    expect({ temperature: body.temperature, top_p: body.top_p }).toEqual(expected);
+    expect(body.thinking).toEqual(maxTokens === 1024 ? undefined : { type: 'enabled', budget_tokens: 1024 });
+  });
+
+  it('omits unsupported xhigh effort on official Mythos preview', async () => {
+    const fetchFn = mockFetch(messageResponse());
+    await new ClaudeProvider({ apiKey: 'test-key', fetchFn }).chat({
+      ...request, model: 'claude-mythos-preview', thinking: { type: 'enabled', reasoningEffort: 'xhigh' },
+    });
+    const body = requestBody(fetchFn);
+    expect(body.thinking).toMatchObject({ type: 'adaptive' });
+    expect(body).not.toHaveProperty('output_config');
   });
 });

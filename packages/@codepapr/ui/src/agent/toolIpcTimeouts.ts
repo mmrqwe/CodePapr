@@ -18,12 +18,10 @@ export function resolveToolIpcTimeoutMs(
   if (toolName !== 'bash') {
     return baseMs;
   }
-  const requested =
-    typeof args.timeout === 'number' && Number.isFinite(args.timeout)
-      ? args.timeout
-      : typeof args.timeoutSeconds === 'number' && Number.isFinite(args.timeoutSeconds)
-        ? args.timeoutSeconds
-        : 30;
+  // 与 Rust dispatch_bash 的 arg_u64 顺序和取值范围一致。
+  const requested = [args.timeoutSeconds, args.timeout].find((seconds): seconds is number =>
+    typeof seconds === 'number' && Number.isInteger(seconds) && seconds >= 0 && seconds < 2 ** 64
+  ) ?? 30;
   const commandMs = Math.min(Math.max(requested, 1), BASH_COMMAND_MAX_SECONDS) * 1000;
   return Math.max(baseMs, commandMs + BASH_IPC_MARGIN_MS);
 }

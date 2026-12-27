@@ -33,12 +33,9 @@ fn runtime_backend_port(app_id: &str, fallback: Option<u16>) -> Option<u16> {
         .or(fallback)
 }
 
-/// 运行时注册的 app 后端端口（可能与 manifest 声明不同）。供市场卸载按端口兜底停进程。
+#[cfg(test)]
 pub(crate) fn registered_backend_port(app_id: &str) -> Option<u16> {
-    app_backend_ports()
-        .lock()
-        .ok()
-        .and_then(|m| m.get(app_id).copied())
+    runtime_backend_port(app_id, None)
 }
 
 /// Build a plain HTTP response with the given status and body. Status codes
@@ -58,7 +55,7 @@ fn resp(status: StatusCode, body: impl Into<Vec<u8>>) -> Response<Vec<u8>> {
 /// 路径形态的 id（"..", 分隔符等），防止注册出能服务 .CodePapr 内部文件
 /// （如 project.sqlite）的「应用」。运行时读路径（scan/serve/mtime）保持此
 /// 宽校验，存量非规范目录仍可被恢复与卸载。
-fn is_valid_app_id(app_id: &str) -> bool {
+pub(crate) fn is_valid_app_id(app_id: &str) -> bool {
     !app_id.is_empty()
         && app_id.len() <= 128
         && app_id != "."
@@ -90,10 +87,16 @@ fn legacy_app_dir_exists(workspace_path: &str, app_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// papr.db 的 SQLite 文件（db.sqlite 及其 -wal/-shm 边车）不对外提供静态服务。
-fn is_unservable_app_file(file_path: &str) -> bool {
+const NPM_PENDING: &str = ".codepapr-npm-pending";
+const NPM_MARKER_CONTENT: &[u8] = b"CodePapr npm install v1\n";
+
+/// 数据库及未完成的依赖安装标志均为私有状态。
+pub(crate) fn is_unservable_app_file(file_path: &str) -> bool {
     let lower = file_path.to_ascii_lowercase();
-    lower.ends_with(".sqlite") || lower.ends_with(".sqlite-wal") || lower.ends_with(".sqlite-shm")
+    lower.ends_with(".sqlite")
+        || lower.ends_with(".sqlite-wal")
+        || lower.ends_with(".sqlite-shm")
+        || lower.rsplit(['/', '\\']).next().is_some_and(|name| name.starts_with(NPM_PENDING))
 }
 
 fn global_apps_dir() -> Result<std::path::PathBuf, String> {
@@ -120,15 +123,30 @@ pub fn register_app_workspace(
     // 注册时同步刷新 manifest 缓存：否则新建/修改后的 app 要等到下一次
     // scan_workspace_apps 才有缓存，期间协议层 CSP fail-open、papr.db/fs
     // 全部报 "manifest not loaded"。
-    if let Some(json) = &manifest_json {
+    let manifest = if let Some(json) = &manifest_json {
         let manifest: papr_runtime::manifest::PaprManifest =
             serde_json::from_str(json).map_err(|err| format!("解析 manifest 失败: {err}"))?;
         if manifest.spec != "papr/0.1" {
             return Err(format!("不支持的 manifest spec '{}'", manifest.spec));
         }
-        papr_runtime::manifest::store_manifest(&app_id, manifest);
-    }
+        Some(manifest)
+    } else {
+        // Older clients register only the ID after a scan.
+        codepapr_core::db::resolve_app_dir(&workspace_path, &app_id)
+            .ok()
+            .filter(|dir| dir.join("manifest.json").is_file())
+            .map(|dir| papr_runtime::manifest::read_app_manifest(&dir).map(|(manifest, _)| manifest))
+            .transpose()?
+    };
     let mut map = app_workspaces().lock().unwrap_or_else(|e| e.into_inner());
+    if map.get(&app_id).is_some_and(|previous| previous != &workspace_path) {
+        unregister_app_backend_port(app_id.clone());
+    }
+    if let Some(manifest) = manifest {
+        papr_runtime::manifest::store_manifest(&app_id, manifest);
+    } else {
+        papr_runtime::manifest::clear_manifest(&app_id);
+    }
     map.insert(app_id.clone(), workspace_path.clone());
     papr_runtime::app_context::register(&app_id, &workspace_path);
     Ok(())
@@ -136,10 +154,34 @@ pub fn register_app_workspace(
 
 #[tauri::command]
 pub fn unregister_app_workspace(app_id: String) {
+    apply_installation_change(&app_id, None, None);
+}
+
+// Installation runs off the main thread. A workspace switch may have
+// registered the same app ID for another project while the disk work ran.
+pub(crate) fn apply_installation_change(
+    app_id: &str,
+    expected_workspace: Option<&str>,
+    manifest: Option<papr_runtime::manifest::PaprManifest>,
+) {
     let mut map = app_workspaces().lock().unwrap_or_else(|e| e.into_inner());
-    map.remove(&app_id);
-    papr_runtime::app_context::unregister(&app_id);
-    papr_runtime::manifest::clear_manifest(&app_id);
+    if let Some(expected) = expected_workspace {
+        if map.get(app_id).map(String::as_str) != Some(expected) {
+            return;
+        }
+    }
+    unregister_app_backend_port(app_id.to_owned());
+    if let Some(manifest) = manifest {
+        papr_runtime::manifest::store_manifest(app_id, manifest);
+        // A new local install may have replaced the global copy in this same workspace.
+        if let Some(workspace) = map.get(app_id) {
+            papr_runtime::app_context::register(app_id, workspace);
+        }
+    } else {
+        map.remove(app_id);
+        papr_runtime::app_context::unregister(app_id);
+        papr_runtime::manifest::clear_manifest(app_id);
+    }
 }
 
 #[tauri::command]
@@ -159,30 +201,14 @@ pub fn unregister_app_backend_port(app_id: String) {
     }
 }
 
-/// 声明端口空闲则原样返回；被占则在附近找空闲端口（偏好 +1..+32，再 1024–65535）。
+/// 先试声明端口与附近的 32 个端口，再由操作系统分配。
 #[tauri::command]
 pub fn allocate_app_port(preferred: u16) -> Result<u16, String> {
-    let preferred = preferred.clamp(1024, 65535);
-    if !port_has_listener(("127.0.0.1", preferred)) && !port_has_listener(("::1", preferred)) {
-        return Ok(preferred);
-    }
-    for offset in 1u16..=32 {
-        let Some(candidate) = preferred.checked_add(offset) else {
-            break;
-        };
-        if !port_has_listener(("127.0.0.1", candidate)) && !port_has_listener(("::1", candidate)) {
-            return Ok(candidate);
-        }
-    }
-    for candidate in 1024u16..=65535 {
-        if candidate == preferred {
-            continue;
-        }
-        if !port_has_listener(("127.0.0.1", candidate)) && !port_has_listener(("::1", candidate)) {
-            return Ok(candidate);
-        }
-    }
-    Err("没有可用的本地端口".to_string())
+    let preferred = preferred.max(1024);
+    (preferred..=preferred.saturating_add(32))
+        .chain(std::iter::repeat_n(0, 8))
+        .find_map(bindable_port)
+        .ok_or_else(|| "没有可用的本地端口".to_string())
 }
 
 /// 应用目录里静态前端源码的最新 mtime（毫秒）。
@@ -241,6 +267,7 @@ fn app_dir_path(workspace_path: &str, app_id: &str) -> Result<std::path::PathBuf
 fn skip_app_export_entry(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == "node_modules"
+        || lower.starts_with(NPM_PENDING)
         || lower == ".versions"
         || lower == "data"
         || lower == "db.sqlite"
@@ -251,23 +278,36 @@ fn skip_app_export_entry(name: &str) -> bool {
 /// `allow_network`（缺省 true 保持兼容）来自 app 生效档的 network 轴：
 /// 声明离线（network:false）的 app 依赖未装时直接报错，而不是静默联网拉包。
 #[tauri::command]
-pub fn install_app_npm_deps(
+pub async fn install_app_npm_deps(
     workspace_path: String,
     app_id: String,
     allow_network: Option<bool>,
+    cancel_token: Option<String>,
+) -> Result<String, String> {
+    codepapr_core::shell::background::run_cancellable_command_task(cancel_token, move |flag| {
+        install_app_npm_deps_impl(workspace_path, app_id, allow_network, Some(flag))
+    })
+    .await
+}
+
+fn install_app_npm_deps_impl(
+    workspace_path: String,
+    app_id: String,
+    allow_network: Option<bool>,
+    cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<String, String> {
     use codepapr_core::shared::expanded_path;
     use codepapr_core::shell::sandbox::{sandboxed_command, SandboxAccess};
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let allow_network = allow_network.unwrap_or(true);
+    let data = crate::app_market_install::AppData::for_id(&app_id);
+    let _job = data.try_package_operation()?;
     let app_dir = app_dir_path(&workspace_path, &app_id)?;
     if !app_dir.join("package.json").is_file() {
         return Ok("skipped: no package.json".to_string());
     }
-    if app_dir.join("node_modules").is_dir() {
+    if app_dir.join("node_modules").is_dir() && !npm_install_pending(&app_dir)? {
         return Ok("skipped: node_modules exists".to_string());
     }
     if !allow_network {
@@ -293,167 +333,110 @@ pub fn install_app_npm_deps(
         allow_codepapr_apps: false,
     };
     let args = vec!["install".to_string(), "--no-fund".to_string(), "--no-audit".to_string()];
-    let mut cmd = sandboxed_command("npm", &args, &workspace, Some(access), &app_dir)?;
-    cmd.env("PATH", expanded_path())
-        .current_dir(&app_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("启动 npm install 失败: {err}"))?;
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut out = String::new();
-                let mut err = String::new();
-                if let Some(ref mut s) = stdout {
-                    let mut buf = Vec::new();
-                    let _ = s.read_to_end(&mut buf);
-                    out = String::from_utf8_lossy(&buf).into_owned();
-                }
-                if let Some(ref mut s) = stderr {
-                    let mut buf = Vec::new();
-                    let _ = s.read_to_end(&mut buf);
-                    err = String::from_utf8_lossy(&buf).into_owned();
-                }
-                if status.success() {
-                    return Ok(out);
-                }
-                return Err(format!(
-                    "npm install 失败（{}）\n{}\n{}",
-                    status, out, err
-                ));
-            }
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("npm install 超时（120s）".to_string());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(err) => return Err(format!("等待 npm install 失败: {err}")),
-        }
-    }
+    let path = expanded_path();
+    let mut cmd = sandboxed_command(&npm_program(&path), &args, &workspace, Some(access), &app_dir)?;
+    cmd.env("PATH", path).current_dir(&app_dir);
+    install_dependencies(&app_dir, || {
+        run_npm_install(cmd, Duration::from_secs(120), cancel_flag)
+    })
 }
 
-fn copy_app_tree(src: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
-    fs::create_dir_all(dest).map_err(|err| format!("创建快照目录失败: {err}"))?;
-    let entries = fs::read_dir(src).map_err(|err| format!("读取 app 目录失败: {err}"))?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if skip_app_export_entry(&name_str) {
-            continue;
-        }
-        let from = entry.path();
-        let to = dest.join(&name);
-        let meta = entry.metadata().map_err(|err| format!("读取文件元数据失败: {err}"))?;
-        if meta.is_dir() {
-            copy_app_tree(&from, &to)?;
-        } else {
-            fs::copy(&from, &to).map_err(|err| format!("复制 {} 失败: {err}", name_str))?;
-        }
-    }
-    Ok(())
-}
-
-fn prune_app_versions(versions_dir: &std::path::Path, keep: usize) {
-    let Ok(entries) = fs::read_dir(versions_dir) else {
-        return;
+fn npm_install_pending(app_dir: &std::path::Path) -> Result<bool, String> {
+    let path = app_dir.join(NPM_PENDING);
+    let info = match path.symlink_metadata() {
+        Ok(info) => info,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("无法读取依赖安装状态: {err}")),
     };
-    let mut dirs: Vec<_> = entries
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .collect();
-    dirs.sort_by_key(|e| e.file_name());
-    let extra = dirs.len().saturating_sub(keep);
-    for entry in dirs.into_iter().take(extra) {
-        let _ = fs::remove_dir_all(entry.path());
+    if info.is_file()
+        && info.len() == NPM_MARKER_CONTENT.len() as u64
+        && fs::read(path).is_ok_and(|bytes| bytes == NPM_MARKER_CONTENT)
+    {
+        Ok(true)
+    } else {
+        Err(format!("依赖安装状态与已有文件 {NPM_PENDING} 冲突，已保留原文件"))
     }
 }
 
-/// 覆盖生成前把当前 app 目录快照到 `.versions/<timestamp>/`（排除 db / node_modules）。
-#[tauri::command]
-pub fn papr_snapshot_app(workspace_path: String, app_id: String) -> Result<Option<String>, String> {
-    let app_dir = app_dir_path(&workspace_path, &app_id)?;
-    if !app_dir.join("index.html").is_file() && !app_dir.join("manifest.json").is_file() {
-        return Ok(None);
-    }
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis().to_string())
-        .unwrap_or_else(|_| "0".to_string());
-    let versions = app_dir.join(".versions");
-    let dest = versions.join(&stamp);
-    copy_app_tree(&app_dir, &dest)?;
-    prune_app_versions(&versions, 5);
-    Ok(Some(dest.to_string_lossy().into_owned()))
-}
-
-fn zip_app_tree(
-    zip: &mut zip::ZipWriter<std::fs::File>,
-    dir: &std::path::Path,
-    prefix: &str,
-) -> Result<(), String> {
+// npm 在成功前就创建 node_modules。仅记录由本程序发起且尚未完成的安装，
+// 既不删除残留目录，也不影响用户预先安装好的离线依赖。
+fn install_dependencies(
+    app_dir: &std::path::Path,
+    install: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
     use std::io::Write;
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
-    let entries = fs::read_dir(dir).map_err(|err| format!("读取 app 目录失败: {err}"))?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if skip_app_export_entry(&name_str) {
-            continue;
-        }
-        let from = entry.path();
-        let zip_path = if prefix.is_empty() {
-            name_str.to_string()
-        } else {
-            format!("{prefix}/{name_str}")
-        };
-        let meta = entry.metadata().map_err(|err| format!("读取文件元数据失败: {err}"))?;
-        if meta.is_dir() {
-            zip_app_tree(zip, &from, &zip_path)?;
-        } else {
-            let bytes = fs::read(&from).map_err(|err| format!("读取 {zip_path} 失败: {err}"))?;
-            zip.start_file(&zip_path, options)
-                .map_err(|err| format!("写入 zip 条目失败: {err}"))?;
-            zip.write_all(&bytes)
-                .map_err(|err| format!("写入 zip 内容失败: {err}"))?;
-        }
+    let path = app_dir.join(NPM_PENDING);
+    if !npm_install_pending(app_dir)? {
+        let mut marker = tempfile::Builder::new()
+            .prefix(NPM_PENDING)
+            .tempfile_in(app_dir)
+            .map_err(|err| format!("无法暂存依赖安装状态: {err}"))?;
+        marker
+            .write_all(NPM_MARKER_CONTENT)
+            .and_then(|_| marker.as_file().sync_all())
+            .map_err(|err| format!("无法写入依赖安装状态: {err}"))?;
+        marker.persist_noclobber(&path)
+            .map_err(|err| format!("无法保存依赖安装状态: {err}"))?;
     }
-    Ok(())
+    let output = install()?;
+    if npm_install_pending(app_dir)? {
+        fs::remove_file(path).map_err(|err| format!("无法清除依赖安装状态: {err}"))?;
+    }
+    Ok(output)
 }
 
-/// 导出 app 为 zip（排除 db.sqlite* / node_modules / .versions / data）。
+fn npm_program(path: &str) -> String {
+    // Windows 的 Command::new("npm") 不会自动补 .cmd。按 PATH 顺序找实际启动器。
+    if cfg!(windows) {
+        for dir in std::env::split_paths(path).filter(|p| p.is_absolute()) {
+            for name in ["npm.exe", "npm.cmd", "npm.bat"] {
+                let file = dir.join(name);
+                if file.is_file() {
+                    return file.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    "npm".to_string()
+}
+
+fn run_npm_install(
+    cmd: std::process::Command,
+    timeout: std::time::Duration,
+    cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<String, String> {
+    let (code, out, err, timed_out) =
+        codepapr_core::shell::background::run_captured_command(cmd, timeout, cancel_flag)
+            .map_err(|err| format!("npm install 失败: {err}"))?;
+    if timed_out {
+        return Err(format!("npm install 超时（{}s）", timeout.as_secs()));
+    }
+    match code {
+        Some(0) => Ok(out),
+        Some(code) => Err(format!("npm install 失败（退出码 {code}）\n{out}\n{err}")),
+        None => Err(format!("npm install 失败（进程异常退出）\n{out}\n{err}")),
+    }
+}
+
+#[path = "app_runtime/package.rs"]
+mod package;
+
 #[tauri::command]
-pub fn papr_export_app(
+pub async fn papr_snapshot_app(workspace_path: String, app_id: String) -> Result<Option<String>, String> {
+    codepapr_core::shared::run_blocking_workspace_task(move || {
+        package::snapshot(&workspace_path, &app_id)
+    }).await
+}
+
+#[tauri::command]
+pub async fn papr_export_app(
     workspace_path: String,
     app_id: String,
     dest_zip: String,
 ) -> Result<(), String> {
-    let app_dir = app_dir_path(&workspace_path, &app_id)?;
-    if !app_dir.is_dir() {
-        return Err(format!("应用目录不存在: {}", app_dir.display()));
-    }
-    let dest = std::path::PathBuf::from(&dest_zip);
-    if dest.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("zip")) != Some(true)
-    {
-        return Err("导出路径必须以 .zip 结尾".to_string());
-    }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|err| format!("创建导出目录失败: {err}"))?;
-    }
-    let file = fs::File::create(&dest).map_err(|err| format!("创建 zip 失败: {err}"))?;
-    let mut zip = zip::ZipWriter::new(file);
-    zip_app_tree(&mut zip, &app_dir, "")?;
-    zip.finish()
-        .map_err(|err| format!("完成 zip 失败: {err}"))?;
-    Ok(())
+    codepapr_core::shared::run_blocking_workspace_task(move || {
+        package::export(&workspace_path, &app_id, std::path::Path::new(&dest_zip))
+    }).await
 }
 
 #[tauri::command]
@@ -464,58 +447,9 @@ pub fn check_port_available(port: u16) -> Result<bool, String> {
 }
 
 #[cfg(test)]
-mod install_npm_deps_tests {
-    // 注意：pt1/pt2/pt3 经 include! 拼成同一模块，tests 名已被 pt3 占用
-    use super::*;
+#[path = "app_runtime/install_npm_deps_tests.rs"]
+mod install_npm_deps_tests;
 
-    fn test_workspace_app(
-        tag: &str,
-        app_id: &str,
-        with_node_modules: bool,
-    ) -> (std::path::PathBuf, std::path::PathBuf) {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let workspace = std::env::temp_dir().join(format!(
-            "codepapr-npm-deps-{tag}-{app_id}-{}-{unique}",
-            std::process::id()
-        ));
-        let app_dir = workspace.join(".CodePapr").join("apps").join(app_id);
-        fs::create_dir_all(&app_dir).unwrap();
-        fs::write(app_dir.join("manifest.json"), "{\"id\":\"demo\"}").unwrap();
-        fs::write(app_dir.join("package.json"), "{\"name\":\"demo\"}").unwrap();
-        if with_node_modules {
-            fs::create_dir_all(app_dir.join("node_modules")).unwrap();
-        }
-        (workspace, app_dir)
-    }
-
-    #[test]
-    fn install_app_npm_deps_offline_app_without_node_modules_errors() {
-        let (workspace, app_dir) = test_workspace_app("deny", "demo", false);
-        let err = install_app_npm_deps(
-            workspace.display().to_string(),
-            "demo".to_string(),
-            Some(false),
-        )
-        .expect_err("network:false 且依赖未装时必须拒绝");
-        assert!(err.contains("离线"), "unexpected error: {err}");
-        // 拒绝路径绝不能真的跑 npm
-        assert!(!app_dir.join("node_modules").exists());
-        let _ = fs::remove_dir_all(workspace);
-    }
-
-    #[test]
-    fn install_app_npm_deps_offline_app_skips_when_node_modules_exists() {
-        let (workspace, _app_dir) = test_workspace_app("skip", "demo", true);
-        let out = install_app_npm_deps(
-            workspace.display().to_string(),
-            "demo".to_string(),
-            Some(false),
-        )
-        .expect("node_modules 已存在时离线 app 应正常跳过");
-        assert!(out.contains("skipped"), "unexpected output: {out}");
-        let _ = fs::remove_dir_all(workspace);
-    }
-}
+#[cfg(test)]
+#[path = "app_runtime/package_tests.rs"]
+mod package_tests;

@@ -18,6 +18,8 @@ interface ProviderBuildInput {
   apiKey: string;
   baseURL: string;
   streamIdleTimeoutMs?: number;
+  /** Runtime-only transport for the owning turn. Omit to use the global fetch. */
+  fetchFn?: ProviderConfig['fetchFn'];
   /** Total HTTP attempts for callers with an explicit request budget. */
   maxRetries?: number;
   extraHeaders?: Record<string, string>;
@@ -34,6 +36,7 @@ export function buildProviderInstance(
       apiKey: s.apiKey.trim() || 'local',
       baseURL: s.baseURL.trim().replace(/\/+$/, '') || DEFAULT_LOCAL_BASE_URL,
       idleTimeoutMs,
+      ...(s.fetchFn ? { fetchFn: s.fetchFn } : {}),
       ...(s.maxRetries !== undefined ? { maxRetries: s.maxRetries } : {}),
       ...(s.extraHeaders ? { extraHeaders: s.extraHeaders } : {}),
       requestBodyOverrides: s.requestBodyOverrides,
@@ -43,6 +46,7 @@ export function buildProviderInstance(
   const cfg: ProviderConfig = {
     apiKey: s.apiKey.trim(),
     idleTimeoutMs,
+    ...(s.fetchFn ? { fetchFn: s.fetchFn } : {}),
     ...(s.maxRetries !== undefined ? { maxRetries: s.maxRetries } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(s.extraHeaders ? { extraHeaders: s.extraHeaders } : {}),

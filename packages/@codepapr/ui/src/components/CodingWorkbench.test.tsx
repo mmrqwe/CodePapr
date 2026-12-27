@@ -95,6 +95,180 @@ describe('CodingWorkbench', () => {
     container.remove();
   });
 
+  async function renderTree(selectedPath: string | null = null) {
+    await act(async () => {
+      root.render(<CodingWorkbench selectedPath={selectedPath} selectedGitFile={null}
+        previewPlacement="hidden" onSelectPath={() => undefined} />);
+    });
+  }
+
+  const listing = (path: string, mtimeMs = 1) => ({
+    root: '', entries: [{ path, name: path, isDir: false, bytes: 10, mtimeMs }], truncated: false,
+  });
+
+  const directory = (path: string) => ({
+    root: '', entries: [{ path, name: path.split('/').at(-1), isDir: true, bytes: 0, hasChildren: true }], truncated: false,
+  });
+
+  it('provides keyboard-accessible page controls and a project-wide file search outside the tree', async () => {
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd !== 'list_workspace_files') return;
+      const start = args?.page?.direction === 'after' ? 1 : 0;
+      return { ...listing(start ? 'z.ts' : 'a.ts'), truncated: true, page: { start, total: 2 } };
+    });
+    await renderTree();
+    const button = (name: string) => [...container.querySelectorAll('button')].find(el => el.textContent === name)!;
+    const next = button('下一页');
+    expect(next.tabIndex).toBe(0);
+    expect(next.closest('[role=tree]')).toBeNull();
+    const search = vi.fn();
+    window.addEventListener('codepapr:find-project-file', search, { once: true });
+    act(() => button('查找项目文件').click());
+    expect(search).toHaveBeenCalledOnce();
+    await act(async () => { next.focus(); next.click(); next.click(); });
+    expect(document.activeElement).toBe(next);
+    expect(next.getAttribute('aria-disabled')).toBe('true');
+    expect(container.textContent).toContain('2–2 / 2');
+    expect(container.querySelectorAll('[role=treeitem]')).toHaveLength(1);
+    expect(container.querySelector('[role=treeitem]')?.getAttribute('title')).toBe('z.ts');
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'list_workspace_files')).toHaveLength(2);
+    await act(async () => button('上一页').click());
+    expect(container.querySelector('[role=treeitem]')?.getAttribute('title')).toBe('a.ts');
+  });
+
+  it('can reveal the same search result again after paging away from the selected file', async () => {
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd !== 'list_workspace_files') return;
+      const start = args?.page?.direction === 'after' ? 1 : 0;
+      return { ...listing(start ? 'z.ts' : 'a.ts'), truncated: true, page: { start, total: 2 } };
+    });
+    const navigate = () => act(async () => root.render(
+      <CodingWorkbench selectedPath="a.ts" selectedGitFile={null}
+        selectedLocation={{ path: 'a.ts', line: 1, column: 1 }} previewPlacement="hidden" onSelectPath={() => {}} />,
+    ));
+    await navigate();
+    await act(async () => [...container.querySelectorAll('button')].find(el => el.textContent === '下一页')!.click());
+    expect(container.querySelector('[role=treeitem]')?.getAttribute('title')).toBe('z.ts');
+    await navigate();
+    expect(container.querySelector('[aria-selected=true]')?.getAttribute('title')).toBe('a.ts');
+  });
+
+  it('reveals a file opened from search beyond the initial tree depth, loading only its missing ancestors', async () => {
+    const parent = 'a/b/c/d/e/f/g';
+    const target = parent + '/nested/deep.ts';
+    invokeMock.mockImplementation(async (command: string, args?: { relativePath?: string }) => {
+      if (command !== 'list_workspace_files') return;
+      if (args?.relativePath === parent) return directory(parent + '/nested');
+      if (args?.relativePath === parent + '/nested') return listing(target);
+      const parts = parent.split('/');
+      const ancestors = parts.map((_, i) => directory(parts.slice(0, i + 1).join('/')).entries[0]);
+      return { entries: [...ancestors, directory('other').entries[0]], truncated: false };
+    });
+    await renderTree(target);
+    expect(container.querySelector('[aria-selected="true"]')?.getAttribute('title')).toBe(target);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'list_workspace_files')
+      .map(([, args]) => args.relativePath)).toEqual([undefined, parent, parent + '/nested']);
+  });
+
+  it('removes stale child rows on a failed watcher refresh and allows retry by expanding again', async () => {
+    let fail = false;
+    invokeMock.mockImplementation(async (command: string, args?: { relativePath?: string }) => {
+      if (command !== 'list_workspace_files') return;
+      if (!args?.relativePath) return directory('src');
+      if (fail) throw new Error('cannot read folder');
+      return listing('src/a.ts');
+    });
+    await renderTree();
+    const src = () => container.querySelector<HTMLButtonElement>('[title="src"]')!;
+    await act(async () => src().click());
+    expect(container.textContent).toContain('src/a.ts');
+    fail = true;
+    await act(async () => watcherCallback?.());
+    expect(container.textContent).toContain('cannot read folder');
+    expect(container.textContent).not.toContain('src/a.ts');
+    expect(src().getAttribute('aria-expanded')).toBe('false');
+    fail = false;
+    await act(async () => src().click());
+    expect(container.textContent).toContain('src/a.ts');
+    expect(container.textContent).not.toContain('cannot read folder');
+  });
+
+  it('uses one initial directory query and drops the previous workspace response', async () => {
+    let complete!: (v: ReturnType<typeof listing>) => void;
+    const first = new Promise<ReturnType<typeof listing>>((resolve) => { complete = resolve; });
+    invokeMock.mockImplementation(async (command: string, args?: { workspacePath: string }) => {
+      if (command !== 'list_workspace_files') return;
+      return args?.workspacePath === '/two' ? listing('new.ts') : first;
+    });
+    await renderTree();
+    await act(async () => { useAgentStore.setState({ workspacePath: '/two' }); });
+    await act(async () => complete(listing('old.ts')));
+    expect(container.textContent).toContain('new.ts');
+    expect(container.textContent).not.toContain('old.ts');
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'list_workspace_files')).toHaveLength(2);
+  });
+
+  it('refreshes the preview after a same-size external edit', async () => {
+    let modified = 1;
+    invokeMock.mockImplementation(async (command: string) =>
+      command === 'list_workspace_files' ? listing('a.ts', modified) : undefined);
+    await renderTree();
+    const initial = useAgentStore.getState().workspaceMutationVersion;
+    modified = 2;
+    await act(async () => {
+      watcherCallback?.();
+      await new Promise((r) => setTimeout(r, 250));
+    });
+    expect(useAgentStore.getState().workspaceMutationVersion).toBeGreaterThan(initial);
+  });
+
+  it('keeps a native change while hidden even when size and mtime are unchanged, but ignores a plain focus', async () => {
+    invokeMock.mockImplementation(async (command: string) =>
+      command === 'list_workspace_files' ? listing('stable.txt') : undefined);
+    await renderTree('stable.txt');
+    const version = () => useAgentStore.getState().workspaceMutationVersion;
+    const initial = version();
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+        await vi.advanceTimersByTimeAsync(250);
+        hidden.mockReturnValue(true);
+        watcherCallback?.();
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(version()).toBe(initial);
+      await act(async () => {
+        hidden.mockReturnValue(false);
+        document.dispatchEvent(new Event('visibilitychange'));
+        watcherCallback?.();
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(version()).toBe(initial + 1);
+    } finally {
+      hidden.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('coalesces rather than drops a final change while a watcher refresh is in flight', async () => {
+    let complete!: (v: ReturnType<typeof listing>) => void;
+    let current: Promise<ReturnType<typeof listing>> = Promise.resolve(listing('one.ts'));
+    invokeMock.mockImplementation(async (command: string) => command === 'list_workspace_files' ? current : undefined);
+    await renderTree();
+    await act(async () => {
+      current = new Promise<ReturnType<typeof listing>>((resolve) => { complete = resolve; });
+      watcherCallback?.();
+      current = Promise.resolve(listing('last.ts'));
+      watcherCallback?.();
+      complete(listing('two.ts'));
+    });
+    await flushEffects();
+    expect(container.textContent).toContain('last.ts');
+    expect(container.textContent).not.toContain('two.ts');
+  });
+
   it('refreshes the file tree after the system mutates workspace files', async () => {
     let includeNewFile = false;
     invokeMock.mockImplementation(async (command: string) => {
@@ -365,7 +539,7 @@ describe('CodingWorkbench', () => {
       (button) => button.textContent === '文件夹'
     );
     const projectGraphButton = [...container.querySelectorAll('button')].find(
-      (button) => button.textContent === 'ProjectGraph'
+      (button) => button.getAttribute('aria-label') === '项目图谱'
     );
 
     expect(fileTreeButton?.getAttribute('aria-pressed')).toBe('true');
@@ -373,14 +547,16 @@ describe('CodingWorkbench', () => {
     expect(container.textContent).toContain('README.md');
 
     const insightPanel = container.querySelector('[data-testid="workspace-insight-panel"]');
-    expect(insightPanel?.parentElement?.classList.contains('hidden')).toBe(false);
+    expect(insightPanel?.parentElement?.hidden).toBe(true);
 
     await act(async () => {
       projectGraphButton?.click();
     });
 
     const visibleInsightPanel = container.querySelector('[data-testid="workspace-insight-panel"]');
-    expect(visibleInsightPanel?.parentElement?.classList.contains('hidden')).toBe(false);
+    expect(visibleInsightPanel).toBe(insightPanel);
+    expect(visibleInsightPanel?.parentElement?.hidden).toBe(false);
+    expect(projectGraphButton?.getAttribute('aria-pressed')).toBe('true');
   });
 
   it('lazily loads a directory subtree when the user expands an unloaded directory', async () => {
@@ -575,7 +751,7 @@ describe('CodingWorkbench', () => {
 
     await flushEffects();
 
-    // 有文件的项目会触发 line 447 effect 设 setProjectGraphLoading(true)
+    // The background build status is visible until completion or workspace closure.
     expect(useAgentStore.getState().projectGraphLoading).toBe(true);
 
     // 关闭当前项目

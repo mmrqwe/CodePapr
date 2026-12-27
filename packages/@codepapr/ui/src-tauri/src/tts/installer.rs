@@ -1,18 +1,15 @@
 use codepapr_core::shell::process_tree::background_command;
 use std::{
-    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex, TryLockError,
-    },
     thread,
 };
 
 use tauri::{AppHandle, Emitter};
 
 use crate::tts::default_gpt_sovits_path;
+
+mod checkout;
 
 pub(crate) const VENV_DIR_NAME: &str = ".codepapr_venv";
 
@@ -58,16 +55,10 @@ const PIP_INDEXES: &[&str] = &[
     "https://pypi.org/simple",
 ];
 
-static CANCELLED: AtomicBool = AtomicBool::new(false);
-static ACTIVE_PID: Mutex<Option<u32>> = Mutex::new(None);
-static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+static INSTALL: super::job::Slot = super::job::Slot::new();
 
 pub(crate) fn cancel() {
-    CANCELLED.store(true, Ordering::SeqCst);
-    let pid = ACTIVE_PID.lock().ok().and_then(|mut guard| guard.take());
-    if let Some(pid) = pid {
-        codepapr_core::shell::process_tree::kill_process_group_by_pid(pid);
-    }
+    INSTALL.cancel();
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -112,121 +103,45 @@ impl InstallProgress {
 }
 
 fn emit(app: &AppHandle, progress: &InstallProgress) {
-    let _ = app.emit("tts-install-progress", progress.clone());
+    let event = if INSTALL.cancelled() && matches!(progress.status.as_str(), "fail" | "ok") {
+        InstallProgress::cancelled(&progress.step_id, &progress.label)
+    } else {
+        progress.clone()
+    };
+    let _ = app.emit("tts-install-progress", event);
 }
 
-/// Drains both stdout and stderr from a child process concurrently to prevent
-/// pipe deadlocks. Emits each non-empty output line as a "running" progress event.
 fn run_and_stream(
-    mut cmd: Command,
+    cmd: Command,
     app: &AppHandle,
     step_id: &str,
     label: &str,
 ) -> Result<(), String> {
-    codepapr_core::shell::process_tree::prepare_new_process_group(&mut cmd);
-    codepapr_core::shell::process_tree::prepare_parent_death_signal(&mut cmd);
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to start: {e}"))?;
-    let child_pid = child.id();
-    if let Ok(mut guard) = ACTIVE_PID.lock() {
-        *guard = Some(child_pid);
-    }
-
-    let stdout = child.stdout.take().expect("stdout piped");
-    let stderr = child.stderr.take().expect("stderr piped");
-
-    let app_out = app.clone();
-    let step_out = step_id.to_string();
-    let label_out = label.to_string();
-    let stdout_handle = thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().flatten() {
-            if CANCELLED.load(Ordering::SeqCst) {
-                break;
-            }
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                emit(&app_out, &InstallProgress::running(&step_out, &label_out, trimmed));
+    let process = INSTALL.process()?;
+    let logger = || {
+        let app = app.clone();
+        let step = step_id.to_string();
+        let label = label.to_string();
+        let process = process.clone();
+        move |line: &str| {
+            if process.check_active().is_ok() {
+                emit(&app, &InstallProgress::running(&step, &label, line.trim()));
             }
         }
-    });
-
-    let app_err = app.clone();
-    let step_err = step_id.to_string();
-    let label_err = label.to_string();
-    let stderr_handle = thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines().flatten() {
-            if CANCELLED.load(Ordering::SeqCst) {
-                break;
-            }
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                emit(&app_err, &InstallProgress::running(&step_err, &label_err, trimmed));
-            }
-        }
-    });
-
-    // Poll for cancellation while waiting for the process to exit.
-    loop {
-        if CANCELLED.load(Ordering::SeqCst) {
-            let _ = codepapr_core::shell::process_tree::kill_process_tree(&mut child);
-            codepapr_core::shell::process_tree::wait_for_child_exit(
-                &mut child,
-                codepapr_core::shared::child_reap_timeout(),
-            );
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
-            if let Ok(mut guard) = ACTIVE_PID.lock() {
-                if *guard == Some(child_pid) {
-                    *guard = None;
-                }
-            }
-            return Err("Cancelled".to_string());
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if let Ok(mut guard) = ACTIVE_PID.lock() {
-                    if *guard == Some(child_pid) {
-                        *guard = None;
-                    }
-                }
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                if status.success() {
-                    return Ok(());
-                } else {
-                    return Err(format!("Command exited with code {:?}", status.code()));
-                }
-            }
-            Ok(None) => thread::sleep(std::time::Duration::from_millis(100)),
-            Err(e) => {
-                if let Ok(mut guard) = ACTIVE_PID.lock() {
-                    if *guard == Some(child_pid) {
-                        *guard = None;
-                    }
-                }
-                return Err(format!("Process error: {e}"));
-            }
-        }
-    }
+    };
+    super::job::run(&process, cmd, logger(), logger())
 }
 
-pub(crate) fn install(app: AppHandle, source: Option<String>) {
-    // Concurrent invocations share the cancellation state and download paths.
-    let _install = match INSTALL_LOCK.try_lock() {
-        Ok(guard) => guard,
-        Err(TryLockError::WouldBlock) => return,
-        Err(TryLockError::Poisoned(error)) => error.into_inner(),
-    };
-    CANCELLED.store(false, Ordering::SeqCst);
-    if let Ok(mut guard) = ACTIVE_PID.lock() {
-        *guard = None;
-    }
+pub(crate) fn start(app: AppHandle, source: Option<String>) -> Result<(), String> {
+    let job = INSTALL.begin("installation")?;
+    thread::Builder::new().spawn(move || {
+        let _job = job;
+        install(app, source);
+    }).map(|_| ()).map_err(|err| format!("Cannot start TTS installation: {err}"))
+}
 
+fn install(app: AppHandle, source: Option<String>) {
+    if cancelled_emit(&app, "check-python", "Checking Python") { return; }
     let model_source = source.as_deref().unwrap_or("hf-mirror");
 
     let target_path = default_gpt_sovits_path();
@@ -268,34 +183,7 @@ pub(crate) fn install(app: AppHandle, source: Option<String>) {
     if cancelled_emit(&app, "check-python", "Checking Python") { return; }
 
     // ---------- Step 2: Clone code ----------
-    let api_py_present = target_path.join("api.py").exists();
-    let req_present = target_path.join("requirements.txt").exists();
-    let code_complete = api_py_present && req_present;
-
-    if !code_complete {
-        // Detect & report partial state
-        if target_path.exists() && !target_path.join(VENV_DIR_NAME).exists() {
-            emit(&app, &InstallProgress::running(
-                "clone-code",
-                "Cloning code repository",
-                "Removing partial/corrupt previous clone...",
-            ));
-            let _ = std::fs::remove_dir_all(&target_path);
-        } else if target_path.exists() {
-            // venv exists but code is corrupt — preserve venv, only delete code files
-            emit(&app, &InstallProgress::running(
-                "clone-code",
-                "Cloning code repository",
-                "Code files corrupt; cleaning up while preserving venv...",
-            ));
-            cleanup_code_preserve_venv(&target_path);
-        }
-
-        if let Err(e) = std::fs::create_dir_all(&target_path) {
-            emit(&app, &InstallProgress::fail("clone-code", "Cloning code repository", &format!("Cannot create dir: {e}")));
-            return;
-        }
-
+    if !checkout::complete(&target_path) {
         emit(&app, &InstallProgress::pending("clone-code", "Cloning code repository"));
         if let Err(e) = clone_code(&app, &target_path) {
             emit(&app, &InstallProgress::fail("clone-code", "Cloning code repository", &e));
@@ -439,7 +327,7 @@ pub(crate) fn install(app: AppHandle, source: Option<String>) {
 }
 
 fn cancelled_emit(app: &AppHandle, step_id: &str, label: &str) -> bool {
-    if CANCELLED.load(Ordering::SeqCst) {
+    if INSTALL.cancelled() {
         emit(app, &InstallProgress::cancelled(step_id, label));
         true
     } else {
@@ -634,14 +522,12 @@ fn check_python(app: &AppHandle) -> Result<String, String> {
 }
 
 fn clone_code(app: &AppHandle, target_path: &Path) -> Result<(), String> {
-    let parent = target_path.parent().unwrap_or(target_path);
-    let target_name = target_path
-        .file_name()
-        .ok_or_else(|| format!("Invalid install path (no file name): {}", target_path.display()))?;
+    let parent = target_path.parent().ok_or("Missing TTS installation parent")?;
+    std::fs::create_dir_all(parent).map_err(|err| format!("Cannot prepare TTS directory: {err}"))?;
 
     let mut last_err = String::new();
     for (idx, repo) in CODE_GIT_REPOS.iter().enumerate() {
-        if CANCELLED.load(Ordering::SeqCst) {
+        if INSTALL.cancelled() {
             return Err("Cancelled".to_string());
         }
 
@@ -651,19 +537,22 @@ fn clone_code(app: &AppHandle, target_path: &Path) -> Result<(), String> {
             &format!("Trying source {}/{}: {}", idx + 1, CODE_GIT_REPOS.len(), repo),
         ));
 
-        // Clean up any half-cloned directory from a previous failed attempt.
-        if target_path.exists() && !target_path.join("api.py").exists() {
-            let _ = std::fs::remove_dir_all(target_path);
-        }
-
+        let staging = tempfile::tempdir_in(parent)
+            .map_err(|err| format!("Cannot prepare source checkout: {err}"))?;
+        let checkout_path = staging.path().join("source");
         let mut cmd = background_command("git");
         cmd.args(["clone", "--depth=1", repo])
-            .arg(target_name)
+            .arg(&checkout_path)
             .current_dir(parent);
 
         match run_and_stream(cmd, app, "clone-code", "Cloning code repository") {
             Ok(()) => {
-                if target_path.join("api.py").exists() {
+                if INSTALL.cancelled() {
+                    return Err("Cancelled".to_string());
+                }
+                if checkout::complete(&checkout_path) {
+                    checkout::publish(&checkout_path, target_path)
+                        .map_err(|err| format!("Could not publish TTS code: {err}"))?;
                     emit(app, &InstallProgress::ok(
                         "clone-code",
                         "Cloning code repository",
@@ -671,7 +560,7 @@ fn clone_code(app: &AppHandle, target_path: &Path) -> Result<(), String> {
                     ));
                     return Ok(());
                 } else {
-                    last_err = format!("Clone from {repo} succeeded but api.py is missing");
+                    last_err = format!("Clone from {repo} is missing api.py or requirements.txt");
                 }
             }
             Err(e) => {
@@ -765,7 +654,7 @@ fn pip_install_with_fallback(
 ) -> Result<(), String> {
     let mut last_err = String::new();
     for (idx, index) in PIP_INDEXES.iter().enumerate() {
-        if CANCELLED.load(Ordering::SeqCst) {
+        if INSTALL.cancelled() {
             return Err("Cancelled".to_string());
         }
 
@@ -1032,37 +921,26 @@ fn deps_marker_ok(venv_path: &Path, target_path: &Path) -> bool {
     }
 }
 
-/// Removes code files from target_path while preserving the venv directory.
-/// Used when the code files are corrupt but the venv is intact.
-fn cleanup_code_preserve_venv(target_path: &Path) {
-    let Ok(entries) = std::fs::read_dir(target_path) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if name == VENV_DIR_NAME {
-                continue;
-            }
-        }
-        if path.is_dir() {
-            let _ = std::fs::remove_dir_all(&path);
-        } else {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-}
 
 /// Removes orphaned `*.part` files (interrupted downloads) recursively.
 fn cleanup_part_files(dir: &Path) -> std::io::Result<()> {
-    if !dir.is_dir() {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if !meta.is_dir() || super::voice_storage::is_link(&meta) {
         return Ok(());
     }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
-            let _ = cleanup_part_files(&path);
+        let meta = std::fs::symlink_metadata(&path)?;
+        if super::voice_storage::is_link(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            cleanup_part_files(&path)?;
         } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             if name.ends_with(".part") {
                 let _ = std::fs::remove_file(&path);

@@ -1,11 +1,12 @@
-import { useState } from 'react';
-import { errorMessage } from '@codepapr/common';
+import { useConnectionCheck } from './useConnectionCheck';
+import type { ConnectionProfile } from './connectionPrivacy';
 
 export interface ConnectionTestLabels {
   idle: string;
   connecting: string;
   success: string;
   failedPrefix: string;
+  timeout: string;
 }
 
 /** 连接测试按钮：自带 connecting/success/error 状态与结果提示，
@@ -13,35 +14,29 @@ export interface ConnectionTestLabels {
 export function ConnectionTestButton({
   onTest,
   labels,
+  target,
+  targetName,
 }: {
-  onTest: () => Promise<void>;
+  onTest: (signal: AbortSignal) => Promise<void>;
   labels: ConnectionTestLabels;
+  target?: ConnectionProfile;
+  targetName?: string;
 }) {
-  const [status, setStatus] = useState<'idle' | 'connecting' | 'success' | 'error'>('idle');
-  const [message, setMessage] = useState('');
-
-  const handle = async () => {
-    setStatus('connecting');
-    setMessage('');
-    try {
-      await onTest();
-      setStatus('success');
-      setMessage(labels.success);
-    } catch (err) {
-      setStatus('error');
-      setMessage(`${labels.failedPrefix}: ${errorMessage(err).slice(0, 500)}`);
-    }
-  };
+  const { check, pending, run } = useConnectionCheck(target, onTest, labels.timeout);
+  const message = check?.status === 'success' ? labels.success
+    : check?.status === 'error' ? `${labels.failedPrefix}: ${check.message}` : '';
 
   return (
-    <div>
+    <div className="min-w-0 [overflow-wrap:anywhere]">
       <button
         type="button"
-        onClick={() => void handle()}
-        disabled={status === 'connecting'}
-        className="rounded-xl border border-accent-soft px-4 py-2 text-xs font-medium text-accent-text transition-colors hover:border-accent hover:bg-accent-soft disabled:cursor-not-allowed disabled:opacity-50"
+        aria-label={targetName ? `${pending ? labels.connecting : labels.idle} · ${targetName}` : undefined}
+        aria-busy={pending}
+        onClick={run}
+        aria-disabled={pending}
+        className="rounded-xl border border-accent-soft px-4 py-2 text-xs font-medium text-accent-text transition-colors hover:border-accent hover:bg-accent-soft aria-disabled:cursor-not-allowed aria-disabled:opacity-50 disabled:opacity-50"
       >
-        {status === 'connecting' ? (
+        {pending ? (
           <span className="inline-flex items-center gap-2">
             <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-accent border-t-transparent" />
             {labels.connecting}
@@ -52,9 +47,10 @@ export function ConnectionTestButton({
       </button>
       {message && (
         <div
+          role={check?.status === 'error' ? 'alert' : 'status'}
           className={`mt-2 rounded-lg px-3 py-2 text-xs leading-relaxed ${
-            status === 'success'
-              ? 'border border-green-500/30 bg-green-500/10 text-green-200'
+            check?.status === 'success'
+              ? 'border border-ok-bg bg-ok-bg text-ok'
               : 'border border-danger-bg bg-danger-bg text-danger'
           }`}
         >

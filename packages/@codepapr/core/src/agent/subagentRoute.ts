@@ -6,6 +6,8 @@ export interface SubagentRouteSettings {
   fastModel?: string;
   taskPrompt: string;
   explicitModel?: string;
+  /** Distinguish an explicit slot from a literal model name on another gateway. */
+  explicitTier?: 'primary' | 'fast';
   defaultTemperature: number;
   explicitTemperature?: number;
 }
@@ -26,8 +28,9 @@ export function selectSubagentExecutionRoute(
 
   if (explicitModel) {
     return {
-      tier:
-        settings.fastModelEnabled && fastModel && explicitModel === fastModel ? 'fast' : 'primary',
+      tier: settings.explicitTier ?? (
+        settings.fastModelEnabled && fastModel && explicitModel === fastModel ? 'fast' : 'primary'
+      ),
       model: explicitModel,
       temperature,
       reason: 'explicit-model',

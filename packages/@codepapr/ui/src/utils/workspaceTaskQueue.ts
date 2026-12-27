@@ -1,32 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
-
-interface PollResult {
-  done: boolean;
-  result: WorkspaceTaskResult | null;
-}
-
-type WorkspaceTaskResult =
-  | { type: 'listFiles'; id: number; result: ListFilesResult | { error: string } }
-  | { type: 'readFile'; id: number; result: ReadFileResult | { error: string } }
-  | { type: 'runCommand'; id: number; result: CommandResult | { error: string } };
-
-interface ListFilesResult {
-  root: string;
-  entries: { path: string; name: string; isDir: boolean; bytes: number }[];
-  truncated: boolean;
-}
-
-interface ReadFileResult {
-  path: string;
-  content: string;
-  bytes: number;
-  startLine: number;
-  endLine: number;
-  totalLines: number;
-  truncatedByRange: boolean;
-  locationLine: number | null;
-  locationColumn: number | null;
-}
+import { resolveToolIpcTimeoutMs } from '../agent/toolIpcTimeouts';
+import type { ListFilesResult, ReadFileResult } from '../tools/workspaceToolHelpers';
 
 interface CommandResult {
   command: string;
@@ -37,112 +11,100 @@ interface CommandResult {
   timedOut: boolean;
 }
 
-const POLL_INTERVAL_MS = 80;
-const POLL_TIMEOUT_MS = 8_000;
+const RESULT_TYPES = { list_files: 'listFiles', read_file: 'readFile', run_command: 'runCommand' };
+type TaskType = keyof typeof RESULT_TYPES;
+interface TaskParams {
+  workspacePath: string;
+  relativePath?: string;
+  maxDepth?: number;
+  maxBytes?: number;
+  command?: string;
+  args?: string[];
+  timeoutSeconds?: number;
+}
 
-let taskQueueAvailable: boolean | null = null;
+interface PollResult {
+  done: boolean;
+  result: { type: string; id: number; result: unknown } | null;
+}
 
-async function enqueueAndWait<T>(
-  taskType: string,
-  params: {
-    workspacePath: string;
-    relativePath?: string;
-    maxDepth?: number;
-    maxBytes?: number;
-    command?: string;
-    args?: string[];
-    timeoutSeconds?: number;
-  },
-  signal?: AbortSignal,
-): Promise<T> {
-  if (taskQueueAvailable !== false) {
+function unwrap<T>(result: unknown): T {
+  if (result && typeof result === 'object') {
+    if ('Err' in result) throw new Error(String(result.Err));
+    if ('Ok' in result) return result.Ok as T;
+    // Earlier bridges returned the inner value or { error } directly.
+    if ('error' in result) throw new Error(String(result.error));
+    return result as T;
+  }
+  throw new Error(typeof result === 'string' ? result : 'Invalid task result');
+}
+
+const cancelTask = (taskId: number) => {
+  void invoke('cancel_workspace_task', { taskId }).catch(() => undefined);
+};
+
+async function enqueueAndWait<T>(taskType: TaskType, params: TaskParams, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
+  const budget = taskType === 'run_command'
+    ? resolveToolIpcTimeoutMs('bash', { timeoutSeconds: params.timeoutSeconds }, 8_000)
+    : 8_000;
+  let taskId: number | undefined;
+  let closed = false;
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  let abort: (() => void) | undefined;
+  const interrupted = new Promise<never>((_, reject) => {
+    const stop = (reason: unknown) => {
+      closed = true;
+      reject(reason);
+    };
+    abort = () => stop(signal?.reason);
+    signal?.addEventListener('abort', abort, { once: true });
+    deadline = setTimeout(() => stop(new Error(`Task ${taskType} timed out`)), budget);
+  });
+
+  const run = async () => {
+    let id: number;
     try {
-      const taskId = await invoke<number>('enqueue_workspace_task', {
-        taskType,
-        workspacePath: params.workspacePath,
-        relativePath: params.relativePath ?? null,
-        maxDepth: params.maxDepth ?? null,
-        maxBytes: params.maxBytes ?? null,
-        command: params.command ?? null,
-        args: params.args ?? null,
-        timeoutSeconds: params.timeoutSeconds ?? null,
-      });
-
-      if (typeof taskId !== 'number') {
-        taskQueueAvailable = false;
-        return fallbackDirectInvoke<T>(taskType, params);
+      id = await invoke<number>('enqueue_workspace_task', { taskType, ...params });
+    } catch (error) {
+      // Only retry read-only calls when an older host explicitly lacks the
+      // queue. A lost response can mean the command is already running.
+      if (!closed && /command enqueue_workspace_task not found|unknown JSON-RPC method: task\/enqueue/i.test(String(error))) {
+        if (taskType === 'list_files') return invoke<T>('list_workspace_files', { ...params });
+        if (taskType === 'read_file') return invoke<T>('read_text_file', { ...params });
       }
-
-      taskQueueAvailable = true;
-
-      const start = Date.now();
-      let iterations = 0;
-
-      while (true) {
-        if (signal?.aborted) {
-          throw new Error('Task aborted');
-        }
-
-        iterations++;
-        if (iterations > POLL_TIMEOUT_MS / POLL_INTERVAL_MS + 10) {
-          throw new Error(`Task ${taskType} exceeded maximum poll iterations`);
-        }
-
-        const poll = await invoke<PollResult>('poll_workspace_task', { taskId });
-
-        if (poll && poll.done && poll.result) {
-          return extractResult<T>(poll.result);
-        }
-
-        if (Date.now() - start > POLL_TIMEOUT_MS) {
-          throw new Error(`Task ${taskType} timed out after ${POLL_TIMEOUT_MS / 1000}s`);
-        }
-
-        await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
-      }
-    } catch {
-      taskQueueAvailable = false;
-      return fallbackDirectInvoke<T>(taskType, params);
+      throw error;
     }
-  }
+    if (!Number.isSafeInteger(id) || id < 1) throw new Error('Invalid task id');
+    if (closed) {
+      cancelTask(id);
+      throw new Error('Task expired before enqueue completed');
+    }
+    taskId = id;
+    while (!closed) {
+      const poll = await invoke<PollResult>('poll_workspace_task', { taskId });
+      if (poll?.done) {
+        if (poll.result?.id !== id || poll.result.type !== RESULT_TYPES[taskType]) {
+          throw new Error('Mismatched workspace task result');
+        }
+        taskId = undefined;
+        return unwrap<T>(poll.result.result);
+      }
+      if (!closed) await new Promise<void>((resolve) => { pollTimer = setTimeout(resolve, 80); });
+    }
+    throw new Error('Task no longer active');
+  };
 
-  return fallbackDirectInvoke<T>(taskType, params);
-}
-
-function extractResult<T>(raw: WorkspaceTaskResult): T {
-  const result = raw.result;
-  if (typeof result === 'string') {
-    throw new Error(result);
+  try {
+    return await Promise.race([run(), interrupted]);
+  } finally {
+    closed = true;
+    clearTimeout(deadline);
+    clearTimeout(pollTimer);
+    if (abort) signal?.removeEventListener('abort', abort);
+    if (taskId !== undefined) cancelTask(taskId);
   }
-  if (result !== null && typeof result === 'object' && 'error' in result) {
-    throw new Error((result as { error: string }).error);
-  }
-  return result as T;
-}
-
-async function fallbackDirectInvoke<T>(
-  taskType: string,
-  params: {
-    workspacePath: string;
-    relativePath?: string;
-    maxDepth?: number;
-    maxBytes?: number;
-  },
-): Promise<T> {
-  if (taskType === 'list_files') {
-    return invoke<T>('list_workspace_files', {
-      workspacePath: params.workspacePath,
-      maxDepth: params.maxDepth,
-    });
-  }
-  if (taskType === 'read_file') {
-    return invoke<T>('read_text_file', {
-      workspacePath: params.workspacePath,
-      relativePath: params.relativePath,
-      maxBytes: params.maxBytes,
-    });
-  }
-  throw new Error(`Unknown task type: ${taskType}`);
 }
 
 export async function enqueueListFiles(

@@ -1,5 +1,4 @@
 use crate::rpc_client::{JsonRpcNotification, RpcClient};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,6 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
+
+mod saved_settings;
+pub(crate) use saved_settings::{load_saved_settings, resolve_llm_config, ResolvedLlmConfig};
 
 #[derive(clap::Args, Debug)]
 pub struct ChatArgs {
@@ -31,33 +33,8 @@ pub struct ChatArgs {
     #[arg(long, help = "Automatically approve all file and command tool permissions")]
     pub yolo: bool,
 
-    #[arg(long, help = "Print raw JSON stream frames from the agent sidecar")]
+    #[arg(long, help = "Print raw JSON stream frames from the agent sidecar (incompatible with --json)")]
     pub raw: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResolvedLlmConfig {
-    pub provider: String,
-    pub model: String,
-    pub api_key: String,
-    pub base_url: String,
-    pub api_format: String,
-}
-
-impl ResolvedLlmConfig {
-    pub(crate) fn api_mode(&self) -> &'static str {
-        if self.provider == "deepseek"
-            && matches!(self.base_url.trim_end_matches('/'), "https://api.deepseek.com" | "https://api.deepseek.com/v1")
-        {
-            "deepseek"
-        } else {
-            "custom"
-        }
-    }
-
-    pub(crate) fn matches_saved_route(&self, settings: Option<&Value>) -> bool {
-        saved_llm_settings(settings).matches_route(&self.provider, &self.base_url)
-    }
 }
 
 pub async fn run(
@@ -79,15 +56,22 @@ pub async fn run(
              This command is scheduled for removal."
         );
     }
+    let initial_prompt = match (args.prompt, super::input::piped_prompt()?) {
+        (Some(p), Some(pipe)) => Some(format!("{p}\n\n```\n{pipe}\n```")),
+        (Some(p), None) | (None, Some(p)) => Some(p),
+        (None, None) if std::io::stdin().is_terminal() => None,
+        (None, None) => return Err("No prompt provided (argument or piped stdin)".into()),
+    };
+
     // 1. Resolve LLM Configuration
+    let saved = load_saved_settings(client).await?;
     let config = resolve_llm_config(
-        client,
+        saved.as_ref(),
         args.provider.as_deref(),
         args.api_key.as_deref(),
         args.base_url.as_deref(),
         args.model.as_deref(),
-    )
-    .await?;
+    )?;
 
     // 2. Start the Agent Sidecar Runtime
     let start_res = client.call("agent/start", json!({})).await?;
@@ -102,7 +86,7 @@ pub async fn run(
     });
 
     // 3. Send Init Frame to Sidecar
-    let settings_val = build_worker_settings(&config);
+    let settings_val = build_worker_settings(&config, saved.as_ref());
     let tool_defs = get_default_cli_tool_definitions();
 
     let init_frame = json!({
@@ -123,32 +107,13 @@ pub async fn run(
         "line": serde_json::to_string(&init_frame)?,
     })).await?;
 
-    // 4. Check for piped stdin
-    let piped_stdin = if !std::io::stdin().is_terminal() {
-        use std::io::Read;
-        let mut buf = String::new();
-        let _ = std::io::stdin().read_to_string(&mut buf);
-        let trimmed = buf.trim();
-        if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
-    } else {
-        None
-    };
-
     let yolo = Arc::new(AtomicBool::new(args.yolo));
-
-    // Handle single-shot prompt or piped input
-    let initial_prompt = match (args.prompt, piped_stdin) {
-        (Some(p), Some(pipe)) => Some(format!("{p}\n\n```\n{pipe}\n```")),
-        (None, Some(pipe)) => Some(pipe),
-        (Some(p), None) => Some(p),
-        (None, None) => None,
-    };
 
     let mut messages: Vec<Value> = Vec::new();
 
     if let Some(prompt) = initial_prompt {
         // Single turn execution
-        execute_turn(
+        let result = execute_turn(
             client,
             &runtime_id,
             &session_id,
@@ -163,18 +128,13 @@ pub async fn run(
             &yolo,
             args.raw,
             json_mode,
-        ).await?;
+        ).await;
 
         let _ = client.call("agent/stop", json!({"runtimeId": runtime_id})).await;
-        return Ok(());
+        return result;
     }
 
     // Interactive REPL loop
-    if !std::io::stdin().is_terminal() {
-        eprintln!("No prompt provided and standard input is not a terminal.");
-        return Ok(());
-    }
-
     println!("============================================================");
     println!("  CodePapr Agent CLI (v{})", codepapr_core::version());
     println!("  Workspace: {workspace}");
@@ -263,8 +223,6 @@ async fn execute_turn(
         "content": user_input,
         "timestamp": chrono_now_ms(),
     });
-    messages.push(user_msg);
-
     let chat_frame = json!({
         "type": "chat",
         "payload": {
@@ -273,6 +231,7 @@ async fn execute_turn(
             "workspacePath": workspace,
             "userInput": user_input,
             "userMessageId": user_msg_id,
+            "requestContext": if raw_mode { "debug" } else { "off" },
             "messages": messages,
             "settings": settings_val,
             "providerName": config.provider,
@@ -300,6 +259,7 @@ async fn execute_turn(
 
     // Drain events for this turn
     let mut assistant_response_text = String::new();
+    let mut completed_bytes = 0;
     let mut in_thinking = false;
 
     loop {
@@ -309,7 +269,13 @@ async fn execute_turn(
                     Some(notif) => {
                         if notif.method == "event" {
                             let event_name = notif.params.get("event").and_then(|v| v.as_str()).unwrap_or("");
-                            let payload = notif.params.get("payload").cloned().unwrap_or(Value::Null);
+                            let payload = &notif.params["payload"];
+                            if payload["runtimeId"].as_str() != Some(runtime_id) {
+                                continue;
+                            }
+                            if let Some(error) = super::run::runtime_exit_error(event_name, payload, runtime_id) {
+                                return Err(error.into());
+                            }
 
                             // 1. Permission request event
                             if event_name == "agent-runtime://permission-request" {
@@ -327,7 +293,8 @@ async fn execute_turn(
                                     true
                                 } else {
                                     if kind == "dangerousCommand" {
-                                        eprint!("\n[高危命令确认] {reason}\n命令: {path}\n执行前将自动创建检查点。批准本次执行? [y/N]: ");
+                                        let command = payload["command"].as_str().unwrap_or(path);
+                                        eprint!("\n[高危命令确认] {reason}\n命令: {command}\n执行前将自动创建检查点。批准本次执行? [y/N]: ");
                                     } else {
                                         eprint!("\n[Permission Required] Operation: {op} on '{path}'\nApprove this action? [y/N]: ");
                                     }
@@ -338,20 +305,23 @@ async fn execute_turn(
                                     trimmed == "y" || trimmed == "yes"
                                 };
 
-                                let _ = client.call("agent/respondPermission", json!({
+                                client.call("agent/respondPermission", json!({
                                     "requestId": request_id,
                                     "approved": approved,
                                     // "[y/N]" approves THIS operation only;
                                     // a persisted directory grant here would
                                     // silently allow every later access.
                                     "scope": "once",
-                                })).await;
+                                })).await?;
                                 continue;
                             }
 
                             // 2. Sidecar Frame event
                             if event_name == "agent-runtime://frame" {
                                 if let Some(msg) = payload.get("message") {
+                                    if msg["requestId"].as_str().is_some_and(|id| id != req_id) {
+                                        continue;
+                                    }
                                     if raw_mode {
                                         println!("{}", serde_json::to_string(&msg)?);
                                     }
@@ -361,7 +331,13 @@ async fn execute_turn(
                                     if msg_type == "stream" {
                                         if let Some(stream_evt) = msg.get("event") {
                                             let evt_type = stream_evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                                            if evt_type == "content-delta" {
+                                            if evt_type == "stream-restart" {
+                                                assistant_response_text.truncate(completed_bytes);
+                                                in_thinking = false;
+                                                if !json_mode && !raw_mode {
+                                                    eprintln!("\n[Stream interrupted. Retrying this round.]");
+                                                }
+                                            } else if evt_type == "content-delta" {
                                                 if in_thinking {
                                                     eprintln!();
                                                     in_thinking = false;
@@ -391,7 +367,7 @@ async fn execute_turn(
                                                 eprintln!("\n> Tool call: {tool_name}...");
                                             } else if evt_type == "assistant-round-complete" {
                                                 if let Some(content) = stream_evt.get("content").and_then(|v| v.as_str()) {
-                                                    if assistant_response_text.is_empty() {
+                                                    if assistant_response_text.len() == completed_bytes {
                                                         assistant_response_text.push_str(content);
                                                         if !json_mode && !raw_mode {
                                                             print!("{content}");
@@ -399,26 +375,34 @@ async fn execute_turn(
                                                         }
                                                     }
                                                 }
+                                                completed_bytes = assistant_response_text.len();
                                             }
                                         }
+                                    } else if msg_type == "tool-request" {
+                                        super::reject_unhandled_tool(client, runtime_id, msg).await?;
                                     } else if msg_type == "tool-host-activity" {
                                         let phase = msg.get("phase").and_then(|v| v.as_str()).unwrap_or("");
                                         if phase == "end" {
                                             eprintln!("> Tool finished.");
                                         }
                                     } else if msg_type == "result" {
-                                        let success = msg.get("response").and_then(|p| p.get("success")).and_then(|v| v.as_bool()).unwrap_or(true);
-                                        if !success {
-                                            if let Some(err_msg) = msg.get("response").and_then(|p| p.get("error")).and_then(|v| v.as_str()) {
-                                                eprintln!("\nAgent error: {err_msg}");
+                                        let response = &msg["response"];
+                                        if response["success"] == false {
+                                            let reason = response["error"].as_str().unwrap_or("turn failed");
+                                            return Err(format!("Agent error: {reason}").into());
+                                        }
+                                        if assistant_response_text.is_empty() {
+                                            if let Some(text) = response["content"].as_str() {
+                                                assistant_response_text.push_str(text);
+                                                if !json_mode && !raw_mode {
+                                                    print!("{text}");
+                                                }
                                             }
                                         }
                                         break;
                                     } else if msg_type == "error" {
-                                        if let Some(err_msg) = msg.get("error").and_then(|v| v.as_str()) {
-                                            eprintln!("\nAgent error: {err_msg}");
-                                        }
-                                        break;
+                                        let reason = msg["error"].as_str().unwrap_or("turn failed");
+                                        return Err(format!("Agent error: {reason}").into());
                                     } else if msg_type == "worker-diagnostic" {
                                         if let Some(diag_msg) = msg.get("message").and_then(|v| v.as_str()) {
                                             eprintln!("[Sidecar diagnostic] {diag_msg}");
@@ -428,12 +412,11 @@ async fn execute_turn(
                             }
                         }
                     }
-                    None => break,
+                    None => return Err("Host disconnected during chat".into()),
                 }
             }
             _ = tokio::time::sleep(Duration::from_secs(120)) => {
-                eprintln!("\nTurn timed out waiting for response.");
-                break;
+                return Err("Turn timed out waiting for response".into());
             }
         }
     }
@@ -447,6 +430,9 @@ async fn execute_turn(
         println!();
     }
 
+    // The sidecar appends userInput itself. Only completed earlier turns
+    // belong in the history sent to it.
+    messages.push(user_msg);
     if !assistant_response_text.is_empty() {
         let asst_msg_id = format!("msg-asst-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis());
         messages.push(json!({
@@ -460,182 +446,9 @@ async fn execute_turn(
     Ok(())
 }
 
-/// Load the desktop app's saved settings object (shared by `chat` and `run`).
-/// The run path layers the provider resolution on top of this whole object so
-/// the sidecar harness starts from the same base the desktop agent uses.
-pub(crate) async fn load_saved_settings(client: &RpcClient) -> Option<Value> {
-    match client.call("db/loadSettings", json!({})).await {
-        // Server contract: {"dbPath": "...", "settingsJson": "..."} (older
-        // builds used "settings"; accept either, but settingsJson first).
-        Ok(res) => res
-            .get("settingsJson")
-            .or_else(|| res.get("settings"))
-            .and_then(|v| v.as_str())
-            .and_then(|s| serde_json::from_str::<Value>(s).ok()),
-        Err(_) => None,
-    }
-}
-
-pub(crate) async fn resolve_llm_config(
-    client: &RpcClient,
-    provider_arg: Option<&str>,
-    api_key_arg: Option<&str>,
-    base_url_arg: Option<&str>,
-    model_arg: Option<&str>,
-) -> Result<ResolvedLlmConfig, Box<dyn std::error::Error>> {
-    let db_settings = load_saved_settings(client).await;
-    resolve_llm_settings(db_settings.as_ref(), provider_arg, api_key_arg, base_url_arg, model_arg, |name| {
-        std::env::var(name).ok()
-    })
-}
-
-fn resolve_llm_settings(
-    db_settings: Option<&Value>,
-    provider_arg: Option<&str>,
-    api_key_arg: Option<&str>,
-    base_url_arg: Option<&str>,
-    model_arg: Option<&str>,
-    env: impl Fn(&str) -> Option<String>,
-) -> Result<ResolvedLlmConfig, Box<dyn std::error::Error>> {
-    let provider_arg = provider_arg.and_then(nonempty);
-    let base_url_arg = base_url_arg.and_then(nonempty);
-    let api_key_arg = api_key_arg.and_then(nonempty);
-    let saved = saved_llm_settings(db_settings);
-    let saved_provider_for_route = saved.provider.filter(|provider| {
-        base_url_arg.is_none_or(|base| same_endpoint(base, saved.endpoint(provider)))
-    });
-    let provider = provider_arg
-        .or_else(|| saved_provider_for_route.filter(|provider| {
-            api_key_arg.is_some() || saved.key.is_some() || saved.url.is_some_and(|url| !is_vendor_url(provider, url))
-        }))
-        .or_else(|| {
-            if let Some(base) = base_url_arg {
-                ["deepseek", "openai", "claude"].into_iter().find(|provider| is_vendor_url(provider, base))
-            } else if api_key_arg.is_none() {
-                ["deepseek", "openai", "claude"].into_iter().find(|provider| {
-                    vendor_key(provider).and_then(|(name, _)| env(name)).is_some_and(|key| nonempty(&key).is_some())
-                })
-            } else {
-                None
-            }
-        })
-        .or(saved_provider_for_route)
-        .unwrap_or("deepseek");
-
-    let (default_model, default_url, api_format) = provider_defaults(provider);
-    let matches_saved_provider = saved.provider.is_none_or(|saved| saved == provider);
-    let saved_route = matches_saved_provider.then_some(saved.endpoint(provider));
-    let base_url = base_url_arg.or(saved_route).unwrap_or(default_url);
-    let matches_saved_route = saved_route.is_some_and(|saved| same_endpoint(saved, base_url));
-    let model = model_arg.and_then(nonempty)
-        .or(saved.model.filter(|_| matches_saved_route))
-        .unwrap_or(default_model);
-
-    // Explicit keys may be scoped to a gateway. Only infer a saved key for its
-    // own endpoint, or a vendor environment key for the vendor's HTTPS origin.
-    let api_key = api_key_arg.map(str::to_owned)
-        .or_else(|| saved.key.filter(|_| saved.matches_route(provider, base_url)).map(str::to_owned))
-        .or_else(|| {
-            vendor_key(provider).filter(|_| is_vendor_url(provider, base_url))
-                .and_then(|(name, _)| env(name))
-                .filter(|key| nonempty(key).is_some())
-        })
-        .ok_or_else(|| {
-            let hint = vendor_key(provider).filter(|_| is_vendor_url(provider, base_url))
-                .map(|(name, _)| format!(" Set {name} for the official endpoint."))
-                .unwrap_or_default();
-            format!("No API key found for provider '{provider}' at the configured endpoint. Use --api-key or a matching saved profile.{hint}")
-        })?;
-
-    Ok(ResolvedLlmConfig {
-        provider: provider.to_owned(),
-        model: model.to_owned(),
-        api_key,
-        base_url: base_url.to_owned(),
-        api_format: api_format.to_owned(),
-    })
-}
-
-struct SavedLlmSettings<'a> {
-    provider: Option<&'a str>,
-    url: Option<&'a str>,
-    key: Option<&'a str>,
-    model: Option<&'a str>,
-}
-
-impl SavedLlmSettings<'_> {
-    fn endpoint(&self, provider: &str) -> &str {
-        self.url.unwrap_or(provider_defaults(provider).1)
-    }
-
-    fn matches_route(&self, provider: &str, base_url: &str) -> bool {
-        (self.provider.is_some() || self.url.is_some())
-            && self.provider.is_none_or(|saved| saved == provider)
-            && same_endpoint(self.endpoint(provider), base_url)
-    }
-}
-
-fn saved_llm_settings(settings: Option<&Value>) -> SavedLlmSettings<'_> {
-    let mode = llm_setting(settings, "apiMode").unwrap_or("custom");
-    let profile = settings.and_then(|settings| settings.get(mode));
-    let provider = match mode {
-        "deepseek" => Some("deepseek"),
-        "local" => Some("openai"),
-        "custom" => llm_setting(settings, "apiFormat").or_else(|| llm_setting(settings, "provider")),
-        _ => llm_setting(settings, "provider"),
-    };
-    let flat_url = llm_setting(settings, "baseURL");
-    let profile_url = llm_setting(profile, "baseURL");
-    let profile = profile.filter(|_| {
-        flat_url.zip(profile_url).is_none_or(|(flat, nested)| same_endpoint(flat, nested))
-    });
-    SavedLlmSettings {
-        provider,
-        url: flat_url.or(profile_url),
-        key: llm_setting(settings, "apiKey").or_else(|| llm_setting(profile, "apiKey")),
-        model: llm_setting(settings, "model").or_else(|| llm_setting(profile, "model")),
-    }
-}
-
-fn nonempty(value: &str) -> Option<&str> {
-    let value = value.trim();
-    (!value.is_empty()).then_some(value)
-}
-
-fn llm_setting<'a>(settings: Option<&'a Value>, name: &str) -> Option<&'a str> {
-    settings?.get(name)?.as_str().and_then(nonempty)
-}
-
-fn same_endpoint(left: &str, right: &str) -> bool {
-    left.trim_end_matches('/') == right.trim_end_matches('/')
-}
-
-fn vendor_key(provider: &str) -> Option<(&'static str, &'static str)> {
-    match provider {
-        "deepseek" => Some(("DEEPSEEK_API_KEY", "https://api.deepseek.com")),
-        "openai" | "response" => Some(("OPENAI_API_KEY", "https://api.openai.com")),
-        "claude" => Some(("ANTHROPIC_API_KEY", "https://api.anthropic.com")),
-        _ => None,
-    }
-}
-
-fn is_vendor_url(provider: &str, base_url: &str) -> bool {
-    vendor_key(provider).and_then(|(_, origin)| base_url.strip_prefix(origin))
-        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/') || suffix == ":443" || suffix.starts_with(":443/"))
-}
-
-fn provider_defaults(provider: &str) -> (&'static str, &'static str, &'static str) {
-    match provider {
-        "deepseek" => ("deepseek-flash", "https://api.deepseek.com", "openai"),
-        "claude" => ("claude-sonnet-4-6", "https://api.anthropic.com", "claude"),
-        "response" => ("gpt-6-luna", "https://api.openai.com/v1", "response"),
-        _ => ("gpt-4o", "https://api.openai.com/v1", "openai"),
-    }
-}
-
-fn build_worker_settings(config: &ResolvedLlmConfig) -> Value {
-    json!({
-        "apiMode": config.api_mode(),
+fn build_worker_settings(config: &ResolvedLlmConfig, saved: Option<&Value>) -> Value {
+    let mut worker = json!({
+        "apiMode": config.api_mode(saved),
         "apiFormat": config.api_format,
         "provider": config.provider,
         "baseURL": config.base_url,
@@ -687,7 +500,24 @@ fn build_worker_settings(config: &ResolvedLlmConfig) -> Value {
         "compactionModel": "fast",
         "compactionMaxTokens": 2048,
         "compactionTemperature": 0.3,
-    })
+    });
+    if config.matches_saved_route(saved) {
+        for key in [
+            "extraHeaders", "requestBodyOverrides", "maxTokens", "maxContextTokens",
+            "temperature", "topP", "multimodalEnabled",
+        ]
+            .into_iter()
+            .chain(saved_settings::PRIMARY_THINKING)
+        {
+            if let Some(value) = saved.and_then(|row| row.get(key)) {
+                worker[key] = value.clone();
+            }
+        }
+    }
+    if let Some(base) = worker.as_object_mut() {
+        config.apply_model_options(saved, base);
+    }
+    worker
 }
 
 fn get_default_cli_tool_definitions() -> Vec<Value> {
@@ -792,6 +622,7 @@ fn chrono_now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::saved_settings::resolve_llm_settings;
 
     fn fixture_env(name: &str) -> Option<String> {
         match name {
@@ -810,7 +641,7 @@ mod tests {
         assert_eq!(config.model, "deepseek-flash");
         assert_eq!(config.base_url, "https://api.deepseek.com");
         assert_eq!(config.api_key, "deepseek-fixture");
-        assert_eq!(build_worker_settings(&config)["apiMode"], "deepseek");
+        assert_eq!(build_worker_settings(&config, None)["apiMode"], "deepseek");
     }
 
     #[test]
@@ -830,7 +661,7 @@ mod tests {
         .unwrap();
         assert_eq!(saved.model, "custom-deepseek-model");
         assert_eq!(saved.base_url, "https://example.test/v1");
-        assert_eq!(build_worker_settings(&saved)["apiMode"], "custom");
+        assert_eq!(build_worker_settings(&saved, Some(&settings))["apiMode"], "custom");
 
         let explicit = resolve_llm_settings(
             Some(&settings),
@@ -935,7 +766,13 @@ mod tests {
 
         let mut mismatched_profile = saved.clone();
         mismatched_profile["baseURL"] = json!(other);
-        assert!(resolve_llm_settings(Some(&mismatched_profile), Some("openai"), None, None, None, fixture_env)
-            .is_err());
+        let by_mode = resolve_llm_settings(
+            Some(&mismatched_profile), Some("openai"), None, None, None, fixture_env,
+        ).unwrap();
+        assert_eq!(by_mode.base_url, selected.base_url);
+        assert_eq!(by_mode.api_key, selected.api_key);
+        assert!(resolve_llm_settings(
+            Some(&mismatched_profile), Some("openai"), None, Some(other), None, fixture_env,
+        ).is_err());
     }
 }

@@ -1,21 +1,25 @@
 import type { ICacheStatistics, IMessage } from '@codepapr/types';
 import {
+  normalizeToolCallRuns,
   renderTodoListDigest,
+  CONTEXT_COMPACTION_VERSION_V4,
   TOOL_SUMMARY_METADATA_KEY,
   type ContextCompactionConfig,
 } from '@codepapr/core';
 import {
   buildEffectiveContextMessages,
+  checkpointBodyFromLog,
   insertCheckpointAtRetainedBoundary,
   type ContextMessageLike,
 } from '../utils/contextCompaction';
 import { COMPACT_TRIGGER_RATIO } from '@codepapr/core';
-import { isModelVisibleUiMessage, SESSION_BOOTSTRAP_MESSAGE_ID } from '../utils/contextSurface';
-import { maybeGenerateContextCheckpoint } from '../store/internals/contextCheckpoint';
+import { foldedTurnCheckpoint, isModelVisibleUiMessage, SESSION_BOOTSTRAP_MESSAGE_ID } from '../utils/contextSurface';
+import { maybeGenerateContextCheckpoint, type ContextCheckpointProvenanceOptions } from '../store/internals/contextCheckpoint';
 import { effectiveMaxContextTokens, type ContextProvider } from '../utils/contextLimits';
 import { getTodoListContext } from '../tools/todoListRegistry';
 import type { CompactionSettings, UIToolInvocation } from '../store/internals/types';
 import type { MidLoopCompactionCommit } from './agentWorkerProtocol';
+import type { UsageByTier } from '../utils/agentUsage';
 
 /** v4：prune 层已随骨架引擎删除（buildEffectiveContextMessages 不再裁剪；
  *  工具结果只存在于逐字 tail 内，单条巨型输出由入口护栏约束）。 */
@@ -29,20 +33,38 @@ import type { MidLoopCompactionCommit } from './agentWorkerProtocol';
  * (the tool message `content` is preserved verbatim).
  */
 type CompactionMessage = ContextMessageLike & { role: 'user' | 'assistant' | 'error' };
+type RecordSummaryUsage = (tier: 'primary' | 'fast', stats: ICacheStatistics) => UsageByTier;
 
 export function coreMessagesToContextMessages(coreMessages: IMessage[]): CompactionMessage[] {
-  const toolByCallId = new Map<string, IMessage>();
-  for (const msg of coreMessages) {
-    if (msg.role === 'tool' && msg.toolResult) {
-      toolByCallId.set(msg.toolResult.toolCallId, msg);
-    }
-  }
-
+  // IDs can repeat in different turns. The same normalizer as RequestBuilder
+  // pairs each call with its adjacent result, including interruptions.
+  const messages = normalizeToolCallRuns(coreMessages);
   const result: CompactionMessage[] = [];
-  for (const msg of coreMessages) {
+  for (let index = 0; index < messages.length; index++) {
+    const msg = messages[index];
+    if (msg.metadata?.contextCheckpoint === true) {
+      // The wire projection emits a user turn for provider compatibility. It is
+      // a prior checkpoint, never a new question or a source message to archive.
+      const { generatedAt, modelName, taskLineStart } = msg.metadata;
+      result.push({
+        id: msg.id, role: 'assistant', timestamp: msg.timestamp, synthetic: true, hidden: true, content: '',
+        contextCheckpoint: {
+          version: CONTEXT_COMPACTION_VERSION_V4,
+          renderedContent: msg.content,
+          summary: checkpointBodyFromLog(msg.content),
+          ...(typeof taskLineStart === 'number' && { taskLineStart }),
+          sourceMessageCount: 0,
+          sourceChars: 0,
+          generatedAt: typeof generatedAt === 'number' ? generatedAt : msg.timestamp,
+          modelName: typeof modelName === 'string' ? modelName : 'local-checkpoint',
+          modelTier: 'local',
+        },
+      });
+      continue;
+    }
     if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
-      const toolInvocations: UIToolInvocation[] = msg.toolCalls.map((tc) => {
-        const toolMsg = toolByCallId.get(tc.id);
+      const toolInvocations: UIToolInvocation[] = msg.toolCalls.map((tc, offset) => {
+        const toolMsg = messages[index + offset + 1];
         const success = toolMsg?.toolResult?.success ?? false;
         const frozenSummary = toolMsg?.metadata?.[TOOL_SUMMARY_METADATA_KEY];
         return {
@@ -50,7 +72,9 @@ export function coreMessagesToContextMessages(coreMessages: IMessage[]): Compact
           name: tc.name,
           arguments: tc.arguments,
           status: success ? 'success' : 'error',
-          output: typeof toolMsg?.content === 'string' ? toolMsg.content : '',
+          output: toolMsg.content,
+          contextContent: toolMsg.content,
+          durationMs: toolMsg.durationMs,
           error: toolMsg?.toolResult?.error,
           ...(typeof frozenSummary === 'string' ? { contextSummary: frozenSummary } : {}),
         };
@@ -61,6 +85,7 @@ export function coreMessagesToContextMessages(coreMessages: IMessage[]): Compact
         content: msg.content,
         reasoningContent: msg.reasoningContent,
         toolInvocations,
+        durationMs: msg.durationMs,
         timestamp: msg.timestamp,
       });
       continue;
@@ -78,7 +103,9 @@ export function coreMessagesToContextMessages(coreMessages: IMessage[]): Compact
       content: msg.content,
       reasoningContent: msg.reasoningContent,
       images: msg.images,
+      durationMs: msg.durationMs,
       timestamp: msg.timestamp,
+      ...(msg.metadata ? { metadata: msg.metadata } : {}),
       ...(msg.id === SESSION_BOOTSTRAP_MESSAGE_ID || msg.metadata?.sessionBootstrap === true
         ? { sessionBootstrap: true }
         : {}),
@@ -150,7 +177,8 @@ export function createContextCompactionHandler(
   getAbortSignal?: () => AbortSignal | undefined,
   onCheckpoint?: (commit: MidLoopCompactionCommit) => void | Promise<void>,
   /** 本回合 user 消息 ID（主线程生成）：commit 的回合映射锚点。 */
-  turnUserMessageId?: string
+  turnUserMessageId?: string,
+  recordSummaryUsage?: RecordSummaryUsage
 ): ContextCompactionConfig {
   const hardBudget = effectiveMaxContextTokens(settings, providerName);
   // v4：单一触发线 = 窗口 × 90%（与 maybeGenerateContextCheckpoint 同源）；
@@ -158,20 +186,18 @@ export function createContextCompactionHandler(
   const triggerTokens = Math.floor(hardBudget * COMPACT_TRIGGER_RATIO);
   return {
     maxContextTokens: triggerTokens,
-    handler: async (
-      coreMessages: IMessage[],
-      trigger?: import('@codepapr/types').CompactionTrigger
-    ): Promise<{ messages: IMessage[]; cacheStats?: ICacheStatistics } | null> => {
+    handler: async (coreMessages, trigger, turn) => {
       try {
         return await runCompactionHandler(
           settings,
           sessionId,
           coreMessages,
           refreshBootstrap,
-          getAbortSignal?.(),
+          turn?.signal ?? getAbortSignal?.(),
           onCheckpoint,
-          trigger ?? 'token-limit',
-          turnUserMessageId
+          { trigger: trigger ?? 'token-limit', ...(turn?.reservedTokens && { reservedTokens: turn.reservedTokens }) },
+          turn?.userMessageId ?? turnUserMessageId,
+          recordSummaryUsage
         );
       } catch (err) {
         // 用户中断：mid-loop 压缩中飞被 abort → 返回 null 让 Agent 轮循环
@@ -192,9 +218,11 @@ async function runCompactionHandler(
   refreshBootstrap: (() => Promise<string | null>) | undefined,
   abortSignal: AbortSignal | undefined,
   onCheckpoint: ((commit: MidLoopCompactionCommit) => void | Promise<void>) | undefined,
-  trigger: import('@codepapr/types').CompactionTrigger,
-  turnUserMessageId?: string
+  provenance: ContextCheckpointProvenanceOptions,
+  turnUserMessageId?: string,
+  recordSummaryUsage?: RecordSummaryUsage
 ): Promise<{ messages: IMessage[]; cacheStats?: ICacheStatistics } | null> {
+  if (abortSignal?.aborted) return null;
   const contextMessages = coreMessagesToContextMessages(coreMessages);
   const checkpoint = await maybeGenerateContextCheckpoint(
     settings,
@@ -203,12 +231,15 @@ async function runCompactionHandler(
     currentTodoDigest(sessionId),
     abortSignal,
     // mid-loop 压缩：round 首溢出 → token-limit；provider 溢出恢复 → provider-overflow。
-    { trigger },
+    provenance,
     sessionId
   );
-  if (!checkpoint || !('message' in checkpoint)) {
+  if (abortSignal?.aborted || !checkpoint || !('message' in checkpoint)) {
     return null;
   }
+  // 摘要已经生成，提交失败仍有用量。按摘要档单独记账后，不能再并入聊天主请求。
+  const tier = checkpoint.modelTier === 'local' ? settings.compactionModel : checkpoint.modelTier;
+  const usage = checkpoint.cacheStats && recordSummaryUsage?.(tier, checkpoint.cacheStats);
   // Insert the checkpoint at the planned retention boundary (not at the end)
   // so the recent tool-call tail follows it and stays verbatim in the rebuilt
   // context. Appending at the end would make buildEffectiveContextMessages
@@ -227,8 +258,18 @@ async function runCompactionHandler(
     // assistant 回合数。retained 起点落在 worker-only 区域（本回合 assistant ID
     // 不在 archive）时，主线程据此在 UI 数组里按回合顺序定位插入边界。
     let sourceAssistantRoundsInTurn: number | undefined;
+    let turnCheckpointMessageId: string | undefined;
     if (turnUserMessageId) {
-      const turnStartIndex = contextMessages.findIndex((m) => m.id === turnUserMessageId);
+      let turnStartIndex = contextMessages.findIndex((m) => m.id === turnUserMessageId);
+      // In a second fold, the original user row is already in the summary.
+      // Count the remaining assistant rounds from the same committed marker.
+      if (turnStartIndex < 0) {
+        const previous = foldedTurnCheckpoint(contextMessages);
+        if (previous) {
+          turnStartIndex = previous.index;
+          turnCheckpointMessageId = previous.message.id;
+        }
+      }
       if (turnStartIndex >= 0) {
         sourceAssistantRoundsInTurn = contextMessages
           .slice(turnStartIndex + 1, checkpoint.insertIndex)
@@ -238,6 +279,7 @@ async function runCompactionHandler(
     }
     try {
       await onCheckpoint({
+        ...(usage && { subagentCacheStatsByTier: { ...usage } }),
         checkpointMessageId: checkpoint.message.id,
         checkpointMessage: {
           id: checkpoint.message.id,
@@ -258,6 +300,7 @@ async function runCompactionHandler(
           .filter(isModelVisibleUiMessage)
           .map((message) => message.id),
         ...(turnUserMessageId ? { turnUserMessageId } : {}),
+        ...(turnCheckpointMessageId ? { turnCheckpointMessageId } : {}),
         ...(typeof sourceAssistantRoundsInTurn === 'number'
           ? { sourceAssistantRoundsInTurn }
           : {}),
@@ -271,6 +314,7 @@ async function runCompactionHandler(
     }
   }
 
+  if (abortSignal?.aborted) return null;
   const compacted = buildEffectiveContextMessages(withCheckpoint);
 
   // v4/v5：绝不允许「无 Bootstrap 的 epoch」。fallback 链（不依赖是否接线
@@ -295,8 +339,8 @@ async function runCompactionHandler(
   const prefix = freshBootstrap
     ? buildSessionBootstrapMessage(freshBootstrap)
     : (frozenBootstrap ?? buildSessionBootstrapMessage(buildMinimalBootstrapFallback(settings.lang)));
-  if (compacted[0]?.id !== prefix.id) {
-    return { messages: [prefix, ...compacted], cacheStats: checkpoint.cacheStats };
-  }
-  return { messages: compacted, cacheStats: checkpoint.cacheStats };
+  return {
+    messages: compacted[0]?.id === prefix.id ? compacted : [prefix, ...compacted],
+    cacheStats: recordSummaryUsage ? undefined : checkpoint.cacheStats,
+  };
 }

@@ -3,11 +3,10 @@
  *
  * 顺序（ADR-005 / ADR-015/016）：
  *   1. curator 落 MEMORY.md（pre-compact 卡点，写入发生在 Bootstrap 重渲染前）；
- *   2. rebuild 策略重读记忆重渲 Bootstrap → 写回 runtime config；
+ *   2. rebuild 策略重读记忆，准备新 Bootstrap；
  *   3. 基座校验后插 checkpoint；
- *   4. rebuild：就地重建 agent；destroy：仅销毁旧 agent（/compact 在两回合之间，
- *      下一条消息按 sessionMessages 重建即可）；
- *   5. **await** 单事务 commit（失败在 commitCheckpointOrdered 内回滚 checkpoint）。
+ *   4. /compact 清空旧句柄；await 单事务 commit（失败在 commitCheckpointOrdered 内回滚）；
+ *   5. rebuild 仅在提交成功后替换运行中的 Bootstrap 和 agent。
  *
  * 回合末、Goal 迭代间隙、/compact 全部走这一条路。Bootstrap 刷新失败非致命：
  * 沿用回合首冻结的 Bootstrap，绝不产出无记忆前缀的新 epoch。
@@ -17,10 +16,12 @@ import type { CompactionTrigger, ICacheStatistics } from '@codepapr/types';
 import type { SkillDefinition } from '@codepapr/core';
 import type { AgentRuntimeHandle } from '../../agent/WorkerBackedAgent';
 import { insertCheckpointAtRetainedBoundary } from '../../utils/contextCompaction';
+import { checkpointHistory, type CheckpointBoundary } from './compactionHistory';
 import type { ContextCheckpointPayload } from '../../utils/contextCompaction';
 import type { WorkMode } from '../../utils/agentPrompts';
 import type { TaskModelRoute } from '../../utils/modelRouting';
-import { createAgent, type AgentRuntimeConfig } from './agentFactory';
+import type { AgentRuntimeConfig } from './agentFactory';
+import { buildSessionAgent, EMPTY_AGENT, retireAgent } from './sessionAgent';
 import { runPreCompactCurator } from './memoryTurnPipeline';
 import { buildAgentSessionBootstrapPrompt } from './promptBuilders';
 import { createSessionProjectMemoryReader } from './sessionProjectMemory';
@@ -49,11 +50,10 @@ export function isSafeCheckpointInsert(
 }
 
 /** maybeGenerateContextCheckpoint 成功分支的最小形状（避免模块间类型环）。 */
-export interface EpochCheckpoint {
+export interface EpochCheckpoint extends CheckpointBoundary {
   message: UIMessage;
   cacheStats?: ICacheStatistics;
   modelTier: 'primary' | 'fast' | 'local';
-  insertIndex: number;
 }
 
 export interface EpochCommitRequest {
@@ -135,7 +135,7 @@ export async function applyEpochCompaction(
     await runPreCompactCurator({
       workspacePath,
       sessionId: sid,
-      foldedMessages: baseMessages.slice(0, checkpoint.insertIndex),
+      foldedMessages: checkpoint.selection?.folded ?? baseMessages.slice(0, checkpoint.insertIndex),
       settings,
       ...(abortSignal ? { abortSignal } : {}),
     });
@@ -146,6 +146,7 @@ export async function applyEpochCompaction(
   const prevAgentOwner = get()._agentSessionId;
 
   let epochPromptKey: string | null = null;
+  const bootstrapPatch: Pick<AgentRuntimeConfig, 'memorySection' | 'sessionBootstrapPrompt'> = {};
   if (rebuildContext) {
     const {
       runtimeSystemPrompt,
@@ -171,22 +172,21 @@ export async function applyEpochCompaction(
         mode,
         runtimeAgentConfig.characterPrompt ?? null,
       );
-      runtimeAgentConfig.memorySection = epochMemorySection;
+      bootstrapPatch.memorySection = epochMemorySection;
     } catch {
       // keep frozen turn-start bootstrap
     }
     if (!ownerStillCurrent()) return UNAPPLIED_EPOCH;
     if (epochBootstrap && epochBootstrap !== runtimeAgentConfig.sessionBootstrapPrompt) {
-      runtimeAgentConfig.sessionBootstrapPrompt = epochBootstrap;
+      bootstrapPatch.sessionBootstrapPrompt = epochBootstrap;
     }
     epochPromptKey = [runtimeSystemPrompt, epochBootstrap]
       .filter(Boolean)
       .join('\n\n--- session-bootstrap ---\n\n');
   }
 
-  let checkpointApplied = false;
   let turnNextMessages: UIMessage[] | null = null;
-  let rebuiltAgent: AgentRuntimeHandle | null = null;
+  let detached: AgentRuntimeHandle | null = null;
   set((s) => {
     if (abortSignal?.aborted || s.workspacePath !== workspacePath) return {};
     const currentSessionMessages = s.sessionMessages[sid] ?? [];
@@ -195,7 +195,6 @@ export async function applyEpochCompaction(
     if (!isSafeCheckpointInsert(baseMessages, currentSessionMessages, checkpoint.insertIndex)) {
       return {};
     }
-    checkpointApplied = true;
     const nextSessionMessages = insertCheckpointAtRetainedBoundary(
       currentSessionMessages,
       checkpoint.message,
@@ -203,13 +202,15 @@ export async function applyEpochCompaction(
     );
     turnNextMessages = nextSessionMessages;
     const isCurrentSession = s.activeSessionId === sid;
+    // 空摘要降级为 local 时，调用过的模型仍是本次指定的压缩档。
+    const usageTier = checkpoint.modelTier === 'local' ? settings.compactionModel : checkpoint.modelTier;
     const statsPatch = checkpoint.cacheStats
       ? {
           sessionConversationStats: {
             ...s.sessionConversationStats,
             [sid]: addConversationStats(
               getSessionConversationStats(s.sessionConversationStats, sid),
-              checkpoint.modelTier === 'primary' ? 'primary' : 'fast',
+              usageTier,
               checkpoint.cacheStats
             ),
           },
@@ -223,84 +224,72 @@ export async function applyEpochCompaction(
         ...statsPatch,
       };
     }
-    if (strategy === 'destroy') {
-      const ownsAgent = s._agent !== null && s._agentSessionId === sid;
-      return {
-        messages: nextSessionMessages,
-        sessionMessages: { ...s.sessionMessages, [sid]: nextSessionMessages },
-        conversationStats: checkpoint.cacheStats
-          ? addConversationStats(
-              s.conversationStats,
-              checkpoint.modelTier === 'primary' ? 'primary' : 'fast',
-              checkpoint.cacheStats
-            )
-          : s.conversationStats,
-        ...statsPatch,
-        ...(ownsAgent
-          ? { _agent: null, _agentModel: null, _agentPromptKey: null, _agentSessionId: null }
-          : {}),
-      };
-    }
-    const { route, runtimeSystemPrompt, runtimeAgentConfig } = rebuildContext!;
-    rebuiltAgent = createAgent(
-      settings,
-      sid,
-      workspacePath,
-      nextSessionMessages,
-      {
-        model: route.model,
-        thinkingEnabled: route.thinkingEnabled,
-        temperature: route.temperature,
-        maxTokens: route.maxTokens,
-        systemPrompt: runtimeSystemPrompt,
-      },
-      runtimeAgentConfig
-    );
+    if (strategy === 'destroy' && s._agentSessionId === sid) detached = s._agent;
     return {
       messages: nextSessionMessages,
       sessionMessages: { ...s.sessionMessages, [sid]: nextSessionMessages },
       conversationStats: checkpoint.cacheStats
         ? addConversationStats(
             s.conversationStats,
-            checkpoint.modelTier === 'primary' ? 'primary' : 'fast',
+            usageTier,
             checkpoint.cacheStats
           )
         : s.conversationStats,
       ...statsPatch,
-      // 检查点压缩了上下文：旧 agent 的 logStore 已失效，句柄必须换成
-      // 带新上下文的新实例，绝不保留旧上下文继续跑。
-      _agent: rebuiltAgent,
-      _agentModel: route.model,
-      _agentPromptKey: epochPromptKey,
-      _agentSessionId: sid,
+      ...(detached ? EMPTY_AGENT : {}),
     };
   });
-  if (!checkpointApplied || !turnNextMessages) {
-    return UNAPPLIED_EPOCH;
-  }
-  // 被替换/失效的旧 agent 已空闲（回合结束/迭代间隙），销毁以回收 worker；
-  // 仅当它仍属于本会话时才销毁，避免误伤竞态下新建的 agent。app-agent
-  // （papr.agent.run）不占 isLoading：detach 等其结算完自毁。
-  if (prevAgent && prevAgentOwner === sid && get()._agent !== prevAgent) {
-    try {
-      if (prevAgent.hasActiveAppAgentRequests?.()) {
-        prevAgent.detachAndCleanupWhenIdle?.();
-      } else {
-        prevAgent.destroy();
-      }
-    } catch {
-      // already torn down
-    }
-  }
+  if (!turnNextMessages) return UNAPPLIED_EPOCH;
+  if (detached) retireAgent(detached);
   // ADR-005 单事务提交。必须 await：失败回滚不得与下一回合的 surface 读取
   // 竞态（旧 void commit 的「UI 有 checkpoint、surface 未提交」窗口在这里消失）。
   const committed = await commit({
     sessionId: sid,
     workspace: workspacePath,
-    messages: turnNextMessages,
+    messages: checkpointHistory(turnNextMessages, checkpoint, checkpoint.message.id),
     trigger,
     payload: checkpoint.message.contextCheckpoint ?? null,
     checkpointMessageId: checkpoint.message.id,
   });
-  return { applied: true, committed, rebuiltAgent };
+  const result: EpochCompactionResult = { applied: true, committed, rebuiltAgent: null };
+  if (!committed || !rebuildContext) return result;
+
+  // 回滚时 Goal 直接复用旧 log。落库后也只替换原会话仍持有的句柄，
+  // 使用带实际 generation 的消息，避免把在途快照交给下一次迭代。
+  const current = get();
+  if (current.workspacePath !== workspacePath || current.activeSessionId !== sid ||
+      current._agent !== prevAgent || current._agentSessionId !== prevAgentOwner ||
+      (prevAgent && prevAgentOwner !== sid)) return result;
+  const messages = current.sessionMessages[sid];
+  if (!ownerStillCurrent() || !messages?.some((message) => message.id === checkpoint.message.id)) {
+    if (prevAgent) {
+      set(EMPTY_AGENT);
+      retireAgent(prevAgent);
+    }
+    return result;
+  }
+  const { route, runtimeSystemPrompt, runtimeAgentConfig } = rebuildContext;
+  Object.assign(runtimeAgentConfig, bootstrapPatch);
+  try {
+    result.rebuiltAgent = buildSessionAgent(get, {
+      settings, sessionId: sid, workspacePath, route, runtimeSystemPrompt, runtimeAgentConfig,
+      messages: checkpointHistory(messages, checkpoint, checkpoint.message.id),
+    });
+  } catch (error) {
+    // The old agent still carries the pre-compaction context. Rebuild from
+    // persisted history on the next send even if startup fails this time.
+    if (prevAgent && get()._agent === prevAgent) {
+      set(EMPTY_AGENT);
+      retireAgent(prevAgent);
+    }
+    throw error;
+  }
+  set({
+    _agent: result.rebuiltAgent,
+    _agentModel: route.model,
+    _agentPromptKey: epochPromptKey,
+    _agentSessionId: sid,
+  });
+  if (prevAgent) retireAgent(prevAgent);
+  return result;
 }

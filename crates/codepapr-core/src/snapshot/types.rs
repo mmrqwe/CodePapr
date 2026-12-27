@@ -21,7 +21,7 @@ pub struct SnapshotInfo {
     pub timestamp: i64,
     pub file_count: usize,
     pub is_head: bool,
-    /// 创建时未能加入索引的文件数（如超过大小上限）。>0 表示该快照不完整。
+    /// 旧版创建时未能加入索引的文件数。新版遇到此类错误会中止创建。
     #[serde(default)]
     pub skipped_count: usize,
 }
@@ -34,11 +34,16 @@ pub struct FileChange {
     pub status: String,
     pub additions: usize,
     pub deletions: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub line_stats_unavailable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestorePlan {
+    /// True only if neither HEAD, index nor the worktree would change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_changes: bool,
     pub target_sha: String,
     pub target_label: String,
     pub target_file_count: usize,
@@ -46,7 +51,7 @@ pub struct RestorePlan {
     pub files_to_delete: Vec<String>,
     pub files_unchanged: usize,
     /// 当前工作区中"不在目标树、也不被 gitignore 忽略"的未跟踪文件：
-    /// execute 时会被删除（与 remove_untracked_not_in_tree 的行为一致）。
+    /// execute 时会从备份差集中清理。
     /// 旧版 plan 不报告这部分，确认框对破坏性影响的预览不完整。
     #[serde(default)]
     pub untracked_to_delete: Vec<String>,
@@ -55,12 +60,25 @@ pub struct RestorePlan {
     /// 但确认时必须让用户知情。
     #[serde(default)]
     pub dirty_overwritten: usize,
+    /// Opaque preview token. Supply it unchanged when confirming a restore.
+    #[serde(default)]
+    pub workspace_state: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRestoreFilesPlan {
+    pub workspace_state: String,
+    pub files_to_restore: Vec<String>,
+    pub files_to_delete: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreResult {
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_changes: bool,
     pub files_restored: usize,
     pub files_deleted: usize,
     pub backup_ref: Option<String>,
@@ -80,6 +98,8 @@ pub struct FileDiff {
     pub status: String,
     pub additions: usize,
     pub deletions: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub line_stats_unavailable: bool,
     pub patch: Option<String>,
 }
 

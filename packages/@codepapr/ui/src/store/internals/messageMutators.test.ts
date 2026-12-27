@@ -6,7 +6,7 @@ import {
   applyToolStreamEvent,
   cleanupStreamingAssistantMessage,
   finalizeCancelledToolInvocations,
-  updateAssistantMessage,
+  updateSessionMessage,
 } from './messageMutators';
 import type { AgentState, StoreSet, UIMessage } from './types';
 
@@ -106,6 +106,32 @@ function createHarness(initial: Pick<AgentState, 'activeSessionId' | 'messages' 
 
 const liveSessions = (ids: string[]) => ids.map((id) => ({ id })) as AgentState['sessions'];
 
+describe('late events for a session no longer cached', () => {
+  it('never copies another session’s visible rows and never ends its turn', () => {
+    const visible = [message('v', { content: 'different history', isStreaming: true })];
+    const harness = createHarness({
+      activeSessionId: 'current', sessions: liveSessions(['evicted', 'current']),
+      messages: visible, sessionMessages: { current: visible },
+    });
+    harness.set({ loadingSessionId: 'current', isLoading: true });
+    const { set } = harness;
+    for (const mutator of [
+      () => appendInfoMessage(set, 'done', 'evicted'),
+      () => appendErrorMessage(set, 'failed', 'evicted'),
+      () => appendSessionMessages(set, 'evicted', [message('new')]),
+      () => cleanupStreamingAssistantMessage(set, 'evicted', 'v'),
+      () => updateSessionMessage(set, 'evicted', 'v', () => message('changed')),
+      () => appendErrorMessage(set, 'late failure', 'deleted'),
+    ]) {
+      mutator();
+      expect(harness.get()).toMatchObject({
+        messages: visible, sessionMessages: { current: visible }, isLoading: true, loadingSessionId: 'current',
+      });
+      expect(harness.get().sessionMessages.evicted).toBeUndefined();
+    }
+  });
+});
+
 describe('finalizeCancelledToolInvocations（N10）', () => {
   it('把 running 的工具调用标记为 cancelled 并清空 statusText', () => {
     const next = finalizeCancelledToolInvocations(
@@ -201,7 +227,27 @@ describe('appendInfoMessage 目标会话（N22）', () => {
 });
 
 describe('session-scoped message mutators', () => {
-  it('updateAssistantMessage updates the flat mirror only for the active session', () => {
+  it('preserves intervening notices and previous snapshots when closing and advancing a round', () => {
+    const history = [message('a', { content: 'first' }), message('notice', { synthetic: true })];
+    const harness = createHarness({
+      activeSessionId: 'visible', sessions: liveSessions(['visible']),
+      messages: history, sessionMessages: { visible: history },
+    });
+    const next = message('next', { isStreaming: true });
+    updateSessionMessage(harness.set, 'visible', 'a', m => ({ ...m, content: 'done' }), next);
+    const updated = harness.get().messages;
+    expect(history[0].content).toBe('first');
+    expect(updated.map(m => m.id)).toEqual(['a', 'notice', 'next']);
+    expect(updated[0].content).toBe('done');
+    expect(updated[1]).toBe(history[1]);
+    expect(updated[2]).toBe(next);
+
+    updateSessionMessage(harness.set, 'visible', 'next', m => m);
+    updateSessionMessage(harness.set, 'visible', 'missing', m => m, message('orphan'));
+    expect(harness.get().messages).toBe(updated);
+  });
+
+  it('updateSessionMessage updates the flat mirror only for the active session', () => {
     const harness = createHarness({
       activeSessionId: 'visible',
       sessions: liveSessions(['visible', 'background']),
@@ -212,14 +258,14 @@ describe('session-scoped message mutators', () => {
       },
     });
 
-    updateAssistantMessage(harness.set, 'background', 'b1', (m) => ({ ...m, content: 'new' }));
+    updateSessionMessage(harness.set, 'background', 'b1', (m) => ({ ...m, content: 'new' }));
 
     const state = harness.get();
     expect(state.sessionMessages['background']?.[0]?.content).toBe('new');
     expect(state.messages).toEqual([message('v1', { content: 'visible' })]);
   });
 
-  it('updateAssistantMessage keeps the mirror in sync for the active session', () => {
+  it('updateSessionMessage keeps the mirror in sync for the active session', () => {
     const harness = createHarness({
       activeSessionId: 'visible',
       sessions: liveSessions(['visible']),
@@ -227,14 +273,14 @@ describe('session-scoped message mutators', () => {
       sessionMessages: { visible: [message('v1', { content: 'visible' })] },
     });
 
-    updateAssistantMessage(harness.set, 'visible', 'v1', (m) => ({ ...m, content: 'changed' }));
+    updateSessionMessage(harness.set, 'visible', 'v1', (m) => ({ ...m, content: 'changed' }));
 
     const state = harness.get();
     expect(state.messages[0]?.content).toBe('changed');
     expect(state.sessionMessages['visible']?.[0]?.content).toBe('changed');
   });
 
-  it('updateAssistantMessage ignores sessions that are no longer in the live list', () => {
+  it('updateSessionMessage ignores sessions that are no longer in the live list', () => {
     const harness = createHarness({
       activeSessionId: 'visible',
       sessions: liveSessions(['visible']),
@@ -242,7 +288,7 @@ describe('session-scoped message mutators', () => {
       sessionMessages: { visible: [message('v1', { content: 'visible' })] },
     });
 
-    updateAssistantMessage(harness.set, 'stale-project-session', 'v1', (m) => ({
+    updateSessionMessage(harness.set, 'stale-project-session', 'v1', (m) => ({
       ...m,
       content: 'leaked',
     }));

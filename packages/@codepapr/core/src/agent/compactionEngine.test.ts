@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { IMessage } from '@codepapr/types';
 import { estimateTokens } from '@codepapr/common';
+import { prepareCompactionSource, renderCompactionBody } from './compactionBudget';
 import {
   deterministicSummary,
   foldRoundActivity,
@@ -45,6 +46,34 @@ function makeRound(index: number, toolPadChars = 2000, answerPadChars = 80): IMe
 }
 
 describe('roundsFromCoreMessages', () => {
+  it('never splits UTF-16 pairs in clipped questions, answers or activity lines', () => {
+    const [round] = roundsFromCoreMessages([
+      user('u', '𠮷'.repeat(201)),
+      assistant('step', '😀'.repeat(100), ['read']),
+      assistant('final', 'A' + '😀'.repeat(260) + 'Z'),
+    ]);
+    const entry = skeletonEntryFromRound(round, 'en');
+    const activity = foldRoundActivity(round, 1, 'en');
+    for (const text of [entry.q, entry.a, activity.activityText]) {
+      expect(text).toContain('…');
+      expect(text).not.toMatch(/[\uD800-\uDFFF]/u);
+    }
+    expect(entry.a.endsWith('Z')).toBe(true);
+  });
+
+  it('does not turn a tool-generated image into the user task in the checkpoint', () => {
+    const rounds = roundsFromCoreMessages([
+      user('u', 'compare the screenshots'),
+      assistant('a', '', ['read']),
+      tool('t', 'a-c0', 'image OK'),
+      { ...user('img', '[Image from tool read]'), metadata: { toolImage: true } },
+      assistant('final', 'comparison'),
+    ]);
+    expect(rounds).toHaveLength(1);
+    expect(rounds[0].sourceMessageIds).toEqual(['u', 'a', 't', 'img', 'final']);
+    expect(skeletonEntryFromRound(rounds[0], 'en')).toMatchObject({ q: 'compare the screenshots', a: 'comparison' });
+  });
+
   it('splits rounds at user messages and attributes tool results to the preceding turn', () => {
     const messages: IMessage[] = [
       user('u1', 'first question'),
@@ -197,6 +226,37 @@ describe('planSkeletonCompaction', () => {
     expect(plan.questionLine).toBe('');
   });
 
+  it('tries smaller whole-round tails without charging for a summary if none shrink', () => {
+    const rounds = roundsFromCoreMessages(Array.from({ length: 7 }, (_, i) => makeRound(i)).flat());
+    const checked: string[] = [];
+    const result = planSkeletonCompaction({
+      rounds, priorFoldedText: '', fixedOverheadTokens: 0, triggerTokens: 50_000, summaryInputTokens: 100, lang: 'en',
+      acceptsRoundPlan: ({ boundaryMessageId, skeletonText }) => {
+        checked.push(boundaryMessageId);
+        expect(skeletonText).toContain('question number 0');
+        expect(skeletonText).toContain('question number ' + checked.length);
+        expect(skeletonText).not.toContain('question number ' + (checked.length + 1));
+        return false;
+      },
+    });
+    expect(checked).toEqual(['u2', 'u3', 'u4', 'u5', 'u6']);
+    expect(result).toBeNull();
+  });
+
+  it('builds the long history prefix once when all tail sizes exceed the budget', () => {
+    const rounds = roundsFromCoreMessages(Array.from({ length: 20 }, (_, i) => makeRound(i)).flat());
+    const first = rounds[0].userText;
+    let reads = 0;
+    Object.defineProperty(rounds[0], 'userText', { get: () => { reads++; return first; } });
+    const plan = planSkeletonCompaction({
+      rounds, priorFoldedText: '', fixedOverheadTokens: 0, triggerTokens: 50, summaryInputTokens: 50, lang: 'en',
+    });
+    expect(plan?.needsSummary).toBe(true);
+    expect(plan?.skeleton).toHaveLength(19);
+    expect(plan?.skeletonText).toEqual(renderSkeletonEntries(plan!.skeleton, 'en'));
+    expect(reads).toBe(1);
+  });
+
   it('degrades the verbatim tail until the skeleton fits', () => {
     const rounds = roundsFromCoreMessages(Array.from({ length: 8 }, (_, i) => makeRound(i + 1, 4000)).flat());
     const plan = planSkeletonCompaction({
@@ -301,6 +361,19 @@ describe('planSkeletonCompaction', () => {
 });
 
 describe('summary input sizing', () => {
+  it('counts headers, omission markers and separators even with one oversized multilingual line', () => {
+    const latest = 'latest ' + '🙂中文'.repeat(300);
+    const { text } = preSizeSummaryInput(['old', latest], ['header'], 80, 'en');
+    expect(estimateTokens(text)).toBeLessThanOrEqual(80);
+    expect(text).toContain('header');
+    expect(text).toContain('latest');
+    expect(text).not.toContain('�');
+    const summary = deterministicSummary(latest, 50, 'zh-CN');
+    expect(estimateTokens(summary)).toBeLessThanOrEqual(50);
+    expect(summary).toContain('latest');
+    expect(summary).not.toContain('�');
+  });
+
   it('keeps newer lines and marks older ones as omitted', () => {
     const lines = Array.from({ length: 50 }, (_, i) => `line ${i} ${'l'.repeat(200)}`);
     const result = preSizeSummaryInput(lines, [], 300, 'zh-CN');
@@ -320,6 +393,24 @@ describe('summary input sizing', () => {
 });
 
 describe('deterministicSummary', () => {
+  it.each([
+    { budget: 78, summary: '"\n'.repeat(100).trim() },
+    { budget: 16, summary: '"\n' + '    real output\n'.repeat(100).trimEnd() },
+  ])('fits the escaped body and carries the exact goal after trimming ($budget tokens)', ({ budget, summary }) => {
+    const steps = [...makeRound(1).slice(1), ...makeRound(2).slice(1)];
+    const plan = planSkeletonCompaction({
+      rounds: roundsFromCoreMessages([user('goal', 'Goal test'), ...steps]), priorFoldedText: '',
+      fixedOverheadTokens: 0, triggerTokens: 50, summaryInputTokens: 50, lang: 'en',
+    })!;
+    expect(plan.needsSummary).toBe(true);
+    const { body, taskLineStart } = renderCompactionBody(plan, '', summary, budget, 'en');
+    const wire = new TextEncoder().encode(JSON.stringify(body)).length - 2;
+    expect(wire).toBeLessThanOrEqual(budget * 4);
+    const restored = prepareCompactionSource(steps, body.trim(), taskLineStart);
+    expect(restored.continuedQuestion).toBe('[Current task] Q: Goal test');
+    expect(restored.priorFoldedText).not.toContain('Goal test');
+  });
+
   it('keeps the newest lines within budget and prefixes an omission marker', () => {
     const text = Array.from({ length: 40 }, (_, i) => `row ${i} ${'r'.repeat(400)}`).join('\n');
     const summary = deterministicSummary(text, 60, 'zh-CN');

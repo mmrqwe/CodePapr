@@ -4,7 +4,7 @@ use codepapr_core::{
 };
 use std::{
     fs,
-    io::{self, Cursor},
+    io::{self, Cursor, Read},
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -13,6 +13,65 @@ use base64::Engine;
 use rodio::{Decoder, Source};
 
 use super::{sanitize_character_id, validate_voice_path_in};
+
+// Match the desktop TTS response and training-sample limits.
+const MAX_REFERENCE_BYTES: usize = 50 * 1024 * 1024;
+const TOO_LARGE: &str = "Reference audio exceeds 50 MiB";
+
+fn decode_audio(encoded: &str, limit: usize) -> Result<Vec<u8>, String> {
+    if encoded.len() > limit.div_ceil(3) * 4 {
+        return Err(TOO_LARGE.into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|error| format!("Invalid audio data: {error}"))?;
+    // Up to two extra bytes can fit in the final padded base64 group.
+    if bytes.len() > limit {
+        return Err(TOO_LARGE.into());
+    }
+    Ok(bytes)
+}
+
+/// An uploaded WAV must be complete. The playback parser accepts partial
+/// streams and only handles 16-bit PCM. Walk the RIFF boundaries here and
+/// delegate format, sample count and channel checks to hound.
+fn reference_wav_spec(bytes: &[u8]) -> Option<hound::WavSpec> {
+    let mut remaining = bytes;
+    if hound::read_wave_header(&mut remaining).ok()? != bytes.len() as u64 {
+        return None;
+    }
+    let mut format = None;
+    let mut audio = None;
+    while !remaining.is_empty() {
+        let size = u32::from_le_bytes(remaining.get(4..8)?.try_into().ok()?) as usize;
+        let (chunk, rest) = remaining.split_at_checked(8usize.checked_add(size)?)?;
+        match &chunk[..4] {
+            b"fmt " if format.is_none() => format = Some(chunk),
+            b"data" if format.is_some() && audio.is_none() => audio = Some(chunk),
+            b"fmt " | b"data" => return None,
+            _ => {}
+        }
+        if rest.is_empty() {
+            break;
+        }
+        // Odd RIFF chunks have a pad byte before the next chunk header.
+        remaining = rest.get(size & 1..)?;
+    }
+
+    // Pass the original slices without extra copies or metadata chunks.
+    let format = format?;
+    let wav = hound::WavReader::new((&bytes[..12]).chain(format).chain(audio?)).ok()?;
+    let spec = wav.spec();
+    let frame_size = u16::from_le_bytes(format.get(20..22)?.try_into().ok()?);
+    let width = spec.bits_per_sample;
+    let packed = spec.channels.checked_mul(width / 8)?;
+    let padded_24 = width == 24 && spec.channels.checked_mul(4) == Some(frame_size);
+    (spec.sample_rate > 0
+        && wav.duration() > 0
+        && matches!(width, 8 | 16 | 24 | 32)
+        && (frame_size == packed || padded_24))
+        .then_some(spec)
+}
 
 pub(super) fn save_voice_file(
     dir: &Path,
@@ -32,9 +91,10 @@ pub(super) fn save_voice_file(
     let encoded = base64_data
         .split_once(";base64,")
         .map_or(base64_data, |(_, data)| data);
-    let data = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|error| format!("Invalid audio data: {error}"))?;
+    let data = decode_audio(encoded, MAX_REFERENCE_BYTES)?;
+    if extension == "wav" && reference_wav_spec(&data).is_none() {
+        return Err("Invalid or incomplete reference WAV".into());
+    }
     fs::create_dir_all(dir).map_err(|error| format!("Cannot create voices directory: {error}"))?;
     let staging = tempfile::tempdir_in(dir)
         .map_err(|error| format!("Cannot prepare reference audio: {error}"))?;
@@ -51,6 +111,12 @@ pub(super) fn save_voice_file(
         }
     }
 
+    let size = fs::metadata(&staged_wav)
+        .map_err(|err| err.to_string())?
+        .len();
+    if size > MAX_REFERENCE_BYTES as u64 {
+        return Err(TOO_LARGE.into());
+    }
     // A role may still reference a previous clip while an edit is open or abandoned.
     fs::OpenOptions::new()
         .write(true)
@@ -110,7 +176,10 @@ fn convert_mp3_to_wav(data: Vec<u8>, output: &Path) -> Result<(), String> {
                 sample_format: hound::SampleFormat::Int,
             },
         )?;
-        for sample in samples {
+        for (index, sample) in samples.enumerate() {
+            if index >= (MAX_REFERENCE_BYTES - 44) / 2 {
+                return Err(hound::Error::FormatError(TOO_LARGE));
+            }
             writer.write_sample(sample)?;
         }
         writer.finalize()
@@ -124,6 +193,8 @@ fn convert_with_ffmpeg(input: &Path, output: &Path) -> Result<(), String> {
         .args(["-nostdin", "-loglevel", "error", "-i"])
         .arg(input)
         .args(["-ar", "16000", "-ac", "1", "-sample_fmt", "s16"])
+        .arg("-fs")
+        .arg((MAX_REFERENCE_BYTES + 1).to_string())
         .arg(output)
         .output()
         .map_err(|error| format!("Cannot run FFmpeg: {error}"))?;
@@ -179,6 +250,73 @@ mod tests {
         }
         wav.finalize().unwrap();
         bytes.into_inner()
+    }
+
+    #[test]
+    fn checks_both_encoded_and_unpadded_audio_size() {
+        assert_eq!(decode_audio("YWI=", 2).unwrap(), b"ab");
+        assert_eq!(decode_audio("YWJj", 2).unwrap_err(), TOO_LARGE);
+        assert_eq!(decode_audio("YWJjZGU=", 2).unwrap_err(), TOO_LARGE);
+    }
+
+    #[test]
+    fn imports_integer_and_float_samples_with_padded_metadata() {
+        use hound::SampleFormat::{Float, Int};
+
+        let dir = tempfile::tempdir().unwrap();
+        for (bits, format) in [(8, Int), (16, Int), (24, Int), (32, Int), (32, Float)] {
+            let mut bytes = Cursor::new(Vec::new());
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: bits,
+                sample_format: format,
+            };
+            let mut writer = hound::WavWriter::new(&mut bytes, spec).unwrap();
+            for _ in 0..8 {
+                match format {
+                    Int => writer.write_sample(0i32).unwrap(),
+                    Float => writer.write_sample(0f32).unwrap(),
+                }
+            }
+            writer.finalize().unwrap();
+            let mut wav = bytes.into_inner();
+            wav.splice(12..12, *b"JUNK\x03\0\0\0tag\0");
+            wav.extend_from_slice(b"LIST\x04\0\0\0INFO");
+            let size = (wav.len() - 8) as u32;
+            wav[4..8].copy_from_slice(&size.to_le_bytes());
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&wav);
+            let saved = save_voice_file(dir.path(), "char_test", &encoded, "WAV").unwrap();
+            assert_eq!(fs::read(saved).unwrap(), wav);
+        }
+    }
+
+    #[test]
+    fn invalid_reference_never_publishes_or_replaces_existing_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = generated_wav(500);
+        let base64 = base64::engine::general_purpose::STANDARD;
+        let saved =
+            save_voice_file(dir.path(), "char_test", &base64.encode(&valid), "wav").unwrap();
+        let mut invalid = vec![b"not wave data".to_vec(), valid[..valid.len() - 2].to_vec()];
+        for (offset, value) in [(4, 0), (24, 0), (40, u32::MAX), (40, 0), (40, 1)] {
+            let mut bytes = valid.clone();
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            invalid.push(bytes);
+        }
+        let mut partial_frame = valid.clone();
+        partial_frame.pop();
+        let size = partial_frame.len() as u32;
+        partial_frame[4..8].copy_from_slice(&(size - 8).to_le_bytes());
+        partial_frame[40..44].copy_from_slice(&(size - 44).to_le_bytes());
+        invalid.push(partial_frame);
+        for bytes in invalid {
+            assert!(
+                save_voice_file(dir.path(), "char_test", &base64.encode(bytes), "wav").is_err()
+            );
+        }
+        assert_eq!(fs::read(saved).unwrap(), valid);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

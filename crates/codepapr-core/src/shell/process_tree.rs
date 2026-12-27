@@ -35,42 +35,206 @@ pub fn prepare_new_process_group(cmd: &mut Command) {
 #[cfg(not(unix))]
 pub fn prepare_new_process_group(_cmd: &mut Command) {}
 
-/// Windows：把子进程放进 Job Object（KILL_ON_JOB_CLOSE）。宿主退出时关掉
-/// 泄漏的 job handle，后端进程树一并结束，不依赖 lsof。
+#[cfg(windows)]
+fn new_kill_on_close_job() -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    // SAFETY: a non-null handle is uniquely owned and automatically
+    // closed if configuring the job fails. The job is not inheritable.
+    let raw = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+    if raw.is_null() {
+        return None;
+    }
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    set_job_limits(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).then_some(job)
+}
+
+#[cfg(windows)]
+fn set_job_limits(job: &std::os::windows::io::OwnedHandle, flags: u32) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let mut info = JobObjectExtendedLimitInformation::default();
+    info.basic.limit_flags = flags;
+    // SAFETY: the information class, repr(C) buffer and size agree.
+    let ok = unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+        )
+    };
+    ok != 0
+}
+
+#[cfg(windows)]
+fn host_job() -> Option<&'static std::os::windows::io::OwnedHandle> {
+    use std::{os::windows::io::OwnedHandle, sync::OnceLock};
+    static JOB: OnceLock<Option<OwnedHandle>> = OnceLock::new();
+    JOB.get_or_init(new_kill_on_close_job).as_ref()
+}
+
+#[cfg(windows)]
+fn assign_job(child: &Child, job: &std::os::windows::io::OwnedHandle) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    // SAFETY: both handles are live for this call. A restrictive outer
+    // job may reject assignment, in which case we retain explicit tree kill.
+    unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) != 0 }
+}
+
+/// Keep the direct child and its private job together. Descendants can
+/// inherit the parent's pipes and keep them open even after the parent exits.
+pub(crate) struct ProcessTree {
+    pub(crate) child: Child,
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    owns_group: bool,
+}
+
+impl ProcessTree {
+    pub(crate) fn private(child: Child) -> Self {
+        #[cfg(windows)]
+        {
+            let job = new_kill_on_close_job().filter(|job| assign_job(&child, job));
+            if job.is_none() {
+                assign_kill_on_close_job(&child);
+            }
+            Self { child, job }
+        }
+        #[cfg(not(windows))]
+        Self::shared(child)
+    }
+
+    pub(super) fn shared(child: Child) -> Self {
+        Self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            owns_group: unix_group::is_leader(&child),
+            child,
+            #[cfg(windows)]
+            job: None,
+        }
+    }
+
+    pub(crate) fn poll_exited(&mut self) -> std::io::Result<bool> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.owns_group {
+            if let Some(exited) = unix_group::peek_exit(&self.child) {
+                return Ok(exited);
+            }
+            // Falling back to try_wait can release the PID. Never signal
+            // a process group by that number again.
+            self.owns_group = false;
+        }
+        self.child.try_wait().map(|status| status.is_some())
+    }
+
+    pub(crate) fn stop(&mut self) -> std::io::Result<()> {
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            drop(job);
+            return Ok(());
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            if std::mem::take(&mut self.owns_group) && unix_group::stop(&self.child) {
+                return Ok(());
+            }
+            // An unsupported waitid, a reaped child or an unowned process
+            // group must never lead to a signal to a stale PID/PGID.
+            if self.child.try_wait()?.is_none() {
+                self.child.kill()?;
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        kill_process_tree(&mut self.child)
+    }
+
+    /// A normally completed foreground command can deliberately launch an
+    /// independent service. Release it only after draining the output pipes.
+    pub(super) fn finish(self) {
+        #[cfg(windows)]
+        if let Some(job) = self.job {
+            if !set_job_limits(&job, 0) {
+                eprintln!(
+                    "[CodePapr] Failed to release command job: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_group {
+    use super::{Child, Duration, Instant};
+
+    pub(super) fn is_leader(child: &Child) -> bool {
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: getpgid only queries the kernel's process table.
+        pid > 1 && unsafe { libc::getpgid(pid) == pid }
+    }
+
+    /// WNOWAIT keeps the group leader's PID reserved while descendant
+    /// processes may still hold the output pipes. None means unverified.
+    pub(super) fn peek_exit(child: &Child) -> Option<bool> {
+        let pid = child.id() as libc::pid_t;
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: waitid receives writable storage for exactly one siginfo_t.
+        // A zero si_pid means WNOHANG found no exit to report.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        match unsafe { info.assume_init().si_pid() } {
+            0 => Some(false),
+            exited if exited == pid => Some(true),
+            _ => None,
+        }
+    }
+
+    pub(super) fn stop(child: &Child) -> bool {
+        let signal = |signal| {
+            // SAFETY: the unreaped direct child owns the group and the
+            // verified positive PID cannot be recycled between signals.
+            is_leader(child)
+                && peek_exit(child).is_some()
+                && unsafe { libc::kill(-(child.id() as libc::pid_t), signal) == 0 }
+        };
+        if !signal(libc::SIGTERM) {
+            return false;
+        }
+        let deadline = Instant::now() + crate::shared::child_reap_timeout();
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            match peek_exit(child) {
+                Some(false) => continue,
+                Some(true) => break,
+                None => return false,
+            }
+        }
+        // The wrapper can exit promptly while a child ignores SIGTERM.
+        signal(libc::SIGKILL)
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn assign_kill_on_close_job(child: &Child) {
-    use std::os::windows::io::AsRawHandle;
-    unsafe {
-        let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
-        if job.is_null() {
-            return;
-        }
-        let mut info = JobObjectExtendedLimitInformation::default();
-        info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let ok = SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformationClass,
-            &mut info as *mut _ as *mut core::ffi::c_void,
-            std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
-        );
-        if ok == 0 {
-            let _ = CloseHandle(job);
-            return;
-        }
-        let process = child.as_raw_handle();
-        if AssignProcessToJobObject(job, process) == 0 {
-            let _ = CloseHandle(job);
-            return;
-        }
-        // 必须保持 job handle 存活；关掉会立刻杀掉进程。泄漏到宿主退出即可。
-        std::mem::forget(JobHandle(job));
+    if let Some(job) = host_job() {
+        assign_job(child, job);
     }
 }
 
 #[cfg(windows)]
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 #[cfg(windows)]
-const JobObjectExtendedLimitInformationClass: i32 = 9;
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
 
 #[cfg(windows)]
 #[repr(C)]
@@ -79,11 +243,9 @@ struct JobObjectBasicLimitInformation {
     per_process_user_time_limit: i64,
     per_job_user_time_limit: i64,
     limit_flags: u32,
-    _pad0: u32,
     minimum_working_set_size: usize,
     maximum_working_set_size: usize,
     active_process_limit: u32,
-    _pad1: u32,
     affinity: usize,
     priority_class: u32,
     scheduling_class: u32,
@@ -114,9 +276,6 @@ struct JobObjectExtendedLimitInformation {
 }
 
 #[cfg(windows)]
-struct JobHandle(*mut core::ffi::c_void);
-
-#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateJobObjectW(
@@ -133,7 +292,6 @@ extern "system" {
         h_job: *mut core::ffi::c_void,
         h_process: *mut core::ffi::c_void,
     ) -> i32;
-    fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
 }
 
 /// Linux：父进程死后杀子进程，避免宿主崩溃留下占端口的孤儿。
@@ -158,7 +316,13 @@ pub fn prepare_parent_death_signal(_cmd: &mut Command) {}
 #[cfg(unix)]
 pub fn kill_process_group_by_pid(pid: u32) {
     let pid = pid as libc::pid_t;
+    if pid <= 1 {
+        return;
+    }
     let group_leader = unsafe { libc::getpgid(pid) };
+    if group_leader < 0 {
+        return;
+    }
     let target: libc::pid_t = if group_leader == pid { -pid } else { pid };
 
     let _ = unsafe { libc::kill(target, libc::SIGTERM) };
@@ -216,6 +380,9 @@ pub fn wait_for_child_exit(child: &mut Child, timeout: Duration) {
 /// 所有（绝不误杀自身所在进程组），否则退回只对子进程本身发信号。
 /// Windows：`taskkill /T /F` 递归杀进程树，失败时退回只杀子进程。
 pub fn kill_process_tree(child: &mut Child) -> std::io::Result<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
     #[cfg(unix)]
     {
         let pid = child.id() as libc::pid_t;
@@ -277,6 +444,39 @@ mod tests {
     use super::*;
     use std::process::{Command, Stdio};
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_child_in_the_callers_group_is_never_a_group_target() {
+        let child = Command::new("sleep").arg("3").spawn().unwrap();
+        let mut process = ProcessTree::private(child);
+        assert!(!process.owns_group);
+        process.stop().unwrap();
+        assert!(!process.child.wait().unwrap().success());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn polling_preserves_the_leader_until_reaped_then_disables_group_signals() {
+        let mut cmd = Command::new("cat");
+        cmd.stdin(Stdio::piped()).stdout(Stdio::null());
+        prepare_new_process_group(&mut cmd);
+        let mut process = ProcessTree::private(cmd.spawn().unwrap());
+        assert!(process.owns_group);
+        assert!(!process.poll_exited().unwrap());
+        drop(process.child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !process.poll_exited().unwrap() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(unix_group::peek_exit(&process.child), Some(true));
+        assert!(process.child.wait().unwrap().success());
+        assert_eq!(unix_group::peek_exit(&process.child), None);
+        assert!(process.poll_exited().unwrap());
+        assert!(!process.owns_group);
+        process.stop().unwrap();
+    }
+
     #[test]
     fn kill_process_tree_reaps_sleep_child() {
         let mut cmd = Command::new("sleep");
@@ -302,10 +502,50 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
-    use super::background_command;
+    use super::{
+        assign_kill_on_close_job, background_command, host_job, kill_process_tree,
+        wait_for_child_exit,
+    };
     use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Stdio;
+    use std::time::Duration;
 
     const PROBE_ENV: &str = "CODEPAPR_TEST_CONSOLE_VISIBILITY";
+
+    #[test]
+    fn managed_children_share_a_job_and_stop_independently() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn IsProcessInJob(process: *mut c_void, job: *mut c_void, member: *mut i32) -> i32;
+        }
+        let job = host_job().expect("host job").as_raw_handle();
+        let spawn = || {
+            let child = background_command("cmd")
+                .args(["/D", "/Q"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            assign_kill_on_close_job(&child);
+            let mut member = 0;
+            // SAFETY: the child and job remain alive, and member is writable.
+            let ok = unsafe { IsProcessInJob(child.as_raw_handle(), job, &mut member) };
+            assert_ne!(ok, 0);
+            assert_ne!(member, 0, "child should belong to the host job");
+            child
+        };
+        let mut first = spawn();
+        let mut second = spawn();
+        kill_process_tree(&mut first).unwrap();
+        wait_for_child_exit(&mut first, Duration::from_secs(2));
+        assert!(first.try_wait().unwrap().is_some());
+        assert!(second.try_wait().unwrap().is_none());
+        drop(second.stdin.take());
+        wait_for_child_exit(&mut second, Duration::from_secs(2));
+        assert!(second.try_wait().unwrap().is_some());
+    }
 
     #[test]
     fn background_command_keeps_the_console_hidden_and_captures_output() {

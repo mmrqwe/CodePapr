@@ -1,4 +1,5 @@
 import type { CustomThemeRecord, ThemeDefinition, ThemeMode, ThemeTokens } from './types';
+import { hexToRgb, mixHex, textTokens } from './colorContrast';
 import { getBuiltinTheme, systemThemeId } from './themes';
 
 export const THEME_STYLE_ID = 'codepapr-theme';
@@ -85,7 +86,7 @@ function sanitizeCssValue(value: string): string {
 export function tokensToCss(tokens: ThemeTokens): string {
   const declarations: string[] = [];
   for (const [key, raw] of Object.entries(tokens)) {
-    if (!/^[a-zA-Z0-9-]+$/.test(key)) continue;
+    if (typeof raw !== 'string' || !/^[a-zA-Z0-9-]+$/.test(key)) continue;
     declarations.push(`--${key}: ${sanitizeCssValue(raw)};`);
   }
   return declarations.join(' ');
@@ -93,12 +94,10 @@ export function tokensToCss(tokens: ThemeTokens): string {
 
 export function buildThemeCss(def: ThemeDefinition, accent: string | null): string {
   const scope = `:root[data-theme="${def.id}"]`;
-  const blocks = [`${scope} { ${tokensToCss(def.tokens)} }`];
-  if (accent) {
-    // 同作用域、同特异性：强调色块置于主题块之后，天然覆盖主题自带 accent。
-    blocks.push(`${scope} { ${tokensToCss(deriveAccentTokens(accent, def.mode))} }`);
-  }
-  return blocks.join('\n');
+  const palette = accent ? deriveAccentTokens(accent, def.mode) : {};
+  const ink = textTokens({ ...def.tokens, ...palette });
+  const base = `${scope} { ${tokensToCss(def.tokens)} }`;
+  return `${base}\n${scope} { ${tokensToCss({ ...palette, ...ink })} }`;
 }
 
 function ensureThemeStyleElement(): HTMLStyleElement {
@@ -148,6 +147,7 @@ export function resolveTheme(
   if (builtin) {
     return builtin;
   }
+  if (!Object.prototype.hasOwnProperty.call(customThemes, themeId)) return null;
   const custom = customThemes[themeId];
   if (!custom) {
     return null;
@@ -189,37 +189,6 @@ export function systemPrefersDark(): boolean {
   return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
     ? window.matchMedia('(prefers-color-scheme: dark)').matches
     : false;
-}
-
-function hexToRgb(hex: string): [number, number, number] | null {
-  const normalized = hex.replace(/^#/, '');
-  const full =
-    normalized.length === 3
-      ? normalized
-          .split('')
-          .map((c) => c + c)
-          .join('')
-      : normalized;
-  if (!/^[0-9a-fA-F]{6}$/.test(full)) {
-    return null;
-  }
-  return [
-    parseInt(full.slice(0, 2), 16),
-    parseInt(full.slice(2, 4), 16),
-    parseInt(full.slice(4, 6), 16),
-  ];
-}
-
-function mixHex(hex: string, other: [number, number, number], ratio: number): string {
-  const rgb = hexToRgb(hex);
-  if (!rgb) return hex;
-  const [r, g, b] = rgb;
-  const mixed: [number, number, number] = [
-    Math.round(r + (other[0] - r) * ratio),
-    Math.round(g + (other[1] - g) * ratio),
-    Math.round(b + (other[2] - b) * ratio),
-  ];
-  return `#${mixed.map((v) => v.toString(16).padStart(2, '0')).join('')}`;
 }
 
 function rgba(hex: string, alpha: number): string {

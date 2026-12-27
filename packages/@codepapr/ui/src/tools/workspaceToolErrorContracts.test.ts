@@ -60,6 +60,75 @@ describe('tool error contracts: UI edit/patch 处理器（模型可见面）', (
     invokeMock.mockImplementation(async () => ({}));
   });
 
+  it.each(['', ' \n\t', '  indented  \r\n'])('write 按原样写入文件内容 %j', async (content) => {
+    let saved: string | undefined;
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === 'write_text_file') {
+        saved = args?.content as string;
+        return { path: 'empty.txt', bytes: saved.length };
+      }
+      if (command === 'read_text_file') return readResult('empty.txt', saved ?? '');
+      return {};
+    });
+    await build().execute('write', { relativePath: 'empty.txt', content });
+    expect(saved).toBe(content);
+  });
+
+  it('write 不接受缺失的 content', async () => {
+    await expect(build().execute('write', { relativePath: 'empty.txt' })).rejects.toThrow(/content/);
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it('同一文件的不同位置标注合并为一次全文 patch，保留前后内容和换行', async () => {
+    let saved = 'head\r\nfirst\r\nsecond\r\ntail\r\n';
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === 'read_text_file') {
+        expect(args?.relativePath).toBe('a.txt');
+        return readResult('a.txt', saved);
+      }
+      if (command === 'write_text_file') {
+        expect(args?.relativePath).toBe('a.txt');
+        saved = args?.content as string;
+        return { path: 'a.txt', bytes: saved.length };
+      }
+      return {};
+    });
+    await build().execute('patch', { patches: [
+      { relativePath: './a.txt#L2C1', search: 'first', replace: 'one' },
+      { relativePath: 'a.txt:3:1', search: 'second', replace: 'two' },
+    ] });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'write_text_file')).toHaveLength(1);
+    expect(saved).toBe('head\r\none\r\ntwo\r\ntail\r\n');
+  });
+
+  it.each(['edit', 'patch'])('%s 收到部分行时必须在写盘前拒绝', async (tool) => {
+    baseMocks({
+      'a.txt': readResult('a.txt', 'full'),
+      'b.txt': readResult('b.txt', 'part', { truncatedByRange: true, startLine: 4, endLine: 4, totalLines: 9 }),
+    });
+    const patch = { relativePath: 'b.txt', search: 'part', replace: 'new' };
+    const args = tool === 'edit' ? patch : { patches: [
+      { relativePath: 'a.txt', search: 'full', replace: 'new' }, patch,
+    ] };
+    await expect(build().execute(tool, args)).rejects.toThrow(/b\.txt.*部分/);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'write_text_file')).toBe(false);
+  });
+
+  it.each(['stage', 'commit', 'restore', 'diff'])('git %s 不得把空白路径当作整个仓库', async (action) => {
+    for (const pathspecs of [[], ['  '], ['src/a.ts', '\n'], ['src/a.ts', 1], 'src/a.ts']) {
+      await expect(build().execute('git', { action, message: 'update', pathspecs })).rejects.toThrow(/pathspecs/);
+    }
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it('git stage 省略路径仍按文档暂存全部，有路径则仅操作指定文件', async () => {
+    const registry = build();
+    await registry.execute('git', { action: 'stage' });
+    expect(invokeMock).toHaveBeenLastCalledWith('git_stage', expect.objectContaining({ all: true }));
+    await registry.execute('git', { action: 'stage', pathspecs: ['a.txt'] });
+    expect(invokeMock).toHaveBeenLastCalledWith('git_stage', expect.objectContaining({ all: false, pathspecs: ['a.txt'] }));
+  });
+
   it('歧义匹配：报出行号清单与两种消歧路径', async () => {
     const content = 'const x = 1;\nfoo();\nconst y = 2;\nfoo();\n';
     baseMocks({ 'src/a.ts': readResult('src/a.ts', content) });

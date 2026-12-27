@@ -62,6 +62,50 @@ function makeWorkerResult(content: string, outputTokens = 100): WorkerTurnResult
 }
 
 describe('GoalRunner', () => {
+  it('最后一轮不再压缩，规划轮之后的失败记录使用实际轮号和缺失证据', async () => {
+    const onCompaction = vi.fn().mockResolvedValue(undefined);
+    const runWorkerTurn = vi.fn().mockResolvedValue(makeWorkerResult('working'));
+    const runner = new GoalRunner({
+      condition: parseGoalCondition('exec:npm test'),
+      userGoalText: '',
+      lang: 'en',
+      limits: { maxIterations: 4, planFirst: true, compactionEveryNIterations: 2 },
+      callbacks: {
+        runWorkerTurn,
+        runVerifier: vi.fn().mockResolvedValue(makeVerdict('NOT_MET')),
+        evaluateCondition: vi.fn().mockResolvedValue(makeConditionResult(true)),
+        onStateChange: vi.fn(),
+        onCompaction,
+        isAborted: () => false,
+      },
+    });
+    await runner.run();
+    expect(onCompaction).toHaveBeenCalledTimes(1);
+    expect(runWorkerTurn.mock.calls[3][0]).toContain('Round 3: missing evidence');
+  });
+
+  it.each([true, false])('宿主抛出字符串时尊重中断标记（aborted=%s）', async (cancel) => {
+    let aborted = false;
+    const runner = new GoalRunner({
+      condition: parseGoalCondition('exec:npm test'),
+      userGoalText: '',
+      limits: { maxIterations: 2 },
+      callbacks: {
+        runWorkerTurn: () => {
+          aborted = cancel;
+          return Promise.reject('worker stopped');
+        },
+        runVerifier: vi.fn(),
+        evaluateCondition: vi.fn(),
+        onStateChange: vi.fn(),
+        isAborted: () => aborted,
+      },
+    });
+    const state = await runner.run();
+    expect(state.status).toBe(cancel ? 'interrupted' : 'error');
+    if (!cancel) expect(state.error).toBe('worker stopped');
+  });
+
   it('#24：Worker 回合中提问（question）→ 循环暂停并返回 awaiting_input', async () => {
     const condition = parseGoalCondition('exec:npm test');
     const question = {
@@ -437,6 +481,7 @@ describe('GoalRunner', () => {
 
     await runner.run();
     expect(onStateChange.mock.calls.length).toBeGreaterThanOrEqual(4);
+    expect(onStateChange.mock.calls[0][0].feedbackHistory).toEqual([]);
   });
 
   it('writeGoalState 被调用', async () => {

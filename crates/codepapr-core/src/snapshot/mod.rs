@@ -1,8 +1,14 @@
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod attribute_tests;
+#[cfg(test)]
+mod checkpoint_tests;
 mod diff_engine;
+pub(crate) mod disk_files;
 pub mod ignore_resolver;
 mod restore_engine;
+pub(crate) mod shadow;
 mod snapshot_engine;
 pub mod types;
 
@@ -12,6 +18,8 @@ use crate::shared::run_blocking_workspace_task;
 use crate::shared::{with_workspace_git_read_lock, with_workspace_git_write_lock};
 
 pub use diff_engine::DiffEngine;
+pub(crate) use restore_engine::paths::check_unbacked;
+pub(crate) use restore_engine::worktree;
 pub use restore_engine::RestoreEngine;
 pub use snapshot_engine::SnapshotEngine;
 pub use types::*;
@@ -55,7 +63,7 @@ pub fn snapshot_create_blocking(
     let workspace = PathBuf::from(workspace_path);
     with_workspace_git_write_lock(&workspace, || {
         let engine = SnapshotEngine::new(&workspace);
-        if !engine.has_snapshotable_files() {
+        if !engine.try_has_snapshotable_files()? {
             return Ok(None);
         }
         engine.create(label).map(Some)
@@ -94,7 +102,7 @@ pub async fn restore_plan(
 ) -> Result<RestorePlan, String> {
     run_blocking_workspace_task(move || {
         let workspace = PathBuf::from(workspace_path);
-        with_workspace_git_read_lock(&workspace, || {
+        with_workspace_git_write_lock(&workspace, || {
             let engine = RestoreEngine::new(&workspace);
             engine.plan(&target_sha)
         })
@@ -106,11 +114,19 @@ pub async fn restore_execute(
     workspace_path: String,
     target_sha: String,
 ) -> Result<RestoreResult, String> {
+    restore_execute_checked(workspace_path, target_sha, None).await
+}
+
+pub async fn restore_execute_checked(
+    workspace_path: String,
+    target_sha: String,
+    expected_workspace_state: Option<String>,
+) -> Result<RestoreResult, String> {
     run_blocking_workspace_task(move || {
         let workspace = PathBuf::from(workspace_path);
         with_workspace_git_write_lock(&workspace, || {
             let engine = RestoreEngine::new(&workspace);
-            engine.execute(&target_sha)
+            engine.execute_checked(&target_sha, expected_workspace_state.as_deref())
         })
     })
     .await
@@ -120,11 +136,19 @@ pub async fn restore_undo(
     workspace_path: String,
     expected_backup_sha: Option<String>,
 ) -> Result<(), String> {
+    restore_undo_checked(workspace_path, expected_backup_sha, None).await
+}
+
+pub async fn restore_undo_checked(
+    workspace_path: String,
+    expected_backup_sha: Option<String>,
+    expected_workspace_state: Option<String>,
+) -> Result<(), String> {
     run_blocking_workspace_task(move || {
         let workspace = PathBuf::from(workspace_path);
         with_workspace_git_write_lock(&workspace, || {
             let engine = RestoreEngine::new(&workspace);
-            engine.undo(expected_backup_sha.as_deref())
+            engine.undo_checked(expected_backup_sha.as_deref(), expected_workspace_state.as_deref())
         })
     })
     .await
@@ -164,25 +188,28 @@ pub async fn snapshot_file_content(
     sha: String,
     path: String,
 ) -> Result<String, String> {
-    run_blocking_workspace_task(move || {
-        let workspace = PathBuf::from(workspace_path);
-        with_workspace_git_read_lock(&workspace, || {
-            let engine = DiffEngine::new(&workspace);
-            engine.file_content(&sha, &path)
-        })
-    })
-    .await
+    snapshot_file_preview(workspace_path, Some(sha), path, None).await
 }
 
 pub async fn snapshot_index_file_content(
     workspace_path: String,
     path: String,
 ) -> Result<String, String> {
+    snapshot_file_preview(workspace_path, None, path, None).await
+}
+
+/// Read a commit (or the staging index when `sha` is absent). Bounded
+/// previews return complete text or an error, never a prefix or placeholder.
+pub async fn snapshot_file_preview(
+    workspace_path: String,
+    sha: Option<String>,
+    path: String,
+    max_bytes: Option<usize>,
+) -> Result<String, String> {
     run_blocking_workspace_task(move || {
         let workspace = PathBuf::from(workspace_path);
         with_workspace_git_read_lock(&workspace, || {
-            let engine = DiffEngine::new(&workspace);
-            engine.index_file_content(&path)
+            DiffEngine::new(&workspace).preview_content(sha.as_deref(), &path, max_bytes)
         })
     })
     .await

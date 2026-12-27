@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { IMessage } from '@codepapr/types';
+import { roundsFromCoreMessages, TOOL_RESULT_MISSING_PLACEHOLDER } from '@codepapr/core';
+import { buildContextCompactionTranscript, repairOrphanedToolCalls, toCoreTailMessages } from '../utils/contextCompaction';
 import { coreMessagesToContextMessages, createContextCompactionHandler } from './compactionHandler';
 import type { Settings, UIMessage } from '../store/internals/types';
 
@@ -10,6 +12,53 @@ vi.mock('../store/internals/contextCheckpoint', () => ({
 import { maybeGenerateContextCheckpoint } from '../store/internals/contextCheckpoint';
 
 describe('coreMessagesToContextMessages', () => {
+  const callId = 'tool-call-0';
+  const call = (name: string): IMessage => ({
+    id: name, role: 'assistant', content: '', timestamp: 1,
+    toolCalls: [{ id: callId, name, arguments: { path: name } }],
+  });
+  const tool = (content: string): IMessage => ({
+    id: content, role: 'tool', timestamp: 2, content, durationMs: 24,
+    toolResult: { toolCallId: callId, success: true, result: content },
+  });
+
+  it('keeps the image returned by a tool in the original user round', () => {
+    const messages = coreMessagesToContextMessages([
+      { id: 'u', role: 'user', timestamp: 1, content: 'compare these files' },
+      call('read'), tool('loaded image'),
+      { id: 'img', role: 'user', timestamp: 3, content: '[Image from tool read]', metadata: { toolImage: true } },
+      { id: 'a', role: 'assistant', timestamp: 4, content: 'comparison' },
+    ]);
+    const rounds = roundsFromCoreMessages(toCoreTailMessages(messages));
+    expect(rounds.map(round => round.userText)).toEqual(['compare these files']);
+    expect(rounds[0].turns.at(-1)?.text).toBe('comparison');
+  });
+
+  it('keeps each reused call ID paired within its own round during compaction and recovery', () => {
+    const history = [call('read'), tool('first'), call('list'), tool('second')];
+    const compacted = coreMessagesToContextMessages(history);
+    const rebuilt = toCoreTailMessages(compacted);
+    expect(rebuilt.filter(m => m.role === 'tool').map(m => m.content)).toEqual(['first', 'second']);
+    expect(rebuilt.filter(m => m.role === 'tool').map(m => m.durationMs)).toEqual([24, 24]);
+  });
+
+  it('leaves an interrupted call unresolved when a later turn uses the same ID', () => {
+    const history = [call('read'), call('list'), tool('second')];
+    const compacted = toCoreTailMessages(coreMessagesToContextMessages(history));
+    const repaired = repairOrphanedToolCalls(history);
+    for (const messages of [repaired, compacted]) {
+      expect(messages.filter(m => m.role === 'tool').map(m => m.content)).toEqual([
+        TOOL_RESULT_MISSING_PLACEHOLDER, 'second',
+      ]);
+    }
+  });
+
+  it('names the original tool for each result when building the transcript', () => {
+    const text = buildContextCompactionTranscript([call('read'), tool('first'), call('list'), tool('second')]);
+    expect(text).toContain('TOOL [read({"path":"read"}) ok]: first');
+    expect(text).toContain('TOOL [list({"path":"list"}) ok]: second');
+  });
+
   it('re-attaches tool results to the assistant toolInvocations and skips standalone tool messages', () => {
     const core: IMessage[] = [
       { id: 'u1', role: 'user', content: '修复 bug', timestamp: 1 },
@@ -305,6 +354,32 @@ describe('createContextCompactionHandler (bootstrap refresh)', () => {
     }
     return coreMessages;
   }
+
+  it('does not commit a summary completed after the turn was cancelled', async () => {
+    const controller = new AbortController();
+    vi.mocked(maybeGenerateContextCheckpoint).mockImplementationOnce(async () => {
+      controller.abort();
+      return { message: checkpointMessage, modelTier: 'fast', insertIndex: 6 };
+    });
+    const commit = vi.fn();
+    const config = createContextCompactionHandler(settings, 'deepseek', 'session-test', undefined, undefined, commit);
+    const result = await config.handler(fourRounds(), 'token-limit', { signal: controller.signal, userMessageId: 'u2' });
+    expect(commit).not.toHaveBeenCalled();
+    expect(result).toBeNull();
+  });
+
+  it('includes the current turn anchor when running outside a worker', async () => {
+    vi.mocked(maybeGenerateContextCheckpoint).mockResolvedValueOnce({
+      message: checkpointMessage, modelTier: 'fast', insertIndex: 6,
+    });
+    const commit = vi.fn();
+    const config = createContextCompactionHandler(settings, 'deepseek', 'session-test', undefined, undefined, commit);
+    const signal = new AbortController().signal;
+    await config.handler(fourRounds(), 'token-limit', { signal, userMessageId: 'u2' });
+    expect(commit).toHaveBeenCalledWith(expect.objectContaining({
+      turnUserMessageId: 'u2', sourceAssistantRoundsInTurn: 1,
+    }));
+  });
 
   it('prefixes a fresh session bootstrap when refreshBootstrap returns content', async () => {
     vi.mocked(maybeGenerateContextCheckpoint).mockResolvedValue({

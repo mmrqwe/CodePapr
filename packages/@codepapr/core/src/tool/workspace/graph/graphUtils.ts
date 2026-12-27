@@ -1,5 +1,9 @@
 export function clamp(value: number | undefined, fallback: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value ?? fallback));
+  return Math.min(max, Math.max(min, value !== undefined && Number.isFinite(value) ? Math.trunc(value) : fallback));
+}
+
+export function normalizeGraphPath(path: string): string {
+  return path.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+/g, '/');
 }
 
 export function escapeRegExp(value: string): string {
@@ -54,4 +58,38 @@ export function extractParams(signature: string): string[] {
       return name.replace(/^\.{3}/, '').replace(/[?+]$/, '');
     })
     .filter((name) => name.length > 0);
+}
+
+export function collapseWhitespace(value: string): string {
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+export function normalizeIdentifierKey(value: string | undefined): string | undefined {
+  const normalized = value?.trim().toLowerCase();
+  return normalized || undefined;
+}
+
+export function splitTopLevelList(value: string): string[] {
+  return splitTopLevelCommas(value).map(item => item.trim()).filter(Boolean);
+}
+
+export function stripGenericSections(value: string): string {
+  let result = '';
+  let depth = 0;
+
+  for (const char of value) {
+    if (char === '<') {
+      depth += 1;
+      continue;
+    }
+    if (char === '>' && depth > 0) {
+      depth -= 1;
+      continue;
+    }
+    if (depth === 0) {
+      result += char;
+    }
+  }
+
+  return result;
 }

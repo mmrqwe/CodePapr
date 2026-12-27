@@ -2,7 +2,6 @@ import {
   ToolRegistry,
   APP_ONLY_TOOL_NAMES,
   registerSharedMergeToolDispatchers,
-  getWorkspaceSmartContext,
   detectDeadCode,
   detectCircularDependencies,
   buildTypeHierarchy,
@@ -10,9 +9,10 @@ import {
   selectTestsByChangeImpact,
   generateTestSkeletons,
   asString,
-  asOptionalString,
-  asOptionalNumber,
   asOptionalStringArray,
+  asOptionalPositiveInteger,
+  asOptionalBoolean,
+  DEFAULT_INTERCEPT_CHARS,
 } from '@codepapr/core';
 import type { EditHistory } from '@codepapr/core';
 import { toolByName } from './workspaceToolDefinitions';
@@ -43,6 +43,24 @@ function truncateSafe(value: string, maxLength: number): string {
   return `${chars.slice(0, maxLength - 1).join('')}…`;
 }
 
+
+function testGenerationOptions(args: Record<string, unknown>) {
+  const optional = (name: string) => args[name] === undefined ? undefined : asString(args[name], name).trim();
+  const limit = asOptionalPositiveInteger(args.limit, 'limit') ?? 20;
+  if (limit > 50) throw new Error('limit 最多为 50');
+  if (args.paths !== undefined && (!Array.isArray(args.paths) || args.paths.length === 0)) {
+    throw new Error('paths 须为非空文件路径数组');
+  }
+  return {
+    paths: args.paths?.map((path: unknown) => asString(path, 'paths')),
+    symbolId: optional('symbolId'),
+    symbolName: optional('symbolName'),
+    symbolKind: optional('symbolKind'),
+    language: optional('language'),
+    exported: asOptionalBoolean(args.exported, 'exported'),
+    limit,
+  };
+}
 
 export function registerWorkspaceTools(
   registry: ToolRegistry,
@@ -109,21 +127,26 @@ export function registerWorkspaceTools(
     terminalActionName: 'bash',
     projectGraphHandler: async (args: Record<string, unknown>, context) => {
       const a = asString(args.action, 'action');
-      const m: Record<string, string> = { full: 'workspace_project_graph', overview: 'workspace_project_graph', lookup: 'workspace_symbol_lookup', dependency: 'workspace_dependency_subgraph', entrypoints: 'workspace_entrypoints', impact: 'workspace_change_impact', implementations: 'workspace_symbol_implementations' };
+      const m: Record<string, string> = {
+        full: 'workspace_project_graph', overview: 'workspace_project_graph', lookup: 'workspace_symbol_lookup',
+        dependency: 'workspace_dependency_subgraph', entrypoints: 'workspace_entrypoints', impact: 'workspace_change_impact',
+        implementations: 'workspace_symbol_implementations', smart_context: 'workspace_smart_context',
+      };
       const target = m[a];
       if (target) return await registry.execute(target, args, context);
-      const graph = await buildIntelligenceProjectGraph(args);
-      if (a === 'smart_context') return await getWorkspaceSmartContext(graph, { query: asString(args.query, 'query'), relativePath: asOptionalString(args.relativePath), depth: asOptionalNumber(args.depth) ?? 2 });
+      const testOptions = a === 'generate_tests' ? testGenerationOptions(args) : undefined;
+      const graph = await buildIntelligenceProjectGraph(args, context?.signal);
       if (a === 'dead_code') return await detectDeadCode(graph);
       if (a === 'circular_deps') return await detectCircularDependencies(graph);
       if (a === 'type_hierarchy') return await buildTypeHierarchy(graph);
       if (a === 'suggest_refactors') return await suggestRefactorings(graph);
       if (a === 'test_impact') return await selectTestsByChangeImpact(graph, asOptionalStringArray(args.paths) ?? []);
-      if (a === 'generate_tests') return await generateTestSkeletons(graph);
+      if (testOptions) return generateTestSkeletons(graph, {
+        ...testOptions, maxChars: options.graphOutputChars ?? DEFAULT_INTERCEPT_CHARS,
+      });
       throw new Error(
         `graph 工具无此 action: ${a}。可用 action：${[
           ...Object.keys(m),
-          'smart_context',
           'dead_code',
           'circular_deps',
           'type_hierarchy',
@@ -189,8 +212,8 @@ export function registerWorkspaceTools(
     },
   });
 
-  registry.register(toolByName('read_image'), async (args) => {
-    return registry.execute('workspace_read_image', args);
+  registry.register(toolByName('read_image'), async (args, context) => {
+    return registry.execute('workspace_read_image', args, context);
   });
   if (!options.multimodalEnabled) {
     registry.hideFromLlm('read_image');

@@ -100,6 +100,23 @@ describe('measureLogWireFootprint：图片只按上线形态计费', () => {
 });
 
 describe('measureLogWireFootprint：旧工具结果按冻结摘要计费', () => {
+  it('matches the request when a gateway restarts its generated tool IDs in each new reply', () => {
+    const id = 'tool-call-0';
+    const calls = [{ id, name: 'read', arguments: {} }];
+    const messages = [
+      { ...assistantMsg('', 'a1'), toolCalls: calls },
+      { ...toolMsg('x'.repeat(20_000), id, 'old summary'), id: 'result1' },
+      { ...assistantMsg('', 'a2'), toolCalls: calls },
+      { ...toolMsg('new result', id, 'new summary'), id: 'result2' },
+    ];
+    const request = applyHistoryToolSummaries(messages);
+    expect(request[1]!.content.length).toBe('old summary'.length);
+    expect(request[1]!.toolResult?.result).toBe('old summary');
+    expect(request[3]!.content).toBe('new result');
+    expect(footprintOf(messages).wireBytes).toBe(request.reduce((sum, m) => sum + Serializer.getByteLength(m), 0));
+    expect(messages[1]!.content.length).toBe(20_000);
+  });
+
   it('最新一批保持全文，其余按摘要', () => {
     const big = 'x'.repeat(200_000);
     const old = toolMsg(big, 't-old', '摘要');

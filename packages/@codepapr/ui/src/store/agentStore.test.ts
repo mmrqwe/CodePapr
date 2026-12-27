@@ -4,6 +4,7 @@ import type { ProjectStateSnapshot, ProjectSessionMeta, ProjectMessage } from '.
 import type { Settings, UIMessage } from './agentStore';
 import { createMockAgent } from './__test-utils__/createMockAgent';
 import * as mcpTools from '../tools/mcpTools';
+import { toast } from './toastStore';
 
 const { invokeMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(async (command: string, _args?: Record<string, unknown>): Promise<unknown> => {
@@ -48,8 +49,8 @@ const { loadProjectStateMock, saveProjectStateMock, saveProjectStateWithPurgeMoc
   ),
   loadAllProjectMetaMock: vi.fn(async () => ({})),
   saveSessionMock: vi.fn(async () => undefined),
-  saveMessageBatchMock: vi.fn(async () => ({ revision: 'history-revision', changed: true })),
-  deleteSessionByIdMock: vi.fn(async () => undefined),
+  saveMessageBatchMock: vi.fn(async (..._args: unknown[]) => ({ revision: 'history-revision', changed: true })),
+  deleteSessionByIdMock: vi.fn(async () => ''),
   archiveSessionByIdMock: vi.fn(async () => undefined),
   restoreSessionByIdMock: vi.fn(async () => undefined),
   loadArchivedSessionsMock: vi.fn(async (): Promise<ProjectSessionMeta[]> => []),
@@ -411,6 +412,39 @@ describe('useAgentStore.sendMessage', () => {
     });
   });
 
+  it.each(['result', 'exception'])('reports failed MCP discovery without logging connection data (%s)', async mode => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const notice = vi.spyOn(toast, 'warning');
+    useAgentStore.setState(state => ({ settings: {
+      ...state.settings, lang: 'en', mcp: { ...state.settings.mcp, enabled: true, exposeTools: true },
+    } }));
+    const discover = vi.spyOn(mcpTools, 'loadMcpToolDefinitions');
+    if (mode === 'result') {
+      discover.mockResolvedValueOnce({ definitions: [], toolMappings: [], errors: [
+        { serverId: 'search', message: 'fixture-private' },
+      ] });
+    } else discover.mockRejectedValueOnce(new Error('fixture-private'));
+    createAgentMock.mockReturnValue(createMockAgent({ chat: vi.fn(async () => createAgentResponse('ok')) }));
+    await useAgentStore.getState().sendMessage('demo');
+    expect(discover).toHaveBeenCalled();
+    expect(notice).toHaveBeenCalledWith(expect.stringContaining('MCP'), expect.anything());
+    const messages = [warn.mock.calls, notice.mock.calls].flat(2).map(item => item instanceof Error ? item.message : JSON.stringify(item));
+    expect(messages.join(' ')).not.toContain('fixture-private');
+  });
+
+  it('skips MCP discovery in minimal mode even when a server is enabled', async () => {
+    useAgentStore.setState(state => ({ settings: {
+      ...state.settings, agentToolProfile: 'minimal',
+      mcp: { ...state.settings.mcp, enabled: true, exposeTools: true,
+        servers: state.settings.mcp.servers.map(server => ({ ...server, enabled: true })) },
+    } }));
+    const discover = vi.spyOn(mcpTools, 'loadMcpToolDefinitions').mockResolvedValue({ definitions: [], toolMappings: [], errors: [] });
+    createAgentMock.mockReturnValue(createMockAgent({ chat: vi.fn(async () => createAgentResponse('ok')) }));
+    await useAgentStore.getState().sendMessage('demo');
+    await useAgentStore.getState().ensureAgentForApp();
+    expect(discover).not.toHaveBeenCalled();
+  });
+
   it('persists cached project diagnostics into project state', async () => {
     const report: import('../utils/projectDiagnostics').ProjectDiagnosticsReport = {
       available: true,
@@ -424,6 +458,7 @@ describe('useAgentStore.sendMessage', () => {
     };
 
     useAgentStore.getState().setProjectDiagnosticsReport(report);
+    await enqueueProjectStateSaveMock.mock.results.at(-1)!.value;
 
     expect(useAgentStore.getState().projectDiagnosticsReport).toEqual(report);
     expect(saveProjectStateDirectMock).toHaveBeenCalledWith(
@@ -469,12 +504,40 @@ describe('useAgentStore.sendMessage', () => {
     await useAgentStore.getState().loadSettings();
 
     const state = useAgentStore.getState();
-    expect(loadSessionsMock).toHaveBeenCalledWith('/tmp/restored-workspace');
+    expect(loadSessionsMock).toHaveBeenCalledWith('/tmp/restored-workspace', expect.any(Function));
     expect(state.workspacePath).toBe('/tmp/restored-workspace');
     expect(state.activeSessionId).toBe('session-restored');
     expect(state.sessions[0]?.id).toBe('session-restored');
     expect(state.messages[0]?.content).toBe('之前的聊天');
     expect(state.settings.recentWorkspaces[0]?.path).toBe('/tmp/restored-workspace');
+  });
+
+  it('keeps a temporarily unavailable recent project while restoring the next available one', async () => {
+    loadAppSettingsMock.mockResolvedValueOnce({
+      recentWorkspaces: [
+        { path: '/tmp/busy', name: 'busy', lastOpenedAt: 2, pinned: false },
+        { path: '/tmp/ready', name: 'ready', lastOpenedAt: 1, pinned: false },
+      ],
+    });
+    loadSessionsMock.mockRejectedValueOnce(new Error('database busy')).mockResolvedValueOnce([]);
+    loadAllProjectMetaMock.mockResolvedValueOnce({ active_session_id: null });
+    await useAgentStore.getState().loadSettings();
+    const state = useAgentStore.getState();
+    expect(state.workspacePath).toBe('/tmp/ready');
+    expect(state.settings.recentWorkspaces.map((entry) => entry.path)).toEqual(['/tmp/ready', '/tmp/busy']);
+  });
+
+  it('keeps an incompatible recent project visible and reports its path instead of creating a default', async () => {
+    const notice = vi.spyOn(toast, 'error').mockReturnValue('incompatible');
+    loadAppSettingsMock.mockResolvedValueOnce({
+      recentWorkspaces: [{ path: '/tmp/future', name: 'future', lastOpenedAt: 2, pinned: true }],
+    });
+    loadSessionsMock.mockRejectedValueOnce(new Error('project-schema-too-new: version 99'));
+    await useAgentStore.getState().loadSettings();
+    expect(notice).toHaveBeenCalledWith(expect.stringContaining('/tmp/future'));
+    expect(notice).toHaveBeenCalledWith(expect.stringContaining('version 99'));
+    expect(useAgentStore.getState().settings.recentWorkspaces[0]?.path).toBe('/tmp/future');
+    expect(invokeMock.mock.calls.some(([command]) => command === 'ensure_default_project')).toBe(false);
   });
 
   it('does not persist settings when the initial settings load failed', async () => {
@@ -560,10 +623,12 @@ describe('useAgentStore.sendMessage', () => {
     expect(useAgentStore.getState()._agentModel).not.toBeNull();
   });
 
-  it('clears a stale persistence error once a settings save succeeds', async () => {
+  it('clears a previous settings write failure once a settings save succeeds', async () => {
     await useAgentStore.getState().loadSettings();
-    useAgentStore.setState({ _persistenceError: '旧错误' });
-    saveAppSettingsMock.mockClear();
+    saveAppSettingsMock.mockRejectedValueOnce(new Error('fixture busy'));
+    useAgentStore.getState().setSettings({ lang: 'zh-TW' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(useAgentStore.getState()._persistenceError).toContain('fixture busy');
 
     useAgentStore.getState().setSettings({ lang: 'en' });
     // 等待串行队列 + 成功回调（两个微任务轮）
@@ -584,7 +649,7 @@ describe('useAgentStore.sendMessage', () => {
     expect(useAgentStore.getState()._persistenceError).toContain('disk full');
   });
 
-  it('switches cache stats with the active session and persists them per conversation', () => {
+  it('switches cache stats with the active session and persists them per conversation', async () => {
     useAgentStore.setState((state) => ({
       ...state,
       sessions: [
@@ -738,6 +803,7 @@ describe('useAgentStore.sendMessage', () => {
         rounds: 0,
       },
     });
+    await enqueueProjectStateSaveMock.mock.results.at(-1)!.value;
     expect(saveProjectStateDirectMock).toHaveBeenLastCalledWith(
       '/tmp/codepapr-test',
       expect.objectContaining({
@@ -1107,19 +1173,15 @@ describe('useAgentStore.sendMessage', () => {
   });
 
   it('persists the recent workspace path after opening a workspace', async () => {
+    useAgentStore.setState({ _settingsPersistable: true });
+    saveAppSettingsMock.mockClear();
     await useAgentStore.getState().openWorkspace('/tmp/restored-workspace');
 
     expect(invokeMock).toHaveBeenCalledWith('note_recent_workspace', {
       path: '/tmp/restored-workspace',
     });
     expect(useAgentStore.getState().settings.recentWorkspaces[0]?.path).toBe('/tmp/restored-workspace');
-    expect(saveAppSettingsMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        recentWorkspaces: expect.arrayContaining([
-          expect.objectContaining({ path: '/tmp/restored-workspace' }),
-        ]),
-      })
-    );
+    expect(saveAppSettingsMock).not.toHaveBeenCalled();
   });
 
   it('does not open the default workspace over an explicit selection that is still loading', async () => {
@@ -1145,7 +1207,7 @@ describe('useAgentStore.sendMessage', () => {
       expect(useAgentStore.getState().workspacePath).toBe('');
       resolveDefault({ path: '/tmp/default-workspace' });
       await expect(automatic).resolves.toBeNull();
-      expect(loadSessionsMock).not.toHaveBeenCalledWith('/tmp/default-workspace');
+      expect(loadSessionsMock).not.toHaveBeenCalledWith('/tmp/default-workspace', expect.any(Function));
       resolveSelection([]);
       await explicit;
       expect(useAgentStore.getState().workspacePath).toBe('/tmp/selected-workspace');
@@ -1382,7 +1444,9 @@ describe('useAgentStore.sendMessage', () => {
 
     useAgentStore.getState().deleteSession('session-1');
 
-    expect(deleteSessionByIdMock).toHaveBeenCalledExactlyOnceWith('/tmp/codepapr-test', 'session-1');
+    expect(deleteSessionByIdMock).toHaveBeenCalledExactlyOnceWith(
+      '/tmp/codepapr-test', 'session-1', expect.objectContaining({ archived: false }),
+    );
     await vi.waitFor(() => expect(saveProjectStateDirectMock).toHaveBeenCalledWith(
       '/tmp/codepapr-test',
       expect.objectContaining({
@@ -1423,6 +1487,7 @@ describe('useAgentStore.sendMessage', () => {
     }));
 
     useAgentStore.getState().clearMessages();
+    await enqueueProjectStateSaveMock.mock.results.at(-1)!.value;
 
     expect(saveProjectStateDirectMock).toHaveBeenCalledWith(
       '/tmp/codepapr-test',
@@ -1657,7 +1722,8 @@ describe('useAgentStore.sendMessage', () => {
     expect(consumed).toBe(true);
     expect(chat).not.toHaveBeenCalled();
     const sessionMessages = useAgentStore.getState().sessionMessages['session-1'] ?? [];
-    expect(sessionMessages.at(-1)?.content ?? '').toContain('已撤销重置 · 对话与文件已恢复');
+    expect(sessionMessages.at(-1)?.content ?? '').toContain('已撤销重置 · 对话已恢复');
+    expect(sessionMessages.at(-1)?.content).not.toContain('文件已恢复');
     expect(useAgentStore.getState()._pendingRestoreUndos).toHaveLength(0);
   });
 
@@ -2255,6 +2321,7 @@ describe('useAgentStore.sendMessage', () => {
     await useAgentStore.getState().computeContextSnapshot();
 
     const rebuilt = useAgentStore.getState()._latestContextSnapshot;
+    expect(invokeMock).not.toHaveBeenCalledWith('load_projectgraph_cache', expect.anything());
     expect(rebuilt?.sessionId).toBe('session-1');
     const snapshot = rebuilt?.snapshot;
     expect(snapshot).toBeDefined();
@@ -3778,41 +3845,45 @@ describe('useAgentStore.sendMessage', () => {
     });
 
     it('releases the turn after a startup read times out and ignores its late result', async () => {
-      let resolveRead!: (value: null) => void;
-      const stalledRead = new Promise<null>((resolve) => { resolveRead = resolve; });
-      const invoke = invokeMock.getMockImplementation()!;
-      let stallNextGraphRead = true;
-      invokeMock.mockImplementation((command, args) => {
-        if (command === 'load_projectgraph_cache' && stallNextGraphRead) {
-          stallNextGraphRead = false;
-          return stalledRead;
-        }
-        return invoke(command, args);
-      });
-      const chat = vi.fn(async () => createAgentResponse('重发成功'));
+      let resolveRead!: () => void;
+      const stalledRead = new Promise<undefined>(resolve => { resolveRead = () => resolve(undefined); });
+      waitForPendingProjectStateSaveMock.mockReturnValueOnce(stalledRead);
+      const chat = vi.fn(async (_input: string) => createAgentResponse('重发成功'));
       const agent = createMockAgent({ chat });
       setCrashRecoveryState(agent);
       createAgentMock.mockReturnValue(agent);
 
       vi.useFakeTimers();
       try {
-        const firstTurn = useAgentStore.getState().sendMessage('第一次', '第一次', 'agent');
+        const input = '第一次\n\n--- 报告 1.txt ---\nATTACHMENT_FIXTURE';
+        const files = [{ name: '报告 1.txt', size: 18 }];
+        const firstTurn = useAgentStore.getState().sendMessage(input, '第一次', 'agent', undefined, files);
         await vi.advanceTimersByTimeAsync(330_000);
         expect(useAgentStore.getState().isLoading).toBe(false);
         expect(useAgentStore.getState().messages.at(-1)?.content).toContain('启动代理前等待超时');
         expect(chat).not.toHaveBeenCalled();
-        await firstTurn;
+        expect(await firstTurn).toBe(true);
+        const history = useAgentStore.getState().messages;
+        expect(history.find(m => m.role === 'user')).toMatchObject({ content: '第一次', attachedFiles: files });
+        expect(buildEffectiveContextMessages(history).map(m => m.content)).toContain(input);
+        expect(saveMessageBatchMock.mock.calls.map(call => call[2])).toContainEqual(
+          expect.arrayContaining([expect.objectContaining({ content: '第一次', attachedFiles: files, promptContent: input })])
+        );
 
-        const secondTurn = useAgentStore.getState().sendMessage('重发', '重发', 'agent');
-        resolveRead(null);
+        const secondTurn = useAgentStore.getState().sendMessage(input, '第一次', 'agent', undefined, files);
+        resolveRead();
         await vi.advanceTimersByTimeAsync(100);
         await secondTurn;
         expect(chat).toHaveBeenCalledOnce();
+        const sentPrompt = chat.mock.calls[0][0];
+        expect(sentPrompt).toContain(input);
+        expect(sentPrompt).not.toBe(input);
+        expect(useAgentStore.getState().messages.filter(m => m.role === 'user').at(-1)?.promptContent)
+          .toBe(sentPrompt);
         expect(useAgentStore.getState().messages.at(-1)?.content).toBe('重发成功');
       } finally {
-        resolveRead(null);
+        resolveRead();
         vi.useRealTimers();
-        invokeMock.mockImplementation(invoke);
       }
     });
 
@@ -3976,26 +4047,21 @@ describe('useAgentStore.sendMessage', () => {
         sessionMessages: { ...state.sessionMessages, 'other-session': [] },
         _agent: null,
       }));
-      let resolveRead!: (value: null) => void;
-      const stalledRead = new Promise<null>((resolve) => { resolveRead = resolve; });
-      const invoke = invokeMock.getMockImplementation()!;
+      let resolveRead!: () => void;
+      const stalledRead = new Promise<undefined>(resolve => { resolveRead = () => resolve(undefined); });
       let startedRead = false;
-      invokeMock.mockImplementation((command, args) => {
-        if (command === 'load_projectgraph_cache' && !startedRead) {
-          startedRead = true;
-          return stalledRead;
-        }
-        return invoke(command, args);
+      waitForPendingProjectStateSaveMock.mockImplementationOnce(() => {
+        startedRead = true;
+        return stalledRead;
       });
       const chat = vi.fn(async (_input: string) => createAgentResponse('已回复'));
       createAgentMock.mockReturnValue(createMockAgent({ chat }));
       const sending = useAgentStore.getState().sendMessage('任务', '任务', 'agent');
       try {
-        await waitForCondition(() => startedRead);
-        expect(startedRead).toBe(true);
+        await vi.waitFor(() => expect(startedRead).toBe(true));
         useAgentStore.getState().selectSession('other-session');
         expect(useCharactersStore.getState().activeCharacterId).toBe(second.id);
-        resolveRead(null);
+        resolveRead();
         await sending;
         expect(createAgentMock.mock.calls[0]?.[1]).toBe(active.id);
         const bootstrap = createAgentMock.mock.calls[0]?.[5]?.sessionBootstrapPrompt;
@@ -4004,9 +4070,8 @@ describe('useAgentStore.sendMessage', () => {
         expect(chat.mock.calls[0]?.[0]).toContain('Original note.');
         expect(chat.mock.calls[0]?.[0]).not.toContain('Other note.');
       } finally {
-        resolveRead(null);
+        resolveRead();
         await sending;
-        invokeMock.mockImplementation(invoke);
         useCharactersStore.setState(characterState);
       }
     });
@@ -4376,6 +4441,18 @@ describe('resetToMessage 撤销（N8）', () => {
     }));
   }
 
+  function confirmedReset(id: string) {
+    const state = useAgentStore.getState();
+    const targetSha = state._messageCheckpoints[id]?.sha ?? null;
+    return state.resetToMessage(id, { sessionId, targetSha, workspaceState: 'reset-preview' });
+  }
+
+  function confirmedUndo() {
+    const state = useAgentStore.getState();
+    const entry = state._pendingRestoreUndos.at(-1);
+    return state.undoConversationReset(entry && { entry, workspaceState: 'undo-preview' });
+  }
+
   function topUndo() {
     const stack = useAgentStore.getState()._pendingRestoreUndos;
     return stack[stack.length - 1] ?? null;
@@ -4410,7 +4487,7 @@ describe('resetToMessage 撤销（N8）', () => {
   it('重置备份撤销信息，undo 恢复消息与 checkpoint 并调用 restore_undo', async () => {
     setResetState();
 
-    const result = await useAgentStore.getState().resetToMessage('m3');
+    const result = await confirmedReset('m3');
     expect(result.ok).toBe(true);
 
     const pending = topUndo();
@@ -4422,7 +4499,7 @@ describe('resetToMessage 撤销（N8）', () => {
     expect(useAgentStore.getState().sessionMessages[sessionId]?.map((m) => m.id)).toEqual(['m1', 'm2']);
     expect(useAgentStore.getState()._messageCheckpoints['m3']).toBeUndefined();
 
-    const undoResult = await useAgentStore.getState().undoConversationReset();
+    const undoResult = await confirmedUndo();
     expect(undoResult.ok).toBe(true);
     // restore_undo 必须携带重置时的备份 SHA 校验（防 BACKUP_REF 被覆盖后误恢复）
     expect(
@@ -4440,7 +4517,7 @@ describe('resetToMessage 撤销（N8）', () => {
     setResetState();
     useAgentStore.setState({ isLoading: true });
 
-    const result = await useAgentStore.getState().resetToMessage('m3');
+    const result = await confirmedReset('m3');
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.reason).toBe('turn-running');
@@ -4456,7 +4533,7 @@ describe('resetToMessage 撤销（N8）', () => {
       _messageCheckpoints: { m1: { sha: 'sha-keep', sessionId } },
     });
 
-    const result = await useAgentStore.getState().resetToMessage('m3');
+    const result = await confirmedReset('m3');
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.codeReset).toBe('none');
@@ -4481,9 +4558,9 @@ describe('resetToMessage 撤销（N8）', () => {
       _messageCheckpoints: { m1: { sha: 'sha-keep', sessionId } },
     });
 
-    await useAgentStore.getState().resetToMessage('m3');
+    await confirmedReset('m3');
 
-    const undoResult = await useAgentStore.getState().undoConversationReset();
+    const undoResult = await confirmedUndo();
     expect(undoResult.ok).toBe(true);
     expect(
       invokeMock.mock.calls.some(
@@ -4497,7 +4574,7 @@ describe('resetToMessage 撤销（N8）', () => {
   it('有锚点的重置行为不变：仍走 git 回滚并报告 codeReset=git', async () => {
     setResetState();
 
-    const result = await useAgentStore.getState().resetToMessage('m3');
+    const result = await confirmedReset('m3');
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.codeReset).toBe('git');
@@ -4525,7 +4602,7 @@ describe('resetToMessage 撤销（N8）', () => {
       },
     }));
 
-    await useAgentStore.getState().resetToMessage('m3');
+    await confirmedReset('m3');
 
     // 其他会话的锚点原样保留（旧实现会连带移除，销毁其他会话的回滚点）
     expect(useAgentStore.getState()._messageCheckpoints['other-msg']).toEqual({
@@ -4537,45 +4614,46 @@ describe('resetToMessage 撤销（N8）', () => {
     expect(Object.keys(pending?.removedCheckpoints ?? {})).toEqual(['m3']);
   });
 
-  it('重置时不删除 checkpoint timeline 记录；撤销入口失效（dismiss）后才删除', async () => {
+  it('重置和放弃撤销由数据库在写入确认后清理回退点，前端不另发删除请求', async () => {
     setResetState();
 
-    await useAgentStore.getState().resetToMessage('m3');
+    await confirmedReset('m3');
     // 延迟删除：撤销还要靠这些记录恢复锚点，重置时不得删除
     expect(
       invokeMock.mock.calls.some(([command]) => command === 'delete_checkpoint_by_message')
     ).toBe(false);
 
     useAgentStore.getState().dismissRestoreUndo();
-    const deletedIds = invokeMock.mock.calls
-      .filter(([command]) => command === 'delete_checkpoint_by_message')
-      .map(([, payload]) => payload?.messageId);
-    expect(deletedIds.sort()).toEqual(['m3']);
+    await enqueueProjectStateSaveMock.mock.results.at(-1)!.value;
+    expect(invokeMock.mock.calls.some(([command]) => command === 'delete_checkpoint_by_message')).toBe(false);
+    expect(saveProjectMetaMock).toHaveBeenCalledWith(
+      useAgentStore.getState().workspacePath, 'pending_restore_undos', [], expect.stringMatching(/^[a-f0-9]{64}$/),
+    );
   });
 
   it('连续多次重置入栈，可逐级撤销（LIFO），期间不删除任何 timeline 记录', async () => {
     setResetState();
 
-    await useAgentStore.getState().resetToMessage('m3');
+    await confirmedReset('m3');
     expect(
       invokeMock.mock.calls.some(([command]) => command === 'delete_checkpoint_by_message')
     ).toBe(false);
 
     // 在截断后的会话上再次重置（m1 的锚点仍在）：第二次重置入栈而非覆盖
-    await useAgentStore.getState().resetToMessage('m1');
+    await confirmedReset('m1');
     expect(useAgentStore.getState()._pendingRestoreUndos).toHaveLength(2);
     expect(
       invokeMock.mock.calls.some(([command]) => command === 'delete_checkpoint_by_message')
     ).toBe(false);
 
     // 第一次撤销：恢复第二次重置截掉的 m1/m2
-    const firstUndo = await useAgentStore.getState().undoConversationReset();
+    const firstUndo = await confirmedUndo();
     expect(firstUndo.ok).toBe(true);
     expect(useAgentStore.getState().sessionMessages[sessionId]?.map((m) => m.id)).toEqual(['m1', 'm2']);
     expect(useAgentStore.getState()._pendingRestoreUndos).toHaveLength(1);
 
     // 第二次撤销：恢复第一次重置截掉的 m3/m4
-    const secondUndo = await useAgentStore.getState().undoConversationReset();
+    const secondUndo = await confirmedUndo();
     expect(secondUndo.ok).toBe(true);
     expect(useAgentStore.getState().sessionMessages[sessionId]?.map((m) => m.id)).toEqual(['m1', 'm2', 'm3', 'm4']);
     expect(useAgentStore.getState()._messageCheckpoints['m3']).toEqual({ sha: 'sha-reset', sessionId });
@@ -4584,12 +4662,14 @@ describe('resetToMessage 撤销（N8）', () => {
 
   it('deleteSession 清理该会话的 timeline 记录与内存锚点，并失效撤销入口', async () => {
     setResetState();
-    await useAgentStore.getState().resetToMessage('m3');
+    await confirmedReset('m3');
     deleteSessionByIdMock.mockClear();
 
     useAgentStore.getState().deleteSession(sessionId);
     // The database deletes the session and its checkpoint timeline together.
-    expect(deleteSessionByIdMock).toHaveBeenCalledExactlyOnceWith(useAgentStore.getState().workspacePath, sessionId);
+    expect(deleteSessionByIdMock).toHaveBeenCalledExactlyOnceWith(
+      useAgentStore.getState().workspacePath, sessionId, expect.objectContaining({ archived: false }),
+    );
     // 内存锚点同步清理
     expect(useAgentStore.getState()._messageCheckpoints['m1']).toBeUndefined();
     expect(useAgentStore.getState()._pendingRestoreUndos).toHaveLength(0);
@@ -4597,7 +4677,7 @@ describe('resetToMessage 撤销（N8）', () => {
 
   it('撤销只回放仍缺失的消息（重置后用户又发送过新消息时不重复）', async () => {
     setResetState();
-    await useAgentStore.getState().resetToMessage('m3');
+    await confirmedReset('m3');
 
     // 重置后用户又发了一条新消息（id 与旧消息不同）
     useAgentStore.setState((state) => ({
@@ -4609,36 +4689,34 @@ describe('resetToMessage 撤销（N8）', () => {
       },
     }));
 
-    const undoResult = await useAgentStore.getState().undoConversationReset();
+    const undoResult = await confirmedUndo();
     expect(undoResult.ok).toBe(true);
     expect(useAgentStore.getState().sessionMessages[sessionId]?.map((m) => m.id)).toEqual(['m1', 'm2', 'm-new', 'm3', 'm4']);
   });
 
-  it('dismissRestoreUndo 只清除栈顶条目并删除其记录；栈空后 undo 返回失败', async () => {
+  it('dismissRestoreUndo 只清除栈顶条目，栈空后 undo 返回失败', async () => {
     setResetState();
-    await useAgentStore.getState().resetToMessage('m3');
-    await useAgentStore.getState().resetToMessage('m1');
+    await confirmedReset('m3');
+    await confirmedReset('m1');
     expect(useAgentStore.getState()._pendingRestoreUndos).toHaveLength(2);
 
     // dismiss 栈顶（第二次重置）：只删它的记录，栈中保留第一次重置条目
     useAgentStore.getState().dismissRestoreUndo();
-    const deletedIds = invokeMock.mock.calls
-      .filter(([command]) => command === 'delete_checkpoint_by_message')
-      .map(([, payload]) => payload?.messageId);
-    expect(deletedIds).toEqual(['m1']);
+    await enqueueProjectStateSaveMock.mock.results.at(-1)!.value;
+    expect(Object.keys(topUndo()?.removedCheckpoints ?? {})).toEqual(['m3']);
     expect(useAgentStore.getState()._pendingRestoreUndos).toHaveLength(1);
 
     useAgentStore.getState().dismissRestoreUndo();
     expect(useAgentStore.getState()._pendingRestoreUndos).toHaveLength(0);
 
-    const undoResult = await useAgentStore.getState().undoConversationReset();
+    const undoResult = await confirmedUndo();
     expect(undoResult.ok).toBe(false);
     expect(undoResult.message).toBe('nothing-to-undo');
   });
 
   it('dismissRestoreUndo 持久化撤销栈：放弃后重启不再反复弹出撤回提醒', async () => {
     setResetState();
-    await useAgentStore.getState().resetToMessage('m3');
+    await confirmedReset('m3');
     expect(useAgentStore.getState()._pendingRestoreUndos).toHaveLength(1);
     // 排空重置触发的挂起保存（撤销栈持久化在保存队列中异步执行）。
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -4675,7 +4753,7 @@ describe('resetToMessage 撤销（N8）', () => {
       ),
     }));
 
-    await useAgentStore.getState().resetToMessage('m3');
+    await confirmedReset('m3');
     const pending = topUndo();
     // 栈内条目只保留落盘引用：无引用图片丢弃，有引用的 data 置空
     expect(pending?.truncatedMessages.find((m) => m.id === 'm3')?.images).toEqual([
@@ -4685,11 +4763,9 @@ describe('resetToMessage 撤销（N8）', () => {
     // 持久化进 project_meta 的撤销栈同样不含 base64（栈随元数据落盘）。
     // 落盘走异步保存队列，先排空再断言。
     await new Promise((resolve) => setTimeout(resolve, 0));
-    const persistedCalls = saveProjectMetaMock.mock.calls.filter(
-      ([, key]) => key === 'pending_restore_undos'
-    );
-    expect(persistedCalls.length).toBeGreaterThan(0);
-    const persisted = persistedCalls[persistedCalls.length - 1][2] as Array<{
+    const update = saveMessageBatchMock.mock.calls.at(-1)?.[4] as { value: string };
+    expect(update).toBeDefined();
+    const persisted = JSON.parse(update.value) as Array<{
       truncatedMessages: Array<{ id: string; images?: Array<{ data: string }> }>;
     }>;
     const persistedM3 = persisted
@@ -4698,7 +4774,7 @@ describe('resetToMessage 撤销（N8）', () => {
     expect(persistedM3?.images?.every((img) => img.data === '')).toBe(true);
 
     // 撤销：回放的消息从磁盘回填图片数据
-    const undoResult = await useAgentStore.getState().undoConversationReset();
+    const undoResult = await confirmedUndo();
     expect(undoResult.ok).toBe(true);
     const restored = useAgentStore.getState().sessionMessages[sessionId]?.find((m) => m.id === 'm3');
     expect(restored?.images?.[0]).toEqual({
@@ -4710,7 +4786,7 @@ describe('resetToMessage 撤销（N8）', () => {
 
   it('deleteSession 清除对应会话的撤销条目', async () => {
     setResetState();
-    await useAgentStore.getState().resetToMessage('m3');
+    await confirmedReset('m3');
     expect(useAgentStore.getState()._pendingRestoreUndos).toHaveLength(1);
 
     useAgentStore.getState().deleteSession(sessionId);
@@ -4751,13 +4827,10 @@ describe('N11 前置 await 阶段停止', () => {
   });
 
   it('前置 await 完成后回合立即终止（静默停止，无错误消息，N11）', async () => {
-    let resolveGraphCache: (value: unknown) => void = () => undefined;
+    let resumeStartup!: () => void;
+    waitForPendingProjectStateSaveMock.mockImplementationOnce(() =>
+      new Promise<undefined>(resolve => { resumeStartup = () => resolve(undefined); }));
     invokeMock.mockImplementation(async (command: string): Promise<Record<string, unknown>> => {
-      if (command === 'load_projectgraph_cache') {
-        return new Promise<Record<string, unknown>>((resolve) => {
-          resolveGraphCache = resolve as (value: unknown) => void;
-        });
-      }
       if (command === 'read_text_file') {
         return { path: '.CodePapr/memory.md', content: '', bytes: 0 };
       }
@@ -4771,18 +4844,21 @@ describe('N11 前置 await 阶段停止', () => {
     });
     setTwoSessionStateHelper();
 
+    useAgentStore.setState({
+      isLoading: false, loadingSessionId: null,
+      settings: normalizeSettings({ apiKey: 'sk-test', fastModelEnabled: false }),
+    });
     const sendPromise = useAgentStore.getState().sendMessage('任务', '任务', 'agent');
-    await waitForMacrotask();
-    await waitForMacrotask();
+    await vi.waitFor(() => expect(resumeStartup).toBeDefined());
     expect(useAgentStore.getState().isLoading).toBe(true);
 
-    // 前置 await（图缓存）挂起期间点停止：无在飞 agent 请求，只能递增序号
+    // 前置 await（会话保存队列）挂起期间点停止：无在飞 agent 请求，只能递增序号
     useAgentStore.getState().cancelMessage();
     expect(useAgentStore.getState().isLoading).toBe(false);
     expect(useAgentStore.getState()._stopRequestedSeq).toBe(1);
 
     // 挂起的 await 返回后，回合必须立即终止而不是继续创建 agent 执行
-    resolveGraphCache(null);
+    resumeStartup();
     await sendPromise;
 
     expect(useAgentStore.getState().isLoading).toBe(false);
@@ -5090,7 +5166,7 @@ describe('useAgentStore.closeWorkspace', () => {
 
     // A 的加载挂起中切换到 B，B 立即完成
     const openA = useAgentStore.getState().openWorkspace('/tmp/codepapr-race-A');
-    await vi.waitFor(() => expect(loadSessionsMock).toHaveBeenCalled());
+    await vi.waitFor(() => expect(loadSessionsMock).toHaveBeenCalledWith('/tmp/codepapr-race-A', expect.any(Function)));
     await useAgentStore.getState().openWorkspace('/tmp/codepapr-race-B');
     expect(useAgentStore.getState().workspacePath).toBe('/tmp/codepapr-race-B');
 
@@ -5103,7 +5179,6 @@ describe('useAgentStore.closeWorkspace', () => {
 
   it('N12：失效路径打开失败时当前工作区保持原样并向上抛错', async () => {
     loadSessionsMock.mockRejectedValueOnce(new Error('workspace path not found'));
-    loadProjectStateMock.mockRejectedValueOnce(new Error('workspace path not found'));
 
     useAgentStore.setState({
       workspacePath: '/tmp/codepapr-current',
@@ -5754,7 +5829,7 @@ describe('session lazy loading and LRU cache', () => {
     expect(useAgentStore.getState().sessionMessages['s-2']).toBeUndefined();
   });
 
-  it('archiveSession 从侧栏移除会话但不 purge 磁盘内容', () => {
+  it('archiveSession 从侧栏移除会话但不 purge 磁盘内容', async () => {
     useAgentStore.setState((state) => ({
       ...state,
       workspacePath: '/tmp/codepapr-test',
@@ -5773,6 +5848,7 @@ describe('session lazy loading and LRU cache', () => {
     deleteSessionByIdMock.mockClear();
 
     useAgentStore.getState().archiveSession('s-2');
+    await enqueueProjectStateSaveMock.mock.results.at(-1)!.value;
 
     const state = useAgentStore.getState();
     expect(state.sessions.map((session) => session.id)).toEqual(['s-1']);
@@ -5881,7 +5957,9 @@ describe('session lazy loading and LRU cache', () => {
 
     useAgentStore.getState().deleteArchivedSession('s-2');
 
-    expect(deleteSessionByIdMock).toHaveBeenCalledWith('/tmp/codepapr-test', 's-2');
+    expect(deleteSessionByIdMock).toHaveBeenCalledWith(
+      '/tmp/codepapr-test', 's-2', expect.objectContaining({ archived: true }),
+    );
     expect(useAgentStore.getState().archivedSessions).toEqual([]);
     expect(useAgentStore.getState().sessions.map((session) => session.id)).toEqual(['s-1']);
   });
@@ -6202,6 +6280,27 @@ describe('useAgentStore.ensureAgentForApp', () => {
     expect(state._agentModel).toBeNull();
     expect(state._agentPromptKey).toBeNull();
     expect(state._agentSessionId).toBeNull();
+  });
+
+  it('only refreshes the workspace that owns the app mutation callback', async () => {
+    createAgentMock.mockReturnValue(createMockAgent());
+    const before = useAgentStore.getState();
+    const noteWorkspaceMutation = vi.fn();
+    useAgentStore.setState({ noteWorkspaceMutation });
+    try {
+      await useAgentStore.getState().ensureAgentForApp();
+      const runtime = createAgentMock.mock.calls[0][5] as { onWorkspaceMutated: (paths: string[]) => void };
+      runtime.onWorkspaceMutated(['same.ts']);
+      expect(noteWorkspaceMutation).toHaveBeenCalledWith(['same.ts']);
+      useAgentStore.setState({ workspacePath: '/tmp/other-project' });
+      runtime.onWorkspaceMutated(['foreign.ts']);
+      useAgentStore.getState().closeWorkspace();
+      useAgentStore.setState({ workspacePath: before.workspacePath });
+      runtime.onWorkspaceMutated(['stale.ts']);
+      expect(noteWorkspaceMutation).toHaveBeenCalledTimes(1);
+    } finally {
+      useAgentStore.setState({ noteWorkspaceMutation: before.noteWorkspaceMutation });
+    }
   });
 
   it('reuses the existing app agent when it is healthy and leaves the chat agent alone', async () => {

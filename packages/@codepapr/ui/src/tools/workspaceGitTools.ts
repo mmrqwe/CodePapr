@@ -4,7 +4,6 @@ import {
   asOptionalString,
   asOptionalBoolean,
   asOptionalPositiveInteger,
-  asOptionalStringArray,
 } from '@codepapr/core';
 import { type GitHistorySummary, assertValidGitReference } from '@codepapr/common';
 import { toolByName } from './workspaceToolDefinitions';
@@ -22,15 +21,22 @@ export function registerWorkspaceGitTools(ctx: WorkspaceToolContext): void {
 
   // pathspec 与 write/edit 走同一 .CodePapr 闸门：否则 `git stage(['.CodePapr/AGENTS.md'])`
   // 能把运行时内部文件塞进用户仓库提交，而 `bash: git add` 同一路径会被拦——一拦一放不一致。
-  const assertPathspecs = (
-    pathspecs: string[] | undefined,
+  const parsePathspecs = (
+    pathspecs: unknown,
     op: CodePaprAgentOp,
     appAccess?: { allowCodepaprApps?: boolean }
-  ): void => {
+  ): string[] | undefined => {
+    if (pathspecs === undefined) return undefined;
+    // 省略路径才表示整个仓库。显式传入的空列表或空白项不能被静默丢掉。
+    if (!Array.isArray(pathspecs) || !pathspecs.length ||
+        pathspecs.some((spec) => typeof spec !== 'string' || !spec.trim())) {
+      throw new Error('pathspecs 必须是非空路径字符串数组，操作整个仓库时请省略该参数。');
+    }
     const mode = effectiveCodePaprMode(options.mode, appAccess);
-    for (const spec of pathspecs ?? []) {
+    for (const spec of pathspecs) {
       assertAgentCodePaprAccess(spec, op, mode);
     }
+    return pathspecs;
   };
 
   registry.register(toolByName('workspace_git_status'), async () => {
@@ -73,8 +79,7 @@ export function registerWorkspaceGitTools(ctx: WorkspaceToolContext): void {
 
   registry.register(toolByName('workspace_git_diff'), async (args: Record<string, unknown>, context) => {
     const staged = asOptionalBoolean(args.staged, 'staged') === true;
-    const pathspecs = asOptionalStringArray(args.pathspecs) ?? [];
-    assertPathspecs(pathspecs, 'read', context?.appAccess);
+    const pathspecs = parsePathspecs(args.pathspecs, 'read', context?.appAccess) ?? [];
 
     try {
       const result = await invoke<import('../utils/snapshot').GitDiffResult>('git_diff', {
@@ -124,10 +129,9 @@ export function registerWorkspaceGitTools(ctx: WorkspaceToolContext): void {
 
   registry.register(toolByName('workspace_git_stage'), async (args: Record<string, unknown>, context) => {
     const all = asOptionalBoolean(args.all, 'all');
-    const pathspecs = asOptionalStringArray(args.pathspecs);
-    assertPathspecs(pathspecs, 'write', context?.appAccess);
+    const pathspecs = parsePathspecs(args.pathspecs, 'write', context?.appAccess);
     // 与工具文档一致：未给 pathspecs 时默认暂存全部，避免 stage({}) 成功但 0 文件。
-    const stageAll = all ?? (pathspecs == null || pathspecs.length === 0);
+    const stageAll = all ?? (pathspecs === undefined);
 
     try {
       const result = await invoke<import('../utils/snapshot').GitOperationResult>('git_stage', {
@@ -145,8 +149,7 @@ export function registerWorkspaceGitTools(ctx: WorkspaceToolContext): void {
   registry.register(toolByName('workspace_git_commit'), async (args: Record<string, unknown>, context) => {
     const message = asString(args.message, 'message');
     const stageAll = asOptionalBoolean(args.stageAll, 'stageAll');
-    const pathspecs = asOptionalStringArray(args.pathspecs);
-    assertPathspecs(pathspecs, 'write', context?.appAccess);
+    const pathspecs = parsePathspecs(args.pathspecs, 'write', context?.appAccess);
     const allowEmpty = asOptionalBoolean(args.allowEmpty, 'allowEmpty');
 
     try {
@@ -165,8 +168,7 @@ export function registerWorkspaceGitTools(ctx: WorkspaceToolContext): void {
   });
 
   registry.register(toolByName('workspace_git_restore'), async (args: Record<string, unknown>, context) => {
-    const pathspecs = asOptionalStringArray(args.pathspecs);
-    assertPathspecs(pathspecs, 'write', context?.appAccess);
+    const pathspecs = parsePathspecs(args.pathspecs, 'write', context?.appAccess);
     const source = asOptionalString(args.source);
     const includeUntracked = asOptionalBoolean(args.includeUntracked, 'includeUntracked');
 

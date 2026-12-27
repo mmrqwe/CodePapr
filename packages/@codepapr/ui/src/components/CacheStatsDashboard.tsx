@@ -114,6 +114,8 @@ export function CacheStatsDashboard({ lang, collapsible = true, wide = false }: 
       : conversationStats;
 
   const showContent = !collapsible || !collapsed;
+  const mentorConfigured = settings.mentorEnabled && settings.mentorModel;
+  const hasMentorUsage = Object.values(displayedStats.mentor ?? {}).some(value => value > 0);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -182,10 +184,10 @@ export function CacheStatsDashboard({ lang, collapsible = true, wide = false }: 
               wide={wide}
             />
 
-            {settings.mentorEnabled && settings.mentorModel && (
+            {(mentorConfigured || hasMentorUsage) && (
               <div className={wide ? 'xl:col-span-2' : ''}>
                 <ModelStatsBlock
-                  title={`${t.mentorModelTag} · ${settings.mentorModel}`}
+                  title={mentorConfigured ? `${t.mentorModelTag} · ${settings.mentorModel}` : t.mentorModelTag}
                   stats={displayedStats.mentor}
                   t={t}
                   footnote={t.mentorStatsIncludedNote}

@@ -187,6 +187,23 @@ pub fn canonical_workspace(workspace_path: &str) -> Result<PathBuf, String> {
     Ok(workspace)
 }
 
+/// Only create the requested child under an existing directory. A late
+/// command for a moved workspace must never recreate the project itself.
+pub(crate) fn ensure_child_directory(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let path = parent.join(name);
+    match fs::create_dir(&path) {
+        Ok(()) => Ok(path),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                Ok(path)
+            } else {
+                Err(format!("不是可用的普通目录：{}", path.display()))
+            }
+        }
+        Err(err) => Err(format!("创建目录 {} 失败：{err}", path.display())),
+    }
+}
+
 /// Reject filename components that would break git checkpoint or the
 /// filesystem: control characters (0x00–0x1F, including NUL) and backslash
 /// (`\`, which git treats as a path separator, causing `index.add_all` to
@@ -415,6 +432,29 @@ pub fn path_is_same(path: &Path, base: &Path) -> bool {
     path_key(path) == path_key(base)
 }
 
+/// Resolve ambiguous workspace spellings without granting access or creating files.
+/// A case-insensitive OS can still host case-sensitive project directories.
+pub fn same_workspace_directories(left: &Path, right: &Path) -> bool {
+    if !left.is_absolute() || !right.is_absolute() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(a), Ok(b)) = (left.metadata(), right.metadata()) else {
+            return false;
+        };
+        a.is_dir() && b.is_dir() && (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let (Ok(a), Ok(b)) = (left.canonicalize(), right.canonicalize()) else {
+            return false;
+        };
+        a == b && a.is_dir()
+    }
+}
+
 fn path_key(path: &Path) -> String {
     let value = path.to_string_lossy().replace('\\', "/");
     #[cfg(target_os = "windows")]
@@ -423,7 +463,31 @@ fn path_key(path: &Path) -> String {
     value.trim_end_matches('/').to_string()
 }
 
+/// Check the invoking user's ability to run a candidate, including group and
+/// ACL permissions. A non-executable file must not hide a later PATH entry.
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: the NUL-terminated path remains valid throughout access().
+        unsafe { libc::access(name.as_ptr(), libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    true
+}
+
 pub fn ensure_path_accessible(workspace: &Path, target: &Path) -> Result<(), String> {
+    // External grants cannot affect an in-workspace file. A locked or unavailable
+    // settings database must not block ordinary project reads and writes.
+    if path_is_same_or_child(target, workspace) {
+        return Ok(());
+    }
     let policy = crate::db::load_external_access_policy()?;
     ensure_path_accessible_with_policy(workspace, target, &policy)
 }
@@ -536,59 +600,29 @@ fn reject_symlinked_ancestors(target: &Path, base: &Path) -> Result<(), String> 
     Ok(())
 }
 
-/// 写入目标文件的最终闸门：拒绝符号链接。
-///
-/// 只校验父目录的边界检查不够：`fs::write` 会跟随最终组件的符号链接，
-/// 若目标本身是预置的 symlink（指向工作区/app data 之外），就会覆盖外部文件。
-/// 本函数：
-/// 1. 目标已存在且是 symlink → 拒绝；
-/// 2. 目标已存在且是普通文件 → canonicalize 后仍必须位于 `base` 内；
-/// 3. 祖先链（base 之下的中间目录）不得含 symlink（防中间目录换入逃逸）；
-/// 4. Unix 上以 O_NOFOLLOW 打开，堵住"检查后、打开前被换入 symlink"的竞态窗口
-///    （Windows 上创建 symlink 需要特权，回退到普通写入）。
+/// App data, downloads, exports and recovery copies must leave an existing
+/// file intact if staging fails. Validate again after lengthy writes.
 pub fn write_file_rejecting_symlink(
     target: &Path,
     base: &Path,
     bytes: &[u8],
 ) -> Result<(), String> {
-    reject_symlinked_ancestors(target, base)?;
-    if let Ok(meta) = std::fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "安全限制：写入目标 {} 是符号链接，已拒绝写入",
-                target.display()
-            ));
+    use super::atomic_write::{reject_file_symlink, StagedFile};
+    let check_parent = || {
+        reject_symlinked_ancestors(target, base)?;
+        let parent = target.parent().ok_or("无法确定写入目录")?;
+        let resolved = fs::canonicalize(parent)
+            .map_err(|err| format!("无法访问写入目录 {}: {err}", parent.display()))?;
+        if !path_is_same_or_child(&resolved, base) {
+            return Err(format!("安全限制：写入目标 {} 位于允许范围之外", target.display()));
         }
-        let canonical = std::fs::canonicalize(target)
-            .map_err(|err| format!("无法访问写入目标 {}: {err}", target.display()))?;
-        if !path_is_same_or_child(&canonical, base) {
-            return Err(format!(
-                "安全限制：写入目标 {} 位于允许范围之外",
-                target.display()
-            ));
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(target)
-            .map_err(|err| format!("写入文件 {} 失败: {err}", target.display()))?;
-        file.write_all(bytes)
-            .map_err(|err| format!("写入文件 {} 失败: {err}", target.display()))
-    }
-
-    #[cfg(not(unix))]
-    {
-        std::fs::write(target, bytes)
-            .map_err(|err| format!("写入文件 {} 失败: {err}", target.display()))
-    }
+        Ok(())
+    };
+    check_parent()?;
+    reject_file_symlink(target)?;
+    let staged = StagedFile::new(target, bytes)?;
+    check_parent()?;
+    staged.publish()
 }
 
 /// Convert an absolute path to a workspace-relative forward-slash string.

@@ -59,6 +59,8 @@ pub(crate) fn build_app_csp(
 #[derive(Debug, Clone, Serialize)]
 pub struct DiscoveredApp {
     pub app_id: String,
+    #[serde(rename = "appDir")]
+    pub app_dir: String,
     pub title: String,
     pub html: String,
     pub manifest_json: Option<String>,
@@ -102,9 +104,12 @@ fn scan_apps_in_dir(apps_dir: &std::path::Path, scope: &str) -> Vec<DiscoveredAp
         // 透传磁盘原文：serde 结构体会剥离未声明字段（inbox 曾因此丢失），
         // 前端「已启用插件」目录与 app_publish 频道校验都依赖完整 manifest。
         let manifest_json = Some(manifest_raw);
-        papr_runtime::manifest::store_manifest(&app_id, manifest.clone());
+        // Scans may arrive after a workspace switch. Only registration should
+        // change the live manifest, even if another app has the same ID.
+        let Ok(app_dir) = path.canonicalize() else { continue };
         apps.push(DiscoveredApp {
             app_id,
+            app_dir: app_dir.to_string_lossy().into_owned(),
             title: manifest.name,
             html: String::new(),
             manifest_json,
@@ -382,6 +387,8 @@ mod tests {
         let result = workspace_scan(tmp.to_string_lossy().to_string());
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].app_id, "valid-app");
+        assert_eq!(result[0].app_dir, apps_dir.canonicalize().unwrap().to_string_lossy());
+        assert_eq!(serde_json::to_value(&result[0]).unwrap()["appDir"], result[0].app_dir);
         assert_eq!(result[0].title, "ValidApp");
         assert!(result[0].manifest_json.is_some());
         assert_eq!(result[0].icon.as_deref(), None);
@@ -546,6 +553,43 @@ mod tests {
     }
 
     #[test]
+    fn page_uses_the_same_backend_port_after_reallocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = "port-reallocation";
+        let dir = tmp.path().join(".CodePapr/apps").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = r#"{"spec":"papr/0.1","name":"Test","local":"read","network":false,"command":"node","port":3000}"#;
+        fs::write(dir.join("manifest.json"), manifest).unwrap();
+        fs::write(dir.join("index.html"), "<html><head></head></html>").unwrap();
+        register_app_workspace(
+            id.into(),
+            tmp.path().to_string_lossy().into(),
+            Some(manifest.into()),
+        )
+        .unwrap();
+
+        for (runtime, expected) in [(None, 3000), (Some(3137), 3137), (None, 3000)] {
+            if let Some(port) = runtime {
+                register_app_backend_port(id.into(), port);
+            } else {
+                unregister_app_backend_port(id.into());
+            }
+            let page = serve_app_uri(
+                &format!("codepapr-app://{id}/index.html"),
+                DEFAULT_PAPR_PARENT_ORIGIN_LITERAL,
+            );
+            assert_eq!(page.status(), StatusCode::OK);
+            let backend = format!("http://127.0.0.1:{expected}");
+            let html = std::str::from_utf8(page.body()).unwrap();
+            assert!(html.contains(&format!("window.__PAPR_BACKEND_URL='{backend}'")));
+            let policy = page.headers()["Content-Security-Policy"].to_str().unwrap();
+            let local = format!("connect-src 'self' http://localhost:{expected} {backend};");
+            assert!(policy.contains(&local), "expected the same local endpoint: {local}");
+        }
+        unregister_app_workspace(id.into());
+    }
+
+    #[test]
     fn csp_allows_own_backend_port_when_network_off() {
         use crate::papr_runtime::permission::{PaprAccess, PaprLocalAccess};
         let access = PaprAccess { local: PaprLocalAccess::Read, network: false };
@@ -621,8 +665,8 @@ mod tests {
         assert_eq!(same, busy);
     }
 
-    #[test]
-    fn snapshot_and_export_skip_sqlite_and_node_modules() {
+    #[tokio::test]
+    async fn snapshot_and_export_skip_sqlite_and_node_modules() {
         let tmp = std::env::temp_dir().join(format!("papr-snap-{}", std::process::id()));
         let app = tmp.join(".CodePapr/apps/snap-app");
         fs::create_dir_all(app.join("node_modules/pkg")).unwrap();
@@ -632,6 +676,7 @@ mod tests {
         fs::write(app.join("node_modules/pkg/index.js"), "x").unwrap();
 
         let snap = papr_snapshot_app(tmp.to_string_lossy().into(), "snap-app".into())
+            .await
             .unwrap()
             .expect("snapshot path");
         let snap_path = std::path::PathBuf::from(&snap);
@@ -645,6 +690,7 @@ mod tests {
             "snap-app".into(),
             zip_path.to_string_lossy().into(),
         )
+        .await
         .unwrap();
         assert!(zip_path.is_file());
         let bytes = fs::read(&zip_path).unwrap();

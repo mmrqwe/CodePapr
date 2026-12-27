@@ -32,9 +32,8 @@ pub(super) struct Batch {
     pub texts: Vec<String>,
     pub sample_steps: u32,
     pub speed_factor: f32,
-    pub top_k: u32,
-    pub top_p: f32,
-    pub temperature: f32,
+    #[serde(flatten)]
+    pub sampling: super::Sampling,
     pub model_name: Option<String>,
     #[serde(rename = "ref")]
     pub reference: Reference,
@@ -113,6 +112,10 @@ fn play_batch(
     } = request;
     let generation = *generation;
     check_generation(generation)?;
+    // The bundled WS handler cannot report a failed model switch. Check it
+    // via the HTTP endpoint before the first sentence can use a stale model.
+    super::ensure_model(address, batch.model_name.as_deref())?;
+    check_generation(generation)?;
     let mut audio = OrderedAudio::new(batch.texts.len());
     let mut transport_error = None;
 
@@ -178,7 +181,7 @@ fn play_batch(
     }
 }
 
-fn fetch_wav(
+pub(super) fn fetch_wav(
     address: SocketAddrV4,
     batch: &Batch,
     index: usize,
@@ -195,6 +198,7 @@ fn fetch_wav(
         Some(reference.text_language.clone()),
         batch.sample_steps,
         batch.speed_factor,
+        batch.sampling,
     )?;
     super::read_response_to_end(&mut response, generation)
 }

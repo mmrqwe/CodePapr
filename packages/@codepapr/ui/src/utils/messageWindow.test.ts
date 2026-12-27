@@ -46,6 +46,16 @@ describe('computeRoundStartIndices', () => {
     expect(computeRoundStartIndices(messages)).toEqual([0, 2, 6]);
   });
 
+  it('counts image and file turns even when only their metadata survives a restore', () => {
+    const messages = [
+      msg('user', '', { images: [{ mediaType: 'image/png', data: '' }] }),
+      msg('assistant', 'ok'),
+      msg('user', '', { attachedFiles: [{ name: 'code.ts', size: 5 }] }),
+      msg('user', '', { hidden: true, images: [{ mediaType: 'image/jpeg', data: '' }] }),
+    ];
+    expect(computeRoundStartIndices(messages)).toEqual([0, 2]);
+  });
+
   it('returns empty for empty input', () => {
     expect(computeRoundStartIndices([])).toEqual([]);
   });

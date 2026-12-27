@@ -69,6 +69,7 @@ export function detectCircularDependencies(
           cur = parent.get(cur) ?? '';
         }
         cycleIds.push(neighbor);
+        cycleIds.reverse(); // Parent links run opposite to the import direction.
         const files = [...new Set(cycleIds.map((id) => nodeIdToPath.get(id) ?? id))];
         cycles.push({ cycle: cycleIds, files, length: cycleIds.length - 1 });
         continue;

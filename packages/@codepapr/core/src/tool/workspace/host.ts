@@ -17,6 +17,7 @@ export interface WorkspaceHostReadTextFileResult {
   bytes: number;
   truncatedByBytes?: boolean;
   truncatedByRange?: boolean;
+  locationLine?: number;
 }
 
 export interface WorkspaceHostReadImageFileResult {
@@ -59,6 +60,10 @@ export interface WorkspaceHostWriteTextFileOptions {
   content: string;
 }
 
+export interface WorkspaceBatchWrite extends WorkspaceHostWriteTextFileOptions {
+  original: string;
+}
+
 export interface WorkspaceHostRunCommandOptions {
   command: string;
   args?: string[];
@@ -87,5 +92,7 @@ export interface WorkspaceHost {
   readTextFile(options: WorkspaceHostReadTextFileOptions): Promise<WorkspaceHostReadTextFileResult>;
   runCommand(options: WorkspaceHostRunCommandOptions): Promise<WorkspaceHostCommandResult>;
   writeTextFile?(options: WorkspaceHostWriteTextFileOptions): Promise<WorkspaceHostWriteTextFileResult>;
+  /** Preflight all files and restore earlier edits on failure. */
+  writeTextFiles?(edits: readonly WorkspaceBatchWrite[]): Promise<void>;
   languageService?: WorkspaceLanguageServiceHost;
 }

@@ -105,14 +105,24 @@ describe('maintainContextSurface', () => {
     vi.mocked(loadContextSurface).mockResolvedValue(surface({ sessionId: sid }));
     markCompactionInFlight('comp-inflight');
     try {
-      await maintainContextSurface('/ws', sid, [
+      const saved = await maintainContextSurface('/ws', sid, [
         checkpoint('cp-new', { compactionId: 'comp-inflight', version: 3 }),
         user('u2'),
       ]);
+      expect(saved).toBe(false);
       expect(saveContextSurface).not.toHaveBeenCalled();
     } finally {
       clearCompactionInFlight('comp-inflight');
     }
+  });
+
+  it('only acknowledges successful writes, including a retry after a rejected revision', async () => {
+    const sid = freshSession();
+    vi.mocked(loadContextSurface).mockResolvedValueOnce(null);
+    vi.mocked(saveContextSurface).mockRejectedValueOnce(new Error('session-history-conflict'));
+    expect(await maintainContextSurface('/ws', sid, [user('u1')], 'old')).toBe(false);
+    expect(await maintainContextSurface('/ws', sid, [user('u1')], 'new')).toBe(true);
+    expect(await maintainContextSurface('/ws', sid, [user('u1'), assistant('a1')], 'next')).toBe(true);
   });
 
   it('refreshes the in-memory cache so a later hydrate sees the latest nodes', async () => {
@@ -207,6 +217,14 @@ describe('maintainContextSurface', () => {
 });
 
 describe('commitContextCheckpoint', () => {
+  it('does not commit a different checkpoint that appeared after selection', async () => {
+    await expect(commitContextCheckpoint({
+      workspacePath: '/ws', sessionId: freshSession(), trigger: 'manual', expectedCheckpointId: 'selected',
+      messages: [checkpoint('selected', { compactionId: 'x' }), checkpoint('other', { compactionId: 'y' })],
+    })).rejects.toThrow('Checkpoint selection changed');
+    expect(commitContextCompaction).not.toHaveBeenCalled();
+  });
+
   it('propagates surface load errors instead of committing from an unknown generation', async () => {
     const sid = freshSession();
     vi.mocked(loadContextSurface).mockRejectedValue(new Error('db busy'));
@@ -405,5 +423,92 @@ describe('hydrateSessionContext', () => {
     const result = await hydrateSessionContext('/ws', sid, [user('u1')]);
     expect(result.degraded).toBe(false);
     expect(result.messages.map((m) => m.id)).toEqual(['u1']);
+  });
+});
+
+describe('projection parity with the CLI', () => {
+  it('uses a legacy retention anchor and ignores pending worker summaries before the first view exists', async () => {
+    const sid = freshSession();
+    vi.mocked(loadContextSurface).mockResolvedValueOnce(null);
+    const archive = [
+      user('folded'), checkpoint('legacy', { version: 4, retainedTailStartMessageId: 'keep' }),
+      assistant('excluded'), user('keep'), assistant('also-keep'),
+      checkpoint('pending', { version: 4, compactionId: 'incomplete' }), user('tail'),
+    ];
+    const expected = ['legacy', 'keep', 'also-keep', 'tail'];
+    expect((await hydrateSessionContext('/ws', sid, archive)).messages.map(m => m.id)).toEqual(expected);
+    await maintainContextSurface('/ws', sid, archive);
+    expect(vi.mocked(saveContextSurface).mock.calls[0][1].nodes.map(n => n.messageId)).toEqual(expected);
+    expect(archive.map(m => m.id)).toContain('pending');
+  });
+
+  it('keeps the committed order and exclusions after a desktop append', async () => {
+    const sid = freshSession();
+    vi.mocked(loadContextSurface).mockResolvedValueOnce(surface({
+      sessionId: sid,
+      nodes: [
+        { position: 0, messageId: 'cp-old', nodeKind: 'checkpoint' },
+        { position: 1, messageId: 'a1', nodeKind: 'conversation' },
+        { position: 2, messageId: 'u1', nodeKind: 'conversation' },
+      ],
+    }));
+    const archive = [
+      user('folded'), checkpoint('cp-old', { compactionId: 'comp-1', generation: 1 }),
+      user('u1'), assistant('excluded'), assistant('a1'),
+      user('u2'), assistant('a2'),
+    ];
+    await maintainContextSurface('/ws', sid, archive, 'revision-1');
+    expect(vi.mocked(saveContextSurface).mock.calls[0][1].nodes.map(n => n.messageId))
+      .toEqual(['cp-old', 'a1', 'u1', 'u2', 'a2']);
+    expect((await hydrateSessionContext('/ws', sid, archive)).messages.map(m => m.id))
+      .toEqual(['cp-old', 'a1', 'u1', 'u2', 'a2']);
+  });
+
+  it('ignores multiple uncommitted checkpoints even when one reuses the generation', async () => {
+    const sid = freshSession();
+    vi.mocked(loadContextSurface).mockResolvedValueOnce(surface({ sessionId: sid }));
+    const archive = [
+      checkpoint('cp-old', { compactionId: 'comp-1', generation: 1 }), user('u1'),
+      checkpoint('orphan1', { compactionId: 'uncommitted' }), assistant('a1'),
+      checkpoint('orphan2', { compactionId: 'different', generation: 1 }), user('u2'),
+    ];
+    await maintainContextSurface('/ws', sid, archive);
+    expect(vi.mocked(saveContextSurface).mock.calls[0][1].nodes.map(n => n.messageId))
+      .toEqual(['cp-old', 'u1', 'a1', 'u2']);
+  });
+
+  it('retains a surviving checkpoint when a tail node is missing and no parent is available', async () => {
+    const sid = freshSession();
+    vi.mocked(loadContextSurface).mockResolvedValueOnce(surface({ sessionId: sid })).mockResolvedValueOnce(null);
+    const archive = [
+      user('folded'), checkpoint('cp-old', { compactionId: 'comp-1' }), user('replace'),
+    ];
+    const context = await hydrateSessionContext('/ws', sid, archive);
+    expect(context.degraded).toBe(true);
+    expect(context.messages.map(m => m.id)).toEqual(['cp-old', 'replace']);
+    expect(saveContextSurface).not.toHaveBeenCalled();
+  });
+
+  it('keeps only explicitly carried synthetic evidence in both the projected prefix and new tail', async () => {
+    const sid = freshSession();
+    vi.mocked(loadContextSurface).mockResolvedValueOnce(surface({
+      sessionId: sid, generation: 0, compactionId: null, parentGeneration: null,
+      nodes: ['user', 'hidden', 'evidence'].map((messageId, position) => ({
+        position, messageId, nodeKind: 'conversation' as const,
+      })),
+    }));
+    const archive = [
+      user('user'), { ...user('hidden'), hidden: true },
+      { ...assistant('evidence'), hidden: true, synthetic: true, carryForwardInContext: true },
+      { ...assistant('notice'), hidden: true, synthetic: true },
+      { ...user('hidden-new'), hidden: true },
+      { ...user('synthetic-user'), synthetic: true, carryForwardInContext: true },
+      { ...assistant('internal'), metadata: { contextCheckpoint: true } },
+      { ...checkpoint('orphan', { compactionId: 'other' }), carryForwardInContext: true },
+      assistant('new'),
+    ];
+    const context = await hydrateSessionContext('/ws', sid, archive);
+    expect(context.messages.map(m => m.id)).toEqual(['user', 'evidence', 'new']);
+    expect(context.degraded).toBe(false);
   });
 });

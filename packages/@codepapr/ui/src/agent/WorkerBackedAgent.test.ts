@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IAgentResponse, IMessage } from '@codepapr/types';
-import { createDefaultMcpSettings, normalizeMcpSettings, type McpSettings } from '../utils/mcpTypes';
-import type { AgentWorkerToMainMessage, MainToAgentWorkerMessage } from './agentWorkerProtocol';
+import { Serializer } from '@codepapr/core';
+import { createLogFromMessages } from '../store/internals/promptBuilders';
+import type { MainToAgentWorkerMessage } from './agentWorkerProtocol';
 import {
   AgentDestroyedError,
   WorkerBackedAgent,
@@ -11,209 +12,11 @@ import {
   type AgentRuntimeStreamEvent,
 } from './WorkerBackedAgent';
 import { getSubagentRunsForSession, resetSubagentProgress } from '../utils/subagentProgress';
-import type { AgentRuntimeTransport } from './agentRuntimeHost';
-
-function makeMcpSearchSettings(): McpSettings {
-  const base = createDefaultMcpSettings();
-  return {
-    ...base,
-    enabled: true,
-    exposeTools: true,
-    servers: base.servers.map((server) =>
-      server.id === 'search' ? { ...server, enabled: true } : server
-    ),
-  };
-}
-
-class MockWorker {
-  static instances: MockWorker[] = [];
-
-  readonly messages: MainToAgentWorkerMessage[] = [];
-  terminated = false;
-  private messageListeners: Array<(event: MessageEvent<AgentWorkerToMainMessage>) => void> = [];
-  private errorListeners: Array<(event: ErrorEvent) => void> = [];
-
-  constructor() {
-    MockWorker.instances.push(this);
-  }
-
-  addEventListener(type: string, listener: (event: never) => void): void {
-    if (type === 'message') {
-      this.messageListeners.push(listener as (event: MessageEvent<AgentWorkerToMainMessage>) => void);
-    } else if (type === 'error') {
-      this.errorListeners.push(listener as (event: ErrorEvent) => void);
-    }
-  }
-
-  postMessage(message: MainToAgentWorkerMessage): void {
-    this.messages.push(message);
-  }
-
-  terminate(): void {
-    this.terminated = true;
-  }
-
-  emit(message: AgentWorkerToMainMessage): void {
-    const event = { data: message } as MessageEvent<AgentWorkerToMainMessage>;
-    for (const listener of this.messageListeners) {
-      listener(event);
-    }
-  }
-
-  emitError(message: string): void {
-    const event = { message, filename: '', lineno: 0, colno: 0 } as ErrorEvent;
-    for (const listener of this.errorListeners) {
-      listener(event);
-    }
-  }
-}
-
-class MockSidecarTransport implements AgentRuntimeTransport {
-  static instances: MockSidecarTransport[] = [];
-  readonly kind = 'sidecar' as const;
-  readonly messages: MainToAgentWorkerMessage[] = [];
-  terminated = false;
-  killed = false;
-  private messageListeners: Array<(message: AgentWorkerToMainMessage) => void> = [];
-
-  constructor() {
-    MockSidecarTransport.instances.push(this);
-  }
-
-  post(message: MainToAgentWorkerMessage): void {
-    this.messages.push(message);
-  }
-
-  addMessageListener(listener: (message: AgentWorkerToMainMessage) => void): void {
-    this.messageListeners.push(listener);
-  }
-
-  addErrorListener(): void {}
-
-  emit(message: AgentWorkerToMainMessage): void {
-    for (const listener of this.messageListeners) listener(message);
-  }
-
-  terminate(options?: { kill?: boolean }): void {
-    this.terminated = true;
-    this.killed = options?.kill === true;
-  }
-}
-
-function createAgent(
-  initialMessages: IMessage[] = [],
-  overrides?: {
-    multimodalEnabled?: boolean;
-    mcpSearch?: boolean;
-    transport?: AgentRuntimeTransport;
-    mode?: 'ask' | 'plan' | 'agent' | 'app';
-  }
-): WorkerBackedAgent {
-  return new WorkerBackedAgent({
-    sessionId: 'session-1',
-    workspacePath: '/tmp/codepapr-worker-agent-test',
-    initialMessages,
-    settings: {
-      apiMode: 'deepseek',
-      apiFormat: 'openai',
-      provider: 'deepseek',
-      baseURL: 'https://example.invalid',
-      apiKey: 'test-key',
-      model: 'deepseek-test',
-      fastModelEnabled: true,
-      fastModel: 'deepseek-fast',
-      temperature: 0,
-      maxTokens: 1024,
-      maxToolRounds: 500,
-      thinkingEnabled: true,
-      thinkingEffort: 'max',
-      thinkingBudgetTokens: 4096,
-      thinkingPayload: 'thinking',
-      lang: 'zh-CN',
-      mentorEnabled: false,
-      mentorModel: '',
-      mentorBaseURL: '',
-      mentorApiKey: '',
-      mentorApiFormat: 'openai',
-      mentorMaxTokens: 10000,
-      mentorThinkingEnabled: false,
-      mentorThinkingEffort: '',
-      mentorThinkingBudgetTokens: 4096,
-      mentorThinkingPayload: 'reasoning',
-      exploreTopP: 0.9,
-      exploreMaxTokens: 393_216,
-      exploreThinkingEnabled: true,
-      exploreTemperature: 0.5,
-      exploreMaxToolRounds: 200,
-      exploreMaxDepth: 2,
-      exploreModelTier: 'fast',
-      scoutTopP: 0.9,
-      scoutMaxTokens: 400000,
-      scoutThinkingEnabled: false,
-      scoutTemperature: 0.3,
-      scoutMaxToolRounds: 200,
-      scoutMaxDepth: 2,
-      scoutModelTier: 'fast',
-      appSubAgentModelTier: 'primary',
-      appSubAgentThinkingEnabled: false,
-      appSubAgentMaxToolRounds: 50,
-      mcp: overrides?.mcpSearch ? makeMcpSearchSettings() : normalizeMcpSettings(),
-      graphToolTimeoutMs: 600_000,
-      toolIpcTimeoutMs: 120_000,
-      streamIdleTimeoutMs: 300_000,
-      multimodalEnabled: overrides?.multimodalEnabled ?? false,
-      multimodalModelTier: 'all',
-      toolOutputInterceptChars: 30_000,
-      toolOutputOffloadChars: 50_000,
-      toolOutputCeilingChars: 150_000,
-      toolOutputPreviewChars: 2_000,
-      toolOutputMiddleKeepChars: 20_000,
-      toolContextDefaultMode: 'auto',
-      toolContextOverrides: {},
-      toolContextSummaryMaxChars: 500,
-      toolContextAutoThresholdChars: 5_000,
-      maxContextTokens: 500_000,
-      compactionModel: 'fast',
-      compactionMaxTokens: 8_000,
-      compactionTemperature: 0.1,
-    },
-    providerName: 'deepseek',
-    model: 'deepseek-test',
-    systemPrompt: 'test system prompt',
-    parameters: {
-      temperature: 0,
-      topP: 0.9,
-      maxTokens: 1024,
-      thinkingEnabled: true,
-      reasoningEffort: 'max',
-    },
-    runtime: {
-      ...(overrides?.mode ? { mode: overrides.mode } : {}),
-    },
-    ...(overrides?.transport ? { transport: overrides.transport } : {}),
-  });
-}
-
-type ChatWorkerMessage = Extract<MainToAgentWorkerMessage, { type: 'chat' }>;
-
-/** The constructor posts an 'init' message before any chat, so tests must
- *  filter for chat messages instead of indexing raw worker messages. */
-function chatMessages(worker: MockWorker | undefined): ChatWorkerMessage[] {
-  return (worker?.messages ?? []).filter((m): m is ChatWorkerMessage => m.type === 'chat');
-}
+import { chatMessages, createAgent, MockSidecarTransport, MockWorker, useWorkerAgentFixture } from './__test-utils__/workerAgent';
+import { usePermissionStore } from '../store/permissionStore';
 
 describe('WorkerBackedAgent', () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-    MockWorker.instances = [];
-    MockSidecarTransport.instances = [];
-    vi.stubGlobal('Worker', MockWorker);
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-    vi.useRealTimers();
-  });
+  useWorkerAgentFixture();
 
   it('posts an init message with settings/tools/workspace before any chat', () => {
     createAgent();
@@ -224,6 +27,23 @@ describe('WorkerBackedAgent', () => {
     expect(initMessage.payload.workspacePath).toBe('/tmp/codepapr-worker-agent-test');
     expect(initMessage.payload.settings.model).toBe('deepseek-test');
     expect(initMessage.payload.toolDefinitions.length).toBeGreaterThan(0);
+  });
+
+  it('rejects an undeliverable chat even if the Worker can still answer pings', async () => {
+    const agent = createAgent();
+    const worker = MockWorker.instances[0];
+    vi.spyOn(worker, 'postMessage').mockImplementationOnce(() => {
+      throw new DOMException('Cannot clone request', 'DataCloneError');
+    });
+    const reply = agent.chat('hello').catch((error: unknown) => error);
+    try {
+      expect(agent.isCrashed()).toBe(true);
+      expect(agent.hasInflightChatRequests()).toBe(false);
+      expect(worker.terminated).toBe(true);
+      expect(await reply).toBeInstanceOf(WorkerCrashError);
+    } finally {
+      agent.destroy();
+    }
   });
 
   it('forwards runtime.mode on init and chat; run-app-agent payload carries no dead mode (D-10)', async () => {
@@ -331,6 +151,84 @@ describe('WorkerBackedAgent', () => {
     await expect(chatPromise).resolves.toEqual(response);
   });
 
+  it('preserves interleaved chat and App channels around retries, including a detached App tail', async () => {
+    const transport = new MockSidecarTransport();
+    const agent = createAgent([], { transport });
+    const chatEvents: AgentRuntimeStreamEvent[] = [];
+    const appEvents: AgentRuntimeStreamEvent[] = [];
+    const chat = agent.chat('chat', event => chatEvents.push(event));
+    const frame = transport.messages.find(message => message.type === 'chat')!;
+    const app = agent.runAppAgent({ appId: 'app', task: 'test', agentName: 'reader' },
+      event => appEvents.push(event), 'app');
+    for (const event of [
+      { type: 'reasoning-delta', delta: 'think' },
+      { type: 'content-delta', delta: '1' },
+      { type: 'content-delta', delta: '2' },
+      { type: 'reasoning-delta', delta: 'again' },
+      { type: 'stream-restart', attempt: 2 },
+      { type: 'content-delta', delta: 'tail' },
+    ] as const) {
+      transport.emit({ type: 'stream', requestId: frame.payload.requestId, event });
+      transport.emit({ type: 'app-agent-stream', requestId: 'app', event });
+    }
+    agent.destroy();
+    await Promise.all([expect(chat).rejects.toBeInstanceOf(AgentDestroyedError), expect(app).rejects.toThrow(/destroyed/)]);
+    await vi.advanceTimersByTimeAsync(500);
+    const expected = [
+      { type: 'reasoning-delta', delta: 'think' },
+      { type: 'content-delta', delta: '12' },
+      { type: 'reasoning-delta', delta: 'again' },
+      { type: 'stream-restart', attempt: 2 },
+      { type: 'content-delta', delta: 'tail' },
+    ];
+    expect({ chatEvents, appEvents }).toEqual({ chatEvents: expected, appEvents: expected });
+  });
+
+  it('does not replay an App stream tail when its own listener cancels the run', async () => {
+    const agent = createAgent();
+    const worker = MockWorker.instances[0];
+    const listener = vi.fn(() => {
+      if (listener.mock.calls.length === 1) agent.cancelAppAgent('app');
+    });
+    const run = agent.runAppAgent({ appId: 'app', task: 'test', agentName: 'reader' }, listener, 'app');
+    const cancelled = expect(run).rejects.toMatchObject({ name: 'AbortError' });
+    worker.emit({ type: 'app-agent-stream', requestId: 'app', event: { type: 'content-delta', delta: 'once' } });
+    await vi.advanceTimersByTimeAsync(500);
+    await cancelled;
+    agent.destroy();
+    expect(listener).toHaveBeenCalledOnce();
+  });
+
+  it('settles a completed turn even when the UI listener throws during the final flush', async () => {
+    const agent = createAgent();
+    const worker = MockWorker.instances[0];
+    const chat = agent.chat('hello', () => { throw new Error('listener is no longer mounted'); });
+    const { requestId } = chatMessages(worker)[0].payload;
+    worker.emit({ type: 'stream', requestId, event: { type: 'content-delta', delta: 'answer' } });
+    const response: IAgentResponse = { role: 'assistant', content: 'answer' };
+    expect(() => worker.emit({ type: 'result', requestId, response, deltaMessages: [], logLength: 0 })).not.toThrow();
+    expect(agent.hasInflightChatRequests()).toBe(false);
+    await expect(chat).resolves.toEqual(response);
+    agent.destroy();
+  });
+
+  it('preserves the previous log if any message in a compacted epoch is invalid', async () => {
+    const original: IMessage = { id: 'old', role: 'user', content: 'old', timestamp: 1 };
+    const agent = createAgent([original]);
+    const pending = agent.chat('hello');
+    const worker = MockWorker.instances[0];
+    const chat = chatMessages(worker)[0];
+    if (chat?.type !== 'chat') throw new Error('expected chat');
+    worker.emit({
+      type: 'result', requestId: chat.payload.requestId,
+      response: { role: 'assistant', content: 'answer' },
+      deltaMessages: [], logLength: 2, compacted: true,
+      fullMessages: [{ ...original, id: 'new' }, { ...original, id: 'invalid', timestamp: 0 }],
+    });
+    await expect(pending).rejects.toThrow();
+    expect(agent.getSession().logStore.getAllMessages()).toEqual([original]);
+  });
+
   it('replaces its authoritative log with the compacted epoch when the worker reports compaction', async () => {
     const original: IMessage[] = [
       { id: 'u1', role: 'user', content: '旧消息 1', timestamp: 1 },
@@ -410,6 +308,22 @@ describe('WorkerBackedAgent', () => {
     ]);
   });
 
+  it('restores the same UTF-8 history on both desktop paths with one serialization per row', () => {
+    const row = { id: 'restored-row', role: 'user' as const, content: '旧消息\n🧪', timestamp: 1 };
+    const stringify = vi.spyOn(Serializer, 'stringify');
+    const agent = createAgent([row]);
+    try {
+      const direct = createLogFromMessages('restored', [row]);
+      const worker = agent.getSession().logStore;
+      expect(worker.getContentBytes()).toBe(direct.getContentBytes());
+      expect(worker.computeHash()).toBe(direct.computeHash());
+      expect(stringify.mock.calls.filter(([input]) => (input as IMessage | undefined)?.id === row.id)).toHaveLength(2);
+    } finally {
+      stringify.mockRestore();
+      agent.destroy();
+    }
+  });
+
   it('syncs incrementally on subsequent turns instead of re-sending the full log', async () => {
     const agent = createAgent();
     const worker = MockWorker.instances[0];
@@ -418,6 +332,7 @@ describe('WorkerBackedAgent', () => {
     const chat1 = agent.chat('hello');
     const msg1 = chatMessages(worker)[0];
     if (msg1?.type !== 'chat') throw new Error('expected chat message');
+    expect(msg1.payload.requestContext).toBe('snapshot');
     expect(msg1.payload.incrementalSync).toBeUndefined();
     const requestId1 = msg1.payload.requestId;
 
@@ -517,6 +432,21 @@ describe('WorkerBackedAgent', () => {
       logLength: 4,
     });
     await chat3;
+  });
+
+  it('reconstructs request attempts from sidecar provider errors', async () => {
+    const agent = createAgent();
+    const worker = MockWorker.instances[0];
+    const reply = agent.chat('hello');
+    const msg = chatMessages(worker)[0];
+    if (msg?.type !== 'chat') throw new Error('expected chat message');
+    worker.emit({
+      type: 'error', requestId: msg.payload.requestId, error: 'offline', errorName: 'ProviderRequestError',
+      errorDetails: { provider: 'openai', attempts: 2, maxRetries: 2, retriable: true },
+    });
+    await expect(reply).rejects.toMatchObject({
+      name: 'ProviderRequestError', provider: 'openai', attempts: 2, maxRetries: 2, retriable: true,
+    });
   });
 
   it('keeps incremental sync after an errored turn', async () => {
@@ -747,8 +677,26 @@ describe('WorkerBackedAgent', () => {
     await vi.advanceTimersByTimeAsync(7_000);
     expect(agent.isCrashed()).toBe(true);
     expect(transport.killed).toBe(true);
+    expect(transport.unresponsive).toBe(true);
     await rejection;
     await expect(chatPromise).rejects.toThrow(/no heartbeat for 15s/i);
+  });
+
+  it('does not declare the entire sidecar dead while a permission dialog is open', async () => {
+    const controller = new AbortController();
+    const prompt = usePermissionStore.getState().requestDangerousCommand('test', 'test', undefined, controller.signal)
+      .catch(() => false);
+    const transport = new MockSidecarTransport();
+    const agent = createAgent([], { transport });
+    const chat = agent.chat('hello').catch(() => undefined);
+    try {
+      await vi.advanceTimersByTimeAsync(21_000);
+      expect(transport.unresponsive).toBe(false);
+    } finally {
+      controller.abort();
+      agent.destroy();
+      await Promise.all([chat, prompt]);
+    }
   });
 
   it('sidecar ignore visibilitychange so a hidden page does not thaw the heartbeat', async () => {
@@ -992,103 +940,99 @@ describe('WorkerBackedAgent', () => {
     await rejection;
   });
 
-  it('executes tool requests from app-agent runs and replies with tool-response', async () => {
+  it('extends only the App run executing a long command and restores its limit on failure', async () => {
     const agent = createAgent();
-    const runPromise = agent.runAppAgent(
-      { appId: 'app-1', agentName: 'assistant', task: 'search the web' },
-      undefined,
-      'run-tools',
-    );
-    const worker = MockWorker.instances[0];
-
-    // App-agent runs are tracked in appAgentRequests (not pendingRequests);
-    // their tool calls must still be executed instead of silently dropped.
-    worker?.emit({
-      type: 'tool-request',
-      requestId: 'run-tools',
-      toolRequestId: 'run-tools:1',
-      toolName: 'local_time_now',
-      arguments: {},
-    });
-    await vi.advanceTimersByTimeAsync(0);
-
-    const response = worker?.messages.find(
-      (m): m is Extract<MainToAgentWorkerMessage, { type: 'tool-response' }> =>
-        m.type === 'tool-response' && m.payload.toolRequestId === 'run-tools:1',
-    );
-    expect(response?.payload.success).toBe(true);
-
-    worker?.emit({ type: 'app-agent-result', requestId: 'run-tools', content: 'done' });
-    await expect(runPromise).resolves.toMatchObject({ content: 'done' });
+    const worker = MockWorker.instances[0]!;
+    const payload = { appId: 'app', agentName: 'builder', task: 'build' };
+    const long = agent.runAppAgent(payload, undefined, 'long').catch(error => error);
+    const other = agent.runAppAgent(payload, undefined, 'other').catch(error => error);
+    const advance = async (seconds: number) => {
+      for (let i = 0; i < seconds; i += 10) {
+        await vi.advanceTimersByTimeAsync(10_000);
+        worker.emit({ type: 'pong' });
+      }
+    };
+    worker.emit({ type: 'app-agent-stream', requestId: 'long', event: {
+      type: 'tool-call-start', toolName: 'bash', toolCallId: 'build', arguments: { timeoutSeconds: 600 },
+    } });
+    worker.emit({ type: 'tool-host-activity', requestId: 'long', toolRequestId: 'long:1', phase: 'start' });
+    await advance(600);
+    expect(await other).toMatchObject({ message: expect.stringContaining('no activity for 300s') });
+    expect(agent.hasActiveAppAgentRequests()).toBe(true);
+    worker.emit({ type: 'tool-host-activity', requestId: 'long', toolRequestId: 'long:1', phase: 'end' });
+    worker.emit({ type: 'app-agent-stream', requestId: 'long', event: {
+      type: 'tool-call-end', toolName: 'bash', toolCallId: 'build', success: false,
+    } });
+    await advance(300);
+    expect(agent.hasActiveAppAgentRequests()).toBe(false);
+    expect(await long).toMatchObject({ message: expect.stringContaining('no activity for 300s') });
   });
 
-  it('tracks in-flight tool executions for the idle watchdog (N6)', async () => {
+  it('preserves the structured error name when the App runtime uses translated messages', async () => {
     const agent = createAgent();
-    const runPromise = agent.runAppAgent(
-      { appId: 'app-1', agentName: 'assistant', task: 'go' },
-      undefined,
-      'run-tools-n6',
-    );
-    const worker = MockWorker.instances[0];
-
-    expect(agent.hasInflightToolExecutions()).toBe(false);
-
-    worker?.emit({
-      type: 'tool-request',
-      requestId: 'run-tools-n6',
-      toolRequestId: 'run-tools-n6:1',
-      toolName: 'local_time_now',
-      arguments: {},
+    const run = agent.runAppAgent({ appId: 'app', agentName: 'helper', task: 'help' }, undefined, 'run');
+    MockWorker.instances[0]?.emit({
+      type: 'app-agent-error', requestId: 'run', errorName: 'ModelError', error: '模型名称未知',
     });
-
-    // tool-request 处理器同步登记执行中工具：响应回来前访问器必须为 true，
-    // 供 store 层空闲看门狗据此推迟触发（静默长工具不能被误杀）。
-    expect(agent.hasInflightToolExecutions()).toBe(true);
-
-    await vi.advanceTimersByTimeAsync(0);
-    expect(agent.hasInflightToolExecutions()).toBe(false);
-
-    worker?.emit({ type: 'app-agent-result', requestId: 'run-tools-n6', content: 'done' });
-    await expect(runPromise).resolves.toMatchObject({ content: 'done' });
+    await expect(run).rejects.toMatchObject({ name: 'ModelError', message: '模型名称未知' });
   });
 
-  it('treats streamed-but-not-yet-dispatched tool calls as in-flight for the idle watchdog', async () => {
-    // 解冻竞态回归：tool-call-start 已随流事件到达主线程、但 tool-request
-    // 仍在消息队列排队（睡眠冻结后定时器先于排队消息执行的场景）时，
-    // 在飞访问器必须为 true，store 层看门狗据此推迟而不是误杀回合。
+  it('a missing cancel ACK settles all requests, without extending the deadline for unrelated traffic', async () => {
     const agent = createAgent();
-    const chatPromise = agent.chat('hello');
     const worker = MockWorker.instances[0];
-    const chatMessage = chatMessages(worker)[0];
-    if (chatMessage?.type !== 'chat') {
-      throw new Error('expected chat message');
-    }
-    const { requestId } = chatMessage.payload;
+    const chat = agent.chat('stop me').catch(error => error.name);
+    const app = agent.runAppAgent({ appId: 'a', agentName: 'assistant', task: 'go' }, undefined, 'app-run')
+      .catch(error => error.name);
+    agent.cancelSession();
+    await vi.advanceTimersByTimeAsync(9000);
+    worker.emit({ type: 'app-agent-stream', requestId: 'app-run', event: { type: 'content-delta', delta: 'x' } });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(agent.isCrashed()).toBe(true);
+    expect(agent.hasActiveAppAgentRequests()).toBe(false);
+    expect(await chat).toBe('AbortError');
+    expect(await app).toBe('WorkerCrashError');
+    agent.destroy();
+  });
 
-    expect(agent.hasInflightToolExecutions()).toBe(false);
-
+  it('ignores a late result from a cancelled turn after a new turn has started', async () => {
+    const agent = createAgent();
+    const worker = MockWorker.instances[0];
+    const old = agent.chat('cancel').catch(error => error.name);
+    agent.cancelSession();
+    const next = agent.chat('new');
+    const [a, b] = chatMessages(worker);
     worker.emit({
-      type: 'stream',
-      requestId,
-      event: {
-        type: 'tool-call-start',
-        toolCallId: 'call-1',
-        toolName: 'task',
-        arguments: { agent: 'mentor', prompt: 'go' },
-      },
+      type: 'result', requestId: a.payload.requestId, response: { role: 'assistant', content: 'stale' },
+      deltaMessages: [{ id: 'stale', role: 'assistant', content: 'stale', timestamp: 1 }], logLength: 1,
     });
-    expect(agent.hasInflightToolExecutions()).toBe(true);
-
     worker.emit({
-      type: 'stream',
-      requestId,
-      event: { type: 'tool-call-end', toolCallId: 'call-1', toolName: 'task', success: true },
+      type: 'result', requestId: b.payload.requestId, response: { role: 'assistant', content: 'new' },
+      deltaMessages: [], logLength: 0,
     });
-    expect(agent.hasInflightToolExecutions()).toBe(false);
+    await expect(next).resolves.toMatchObject({ content: 'new' });
+    expect(await old).toBe('AbortError');
+    expect(agent.getSession().logStore.length()).toBe(0);
+    agent.destroy();
+  });
 
-    const response: IAgentResponse = { role: 'assistant', content: 'done' };
-    worker.emit({ type: 'result', requestId, response, deltaMessages: [], logLength: 0 });
-    await expect(chatPromise).resolves.toMatchObject({ content: 'done' });
+  it('does not retry a cancelled turn when the cancellation post itself throws', async () => {
+    const transport = new MockSidecarTransport();
+    const agent = createAgent([], { transport });
+    const chat = agent.chat('cancel').catch(error => error.name);
+    vi.spyOn(transport, 'post').mockImplementationOnce(() => { throw new Error('dead transport'); });
+    agent.cancelSession();
+    expect(await chat).toBe('AbortError');
+    expect(transport.unresponsive).toBe(false);
+    agent.destroy();
+  });
+
+  it('does not retry a destroyed turn when the final cancellation post throws', async () => {
+    const transport = new MockSidecarTransport();
+    const agent = createAgent([], { transport });
+    const chat = agent.chat('destroy').catch(error => error);
+    vi.spyOn(transport, 'post').mockImplementationOnce(() => { throw new Error('already closed'); });
+    agent.destroy();
+    expect(await chat).toBeInstanceOf(AgentDestroyedError);
   });
 
   it('tracks rust-hosted tool activity for the idle watchdog', async () => {
@@ -1253,7 +1197,7 @@ describe('WorkerBackedAgent', () => {
     expect(worker?.terminated).toBe(false);
     expect(agent.isCrashed()).toBe(false);
 
-    // 宽限期内 worker 任何响应（如 pong）都会重新武装窗口
+    // 心跳不能替代当前回合的取消应答
     worker?.emit({ type: 'pong' });
     await vi.advanceTimersByTimeAsync(2000);
     expect(worker?.terminated).toBe(false);

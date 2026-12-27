@@ -86,6 +86,27 @@ describe('replaceImagesInToolResult', () => {
     expect(chatMock).toHaveBeenCalledTimes(1);
   });
 
+  it('cancels a tool image offload without returning a failed description', async () => {
+    const controller = new AbortController();
+    chatMock.mockImplementationOnce(async () => {
+      controller.abort();
+      throw controller.signal.reason;
+    });
+    await expect(replaceImagesInToolResult(
+      { __images: [sampleImage] }, settings(), 'primary-model', 'primary', controller.signal,
+    )).rejects.toMatchObject({ name: 'AbortError' });
+    expect(chatMock.mock.calls[0][1]).toBe(controller.signal);
+  });
+
+  it('never starts offload for already-cancelled tools', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(replaceImagesInToolResult(
+      { __images: [sampleImage] }, settings(), 'primary-model', 'primary', controller.signal,
+    )).rejects.toMatchObject({ name: 'AbortError' });
+    expect(chatMock).not.toHaveBeenCalled();
+  });
+
   it('drops __images without calling fast when fast vision is unavailable', async () => {
     const next = await replaceImagesInToolResult(
       { path: 'shot.png', __images: [sampleImage] },

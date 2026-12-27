@@ -10,6 +10,8 @@ import type {
   MainToAgentWorkerMessage,
 } from './agentWorkerProtocol';
 import { SESSION_BOOTSTRAP_MESSAGE_ID } from '../utils/contextSurface';
+import { renderContextCheckpointContent } from '../utils/contextCompaction';
+import { coreMessagesToContextMessages } from './compactionHandler';
 import { createDefaultMcpSettings } from '../utils/mcpTypes';
 import * as memoryCurator from '../utils/memoryCuratorRunner';
 import { DEFAULT_SETTINGS } from '../store/internals/defaults';
@@ -513,6 +515,23 @@ describe('harness run frame assembly', () => {
     expect(chat.payload.messages.map((m) => m.id)).toEqual([SESSION_BOOTSTRAP_MESSAGE_ID, 'u0', 'a0']);
   });
 
+  it('restores a legacy session without treating an uncommitted worker summary as active', () => {
+    const harness = createHarness();
+    harness.init({ ...BASE_INIT, mode: 'agent' });
+    const worker = checkpointRow('pending', 'tail');
+    harness.run({
+      requestId: 'r1', sessionId: 'named', prompt: 'follow up', captureTranscript: true,
+      history: [
+        { id: 'u1', role: 'user', content: 'Preserve me', timestamp: 1 },
+        { ...worker, contextCheckpoint: { ...worker.contextCheckpoint, compactionId: 'incomplete' } },
+        { id: 'tail', role: 'user', content: 'Retained question', timestamp: 12 },
+      ],
+    });
+    const chat = harness.toLoop.find(frame => frame.type === 'chat');
+    if (chat?.type !== 'chat') throw new Error('missing chat');
+    expect(chat.payload.messages.map(m => m.id)).toEqual([SESSION_BOOTSTRAP_MESSAGE_ID, 'u1', 'tail']);
+  });
+
   it('projects a stored checkpoint and only the committed model row IDs', () => {
     const checkpoint = checkpointRow('checkpoint', 'tail-user');
     const raw = [
@@ -522,12 +541,12 @@ describe('harness run frame assembly', () => {
       { id: 'unmounted', role: 'assistant', content: 'Archive-only assistant message', timestamp: 11 },
       { id: 'tail-user', role: 'user', content: 'Retained question', timestamp: 12 },
     ];
-    const run = (ids?: string[]) => {
+    const run = (ids?: string[], requestContext?: 'off') => {
       const harness = createHarness();
       harness.init({ ...BASE_INIT, mode: 'agent' });
       harness.run({
         requestId: 'r1', sessionId: 'named', prompt: 'follow up', captureTranscript: true,
-        history: raw, contextMessageIds: ids,
+        history: raw, contextMessageIds: ids, requestContext,
       });
       const chat = harness.toLoop.find((frame) => frame.type === 'chat');
       if (chat?.type !== 'chat') throw new Error('missing chat');
@@ -535,12 +554,73 @@ describe('harness run frame assembly', () => {
     };
     const projected = run(['checkpoint', 'tail-user']);
     expect(projected.captureTranscript).toBe(true);
+    expect(projected.requestContext).toBeUndefined();
+    expect(run(['checkpoint', 'tail-user'], 'off').requestContext).toBe('off');
     expect(projected.messages.map((message) => message.id)).toEqual([SESSION_BOOTSTRAP_MESSAGE_ID, 'checkpoint', 'tail-user']);
     expect(projected.messages[1]).toMatchObject({
       role: 'user', content: checkpoint.contextCheckpoint.renderedContent, metadata: { contextCheckpoint: true },
     });
     expect(run().messages.map((message) => message.id)).toEqual([SESSION_BOOTSTRAP_MESSAGE_ID, 'checkpoint', 'tail-user']);
     expect(raw[2]).toBe(checkpoint);
+  });
+
+  it.each([undefined, 0])('restores a desktop fold and CLI tool pair with task offset %s', taskLineStart => {
+    const cp = checkpointRow('checkpoint', 'a1');
+    const summary = '[Current task] Q: keep notes\n- [Step 1] list';
+    const renderedContent = renderContextCheckpointContent(summary, 'en');
+    const checkpoint = { ...cp, contextCheckpoint: {
+      ...cp.contextCheckpoint, summary, renderedContent, taskLineStart,
+    } };
+    const harness = createHarness();
+    harness.init({ ...BASE_INIT, mode: 'agent' });
+    harness.run({
+      sessionId: 'named', requestId: 'restart', prompt: 'next', captureTranscript: true,
+      contextMessageIds: ['checkpoint', 'a1', 'read-result'],
+      history: [
+        { id: 'folded', role: 'user', content: 'keep notes', timestamp: 1 },
+        checkpoint,
+        { id: 'a1', role: 'assistant', content: '', timestamp: 11,
+          toolCalls: [{ id: 'read', name: 'read', arguments: { path: 'test.md' } }] },
+        { id: 'read-result', role: 'tool', content: 'original text', timestamp: 12,
+          toolResult: { toolCallId: 'read', result: 'original text', success: true } },
+      ],
+    });
+    const chat = harness.toLoop.find(frame => frame.type === 'chat');
+    if (chat?.type !== 'chat') throw new Error('missing chat');
+    const log = chat.payload.messages.slice(1);
+    expect(log.map(row => row.role)).toEqual(['user', 'assistant', 'tool']);
+    expect(log[0].content).toBe(renderedContent);
+    expect(log[0].metadata?.taskLineStart).toBe(taskLineStart);
+    const desktop = coreMessagesToContextMessages(log);
+    expect(desktop[0].contextCheckpoint?.summary).toBe(summary);
+    expect(desktop[0].contextCheckpoint?.taskLineStart).toBe(taskLineStart);
+    expect(desktop[1].toolInvocations?.[0].contextContent).toBe('original text');
+  });
+
+  it.each([false, true])('keeps desktop execution evidence when restoring a named session (surface %s)', withSurface => {
+    const harness = createHarness();
+    harness.init({ ...BASE_INIT, mode: 'agent' });
+    const evidence = {
+      id: 'evidence', role: 'assistant', content: 'npm test passed', timestamp: 2,
+      synthetic: true, hidden: true, carryForwardInContext: true,
+    };
+    const history = [
+      { id: 'user', role: 'user', content: 'Run tests', timestamp: 1 },
+      evidence,
+      { ...evidence, id: 'notice', carryForwardInContext: false },
+      { ...evidence, id: 'internal', role: 'user', hidden: false },
+      { id: 'private', role: 'user', content: 'hidden', timestamp: 4, hidden: true },
+    ];
+    harness.run({
+      requestId: 'r1', sessionId: 'named', prompt: 'follow up', captureTranscript: true, history,
+      contextMessageIds: withSurface ? ['user', 'evidence'] : undefined,
+    });
+    const chat = harness.toLoop.find(frame => frame.type === 'chat');
+    if (chat?.type !== 'chat') throw new Error('missing chat');
+    expect(chat.payload.messages.map(m => m.id)).toEqual([SESSION_BOOTSTRAP_MESSAGE_ID, 'user', 'evidence']);
+    expect(chat.payload.messages[2]).toMatchObject({
+      role: 'assistant', content: 'npm test passed', metadata: { uiInjected: true },
+    });
   });
 
   it('archives raw roleplay and tool appends even if the active epoch folds them away', () => {
@@ -587,6 +667,7 @@ describe('harness run frame assembly', () => {
     expect(result.archiveMessages).toEqual([
       { ...archiveMessages[0], projectMemoryScope: 'roleplay' }, ...archiveMessages.slice(1),
     ]);
+    expect(result.fullMessages?.find(m => m.id === toolImage.id)?.images?.[0].data).toBe('');
     expect(result.contextMessageIds).toEqual(['checkpoint', retainedAssistant.id, retainedTool.id, toolImage.id, answer.id]);
 
     const reopened = createHarness();
@@ -602,6 +683,30 @@ describe('harness run frame assembly', () => {
     ]);
     expect(chat.payload.messages[0]?.content).not.toContain('PROJECT_MEMORY');
     expect(chat.payload.messages[3]).toEqual(retainedTool);
+    expect(chat.payload.messages[4]?.images?.[0].data).toBe('');
+    expect(result.archiveMessages.find(m => m.id === toolImage.id)?.images?.[0].data).toBe('synthetic');
+  });
+
+  it.each(['answered', 'pending', 'legacy'])('preserves raw images in a named session (%s)', state => {
+    const harness = createHarness();
+    harness.init({ ...BASE_INIT, mode: 'agent' });
+    harness.run({ requestId: 'r1', sessionId: 'named', prompt: 'Inspect', captureTranscript: true });
+    const image = {
+      id: 'img', role: 'user' as const, content: '[Image from tool read_image]', timestamp: 3,
+      images: [{ mediaType: 'image/png', data: 'PIC_FIXTURE' }], metadata: { toolImage: true },
+    };
+    const answer = { id: 'answer', role: 'assistant' as const, content: 'Done', timestamp: 4 };
+    const rows = state === 'pending' ? [image] : [image, answer];
+    const [result] = harness.mediator.handleOutgoing({
+      type: 'result', requestId: 'r1', response: { role: 'assistant', content: 'Done' },
+      deltaMessages: rows, logLength: rows.length,
+      ...(state !== 'legacy' ? { archiveMessages: rows } : {}),
+    } as Extract<AgentWorkerToMainMessage, { type: 'result' }>);
+    if (result?.type !== 'result') throw new Error('missing result');
+    expect(result.deltaMessages[0]?.images?.[0].data).toBe(state === 'answered' ? '' : 'PIC_FIXTURE');
+    expect(image.images[0].data).toBe('PIC_FIXTURE');
+    if (state !== 'legacy') expect(result.archiveMessages).toEqual(rows);
+    if (state === 'answered') expect(JSON.stringify(result).split('PIC_FIXTURE')).toHaveLength(2);
   });
 
   it.each([true, false])('distinguishes legacy tool images from matching user text (has image: %s)', (hasImage) => {
@@ -698,13 +803,69 @@ describe('UI-bound headless policies', () => {
     const harness = createHarness();
     harness.init({ ...BASE_INIT, mode: 'agent' });
     harness.run({ requestId: 'r1', sessionId: 's1', prompt: 'p' });
-    for (const name of ['app_list', 'app_render', 'browser', 'workspace_project_graph', 'mcp__srv__tool']) {
+    const names = ['app_list', 'app_render', 'browser', 'graph', 'task', 'workspace_project_graph',
+      'workspace_project_diagnostics', 'mcp__srv__tool'];
+    for (const name of names) {
       const routed = harness.mediator.handleOutgoing(toolRequest({ toolName: name }));
       expect(routed).toEqual([]);
     }
     const events = harness.emitted.filter((m) => m.type === 'harness-event' && m.name === 'tool.unsupported');
-    expect(events.length).toBe(5);
+    expect(events).toHaveLength(names.length);
     expect(String(lastToolResponse(harness).error)).toContain('uiBoundUnsupported');
+  });
+
+  it.each(['ask', 'plan', 'agent'] as const)('%s routes only LSP diagnostics to Rust', (mode) => {
+    const harness = createHarness();
+    harness.init({ ...BASE_INIT, mode });
+    harness.run({ requestId: 'r1', sessionId: 's1', prompt: 'p' });
+    const chat = harness.toLoop.find((item) => item.type === 'chat');
+    if (chat?.type !== 'chat') throw new Error('no chat frame');
+    const definition = chat.payload.toolDefinitions.find((tool) => tool.name === 'diagnostics');
+    expect(Object.keys(definition!.parameters.properties)).toEqual(['relativePath']);
+    for (const args of [{}, { relativePath: 'a.ts' }, { project: false, relativePath: 'a.ts' }]) {
+      const request = toolRequest({ toolName: 'diagnostics', arguments: args });
+      expect(harness.mediator.handleOutgoing(request)).toEqual([request]);
+    }
+    const project = toolRequest({ toolName: 'diagnostics', arguments: { project: true, relativePath: 'a.ts' } });
+    expect(harness.mediator.handleOutgoing(project)).toEqual([]);
+    expect(lastToolResponse(harness)).toMatchObject({
+      toolRequestId: project.toolRequestId, success: false, error: expect.stringContaining('project:true'),
+    });
+    expect(harness.emitted.at(-1)).toMatchObject({
+      name: 'tool.unsupported', requestId: 'r1', sessionId: 's1', payload: { toolName: 'diagnostics' },
+    });
+  });
+
+  it('blocks memory file writes returned to the desktop without delaying ordinary files', () => {
+    const harness = createHarness();
+    harness.init({ ...BASE_INIT, mode: 'agent' });
+    harness.run({ requestId: 'r1', sessionId: 's1', prompt: 'p' });
+    for (const request of [
+      toolRequest({ toolName: 'write', arguments: { relativePath: '.CodePapr/MEMORY.md' } }),
+      toolRequest({ toolName: 'edit', arguments: { path: ' ././.codepapr\\Memory.md ' } }),
+      toolRequest({ toolName: 'patch', arguments: { patches: [{ path: 'a.ts' }, { file_path: '.CodePapr/MEMORY.md' }] } }),
+    ]) {
+      expect(harness.mediator.handleOutgoing(request)).toEqual([]);
+      expect(lastToolResponse(harness)).toMatchObject({ success: false, error: expect.stringContaining('MEMORY.md') });
+      expect(harness.emitted.at(-1)).toMatchObject({ name: 'tool.blocked', payload: { toolName: request.toolName } });
+    }
+    const read = toolRequest({ toolName: 'read', arguments: { relativePath: '.CodePapr/MEMORY.md' } });
+    const patch = toolRequest({ toolName: 'patch', arguments: { patches: [{ relativePath: 'docs/MEMORY.md' }] } });
+    for (const request of [read, patch]) expect(harness.mediator.handleOutgoing(request)).toEqual([request]);
+  });
+
+  it('reports a hidden tool rejected before IPC without duplicating dispatched failures', () => {
+    const harness = createHarness();
+    harness.init({ ...BASE_INIT, mode: 'agent' });
+    harness.run({ requestId: 'r1', sessionId: 's1', prompt: 'p' });
+    const event = { type: 'tool-call-end', toolCallId: 't1', toolName: 'graph', success: false } as const;
+    const stream = { type: 'stream', requestId: 'r1', event } as const;
+    expect(harness.mediator.handleOutgoing(stream)).toEqual([stream]);
+    expect(harness.emitted.at(-1)).toMatchObject({ name: 'tool.unsupported', payload: { toolName: 'graph' } });
+    harness.mediator.handleOutgoing({ ...stream, event: { ...event, toolCallId: 't2', arguments: {} } });
+    harness.mediator.handleOutgoing({ ...stream, event: { ...event, toolCallId: 't3', durationMs: 1 } });
+    harness.mediator.handleOutgoing({ ...stream, event: { ...event, toolCallId: 't4', toolName: 'read' } });
+    expect(harness.emitted.filter((m) => m.type === 'harness-event')).toHaveLength(1);
   });
 
   it('ask mode blocks mutating git actions at execution time (desktop FilteringToolRegistry semantics)', () => {

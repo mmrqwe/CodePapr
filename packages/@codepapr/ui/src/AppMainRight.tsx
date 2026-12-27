@@ -1,7 +1,9 @@
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useRef } from 'react';
 import { SplitPane } from './components/SplitPane';
+import { RecoveryNotice } from './components/RecoveryNotice';
 import { ChatPanel } from './components/ChatPanel';
 import { CodingWorkbench } from './components/CodingWorkbench';
+import { usePreviewTab } from './components/usePreviewTab';
 import { AgentOpsPanel } from './components/AgentOpsPanel';
 import { setPluginDockSlot } from './papr/pluginDockSlot';
 import type { AppMainProps } from './appMainProps';
@@ -11,18 +13,21 @@ const CodePreviewPanel = lazy(() =>
 );
 
 export function AppMainRight(p: AppMainProps) {
+  const sessionTab = useRef<HTMLButtonElement>(null);
   const {
     workspacePath, settings, t, selectedPath, selectedGitFile, handleSelectPath,
-    setShowProjectSwitcher, setShowProjectConfig, projectGraphLoading,
+    setShowProjectSwitcher, setShowProjectConfig,
     workbenchHidden, dockedPluginId, setShowSettings, setShowCharacters, setShowStats,
     setShowAbout, handleNavigateToLocation, activeMainTab, selectedFileName,
     handleCloseCodeTab, selectedDiagnosticLocation, setActiveMainTab, setWorkbenchHidden,
     browserEngine, openBrowserPanel,
   } = p;
+  const previewTab = usePreviewTab(workspacePath, selectedPath, selectedGitFile, selectedDiagnosticLocation);
   return (
           <div className="h-full min-h-0">
             <SplitPane
               direction="horizontal"
+              separatorLabel={t.resizeWorkbench}
               defaultRatio={0.68}
               minFirstSize={380}
               minSecondSize={280}
@@ -43,6 +48,8 @@ export function AppMainRight(p: AppMainProps) {
                     <div className="flex items-center gap-2 overflow-x-auto">
                       <button
                         type="button"
+                        ref={sessionTab}
+                        aria-pressed={activeMainTab === 'chat'}
                         onClick={() => setActiveMainTab('chat')}
                         title={t.sessionTabTip}
                         className={`flex-shrink-0 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
@@ -63,6 +70,7 @@ export function AppMainRight(p: AppMainProps) {
                         >
                           <button
                             type="button"
+                            aria-pressed={activeMainTab === 'code'}
                             onClick={() => setActiveMainTab('code')}
                             title={t.codePreviewTabTip}
                             className={`min-w-0 truncate text-left text-xs font-medium transition-colors ${
@@ -75,7 +83,11 @@ export function AppMainRight(p: AppMainProps) {
                           </button>
                           <button
                             type="button"
-                            onClick={handleCloseCodeTab}
+                            onClick={() => {
+                              sessionTab.current?.focus();
+                              handleCloseCodeTab();
+                            }}
+                            aria-label={t.closeCodeTabTip}
                             className="flex-shrink-0 text-sm leading-none text-fg-muted transition-colors hover:text-fg"
                             title={t.closeCodeTabTip}
                           >
@@ -85,24 +97,32 @@ export function AppMainRight(p: AppMainProps) {
                       )}
                     </div>
                   </div>
+                  <RecoveryNotice lang={settings.lang ?? 'zh-CN'} />
                   <div className="min-h-0 flex-1">
                     {activeMainTab === 'code' && selectedPath ? (
                       <Suspense fallback={null}>
                         <CodePreviewPanel
-                          workspacePath={workspacePath}
-                          selectedPath={selectedPath}
-                          selectedGitFile={selectedGitFile}
-                          selectedLocation={selectedDiagnosticLocation}
+                          {...previewTab}
                           onNavigateToLocation={handleNavigateToLocation}
                           lang={settings.lang}
                         />
                       </Suspense>
+                    ) : p.loadingFirstProject ? (
+                      <div className="flex h-full flex-col items-center justify-center gap-3 text-sm">
+                        <p role="status" className="text-fg-muted">{t.loadingProject}</p>
+                        <button
+                          type="button"
+                          className="rounded-lg px-3 py-1.5 text-accent-text hover:bg-accent-soft"
+                          onClick={() => setShowProjectSwitcher(true)}
+                        >
+                          {t.switchProject}
+                        </button>
+                      </div>
                     ) : (
                       <ChatPanel
                         onOpenWorkspacePath={handleSelectPath}
                         onOpenProjectSwitcher={() => setShowProjectSwitcher(true)}
                         onOpenProjectConfig={() => setShowProjectConfig(true)}
-                        deferMessages={projectGraphLoading && !!workspacePath}
                       />
                     )}
                   </div>
@@ -131,7 +151,7 @@ export function AppMainRight(p: AppMainProps) {
                       </button>
                     </div>
                   ) : (
-                   <div className="flex items-center justify-end gap-2 border-b border-line px-4 min-h-[60px]">
+                   <div className="workbench-header flex items-center justify-end gap-2 border-b border-line px-4">
                     <div className="flex items-center gap-2">
                       {browserEngine === 'embedded' && workspacePath && (
                         <button

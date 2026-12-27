@@ -34,6 +34,28 @@ describe('toWorkerAgentSettings: fast profile 凭据映射', () => {
 });
 
 describe('toWorkerAgentSettings: mentor profile 凭据映射', () => {
+  it('drops the previous mentor headers when clearing or switching the selected profile', () => {
+    const base = normalizeSettings({});
+    const [first, second] = base.modelProfiles;
+    const settings = normalizeSettings({
+      modelProfiles: [
+        { ...first, baseURL: 'https://old.invalid', extraHeaders: { 'X-Old': 'fixture' } },
+        { ...second, baseURL: 'https://new.invalid' },
+      ],
+      mentorProfileId: first.id,
+    });
+    const switched = normalizeSettings({ ...settings, mentorProfileId: second.id });
+    expect(toWorkerAgentSettings(switched).mentorBaseURL).toBe('https://new.invalid');
+    expect(toWorkerAgentSettings(switched).mentorExtraHeaders).toBeUndefined();
+    const restored = normalizeSettings({ ...switched, mentorProfileId: first.id });
+    expect(toWorkerAgentSettings(restored).mentorExtraHeaders).toEqual({ 'X-Old': 'fixture' });
+    const cleared = normalizeSettings({
+      ...restored, modelProfiles: restored.modelProfiles.map(profile => ({ ...profile, extraHeaders: {} })),
+    });
+    expect(toWorkerAgentSettings(cleared).mentorExtraHeaders).toBeUndefined();
+    expect(toWorkerAgentSettings(cleared).extraHeaders).toBeUndefined();
+  });
+
   it('导师槽位为 deepseek profile 时，apiMode/端点/密钥/附加头随槽位下发', () => {
     const base = normalizeSettings({});
     const mentor = base.modelProfiles.find((p) => p.id === 'profile-custom')!;

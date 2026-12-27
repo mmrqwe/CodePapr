@@ -5,8 +5,7 @@ import type { Settings } from './store/agentStore';
 import { getTranslation } from './utils/i18n';
 
 export type AppMainProps = {
-  projectGraphLoading: boolean;
-  projectGraphPhase: null | { phase: string; current: number; total: number };
+  loadingFirstProject: boolean;
   workspacePath: string;
   t: ReturnType<typeof getTranslation>;
   openedAppId: string | null;
@@ -43,8 +42,7 @@ export type AppMainProps = {
   setShowSkillMarket: (v: boolean) => void;
   showSkillMarket: boolean;
   showCodeReview: ReviewScope | null;
-  settingsLoaded: boolean;
-  onboardingDismissed: boolean;
+  showOnboarding: boolean;
   setOnboardingDismissed: (v: boolean) => void;
   nativeLayerBlocked: boolean;
   activePreviewSession: { workspacePath: string } | null;

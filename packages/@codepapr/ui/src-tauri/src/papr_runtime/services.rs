@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use base64::Engine;
 use serde::Serialize;
 
+use crate::app_market_install::AppData;
 use crate::papr_runtime::permission;
 use codepapr_core::shared::{canonical_workspace, parse_browser_url};
 use codepapr_core::web::client::build_papr_http_client;
@@ -128,6 +129,11 @@ pub struct PaprHttpResult {
 }
 
 fn app_data_dir(workspace_path: &str, app_id: &str) -> Result<PathBuf, String> {
+    // 已打开项目时，保留 papr.fs 既有的项目私有数据。仅独立运行时使用
+    // 全局应用目录，失效的项目路径仍然返回错误，不回退到其他位置。
+    if workspace_path.is_empty() || workspace_path == "__global__" {
+        return Ok(codepapr_core::db::global_apps_dir()?.join(app_id).join("data"));
+    }
     let workspace = canonical_workspace(workspace_path)?;
     Ok(workspace
         .join(".CodePapr")
@@ -413,6 +419,8 @@ pub fn papr_fs_read(
     max_bytes: Option<usize>,
     encoding: Option<String>,
 ) -> Result<String, String> {
+    let data = AppData::for_id(&app_id);
+    let _access = data.access()?;
     let manifest = crate::papr_runtime::manifest::get_manifest(&app_id)?;
     permission::check_permission(&manifest, &app_id, "fs:read")?;
 
@@ -483,6 +491,8 @@ pub fn papr_fs_write(
     content: String,
     encoding: Option<String>,
 ) -> Result<(), String> {
+    let data = AppData::for_id(&app_id);
+    let _access = data.access()?;
     let manifest = crate::papr_runtime::manifest::get_manifest(&app_id)?;
     permission::check_permission(&manifest, &app_id, "fs:write")?;
 
@@ -551,6 +561,8 @@ pub fn papr_fs_list(
     app_id: String,
     path: Option<String>,
 ) -> Result<Vec<PaprFsEntry>, String> {
+    let data = AppData::for_id(&app_id);
+    let _access = data.access()?;
     let manifest = crate::papr_runtime::manifest::get_manifest(&app_id)?;
     permission::check_permission(&manifest, &app_id, "fs:read")?;
 
@@ -592,6 +604,8 @@ pub fn papr_fs_delete(
     app_id: String,
     path: String,
 ) -> Result<(), String> {
+    let data = AppData::for_id(&app_id);
+    let _access = data.access()?;
     let manifest = crate::papr_runtime::manifest::get_manifest(&app_id)?;
     permission::check_permission(&manifest, &app_id, "fs:write")?;
 
@@ -618,6 +632,8 @@ pub fn papr_fs_delete(
 
 #[tauri::command]
 pub fn papr_fs_exists(app_id: String, path: String) -> Result<bool, String> {
+    let data = AppData::for_id(&app_id);
+    let _access = data.access()?;
     let manifest = crate::papr_runtime::manifest::get_manifest(&app_id)?;
     permission::check_permission(&manifest, &app_id, "fs:read")?;
 
@@ -636,100 +652,46 @@ pub fn papr_fs_exists(app_id: String, path: String) -> Result<bool, String> {
 // ── App lifecycle ────────────────────────────────────────────────────
 
 #[tauri::command]
-pub fn papr_delete_app(app_id: String) -> Result<(), String> {
-    let ctx = crate::papr_runtime::app_context::get(&app_id)?;
-
-    if let Ok(manifest) = crate::papr_runtime::manifest::get_manifest(&app_id) {
-        if let Some(port) = manifest.port {
-            let _ = stop_app_backend_processes(&ctx.workspace_path, port);
-        }
-    }
-
-    let app_dir = codepapr_core::db::resolve_app_dir(&ctx.workspace_path, &app_id)?;
-
-    if app_dir.exists() {
-        fs::remove_dir_all(&app_dir)
-            .map_err(|err| format!("删除 app 目录失败: {err}"))?;
-    }
-
-    // papr.db 数据（db.sqlite）位于 app 目录内，随目录一并删除，无需单独清理。
-
-    crate::papr_runtime::app_context::unregister(&app_id);
-    crate::papr_runtime::manifest::clear_manifest(&app_id);
-
-    Ok(())
+pub async fn papr_delete_app(app_id: String) -> Result<(), String> {
+    codepapr_core::shared::run_blocking_workspace_task(move || delete_app(app_id)).await
 }
 
-pub(crate) fn stop_app_backend_processes(workspace_path: &str, port: u16) -> Result<usize, String> {
-    let target_url = format!("http://localhost:{}/", port);
-    let target_url_no_slash = format!("http://localhost:{}", port);
+fn delete_app(app_id: String) -> Result<(), String> {
+    // Pin the selected copy outside the swap window, then release the read
+    // guard before the uninstall needs exclusive access to the same app.
+    let app_dir = {
+        let data = AppData::for_id(&app_id);
+        let _access = data.access()?;
+        let ctx = crate::papr_runtime::app_context::get(&app_id)?;
+        codepapr_core::db::resolve_app_dir(&ctx.workspace_path, &app_id)?
+    };
+    crate::app_market_install::remove_installation(&app_id, &app_dir, true)
+}
 
-    if let Ok(list) = crate::host::call_blocking(
-        "shell/listBackground",
-        serde_json::json!({ "workspacePath": workspace_path }),
-    ) {
-        let mut stopped = 0usize;
-        if let Some(arr) = list.as_array() {
-            for proc in arr {
-                let pid = proc.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                let url = proc.get("previewUrl").and_then(|v| v.as_str()).unwrap_or("");
-                if pid > 0 && (url == target_url || url == target_url_no_slash) {
-                    let _ = crate::host::call_blocking(
-                        "shell/stopBackground",
-                        serde_json::json!({ "pid": pid, "source": "papr-delete-app" }),
-                    );
-                    stopped += 1;
-                }
-            }
-        }
-        if stopped > 0 {
-            return Ok(stopped);
-        }
+pub(crate) fn stop_app_backend_processes(
+    app_dir: &std::path::Path,
+    workspace: Option<&str>,
+) -> Result<usize, String> {
+    // Unit tests own their local registry. Native tests and the app use the host.
+    #[cfg(test)]
+    if !crate::host::started() {
+        use codepapr_core::shell::background;
+        return match workspace {
+            Some(ws) => background::stop_workspace_app_background_processes(app_dir, ws),
+            None => background::stop_app_background_processes(app_dir),
+        };
     }
-
-    codepapr_core::shell::background::with_background_processes(|processes| {
-        let target_pids: Vec<u32> = processes
-            .iter()
-            .filter(|(_, p)| p.workspace_path == workspace_path)
-            .filter(|(_, p)| {
-                if let Some(url) = &p.preview_url {
-                    url == &target_url || url == &target_url_no_slash
-                } else {
-                    false
-                }
-            })
-            .map(|(pid, _)| *pid)
-            .collect();
-
-        let removed: Vec<codepapr_core::shell::types::ManagedBackgroundProcess> = target_pids
-            .into_iter()
-            .filter_map(|pid| processes.remove(&pid))
-            .collect();
-        Ok(removed)
-    })
-    // 锁外击杀：kill + 有界等待（最多 3s+）不得持有全局注册表锁，
-    // 否则慢退出进程会阻塞所有后台进程操作。
-    // 进程树击杀（而非只杀直接子进程）保证 shell 包装器派生的工作进程
-    // 不会变孤儿继续占端口。
-    .map(|removed| {
-        let mut stopped = 0usize;
-        for mut process in removed {
-            let still_running = match process.child.try_wait() {
-                Ok(Some(_)) => false,
-                Ok(None) => true,
-                Err(_) => true,
-            };
-            if still_running {
-                let _ = codepapr_core::shell::process_tree::kill_process_tree(&mut process.child);
-                codepapr_core::shell::process_tree::wait_for_child_exit(
-                    &mut process.child,
-                    codepapr_core::shared::child_reap_timeout(),
-                );
-                stopped += 1;
-            }
-        }
-        stopped
-    })
+    // An older host must reject a scoped request, never treat it as stop-all.
+    let (method, params) = match workspace {
+        Some(ws) => (
+            "shell/stopWorkspaceAppBackground",
+            serde_json::json!({ "appDir": app_dir, "workspacePath": ws }),
+        ),
+        None => ("shell/stopAppBackground", serde_json::json!({ "appDir": app_dir })),
+    };
+    let result = crate::host::call_blocking(method, params)?;
+    result["stopped"].as_u64().map(|count| count as usize)
+        .ok_or_else(|| "宿主未返回停止应用的结果".to_string())
 }
 
 // ── Tests ────────────────────────────────────────────────────────────
@@ -822,13 +784,14 @@ mod tests {
                     command: "sh".to_string(),
                     args: vec![],
                     workspace_path: ws.workspace_arg(),
+                    app_dir: Some(ws.path.canonicalize().unwrap()),
                     started_at: 0,
                     preview_url: Some(format!("http://localhost:{port}/")),
                     log_tail: Arc::new(Mutex::new(VecDeque::new())),
                 },
             );
 
-        let stopped = stop_app_backend_processes(&ws.workspace_arg(), port)
+        let stopped = stop_app_backend_processes(&ws.path, None)
             .expect("stop should succeed");
         assert_eq!(stopped, 1);
 
@@ -1031,50 +994,40 @@ mod tests {
     }
 
     #[test]
-    fn fs_write_requires_local_write_axis() {
+    fn standalone_apps_have_global_files_and_keep_existing_workspace_files_separate() {
+        let app = "app-data-scope";
+        let global = codepapr_core::db::global_apps_dir().unwrap().join(app).join("data");
+        assert_eq!(app_data_dir("", app).unwrap(), global);
+        assert_eq!(app_data_dir("__global__", app).unwrap(), global);
+
+        let ws = TestWorkspace::new("app-data-scope");
+        let project = canonical_workspace(&ws.workspace_arg()).unwrap();
+        let private = project.join(".CodePapr/apps").join(app).join("data");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("notes"), "local").unwrap();
+        assert_eq!(app_data_dir(&ws.workspace_arg(), app).unwrap(), private);
+        assert_eq!(fs::read_to_string(private.join("notes")).unwrap(), "local");
+        assert!(app_data_dir(&project.join("gone").to_string_lossy(), app).is_err());
+    }
+
+    #[test]
+    fn app_data_requires_a_loaded_manifest_but_not_workspace_write_access() {
         let ws = TestWorkspace::new("papr-fs-perm");
-        crate::papr_runtime::app_context::register("noperm-app", &ws.workspace_arg());
+        let app_id = "noperm-app";
+        register_test_app(&ws.workspace_arg(), app_id, &[]);
+        let mut manifest = manifest::get_manifest(app_id).unwrap();
+        manifest::clear_manifest(app_id);
+        let write = || papr_fs_write(app_id.into(), "f.txt".into(), "data".into(), None);
+        assert!(write().unwrap_err().contains("manifest not loaded"));
 
-        let m = manifest::PaprManifest {
-            spec: "papr/0.1".into(),
-            name: "NoPerm".into(),
-            version: None,
-            entry: None,
-            icon: None,
-            kind: None,
-            surface: None,
-            lifecycle: None,
-            permissions: Some(vec!["storage:read".to_string()]),
-            agents: None,
-            command: None,
-            args: None,
-            port: None,
-            level: None,
-            local: None,
-            network: None,
-            inbox: None,
-        };
-
-        // 两轴模型（#48）：local 轴未声明 → 默认 none，papr.fs 写被拒绝
-        // （旧实现 storage/fs 无条件放行，local 轴完全不参与）。
-        let result = papr_fs_write("noperm-app".into(), "f.txt".into(), "data".into(), None);
-        assert!(
-            result.is_err(),
-            "local=none 的 app 不得写入 papr.fs: {result:?}"
-        );
-
-        // 声明 local=write 后写入放行
-        let m2 = manifest::PaprManifest {
-            local: Some(PaprLocalAccess::Write),
-            ..m.clone()
-        };
-        manifest::store_manifest("noperm-app", m);
-        manifest::store_manifest("noperm-app", m2);
-        let result = papr_fs_write("noperm-app".into(), "f.txt".into(), "data".into(), None);
-        assert!(result.is_ok(), "local=write 应允许 papr.fs 写入: {result:?}");
-
-        crate::papr_runtime::app_context::unregister("noperm-app");
-        manifest::clear_manifest("noperm-app");
+        // 与前端 accessAllows 保持一致，papr.fs 仅访问 app 自有目录。
+        manifest.local = Some(PaprLocalAccess::None);
+        manifest.permissions = None;
+        manifest::store_manifest(app_id, manifest);
+        write().unwrap();
+        let text = papr_fs_read(app_id.into(), "f.txt".into(), None, None).unwrap();
+        assert_eq!(text, "data");
+        unregister_test_app(app_id);
     }
 
     #[test]
@@ -1090,7 +1043,7 @@ mod tests {
         codepapr_core::db::papr_storage_set(&ws.workspace_arg(), "del-app", "k", "v").unwrap();
         assert!(app_dir.join("db.sqlite").exists());
 
-        papr_delete_app("del-app".into()).unwrap();
+        delete_app("del-app".into()).unwrap();
 
         // app 目录连同其中的 db.sqlite 一起被删除
         assert!(!app_dir.exists());

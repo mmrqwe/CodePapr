@@ -718,6 +718,7 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation",
  "objc2-web-kit",
+ "percent-encoding",
  "png 0.17.16",
  "rand 0.8.6",
  "regex",
@@ -733,7 +734,6 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-http",
  "tauri-plugin-prevent-default",
- "tauri-plugin-stronghold",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
@@ -754,6 +754,7 @@ dependencies = [
  "codepapr-core",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -819,10 +820,10 @@ version = "0.1.3"
 dependencies = [
  "clap",
  "codepapr-core",
- "hex",
+ "rand 0.8.6",
+ "rusqlite",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
 ]
 
@@ -6149,27 +6150,6 @@ dependencies = [
  "strum",
  "tauri",
  "thiserror 2.0.18",
-]
-
-[[package]]
-name = "tauri-plugin-stronghold"
-version = "2.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6307f47fcf548531743f6f12dbde075014bd8a22c5f8c14201e571de52cbd057"
-dependencies = [
- "hex",
- "iota-crypto",
- "iota_stronghold",
- "log",
- "rand_chacha 0.9.0",
- "rand_core 0.9.5",
- "rust-argon2 2.1.0",
- "serde",
- "serde_json",
- "tauri",
- "tauri-plugin",
- "thiserror 2.0.18",
- "zeroize",
 ]
 
 [[package]]

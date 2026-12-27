@@ -28,6 +28,11 @@ export interface GitDiffMetrics {
   files: number;
 }
 
+export type GitFileDiffSummary = GitDiffSummary & {
+  // Older hosts omit counts. Null means the host couldn't measure this file.
+  lineCounts?: Pick<GitDiffMetrics, 'additions' | 'deletions'> | null;
+};
+
 export type GitDisplayStatusKind =
   | 'added'
   | 'modified'
@@ -135,28 +140,22 @@ export function listAllChangedGitFiles(files: readonly GitStatusFile[]): GitStat
   });
 }
 
-/**
- * 根据"未提交改动"语义返回展示用的 status code：
- * - 未跟踪：'??'
- * - 否则优先用 worktreeStatus（如果有），否则用 indexStatus。
- */
+/** 面板比较 HEAD 与磁盘。索引中的新增、重命名不会因后续修改而消失。 */
 export function gitStatusCodeForChange(file: GitStatusFile): string {
-  if (isUntrackedGitFile(file)) {
-    return '??';
-  }
-  if (file.worktreeStatus && file.worktreeStatus.trim()) {
-    return file.worktreeStatus.trim();
-  }
-  return (file.indexStatus?.trim()) || '??';
+  const index = file.indexStatus?.trim();
+  const worktree = file.worktreeStatus?.trim();
+  // 暂存删除后又在同一路径创建文件，索引视其为未跟踪，但 HEAD 有原文。
+  if (index === 'D' && worktree === '?') return 'M';
+  if (isUntrackedGitFile(file)) return '??';
+  if (worktree === 'D') return 'D';
+  if (index === 'A' || index === 'R') return index;
+  return worktree || index || '??';
 }
 
 /** 与 describeGitFileStatus 类似，但不需要区分模式（统一从"未提交改动"角度判定）。 */
 export function describeGitChange(file: GitStatusFile): GitDisplayStatus {
-  if (isUntrackedGitFile(file)) {
-    return { code: '??', kind: 'untracked' };
-  }
-
   const code = gitStatusCodeForChange(file);
+  if (code === '??') return { code, kind: 'untracked' };
   if (code === 'A') return { code, kind: 'added' };
   if (code === 'D') return { code, kind: 'deleted' };
   if (code === 'R' || Boolean(file.originalPath)) return { code: code || 'R', kind: 'renamed' };
@@ -430,15 +429,7 @@ export function buildGitAddPathsCommandArgs(
 }
 
 export function canOpenGitFileWorkspaceVersion(file: GitStatusFile, mode: GitDiffMode): boolean {
-  if (mode === 'staged') {
-    return file.indexStatus !== 'D';
-  }
-
-  if (file.indexStatus === '?' && file.worktreeStatus === '?') {
-    return true;
-  }
-
-  return file.worktreeStatus !== 'D';
+  return (mode === 'staged' ? file.indexStatus : gitStatusCodeForChange(file)) !== 'D';
 }
 
 export function buildGitDiffContentPlan(selection: GitFileSelection): GitDiffContentPlan {
@@ -465,30 +456,18 @@ export function buildGitDiffContentPlan(selection: GitFileSelection): GitDiffCon
     };
   }
 
-  if (selection.indexStatus === '?' && selection.worktreeStatus === '?') {
-    return {
-      original: { kind: 'empty', path: selection.path },
-      modified: { kind: 'workspace', path: selection.path },
-    };
-  }
-
-  if (selection.worktreeStatus === 'D') {
-    return {
-      original: { kind: 'git', path: basePath, revision: 'HEAD' },
-      modified: { kind: 'empty', path: selection.path },
-    };
-  }
-
-  // 方案 A（去暂存概念）：未提交改动统一展示 HEAD vs 工作区，
-  // 不再区分 INDEX vs WORKTREE 与 HEAD vs INDEX 两种半成品视图。
+  // 两侧独立判断：先暂存新增再删除的文件，HEAD 和磁盘中都不存在。
+  const code = gitStatusCodeForChange(selection);
   return {
-    original: { kind: 'git', path: basePath, revision: 'HEAD' },
-    modified: { kind: 'workspace', path: selection.path },
+    original: code === '??' || selection.indexStatus === 'A'
+      ? { kind: 'empty', path: basePath }
+      : { kind: 'git', path: basePath, revision: 'HEAD' },
+    modified: { kind: code === 'D' ? 'empty' : 'workspace', path: selection.path },
   };
 }
 
 export function buildGitDiffClipboardText(summary: GitDiffSummary): string {
-  const parts = [summary.stat.trim(), summary.diff.trim()].filter(Boolean);
+  const parts = [summary.stat.trim(), summary.diff].filter(part => part.trim());
 
   if (parts.length === 0 && summary.message?.trim()) {
     parts.push(summary.message.trim());
@@ -511,17 +490,20 @@ export function summarizeGitDiff(diff: string): GitDiffMetrics {
   let deletions = 0;
   let hunks = 0;
   let files = 0;
+  let inHunk = false;
 
   for (const line of diff.split('\n')) {
     if (line.startsWith('diff --git ')) {
       files += 1;
+      inHunk = false;
       continue;
     }
     if (line.startsWith('@@')) {
       hunks += 1;
+      inHunk = true;
       continue;
     }
-    if (line.startsWith('+++') || line.startsWith('---')) {
+    if (!inHunk && (line.startsWith('+++') || line.startsWith('---'))) {
       continue;
     }
     if (line.startsWith('+')) {
@@ -541,16 +523,25 @@ export function summarizeGitDiff(diff: string): GitDiffMetrics {
   };
 }
 
+export function fileDiffCounts(summary: GitFileDiffSummary) {
+  if (!summary.available || summary.lineCounts === null) return null;
+  const patch = !summary.truncated && summary.diff ? summarizeGitDiff(summary.diff) : null;
+  const counts = summary.lineCounts ?? patch;
+  return counts ? { additions: counts.additions, deletions: counts.deletions, hunks: patch?.hunks } : null;
+}
+
 export function buildSyntheticUntrackedGitDiff(
   path: string,
   content: string,
-  maxLines: number = 160
-): GitDiffSummary {
+  maxLines: number = 160,
+  incomplete = false,
+): GitFileDiffSummary {
   const normalized = content.replace(/\r\n/g, '\n');
   const lines = normalized.length === 0 ? [] : normalized.split('\n');
+  if (normalized.endsWith('\n')) lines.pop();
   const visibleLines = lines.slice(0, Math.max(1, maxLines));
-  const truncated = lines.length > visibleLines.length;
-  const additions = Math.max(lines.length, 1);
+  const truncated = incomplete || lines.length > visibleLines.length;
+  const additions = lines.length;
   const statBar = `${'+'.repeat(Math.min(additions, 20))}${additions > 20 ? '+' : ''}`;
   const diffLines = [
     `diff --git a/${path} b/${path}`,
@@ -564,8 +555,8 @@ export function buildSyntheticUntrackedGitDiff(
     diffLines.push(...visibleLines.map((line) => `+${line}`));
   }
 
-  if (truncated) {
-    diffLines.push('+...');
+  if (!truncated && lines.length && !normalized.endsWith('\n')) {
+    diffLines.push('\\ No newline at end of file');
   }
 
   return {
@@ -573,7 +564,8 @@ export function buildSyntheticUntrackedGitDiff(
     isRepo: true,
     staged: false,
     pathspecs: [path],
-    stat: `${path} | ${additions} ${statBar}`,
+    stat: incomplete ? '' : `${path} | ${additions} ${statBar}`.trimEnd(),
+    lineCounts: incomplete ? null : { additions, deletions: 0 },
     diff: diffLines.join('\n'),
     truncated,
     ...(lines.length === 0 ? { message: 'Git 未返回 patch；该新文件当前为空。' } : {}),

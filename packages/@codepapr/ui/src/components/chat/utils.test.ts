@@ -7,6 +7,7 @@ import {
   classifyIncomingFile,
   collectDataTransferFiles,
   formatBytesAsMbLabel,
+  imagePreviewFromDataUri,
   inferImageMediaType,
   looksLikeBinaryText,
   partitionIncomingFiles,
@@ -45,6 +46,15 @@ describe('resolveComposerFilters', () => {
     });
   });
 
+  it('leaves escaped mentions, whitespace and partially selected tokens alone', () => {
+    for (const text of ['@@ex', '[@ex\t]', '@ex\u3000', 'a@example.com']) {
+      expect(resolveComposerFilters(text, text.length).atFilter).toBeNull();
+    }
+    expect(resolveComposerFilters('ask @explore', 6).atFilter).toBeNull();
+    expect(resolveComposerFilters('/review', 3).slashFilter).toBeNull();
+    expect(resolveComposerFilters('请@explore', 9).atFilter).toBe('explore');
+  });
+
   it('opens slash filter when not in an @ mention', () => {
     expect(resolveComposerFilters('/rev', 4)).toEqual({
       atFilter: null,
@@ -70,6 +80,9 @@ describe('incoming file classification', () => {
   it('keeps SVG and source files as text', () => {
     expect(classifyIncomingFile({ name: 'icon.svg', type: 'image/svg+xml' })).toBe('text');
     expect(classifyIncomingFile({ name: 'main.ts', type: '' })).toBe('text');
+    expect(classifyIncomingFile({ name: 'main.TS', type: 'video/mp2t' })).toBe('text');
+    expect(classifyIncomingFile({ name: 'lib.rs', type: 'application/octet-stream' })).toBe('text');
+    expect(classifyIncomingFile({ name: 'lossless.dat', type: 'application/octet-stream' })).toBe('binary');
   });
 
   it('partitions a mixed drop', () => {
@@ -82,6 +95,25 @@ describe('incoming file classification', () => {
     expect(result.textFiles.map((f) => f.name)).toEqual(['a.ts']);
     expect(result.binaries).toEqual(['a.pdf']);
     expect(result.unsupportedImages).toEqual(['a.heic']);
+  });
+});
+
+describe('image attachment signatures', () => {
+  it.each([
+    ['\x89PNG\r\n\x1a\n', 'image/png'],
+    ['\xff\xd8\xff\xe0', 'image/jpeg'],
+    ['GIF87a', 'image/gif'],
+    ['GIF89a', 'image/gif'],
+    ['RIFF1234WEBP', 'image/webp'],
+  ])('detects the content type when the browser sent an unknown MIME type (#%#)', (header, mediaType) => {
+    const data = btoa(header);
+    expect(imagePreviewFromDataUri('data:application/octet-stream;base64,' + data))
+      .toMatchObject({ mediaType, data, dataUri: 'data:' + mediaType + ';base64,' + data });
+  });
+
+  it('rejects invalid content, including other RIFF formats with a WebP label', () => {
+    expect(imagePreviewFromDataUri('data:image/png;base64,??')).toBeNull();
+    expect(imagePreviewFromDataUri('data:image/webp;base64,' + btoa('RIFF1234WAVE'))).toBeNull();
   });
 });
 

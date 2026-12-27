@@ -53,9 +53,27 @@ describe('upsertRecentWorkspace', () => {
     expect(result[9].path).toBe('/w8');
   });
 
+  it('combines redundant trailing slashes and pins, but leaves unverified case variants alone', () => {
+    const recent = [entry('/a'), entry('/a/', { pinned: true }), entry('/A')];
+    const result = upsertRecentWorkspace(recent, '/a');
+    expect(result.map(e => e.path)).toEqual(['/a', '/A']);
+    expect(result[0].pinned).toBe(true);
+  });
+
   it('derives the name from the trailing path segment (windows separators)', () => {
     const result = upsertRecentWorkspace([], 'C:\\Users\\me\\proj');
     expect(result[0].name).toBe('proj');
+  });
+
+  it('keeps literal backslashes in POSIX project names', () => {
+    const platform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    try {
+      const result = upsertRecentWorkspace([entry('/data/a/b')], '/data/a\\b');
+      expect(result.map(entry => entry.name)).toEqual(['a\\b', 'b']);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: platform });
+    }
   });
 });
 

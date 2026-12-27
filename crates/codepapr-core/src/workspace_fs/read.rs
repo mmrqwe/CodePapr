@@ -232,50 +232,30 @@ pub(crate) fn read_text_file_impl(
         buffer.truncate(source_byte_limit);
     }
 
-    let mut content = decode_text_bytes(buffer)?;
-    if !has_requested_window {
-        let (truncated_content, was_truncated) = truncate_to_bytes(&content, max_bytes);
-        if was_truncated {
-            content = truncated_content.to_string();
-            truncated_by_bytes = true;
-        }
+    let mut content = decode_read_buffer(buffer, truncated_by_bytes)?;
+    if !has_requested_window && content.len() > max_bytes {
+        content.truncate(content.floor_char_boundary(max_bytes));
+        truncated_by_bytes = true;
     }
 
-    let (lines, _) = split_text_lines_for_read(&content);
     let window = compute_read_window(
-        lines.len(),
+        line_ends(&content).count(),
         start_line,
         end_line,
         around_line,
         context_lines,
         &path_input,
     )?;
-    let (selected, selected_bytes) = slice_content_by_window(&content, &window);
-    if has_requested_window {
-        let (truncated_selected, was_truncated) = truncate_to_bytes(&selected, max_bytes);
-        if was_truncated {
-            truncated_by_bytes = true;
-        }
-        let final_content = truncated_selected.to_string();
-        let final_bytes = final_content.len();
-        return Ok(ReadFileResult {
-            path: relative_string(&workspace, &target),
-            content: final_content,
-            bytes: final_bytes,
-            start_line: window.start_line,
-            end_line: window.end_line,
-            total_lines: window.total_lines,
-            truncated_by_range: window.truncated_by_range,
-            truncated_by_bytes,
-            location_line: window.location_line,
-            location_column: window.location_column,
-        });
+    if window.truncated_by_range || content.len() > max_bytes {
+        let selected = slice_content_by_window(&content, &window);
+        truncated_by_bytes |= selected.len() > max_bytes;
+        content = selected[..selected.floor_char_boundary(max_bytes)].to_owned();
     }
 
     Ok(ReadFileResult {
         path: relative_string(&workspace, &target),
+        bytes: content.len(),
         content,
-        bytes: selected_bytes,
         start_line: window.start_line,
         end_line: window.end_line,
         total_lines: window.total_lines,
@@ -286,40 +266,31 @@ pub(crate) fn read_text_file_impl(
     })
 }
 
-fn truncate_to_bytes(content: &str, max_bytes: usize) -> (&str, bool) {
-    if content.len() <= max_bytes {
-        return (content, false);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !content.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&content[..end], true)
-}
-
 fn clamp_read_bytes(max_bytes: Option<usize>) -> usize {
     max_bytes
         .unwrap_or(DEFAULT_MAX_READ_BYTES)
         .clamp(1_000, MAX_READ_BYTES)
 }
 
-pub(super) fn split_text_lines_for_read(content: &str) -> (Vec<String>, bool) {
-    if content.is_empty() {
-        return (Vec::new(), false);
-    }
+/// Byte offsets immediately after each logical line. Count CRLF as one
+/// terminator and preserve the exact bytes of mixed or blank lines.
+fn line_ends(content: &str) -> impl Iterator<Item = usize> + Clone + '_ {
+    let tail = (!content.is_empty() && !content.ends_with(['\r', '\n'])).then_some(content.len());
+    content
+        .match_indices(['\r', '\n'])
+        .filter_map(move |(i, sep)| {
+            (sep == "\n" || content.as_bytes().get(i + 1) != Some(&b'\n')).then_some(i + 1)
+        })
+        .chain(tail)
+}
 
-    // \r\n → \n；残留的孤立 \r（老 Mac 换行）也按换行处理
-    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
-    let has_trailing_newline = normalized.ends_with('\n');
-    let mut lines = normalized
-        .split('\n')
-        .map(|line| line.to_string())
-        .collect::<Vec<_>>();
-    if has_trailing_newline {
-        lines.pop();
-    }
-
-    (lines, has_trailing_newline)
+pub(super) fn text_lines(content: &str) -> impl Iterator<Item = &str> + Clone {
+    let mut start = 0;
+    line_ends(content).map(move |end| {
+        let line = &content[start..end];
+        start = end;
+        line.trim_end_matches(['\r', '\n'])
+    })
 }
 
 fn clamp_line_number(value: Option<usize>, fallback: usize) -> usize {
@@ -380,24 +351,16 @@ fn compute_read_window(
     })
 }
 
-fn slice_content_by_window(content: &str, window: &ReadWindow) -> (String, usize) {
-    if content.is_empty()
-        || window.total_lines == 0
-        || window.start_line == 0
-        || window.end_line == 0
-    {
-        return (String::new(), 0);
+fn slice_content_by_window<'a>(content: &'a str, window: &ReadWindow) -> &'a str {
+    if !window.truncated_by_range {
+        return content;
     }
-
-    // 与整文件读取保持一致的换行风格：CRLF 文件窗口读取不降级为 LF
-    let line_ending = if content.contains("\r\n") { "\r\n" } else { "\n" };
-    let (lines, has_trailing_newline) = split_text_lines_for_read(content);
-    let mut selected = lines[window.start_line - 1..window.end_line].join(line_ending);
-    if !selected.is_empty() && (window.end_line < window.total_lines || has_trailing_newline) {
-        selected.push_str(line_ending);
-    }
-    let bytes = selected.len();
-    (selected, bytes)
+    let mut ends = line_ends(content);
+    let start = window.start_line.checked_sub(2)
+        .and_then(|skip| ends.nth(skip))
+        .unwrap_or(0);
+    let end = ends.nth(window.end_line - window.start_line).unwrap_or(content.len());
+    &content[start..end]
 }
 
 // ── Artifact 回读（PR2：history_read_artifact 的 Rust 实现）────────────────
@@ -465,10 +428,9 @@ pub(crate) fn read_artifact_impl(
         .take((MAX_ARTIFACT_SOURCE_BYTES + 1) as u64)
         .read_to_end(&mut buffer)
         .map_err(|err| format!("读取 artifact 失败: {err}"))?;
-    if buffer.len() > MAX_ARTIFACT_SOURCE_BYTES {
-        buffer.truncate(MAX_ARTIFACT_SOURCE_BYTES);
-    }
-    let content = decode_text_bytes(buffer)?;
+    let clipped = buffer.len() > MAX_ARTIFACT_SOURCE_BYTES;
+    buffer.truncate(MAX_ARTIFACT_SOURCE_BYTES);
+    let content = decode_read_buffer(buffer, clipped)?;
     let total_chars = content.chars().count();
 
     let offset = offset_chars.unwrap_or(0).min(total_chars);
@@ -486,7 +448,8 @@ pub(crate) fn read_artifact_impl(
     })
 }
 
-fn is_probably_binary_content(bytes: &[u8]) -> bool {    if bytes.contains(&0) {
+fn is_probably_binary_content(bytes: &[u8]) -> bool {
+    if bytes.contains(&0) {
         return true;
     }
 
@@ -504,6 +467,8 @@ pub struct BatchFileRead {
     pub(crate) path: String,
     pub(crate) content: String,
     pub(crate) bytes: usize,
+    pub(crate) truncated: bool,
+    pub(crate) digest: String,
 }
 
 pub async fn read_text_files_batch(
@@ -511,12 +476,20 @@ pub async fn read_text_files_batch(
     relative_paths: Vec<String>,
     max_bytes: Option<usize>,
 ) -> Result<Vec<BatchFileRead>, String> {
+    read_graph_sources(workspace_path, relative_paths, max_bytes, false).await
+}
+
+/// The digest is over the exact bytes read for this result. On cache hits we
+/// can verify them without decoding or sending the source text across IPC.
+pub async fn read_graph_sources(
+    workspace_path: String,
+    relative_paths: Vec<String>,
+    max_bytes: Option<usize>,
+    digest_only: bool,
+) -> Result<Vec<BatchFileRead>, String> {
+    use sha2::{Digest, Sha256};
     run_blocking_workspace_task(move || {
-        let max_bytes = std::cmp::min(
-            max_bytes.unwrap_or(DEFAULT_MAX_READ_BYTES),
-            MAX_READ_BYTES,
-        )
-        .max(1_000);
+        let max_bytes = clamp_read_bytes(max_bytes);
         let mut results = Vec::with_capacity(relative_paths.len());
         for rp in &relative_paths {
             let path_input = parse_workspace_path_input(Some(rp));
@@ -539,18 +512,33 @@ pub async fn read_text_files_batch(
             {
                 continue;
             }
-            if buffer.len() > max_bytes {
-                buffer.truncate(max_bytes);
+            let clipped = buffer.len() > max_bytes;
+            buffer.truncate(max_bytes);
+            let digest = hex::encode(Sha256::digest(&buffer));
+            let path = relative_string(&workspace, &target);
+            if digest_only {
+                results.push(BatchFileRead {
+                    path,
+                    content: String::new(),
+                    bytes: buffer.len(),
+                    truncated: clipped,
+                    digest,
+                });
+                continue;
             }
-            let content = match decode_text_bytes(buffer) {
+            let mut content = match decode_read_buffer(buffer, clipped) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
+            let truncated = clipped || content.len() > max_bytes;
+            content.truncate(content.floor_char_boundary(max_bytes));
             let bytes = content.len();
             results.push(BatchFileRead {
-                path: relative_string(&workspace, &target),
+                path,
                 content,
                 bytes,
+                truncated,
+                digest,
             });
         }
         Ok(results)
@@ -669,6 +657,10 @@ impl TextEncoding {
 
 /// 探测字节序列的文本编码；二进制内容返回 None。
 pub(crate) fn detect_text_encoding(bytes: &[u8]) -> Option<TextEncoding> {
+    detect_encoding(bytes, false)
+}
+
+fn detect_encoding(bytes: &[u8], clipped: bool) -> Option<TextEncoding> {
     if bytes.starts_with(b"\xef\xbb\xbf") {
         return Some(TextEncoding::Utf8Bom);
     }
@@ -690,7 +682,7 @@ pub(crate) fn detect_text_encoding(bytes: &[u8]) -> Option<TextEncoding> {
         Err(err) => {
             // 仅尾部不完整序列（按字节上限截断导致）仍视为 UTF-8，
             // 避免落入 GB18030 兜底在截断点产生乱码
-            if err.error_len().is_none() && err.valid_up_to() >= bytes.len().saturating_sub(3) {
+            if clipped && err.error_len().is_none() {
                 return Some(TextEncoding::Utf8);
             }
             Some(TextEncoding::Gb18030)
@@ -699,57 +691,88 @@ pub(crate) fn detect_text_encoding(bytes: &[u8]) -> Option<TextEncoding> {
 }
 
 pub(crate) fn decode_text_bytes(bytes: Vec<u8>) -> Result<String, String> {
-    let Some(encoding) = detect_text_encoding(&bytes) else {
-        return Err("文件包含二进制内容，拒绝作为文本读取".to_string());
-    };
+    decode_read_buffer(bytes, false)
+}
+
+fn decode_read_buffer(bytes: Vec<u8>, clipped: bool) -> Result<String, String> {
+    if clipped {
+        return decode_text_prefix(&bytes);
+    }
+    let encoding = detect_text_encoding(&bytes).ok_or(BINARY_INPUT)?;
+    if encoding == TextEncoding::Utf8 {
+        return String::from_utf8(bytes).map_err(|err| err.to_string());
+    }
     decode_text_bytes_with_encoding(&bytes, encoding)
 }
 
-/// 按已探测的编码解码。搜索路径先探测、做字节级预过滤，命中后才走到这里，
-/// 避免对同一 buffer 重复做编码探测。
+const BINARY_INPUT: &str = "文件包含二进制内容，拒绝作为文本读取";
+
+/// Strip exactly one signature. Decoding the remaining bytes with automatic
+/// BOM sniffing would consume a second U+FEFF that belongs to the text.
+fn encoded_body(bytes: &[u8], encoding: TextEncoding) -> (&[u8], &'static encoding_rs::Encoding) {
+    match encoding {
+        TextEncoding::Utf8 => (bytes, encoding_rs::UTF_8),
+        TextEncoding::Utf8Bom => (&bytes[3..], encoding_rs::UTF_8),
+        TextEncoding::Utf16Le => (bytes, encoding_rs::UTF_16LE),
+        TextEncoding::Utf16LeBom => (&bytes[2..], encoding_rs::UTF_16LE),
+        TextEncoding::Utf16Be => (bytes, encoding_rs::UTF_16BE),
+        TextEncoding::Utf16BeBom => (&bytes[2..], encoding_rs::UTF_16BE),
+        TextEncoding::Gb18030 => (bytes, encoding_rs::GB18030),
+    }
+}
+
+/// Only a known byte-limited prefix may omit an incomplete trailing character.
+pub(crate) fn decode_text_prefix(bytes: &[u8]) -> Result<String, String> {
+    decode_prefix_with_state(bytes).map(|(text, _)| text)
+}
+
+/// Streaming consumers may continue decoding after a clipped prefix.
+pub(crate) fn decode_prefix_with_state(
+    bytes: &[u8],
+) -> Result<(String, encoding_rs::Decoder), String> {
+    let encoding = detect_encoding(bytes, true).ok_or(BINARY_INPUT)?;
+    let (body, codec) = encoded_body(bytes, encoding);
+    let mut decoder = codec.new_decoder_without_bom_handling();
+    let capacity = decoder
+        .max_utf8_buffer_length(body.len())
+        .ok_or(BINARY_INPUT)?;
+    let mut text = String::with_capacity(capacity);
+    let (_, read, errors) = decoder.decode_to_string(body, &mut text, false);
+    if read != body.len() || (errors && encoding != TextEncoding::Gb18030) {
+        return Err(BINARY_INPUT.into());
+    }
+    Ok((text, decoder))
+}
+
+/// Display may use a best-effort preview for unknown legacy encodings.
 pub(crate) fn decode_text_bytes_with_encoding(
     bytes: &[u8],
     encoding: TextEncoding,
 ) -> Result<String, String> {
-    match encoding {
-        TextEncoding::Utf8Bom => decode_utf8_body(&bytes[3..]),
-        TextEncoding::Utf16LeBom => decode_utf16(&bytes[2..], encoding_rs::UTF_16LE),
-        TextEncoding::Utf16BeBom => decode_utf16(&bytes[2..], encoding_rs::UTF_16BE),
-        TextEncoding::Utf16Le => decode_utf16(bytes, encoding_rs::UTF_16LE),
-        TextEncoding::Utf16Be => decode_utf16(bytes, encoding_rs::UTF_16BE),
-        TextEncoding::Utf8 => decode_utf8_body(bytes),
-        TextEncoding::Gb18030 => {
-            let (decoded, _, had_errors) = encoding_rs::GB18030.decode(bytes);
-            if !had_errors {
-                return Ok(decoded.into_owned());
-            }
-            Ok(String::from_utf8_lossy(bytes).into_owned())
-        }
+    let (body, codec) = encoded_body(bytes, encoding);
+    let (decoded, errors) = codec.decode_without_bom_handling(body);
+    if !errors {
+        return Ok(decoded.into_owned());
     }
+    if encoding == TextEncoding::Gb18030 {
+        return Ok(String::from_utf8_lossy(body).into_owned());
+    }
+    Err(BINARY_INPUT.into())
 }
 
-fn decode_utf8_body(bytes: &[u8]) -> Result<String, String> {
-    match std::str::from_utf8(bytes) {
-        Ok(content) => Ok(content.to_string()),
-        Err(err) if err.error_len().is_none() => {
-            // 尾部不完整多字节序列（截断导致）：修剪后解码
-            let trimmed = &bytes[..err.valid_up_to()];
-            std::str::from_utf8(trimmed)
-                .map(|content| content.to_string())
-                .map_err(|err| format!("UTF-8 解码失败: {err}"))
-        }
-        Err(err) => Err(format!("UTF-8 解码失败: {err}")),
+/// Never commit replacement characters or drop malformed trailing bytes
+/// when rewriting a file that could only be displayed with a lossy decoder.
+pub(super) fn decode_for_write(bytes: Vec<u8>) -> Result<(String, TextEncoding), String> {
+    let encoding = detect_text_encoding(&bytes).ok_or(BINARY_INPUT)?;
+    if encoding == TextEncoding::Utf8 {
+        let text = String::from_utf8(bytes).map_err(|err| err.to_string())?;
+        return Ok((text, encoding));
     }
-}
-
-fn decode_utf16(bytes: &[u8], encoding: &'static encoding_rs::Encoding) -> Result<String, String> {
-    // 按字节上限截断可能落在奇数字节：丢弃尾部半个码元而不是报错
-    let usable = bytes.len() / 2 * 2;
-    let (decoded, _, had_errors) = encoding.decode(&bytes[..usable]);
-    if had_errors {
-        return Err("文件包含二进制内容，拒绝作为文本读取".to_string());
-    }
-    Ok(decoded.into_owned())
+    let (body, codec) = encoded_body(&bytes, encoding);
+    let text = codec
+        .decode_without_bom_handling_and_without_replacement(body)
+        .ok_or("原文件包含无法无损解码的字节，无法安全覆盖")?;
+    Ok((text.into_owned(), encoding))
 }
 
 /// 无 BOM UTF-16 启发式：NUL 字节集中出现在奇数位（LE）或偶数位（BE），
@@ -782,22 +805,16 @@ fn detect_utf16_without_bom(bytes: &[u8]) -> Option<TextEncoding> {
         return None;
     }
 
-    // 校验可解码性（截断的尾部奇数字节在解码阶段丢弃）
-    let usable = bytes.len() / 2 * 2;
-    let rs_encoding = match encoding {
-        TextEncoding::Utf16Le => encoding_rs::UTF_16LE,
-        _ => encoding_rs::UTF_16BE,
-    };
-    let (_, _, had_errors) = rs_encoding.decode(&bytes[..usable]);
-    if had_errors {
-        return None;
-    }
+    // 由实际解码器校验，预览可能正好截在代理对中间。
     Some(encoding)
 }
 
 /// 按指定编码回写文本内容（BOM 随编码变体保留/省略）。
-pub(crate) fn encode_text_with_encoding(content: &str, encoding: TextEncoding) -> Vec<u8> {
-    match encoding {
+pub(super) fn encode_text_with_encoding(
+    content: &str,
+    encoding: TextEncoding,
+) -> Result<Vec<u8>, String> {
+    let bytes = match encoding {
         TextEncoding::Utf8 => content.as_bytes().to_vec(),
         TextEncoding::Utf8Bom => {
             let mut out = Vec::with_capacity(3 + content.len());
@@ -827,21 +844,24 @@ pub(crate) fn encode_text_with_encoding(content: &str, encoding: TextEncoding) -
         }
         // encoding_rs 的 UTF-16 编码器被规范禁用（会输出 UTF-8），故手工编码；
         // GB18030 编码器可用且覆盖全部 Unicode
-        TextEncoding::Gb18030 => encode_with(encoding_rs::GB18030, content),
-    }
-}
-
-fn encode_with(encoding: &'static encoding_rs::Encoding, content: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(content.len() * 4);
-    let mut encoder = encoding.new_encoder();
-    let mut input = content;
-    loop {
-        let (result, read, _) = encoder.encode_from_utf8_to_vec(input, &mut out, true);
-        input = &input[read..];
-        match result {
-            encoding_rs::CoderResult::InputEmpty => break,
-            encoding_rs::CoderResult::OutputFull => continue,
+        TextEncoding::Gb18030 => encoding_rs::GB18030.encode(content).0.into_owned(),
+    };
+    // A shorter UTF-16 file can lose the NUL pattern that identified it.
+    // GB18030 bytes may also be valid UTF-8 with a different meaning.
+    if matches!(
+        encoding,
+        TextEncoding::Utf16Le | TextEncoding::Utf16Be | TextEncoding::Gb18030
+    ) {
+        let decoded = detect_text_encoding(&bytes).and_then(|detected| {
+            let (body, codec) = encoded_body(&bytes, detected);
+            codec.decode_without_bom_handling_and_without_replacement(body)
+        });
+        if decoded.as_deref() != Some(content) {
+            return Err(format!(
+                "以 {} 写入后无法无损读回，原文件已保留。请先转存为 UTF-8 或带 BOM 的 UTF-16",
+                encoding.label()
+            ));
         }
     }
-    out
+    Ok(bytes)
 }

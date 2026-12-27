@@ -12,19 +12,18 @@ import './GoalBanner.css';
 
 export function GoalBanner() {
   const { isGoalActive, goalState, goalCondition, userGoalText } = useGoalStore();
-  const abortGoal = useGoalStore((s) => s.abortGoal);
-  const settings = useAgentStore((s) => s.settings);
-  const lang = settings.lang ?? 'zh-CN';
+  const stop = useAgentStore((s) => s.cancelMessage);
+  const lang = useAgentStore((s) => s.settings.lang) ?? 'zh-CN';
   const [liveMs, setLiveMs] = useState(0);
 
+  const startedAt = goalState?.status === 'running' ? goalState.startedAt : undefined;
   useEffect(() => {
-    if (!goalState || goalState.status !== 'running') return;
-    const timer = setInterval(() => {
-      setLiveMs(Date.now() - goalState.startedAt);
-    }, 1000);
+    if (startedAt === undefined) return;
+    const tick = () => setLiveMs(Math.max(0, Date.now() - startedAt));
+    tick();
+    const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- D-4 ratchet：接入插件时的存量欠账，勿新增
-  }, [goalState?.status, goalState?.startedAt]);
+  }, [startedAt]);
 
   if (!isGoalActive || !goalState) return null;
 
@@ -50,7 +49,7 @@ export function GoalBanner() {
       lang === 'en' ? 'Interrupted' : lang === 'zh-TW' ? '已中斷' : '已中断',
     awaiting_input:
       lang === 'en' ? 'Waiting for answer' : lang === 'zh-TW' ? '等待回答' : '等待回答',
-    error: lang === 'en' ? 'Error' : 'Error',
+    error: lang === 'en' ? 'Error' : lang === 'zh-TW' ? '錯誤' : '出错',
   };
 
   const displayMs = goalState.status === 'running' ? liveMs : goalState.elapsedMs;
@@ -106,7 +105,8 @@ export function GoalBanner() {
       {goalState.status === 'running' && (
         <button
           className="goal-banner__stop"
-          onClick={abortGoal}
+          type="button"
+          onClick={stop}
           title={lang === 'en' ? 'Stop' : lang === 'zh-TW' ? '停止' : '停止'}
         >
           {lang === 'en' ? 'Stop' : lang === 'zh-TW' ? '停止' : '停止'}

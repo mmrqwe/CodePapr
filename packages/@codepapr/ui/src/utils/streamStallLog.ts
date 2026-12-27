@@ -124,3 +124,35 @@ export async function writeStreamStallLog(input: StreamStallLogInput): Promise<v
     // best-effort only — 诊断写入失败不得影响对话
   }
 }
+
+type StreamContext = Pick<StreamStallLogInput, 'workspacePath' | 'sessionId' | 'messageId' | 'modelName' | 'modelTier'>;
+
+export function recordStreamRetry(
+  context: StreamContext,
+  event: Extract<IChatStreamEvent, { type: 'stream-restart' | 'request-retry' }>,
+) {
+  void writeStreamStallLog({
+    ...context,
+    ...noteStreamRetry(context.messageId),
+    outcome: 'retry',
+    event: event.type,
+    attempt: event.attempt,
+    maxRetries: event.maxRetries,
+  });
+}
+
+export function recordStreamCompletion(
+  context: StreamContext,
+  event: Extract<IChatStreamEvent, { type: 'assistant-round-complete' }>,
+) {
+  const record = readStreamStallRecord(context.messageId);
+  clearStreamStallRecord(context.messageId);
+  if (!event.outputTruncation && !record?.retries) return;
+  void writeStreamStallLog({
+    ...context,
+    ...(record ?? { maxWaitMs: 0, retries: 0, firstStallAt: 0 }),
+    outcome: event.outputTruncation ? 'output-truncated' : 'recovered',
+    roundDurationMs: event.durationMs,
+    outputTruncation: event.outputTruncation,
+  });
+}

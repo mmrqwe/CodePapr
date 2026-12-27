@@ -31,7 +31,11 @@ describe('ModeSelector (D-5)', () => {
         <ModeSelector mode="app" setMode={() => {}} isLoading={false} lang="zh-CN" sessionLock="app" />,
       );
     });
-    expect(container.textContent).toContain(getTranslation('zh-CN').appMode);
+    const picker = container.querySelector('select')!;
+    expect(picker.disabled).toBe(true);
+    expect(picker.value).toBe('app');
+    expect(picker.options).toHaveLength(1);
+    expect(picker.textContent).toContain(getTranslation('zh-CN').appMode);
     expect(getTranslation('zh-CN').appMode).toBe('App');
     expect(getTranslation('zh-TW').appMode).toBe('App');
   });
@@ -42,15 +46,18 @@ describe('ModeSelector (D-5)', () => {
         <ModeSelector mode="agent" setMode={() => {}} isLoading={false} lang="en" sessionLock={null} />,
       );
     });
-    const button = container.querySelector('button');
+    const select = container.querySelector('select');
     const t = getTranslation('en');
-    expect(button?.getAttribute('title')).toBe(`${t.currentMode}: ${t.agentMode}`);
+    expect(select?.options).toHaveLength(4);
+    expect(select?.getAttribute('aria-label')).toBe(t.currentMode);
+    expect(select?.getAttribute('title')).toBe(`${t.currentMode}: ${t.agentMode}`);
 
     await act(async () => {
       root.render(
         <ModeSelector mode="agent" setMode={() => {}} isLoading={false} lang="en" sessionLock="coding" />,
       );
     });
-    expect(container.querySelector('button')?.getAttribute('title')).toBe(t.codingModeLockedHint);
+    expect(select?.getAttribute('title')).toBe(t.codingModeLockedHint);
+    expect(Array.from(select!.options, (option) => option.value)).toEqual(['ask', 'plan', 'agent']);
   });
 });

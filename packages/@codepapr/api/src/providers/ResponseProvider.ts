@@ -8,24 +8,21 @@ import {
   IChatRequest,
   IChatResponse,
   IChatStreamEvent,
-  IToolCall,
 } from '@codepapr/types';
 import { Logger, sortedStringify } from '@codepapr/common';
-import { BaseLLMProvider, isBillingErrorCode, ProviderConfig, ProviderRequestError } from './ILLMProvider';
+import { BaseLLMProvider, isBillingErrorCode, ProviderConfig, ProviderRequestError, providerEndpoint } from './ILLMProvider';
 import {
+  applyStreamingToolCallDeltas,
   finalizeStreamingToolCalls,
   isRetriableStreamErrorType,
   readSseStream,
-  safeParseToolArguments,
-  StreamIdleTimeoutError,
+  parseSseChunk,
+  rethrowStreamError,
   withStreamIdleRetry,
 } from './streaming';
+import { streamTextEvents } from './streamUnicode';
 import { DEFAULT_MAX_TOKENS, sanitizeMaxTokens } from '../tokenLimits';
-import {
-  isOfficialApiHost,
-  officialOpenAIReasoningEffort,
-  supportsOfficialOpenAISampling,
-} from './officialApi';
+import { isOfficialApiHost, responseReasoning } from './officialApi';
 import { getRequestOutputTokenLimit, reachedRequestOutputLimit } from './requestBodyOverrides';
 import { shouldSendReasoningEffort, shouldSendThinkingType } from './thinkingPayload';
 import {
@@ -33,7 +30,10 @@ import {
   isOpencodeGatewayBase,
   resolveOpencodeSessionId,
 } from './opencodeGateway';
-import { normalizeOpenAICompatibleUsage, type OpenAICompatibleUsage } from './openAIUsage';
+import { mergeOpenAIUsage, normalizeOpenAICompatibleUsage, type OpenAICompatibleUsage } from './openAIUsage';
+import { checkCompletion, mergeFinishReason, readChatText, type ChatText } from './completionStatus';
+import type { ChatChoice } from './chatChoice';
+import { orderedResponsesCalls, upsertResponsesToolCall, type ResponsesToolCallState } from './responseToolCalls';
 
 const log = new Logger('ResponseProvider');
 
@@ -75,19 +75,7 @@ interface ResponseObject {
   status?: string;
   model?: string;
   output?: ResponseOutputItem[];
-  choices?: Array<{
-    message: {
-      role: 'assistant';
-      content: string | Array<{ type?: string; text?: string }>;
-      reasoning_content?: string;
-      tool_calls?: Array<{
-        id: string;
-        type: 'function';
-        function: { name: string; arguments: string };
-      }>;
-    };
-    finish_reason: string;
-  }>;
+  choices?: ChatChoice[];
   usage?: OpenAICompatibleUsage;
   system_fingerprint?: string;
   error?: ResponseError | null;
@@ -101,13 +89,16 @@ interface ResponseStreamChunk extends ResponseError {
   refusal?: string;
   call_id?: string;
   item_id?: string;
+  output_index?: number;
+  name?: string;
+  arguments?: string;
   item?: ResponseOutputItem;
   part?: ResponseOutputMessagePart;
   response?: ResponseObject;
   choices?: Array<{
     index?: number;
-    delta?: {
-      content?: string;
+    message?: ChatChoice['message'];
+    delta?: ChatText & {
       reasoning_content?: string;
       reasoning?: string;
       tool_calls?: Array<{
@@ -147,7 +138,7 @@ const REASONING_DONE_EVENT_TYPES = new Set([
 ]);
 
 /**
- * Responses reasoning.effort：用户选什么/填什么就发什么。
+ * Responses 兼容网关的 reasoning.effort：保留自定义取值。
  * 未填才回退 medium（开思考时必须带 effort 字段）。
  */
 function resolveResponsesReasoningEffort(effort: string | undefined): string {
@@ -214,79 +205,6 @@ function appendReasoningDelta(
   return current + delta;
 }
 
-/** Responses 把同一 function_call 拆成 output item id（fc_…）和 call_id（call_…）。 */
-interface ResponsesToolCallState {
-  id: string;
-  itemId?: string;
-  name: string;
-  argumentsText: string;
-}
-
-function findResponsesToolCall(
-  states: ResponsesToolCallState[],
-  callId?: string,
-  itemId?: string,
-): ResponsesToolCallState | undefined {
-  const call = callId?.trim();
-  const item = itemId?.trim();
-  if (call) {
-    const hit = states.find((state) => state.id === call || state.itemId === call);
-    if (hit) return hit;
-  }
-  if (item) {
-    const hit = states.find((state) => state.id === item || state.itemId === item);
-    if (hit) return hit;
-  }
-  return undefined;
-}
-
-function upsertResponsesToolCall(
-  states: ResponsesToolCallState[],
-  patch: {
-    callId?: string;
-    itemId?: string;
-    name?: string;
-    argumentsText?: string;
-    appendArguments?: string;
-  },
-): void {
-  let state = findResponsesToolCall(states, patch.callId, patch.itemId);
-  if (!state) {
-    const id = (patch.callId || patch.itemId || `call-${states.length}`).trim() || `call-${states.length}`;
-    state = {
-      id,
-      itemId: patch.itemId?.trim() || undefined,
-      name: '',
-      argumentsText: '',
-    };
-    states.push(state);
-  }
-  const callId = patch.callId?.trim();
-  if (callId) state.id = callId;
-  if (patch.itemId?.trim()) state.itemId = patch.itemId.trim();
-  if (patch.name?.trim()) state.name = patch.name.trim();
-  if (typeof patch.argumentsText === 'string' && patch.argumentsText.length > 0) {
-    state.argumentsText = patch.argumentsText;
-  }
-  if (patch.appendArguments) {
-    state.argumentsText += patch.appendArguments;
-  }
-}
-
-function extractAssistantTextFromOutputItem(item: ResponseOutputItem): string {
-  if (typeof item.content === 'string') return item.content;
-  if (!Array.isArray(item.content)) return '';
-  let text = '';
-  for (const part of item.content) {
-    if (part.type === 'output_text' || part.type === 'text' || !part.type) {
-      text += part.text ?? '';
-    } else if (part.type === 'refusal') {
-      text += part.refusal ?? '';
-    }
-  }
-  return text;
-}
-
 function appendUniqueText(
   current: string,
   incoming: string,
@@ -306,16 +224,79 @@ function appendUniqueText(
   return current;
 }
 
-function finalizeNamedResponsesToolCalls(
-  states: ResponsesToolCallState[],
-): IToolCall[] | undefined {
-  const named = states.filter((state) => state.name.trim().length > 0);
-  return finalizeStreamingToolCalls(named);
+// 先按顺序合并完整 output，再与流式增量比较。逐项去重会漏掉第二条消息或相同文本。
+function collectResponseOutput(output: ResponseOutputItem[], states: ResponsesToolCallState[]) {
+  let content = '';
+  let reasoningContent = '';
+  let finishReason: string | undefined;
+  for (const item of output) {
+    if (item.type === 'reasoning' || item.type === 'reasoning_summary') {
+      reasoningContent += extractReasoningFromOutputItem(item);
+    } else if (item.type === 'message' || item.role === 'assistant') {
+      const { text, refused } = readChatText(item);
+      content += text;
+      if (refused) finishReason = mergeFinishReason(finishReason, 'refusal');
+      if (Array.isArray(item.content)) {
+        for (const part of item.content) {
+          if (part.type === 'reasoning_text' || part.type === 'reasoning') {
+            reasoningContent += part.text ?? '';
+          }
+        }
+      }
+    } else if (item.type === 'function_call') {
+      if (item.status && item.status !== 'completed') finishReason = 'incomplete';
+      upsertResponsesToolCall(states, {
+        phase: 'snapshot', callId: item.call_id, itemId: item.id, name: item.name, argumentsText: item.arguments,
+      });
+    }
+  }
+  return { content, reasoningContent, finishReason };
+}
+
+/** 流式和非流式共用截断判断。先检查输出上限，再解析工具参数，避免执行残缺调用。 */
+function finalizeChoice(input: {
+  streamProvider?: string;
+  content: string;
+  reasoningContent: string;
+  toolCallStates: ResponsesToolCallState[];
+  status?: string;
+  incompleteReason?: string;
+  finishReason?: string;
+  outputTokens: number;
+  body: Record<string, unknown>;
+}): IChatResponse['choices'][number] {
+  const { status, finishReason, body, outputTokens, toolCallStates } = input;
+  const atLimit = !status && !finishReason && reachedRequestOutputLimit(body, outputTokens);
+  const truncated = status === 'incomplete' || finishReason === 'length' || atLimit;
+  if (!truncated || finishReason !== 'incomplete') {
+    checkCompletion('response', finishReason, input.content, toolCallStates.length > 0);
+  }
+  const toolCalls = truncated ? undefined : finalizeStreamingToolCalls(
+    input.streamProvider ? orderedResponsesCalls(toolCallStates) : toolCallStates.filter(state => state.name.trim()),
+    input.streamProvider,
+  );
+  return {
+    message: {
+      role: 'assistant',
+      content: input.content,
+      reasoningContent: input.reasoningContent || undefined,
+      toolCalls,
+    },
+    finishReason: truncated ? 'length' : toolCalls ? 'tool_calls'
+      : finishReason === 'refusal' ? 'stop' : finishReason ?? (status === 'completed' ? 'stop' : 'unknown'),
+    ...(truncated && {
+      outputTruncation: {
+        reason: finishReason === 'length' ? finishReason :
+          input.incompleteReason ?? (atLimit ? 'output_token_limit' : 'incomplete'),
+        maxOutputTokens: getRequestOutputTokenLimit(body),
+      },
+    }),
+  };
 }
 
 export class ResponseProvider extends BaseLLMProvider {
   name = 'response';
-  models = ['gpt-5.6-luna', 'gpt-5.6-terra', 'gpt-5.6-sol', 'doubao-seed-2-1-pro-260628'];
+  models = ['gpt-5.6-luna', 'gpt-6.3-astra', 'gpt-6-luna', 'gpt-5.6-terra', 'gpt-5.6-sol', 'doubao-seed-2-1-pro-260628'];
 
   private readonly opencodeSessionId: string;
   private readonly usesOfficialApi: boolean;
@@ -346,21 +327,13 @@ export class ResponseProvider extends BaseLLMProvider {
     );
   }
 
-  private getEndpointUrl(): string {
-    const base = (this.config.baseURL ?? 'https://api.openai.com/v1').trim().replace(/\/+$/, '');
-    if (base.endsWith('/responses')) {
-      return base;
-    }
-    return `${base}/responses`;
-  }
-
   private responseError(error: ResponseError | null | undefined, fallback: string) {
-    const code = error?.code?.trim().toLowerCase();
-    const kind = code || error?.type?.trim().toLowerCase();
+    const code = typeof error?.code === 'string' ? error.code.trim().toLowerCase() : '';
+    const kind = code || (typeof error?.type === 'string' ? error.type.trim().toLowerCase() : '');
     const detail = error?.message || fallback;
     return new ProviderRequestError({
       provider: this.name,
-      message: code ? `${code}: ${detail}` : detail,
+      message: this.safeErrorText(code ? `${code}: ${detail}` : detail),
       retriable: !!kind &&
         ![code, error?.type].some(isBillingErrorCode) &&
         (RETRIABLE_RESPONSES_ERROR_CODES.has(kind) || isRetriableStreamErrorType(kind)),
@@ -368,20 +341,23 @@ export class ResponseProvider extends BaseLLMProvider {
   }
 
   private checkResponseStatus(response: ResponseObject | undefined, status = response?.status): void {
-    if (status === 'cancelled') {
+    if (status === 'cancelled' || status === 'canceled') {
       throw new ProviderRequestError({
         provider: this.name,
-        message: response?.error?.message || 'Responses API response was cancelled by the server',
+        message: this.safeErrorText(response?.error?.message || 'Responses API response was cancelled by the server'),
       });
     }
     if (status === 'failed' || response?.error) {
       throw this.responseError(response?.error, 'Responses API response failed');
     }
+    if (status === 'in_progress' || status === 'queued') {
+      throw new ProviderRequestError({ provider: this.name, message: 'Responses API response is not complete' });
+    }
     const reason = response?.incomplete_details?.reason;
     if (status === 'incomplete' && reason && reason !== 'max_output_tokens') {
       throw new ProviderRequestError({
         provider: this.name,
-        message: `Responses API response was incomplete: ${reason}`,
+        message: this.safeErrorText(`Responses API response was incomplete: ${reason}`),
       });
     }
   }
@@ -391,7 +367,7 @@ export class ResponseProvider extends BaseLLMProvider {
     onEvent: (event: IChatStreamEvent) => void,
     signal?: AbortSignal
   ): Promise<IChatResponse> {
-    const url = this.getEndpointUrl();
+    const url = providerEndpoint(this.config.baseURL, 'responses');
     const payload = this.buildPayload(request, true);
     const body = this.applyRequestBodyOverrides(payload);
 
@@ -411,28 +387,16 @@ export class ResponseProvider extends BaseLLMProvider {
             body: sortedStringify(body),
           },
           signal,
-          (attempt, maxRetries, err) => {
-            onEvent({
-              type: 'request-retry',
-              attempt,
-              maxRetries,
-            });
-            log.warn('LLM Responses API request failed, retrying', {
-              model: payload.model,
-              attempt,
-              maxRetries,
-              error: err.message,
-            });
-          }
+          this.requestRetryEvents(onEvent)
         );
 
+        const textEvents = streamTextEvents(this.name, onEvent);
         let responseId = '';
         let content = '';
         let reasoningContent = '';
-        let finishReason = 'stop';
+        let finishReason: string | undefined;
         let usage: OpenAICompatibleUsage | undefined;
         let sawDone = false;
-        let sawFinishReason = false;
         // 终止事件携带的最终状态；兼容端点也可能只发 [DONE]。
         // 网关截断时可能缺失——缺失时靠 usage 输出 token 达顶作为截断证据。
         let responseStatus: string | undefined;
@@ -448,23 +412,15 @@ export class ResponseProvider extends BaseLLMProvider {
               if (event.type === 'content-delta' || event.type === 'reasoning-delta') {
                 progress = true;
               }
-              onEvent(event);
+              textEvents.emit(event);
             };
             if (rawData === '[DONE]') {
               sawDone = true;
-              return false;
+              return 'done';
             }
 
-            let chunk: ResponseStreamChunk;
-            try {
-              chunk = JSON.parse(rawData) as ResponseStreamChunk;
-            } catch (err) {
-              log.warn('Failed to parse SSE line from Responses API', {
-                rawData: rawData.slice(0, 200),
-                error: (err as Error).message,
-              });
-              return false;
-            }
+            const chunk = parseSseChunk<ResponseStreamChunk>(this.name, rawData, toolCallStates.length > 0);
+            if (!chunk) return false;
 
             if (chunk.error || chunk.type === 'error') {
               throw this.responseError(chunk.error ?? chunk, 'Responses API stream error');
@@ -479,6 +435,10 @@ export class ResponseProvider extends BaseLLMProvider {
             }
 
             const eventType = chunk.type ?? '';
+            if (eventType === 'response.refusal.delta' || eventType === 'response.refusal.done'
+              || chunk.part?.type === 'refusal') {
+              finishReason = mergeFinishReason(finishReason, 'refusal');
+            }
 
             // 2. Output item tracking
             if (
@@ -486,7 +446,13 @@ export class ResponseProvider extends BaseLLMProvider {
               chunk.item
             ) {
               if (chunk.item.type === 'function_call') {
+                if (chunk.item.status && chunk.item.status !== 'completed' &&
+                    (eventType === 'response.output_item.done' || chunk.item.status !== 'in_progress')) {
+                  finishReason = mergeFinishReason(finishReason, 'incomplete');
+                }
                 upsertResponsesToolCall(toolCallStates, {
+                  phase: eventType === 'response.output_item.added' ? 'added' : 'done',
+                  outputIndex: chunk.output_index,
                   callId: chunk.item.call_id,
                   itemId: chunk.item.id,
                   name: chunk.item.name,
@@ -500,9 +466,11 @@ export class ResponseProvider extends BaseLLMProvider {
                   (delta) => emit({ type: 'reasoning-delta', delta }),
                 );
               } else if (chunk.item.type === 'message' || chunk.item.role === 'assistant') {
+                const { text, refused } = readChatText(chunk.item);
+                if (refused) finishReason = mergeFinishReason(finishReason, 'refusal');
                 content = appendUniqueText(
                   content,
-                  extractAssistantTextFromOutputItem(chunk.item),
+                  text,
                   (delta) => emit({ type: 'content-delta', delta }),
                 );
               }
@@ -519,9 +487,13 @@ export class ResponseProvider extends BaseLLMProvider {
                 content += delta;
                 emit({ type: 'content-delta', delta });
               }
-            } else if (eventType === 'response.refusal.done' && chunk.refusal) {
+            } else if (
+              eventType === 'response.output_text.done' ||
+              eventType === 'response.text.done' ||
+              eventType === 'response.refusal.done'
+            ) {
               content = appendUniqueText(
-                content, chunk.refusal, (delta) => emit({ type: 'content-delta', delta }),
+                content, chunk.refusal ?? extractStreamText(chunk), (delta) => emit({ type: 'content-delta', delta }),
               );
             }
 
@@ -529,40 +501,25 @@ export class ResponseProvider extends BaseLLMProvider {
             if (REASONING_DELTA_EVENT_TYPES.has(eventType)) {
               reasoningContent = appendReasoningDelta(reasoningContent, extractStreamText(chunk), emit);
             } else if (REASONING_DONE_EVENT_TYPES.has(eventType)) {
-              const fullText = extractStreamText(chunk);
-              if (fullText && !reasoningContent.includes(fullText)) {
-                const remainder = fullText.startsWith(reasoningContent)
-                  ? fullText.slice(reasoningContent.length)
-                  : reasoningContent
-                    ? ''
-                    : fullText;
-                if (remainder) {
-                  reasoningContent = appendReasoningDelta(reasoningContent, remainder, emit);
-                } else if (!reasoningContent) {
-                  reasoningContent = appendReasoningDelta(reasoningContent, fullText, emit);
-                }
-              }
+              reasoningContent = appendUniqueText(
+                reasoningContent, extractStreamText(chunk), delta => emit({ type: 'reasoning-delta', delta }),
+              );
             }
 
-            // 5. Function call arguments delta
+            // 5. Function call arguments delta / done
             if (
               eventType === 'response.function_call_arguments.delta' ||
-              eventType === 'response.function_call.delta'
+              eventType === 'response.function_call.delta' ||
+              eventType === 'response.function_call_arguments.done'
             ) {
-              const delta = extractStreamText(chunk);
-              if (delta) {
-                if (chunk.call_id || chunk.item_id) {
-                  upsertResponsesToolCall(toolCallStates, {
-                    callId: chunk.call_id,
-                    itemId: chunk.item_id,
-                    appendArguments: delta,
-                  });
-                  progress = true;
-                } else if (toolCallStates.length > 0) {
-                  const state = toolCallStates[toolCallStates.length - 1];
-                  state.argumentsText += delta;
-                  progress = true;
-                }
+              const done = eventType === 'response.function_call_arguments.done';
+              const text = done ? chunk.arguments : extractStreamText(chunk);
+              if (text) {
+                upsertResponsesToolCall(toolCallStates, {
+                  phase: done ? 'done' : 'delta', outputIndex: chunk.output_index,
+                  callId: chunk.call_id, itemId: chunk.item_id, name: chunk.name, argumentsText: text,
+                });
+                progress = true;
               }
             }
 
@@ -572,7 +529,8 @@ export class ResponseProvider extends BaseLLMProvider {
               eventType === 'response.done' ||
               eventType === 'response.incomplete' ||
               eventType === 'response.failed' ||
-              eventType === 'response.cancelled'
+              eventType === 'response.cancelled' ||
+              eventType === 'response.canceled'
             ) {
               sawDone = true;
               // Some compatible endpoints send completed/done without a status.
@@ -580,49 +538,39 @@ export class ResponseProvider extends BaseLLMProvider {
               const eventStatus = eventType === 'response.completed' || eventType === 'response.done'
                 ? responseStatus
                 : eventType.slice('response.'.length);
-              responseStatus = chunk.response?.status ?? eventStatus;
-              this.checkResponseStatus(chunk.response, responseStatus);
+              this.checkResponseStatus(chunk.response);
+              // A negative event is authoritative even if a gateway attaches
+              // a stale snapshot that still says "completed".
+              if (eventStatus && eventStatus !== chunk.response?.status) {
+                this.checkResponseStatus(chunk.response, eventStatus);
+              }
+              responseStatus = eventStatus ?? chunk.response?.status;
               incompleteReason = chunk.response?.incomplete_details?.reason ?? incompleteReason;
               if (Array.isArray(chunk.response?.output)) {
-                for (const item of chunk.response.output) {
-                  if (item.type === 'reasoning' || item.type === 'reasoning_summary') {
-                    reasoningContent = appendUniqueText(
-                      reasoningContent,
-                      extractReasoningFromOutputItem(item),
-                      (delta) => emit({ type: 'reasoning-delta', delta }),
-                    );
-                  } else if (item.type === 'message' || item.role === 'assistant') {
-                    content = appendUniqueText(
-                      content,
-                      extractAssistantTextFromOutputItem(item),
-                      (delta) => emit({ type: 'content-delta', delta }),
-                    );
-                  } else if (item.type === 'function_call') {
-                    upsertResponsesToolCall(toolCallStates, {
-                      callId: item.call_id,
-                      itemId: item.id,
-                      name: item.name,
-                      argumentsText: item.arguments,
-                    });
-                    progress = true;
-                  }
-                }
+                const complete = collectResponseOutput(chunk.response.output, toolCallStates);
+                finishReason = mergeFinishReason(finishReason, complete.finishReason);
+                reasoningContent = appendUniqueText(
+                  reasoningContent, complete.reasoningContent, delta => emit({ type: 'reasoning-delta', delta }),
+                );
+                content = appendUniqueText(
+                  content, complete.content, delta => emit({ type: 'content-delta', delta }),
+                );
               }
             }
 
             // 7. Compatible choices fallback
             if (chunk.choices?.length) {
-              for (const choice of chunk.choices) {
-                if (choice.finish_reason) {
-                  finishReason = choice.finish_reason;
-                  sawFinishReason = true;
-                }
-                const delta = choice.delta;
+              for (const [index, choice] of chunk.choices.entries()) {
+                if ((choice.index ?? index) !== 0) continue;
+                finishReason = mergeFinishReason(finishReason, choice.finish_reason);
+                const delta = choice.delta ?? choice.message;
                 if (!delta) continue;
 
-                if (delta.content) {
-                  content += delta.content;
-                  emit({ type: 'content-delta', delta: delta.content });
+                const { text, refused } = readChatText(delta);
+                if (refused) finishReason = mergeFinishReason(finishReason, 'refusal');
+                if (text) {
+                  content += text;
+                  emit({ type: 'content-delta', delta: text });
                 }
 
                 const reasoningDelta = delta.reasoning_content ?? delta.reasoning;
@@ -632,13 +580,7 @@ export class ResponseProvider extends BaseLLMProvider {
                 }
 
                 if (delta.tool_calls?.length) {
-                  for (const tc of delta.tool_calls) {
-                    upsertResponsesToolCall(toolCallStates, {
-                      callId: tc.id,
-                      name: tc.function?.name,
-                      appendArguments: tc.function?.arguments,
-                    });
-                  }
+                  applyStreamingToolCallDeltas(toolCallStates, delta.tool_calls, this.name);
                   progress = true;
                 }
               }
@@ -646,37 +588,24 @@ export class ResponseProvider extends BaseLLMProvider {
 
             const chunkUsage = chunk.response?.usage ?? chunk.usage;
             if (chunkUsage) {
-              usage = chunkUsage;
+              usage = mergeOpenAIUsage(usage, chunkUsage);
             }
 
-            return progress;
+            return sawDone ? 'done' : progress;
           }, signal, {
             idleTimeoutMs: this.config.idleTimeoutMs,
             waitNotifyIntervalMs: this.config.waitNotifyIntervalMs,
             onWait: (waitMs) => onEvent({ type: 'stream-wait', waitMs }),
           });
         } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') {
-            throw err;
-          }
-          if (err instanceof StreamIdleTimeoutError) {
-            throw err;
-          }
-          if (err instanceof ProviderRequestError) {
-            throw err;
-          }
-          throw new ProviderRequestError({
-            provider: this.name,
-            message: `Stream interrupted: ${err instanceof Error ? err.message : String(err)}`,
-            retriable: true,
-          });
+          rethrowStreamError(this.name, err, this.config);
         }
 
         // 流干净地结束但没有任何终止信号（Responses 终止事件或 choices
         // finish_reason）：典型是中转/网关截断后直接关连接。即使已发出部分内容
         // 也绝不能当正常完成处理——抛可重试错误走流层重试（部分内容由
         // stream-restart 流程丢弃）。usage 不算终止信号：截断流常常先发 usage。
-        if (!sawDone && !sawFinishReason) {
+        if (!sawDone && !finishReason) {
           throw new ProviderRequestError({
             provider: this.name,
             message: 'Stream ended prematurely: no completion event or finish_reason received',
@@ -684,81 +613,33 @@ export class ResponseProvider extends BaseLLMProvider {
           });
         }
 
+        textEvents.finish();
         const normalizedUsage = normalizeOpenAICompatibleUsage(usage);
-        const outputTokensSeen = normalizedUsage.output_tokens;
-        const reachedLimitWithoutStatus = !responseStatus && !sawFinishReason
-          && reachedRequestOutputLimit(body, outputTokensSeen);
-        const truncated = responseStatus === 'incomplete' || finishReason === 'length' || reachedLimitWithoutStatus;
-        const truncationReason = incompleteReason
-          ?? (reachedLimitWithoutStatus ? 'output_token_limit' : 'incomplete');
-        const effectiveToolCalls = truncated ? undefined : finalizeNamedResponsesToolCalls(toolCallStates);
-
-        let effectiveFinishReason: string;
-        if (truncated) {
-          // 输出达到 max_output_tokens 被截断：映射 'length' 走 Agent 续写守卫。
-          // 优先于 tool_calls——截断的 tool call JSON 绝不能执行。
-          effectiveFinishReason = 'length';
-        } else if (effectiveToolCalls && effectiveToolCalls.length > 0) {
-          effectiveFinishReason = 'tool_calls';
-        } else if (responseStatus === 'completed') {
-          effectiveFinishReason = sawFinishReason ? finishReason : 'stop';
-        } else {
-          // 收到终止信号但无最终状态（部分中转只发 response.done/[DONE]）：
-          // 与 OpenAIProvider 对齐——绝不默认伪装 'stop'，以输出 token 达顶作
-          // 截断证据降级 'length'，否则显式标记 'unknown'。
-          effectiveFinishReason = sawFinishReason ? finishReason : 'unknown';
-        }
-
+        const choice = finalizeChoice({
+          streamProvider: this.name,
+          content, reasoningContent, toolCallStates, status: responseStatus, incompleteReason,
+          finishReason, body, outputTokens: normalizedUsage.output_tokens,
+        });
         const result: IChatResponse = {
-          id: responseId,
-          choices: [
-            {
-              message: {
-                role: 'assistant',
-                content,
-                reasoningContent: reasoningContent || undefined,
-                toolCalls: effectiveToolCalls,
-              },
-              finishReason: effectiveFinishReason,
-              ...(truncated ? {
-                outputTruncation: {
-                  reason: finishReason === 'length' ? finishReason : truncationReason,
-                  maxOutputTokens: getRequestOutputTokenLimit(body),
-                },
-              } : {}),
-            },
-          ],
-          usage: normalizedUsage,
+          id: responseId, choices: [choice], usage: normalizedUsage,
         };
 
         log.info('LLM Responses API request completed', {
           model: payload.model,
           stream: true,
-          finishReason: effectiveFinishReason,
+          finishReason: choice.finishReason,
           inputTokens: result.usage?.input_tokens ?? 0,
           outputTokens: result.usage?.output_tokens ?? 0,
         });
 
         return result;
       },
-      {
-        signal,
-        maxRetries: this.config.streamMaxRetries,
-        retryDelayMs: this.config.streamRetryDelayMs,
-        onRetry: (attempt, err, maxRetries) => {
-          onEvent({ type: 'stream-restart', attempt, maxRetries });
-          log.warn('LLM Responses stream interrupted, retrying', {
-            model: payload.model,
-            attempt,
-            error: err.message,
-          });
-        },
-      }
+      this.streamRetryOptions(onEvent, signal)
     );
   }
 
   async chat(request: IChatRequest, signal?: AbortSignal): Promise<IChatResponse> {
-    const url = this.getEndpointUrl();
+    const url = providerEndpoint(this.config.baseURL, 'responses');
     const payload = this.buildPayload(request, false);
     const body = this.applyRequestBodyOverrides(payload);
 
@@ -768,8 +649,7 @@ export class ResponseProvider extends BaseLLMProvider {
       stream: false,
     });
 
-    const protection: { release: () => void } = { release: () => undefined };
-    const response = await this.fetchWithRetry(
+    const data = await this.fetchJson<ResponseObject>(
       url,
       {
         method: 'POST',
@@ -777,25 +657,7 @@ export class ResponseProvider extends BaseLLMProvider {
         body: sortedStringify(body),
       },
       signal,
-      undefined,
-      protection
     );
-
-    let data: ResponseObject;
-    try {
-      data = (await response.json()) as ResponseObject;
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        throw err;
-      }
-      throw new ProviderRequestError({
-        provider: this.name,
-        message: `响应不是合法 JSON: ${(err as Error).message}`,
-        retriable: false,
-      });
-    } finally {
-      protection.release();
-    }
 
     log.info('LLM Responses API non-streaming request completed', {
       model: payload.model,
@@ -804,91 +666,40 @@ export class ResponseProvider extends BaseLLMProvider {
       outputTokens: data.usage?.output_tokens ?? 0,
     });
 
-    return this.transformResponse(data, getRequestOutputTokenLimit(body));
+    return this.transformResponse(data, body);
   }
 
-  private transformResponse(data: ResponseObject, maxOutputTokens: number | undefined): IChatResponse {
+  private transformResponse(data: ResponseObject, body: Record<string, unknown>): IChatResponse {
     this.checkResponseStatus(data);
+    const toolCallStates: ResponsesToolCallState[] = [];
+    let finishReason: string | undefined;
     let content = '';
     let reasoningContent = '';
-    const toolCalls: IToolCall[] = [];
-
-    if (Array.isArray(data.output)) {
-      for (const item of data.output) {
-        if (item.type === 'message' || item.role === 'assistant') {
-          content += extractAssistantTextFromOutputItem(item);
-          if (Array.isArray(item.content)) {
-            for (const part of item.content) {
-              if (part.type === 'reasoning_text' || part.type === 'reasoning') {
-                reasoningContent += part.text ?? '';
-              }
-            }
-          }
-        } else if (item.type === 'reasoning' || item.type === 'reasoning_summary') {
-          reasoningContent += extractReasoningFromOutputItem(item);
-        } else if (item.type === 'function_call') {
-          toolCalls.push({
-            id: item.call_id || item.id || `call-${toolCalls.length}`,
-            name: item.name || '',
-            arguments: safeParseToolArguments(item.arguments || '{}'),
-          });
-        }
-      }
+    if (Array.isArray(data.output) && data.output.length > 0) {
+      ({ content, reasoningContent, finishReason } = collectResponseOutput(data.output, toolCallStates));
     } else if (data.choices?.length) {
       const choice = data.choices[0];
-      if (typeof choice.message.content === 'string') {
-        content = choice.message.content;
-      } else if (Array.isArray(choice.message.content)) {
-        content = choice.message.content.map((p) => p.text ?? '').join('');
-      }
-      if (choice.message.reasoning_content) {
-        reasoningContent = choice.message.reasoning_content;
-      }
-      if (choice.message.tool_calls?.length) {
-        for (const tc of choice.message.tool_calls) {
-          toolCalls.push({
-            id: tc.id,
-            name: tc.function.name,
-            arguments: safeParseToolArguments(tc.function.arguments),
-          });
-        }
+      const message = choice.message;
+      const { text, refused } = readChatText(message);
+      content = text;
+      finishReason = mergeFinishReason(refused ? 'refusal' : undefined, choice.finish_reason);
+      reasoningContent = message.reasoning_content ?? '';
+      for (const tc of message.tool_calls ?? []) {
+        upsertResponsesToolCall(toolCallStates, {
+          phase: 'snapshot', callId: tc.id, name: tc.function.name, argumentsText: tc.function.arguments,
+        });
       }
     }
 
-    let finishReason: string;
-    if (data.status === 'incomplete') {
-      // 输出达到 max_output_tokens 被截断：映射 'length' 走 Agent 续写守卫，
-      // 且优先于 tool_calls——截断的 tool call JSON 绝不能执行。
-      finishReason = 'length';
-    } else if (toolCalls.length > 0) {
-      finishReason = 'tool_calls';
-    } else if (data.status === 'completed') {
-      finishReason = 'stop';
-    } else {
-      // 无 status 字段的中转响应：不伪装成模型主动停止。
-      finishReason = 'unknown';
-    }
-
+    const usage = normalizeOpenAICompatibleUsage(data.usage);
+    const choice = finalizeChoice({
+      content, reasoningContent, toolCallStates, status: data.status,
+      incompleteReason: data.incomplete_details?.reason, finishReason, body, outputTokens: usage.output_tokens,
+    });
     return {
       id: data.id || '',
-      choices: [
-        {
-          message: {
-            role: 'assistant',
-            content,
-            reasoningContent: reasoningContent || undefined,
-            toolCalls: data.status !== 'incomplete' && toolCalls.length > 0 ? toolCalls : undefined,
-          },
-          finishReason,
-          ...(finishReason === 'length' ? {
-            outputTruncation: {
-              reason: data.incomplete_details?.reason ?? 'incomplete',
-              maxOutputTokens,
-            },
-          } : {}),
-        },
-      ],
-      usage: normalizeOpenAICompatibleUsage(data.usage),
+      choices: [choice],
+      usage,
       system_fingerprint: data.system_fingerprint,
     };
   }
@@ -1010,15 +821,7 @@ export class ResponseProvider extends BaseLLMProvider {
         });
     }
 
-    const isLuna = /^gpt-6-luna(?:-\d{4}-\d{2}-\d{2})?$/i.test(request.model.trim());
-    const requestedEffort = resolveResponsesReasoningEffort(request.thinking?.reasoningEffort);
-    const lunaEffort = request.thinking?.type === 'disabled' ? 'none'
-      : requestedEffort === 'minimal' ? 'low' : requestedEffort;
-    const officialEffort = this.usesOfficialApi
-      ? officialOpenAIReasoningEffort(request, 'medium')
-      : undefined;
-    const allowsSampling = isLuna ? lunaEffort === 'none'
-      : !this.usesOfficialApi || supportsOfficialOpenAISampling(request.model, officialEffort);
+    const { effort, allowsSampling } = responseReasoning(request, this.usesOfficialApi);
 
     if (allowsSampling && typeof request.temperature === 'number') {
       payload.temperature = request.temperature;
@@ -1027,12 +830,8 @@ export class ResponseProvider extends BaseLLMProvider {
       payload.top_p = request.topP;
     }
 
-    if (isLuna && request.thinking) {
-      payload.reasoning = lunaEffort === 'none'
-        ? { effort: 'none' }
-        : { effort: lunaEffort, summary: 'auto' };
-    } else if (officialEffort) {
-      payload.reasoning = { effort: officialEffort, summary: 'auto' };
+    if (effort) {
+      payload.reasoning = effort === 'none' ? { effort } : { effort, summary: 'auto' };
     } else if (!this.usesOfficialApi && request.thinking) {
       const thinkingType = request.thinking.type || 'enabled';
       if (shouldSendThinkingType(request)) {

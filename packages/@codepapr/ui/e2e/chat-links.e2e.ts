@@ -14,7 +14,6 @@ test('desktop chat opens web links through the system browser', async ({ page, c
   await page.evaluate(async ({ bookUrl, releaseUrl }) => {
     const agentModule = '/src/store/agentStore.ts';
     const { useAgentStore } = await import(agentModule);
-    // @ts-expect-error injected by tauriMock
     const mock = window.__CODEPAPR_E2E__;
     const requests: unknown[] = [];
     mock.setHandler('open_browser_target', (args: { url: string }) => {

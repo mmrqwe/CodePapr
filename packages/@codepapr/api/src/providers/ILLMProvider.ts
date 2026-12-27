@@ -4,9 +4,12 @@
  * 所有 LLM 提供商必须实现此接口以确保统一的调用方式
  */
 
-import { IChatRequest, IChatResponse, ILLMProvider, RequestBodyOverrides } from '@codepapr/types';
+import { IChatRequest, IChatResponse, IChatStreamEvent, ILLMProvider, RequestBodyOverrides } from '@codepapr/types';
 import { Logger } from '@codepapr/common';
 import { applyRequestBodyOverrides } from './requestBodyOverrides';
+import { connectionErrorText } from './connectionPrivacy';
+import { connect, readJson, readErrorBody, retryAfterMs, UnconfirmedAbort } from './requestTransport';
+import type { StreamIdleRetryOptions } from './streaming';
 
 const log = new Logger('LLMProvider');
 
@@ -20,10 +23,24 @@ export function getGlobalFetchFn(): typeof globalThis.fetch {
   return _globalFetchFn ?? globalThis.fetch.bind(globalThis);
 }
 
+/** Accept a base URL or an exact endpoint. Only rewrite the path, leaving
+ *  gateway query parameters (and relative URLs) intact. */
+export function providerEndpoint(
+  baseURL: string | undefined,
+  endpoint: 'chat/completions' | 'responses' | 'messages' | 'models',
+): string {
+  const [, origin = '', path, suffix] = /^(https?:\/\/[^/?#]+)?([^?#]*)(.*)$/is.exec(baseURL?.trim() ?? '')!;
+  let base = path.replace(/\/+$/, '');
+  if (endpoint === 'models') base = base.replace(/\/(?:chat\/completions|responses|messages|models)$/, '');
+  const route = '/' + endpoint;
+  return origin + (base.endsWith(route) ? base : base + route) + suffix;
+}
+
 export interface ProviderConfig {
   apiKey: string;
   baseURL?: string;
   timeout?: number;
+  /** 请求级总尝试次数，包含首次请求。0 和 1 均只发一次。 */
   maxRetries?: number;
   /** SSE 流空闲超时（毫秒）：超过该时长未收到任何数据块即判定超时。
    *  未设置时回退到 DEFAULT_STREAM_IDLE_TIMEOUT_MS。推理模型 thinking 阶段建议调大。 */
@@ -35,7 +52,8 @@ export interface ProviderConfig {
   /** 流中断重试前的等待时长（毫秒），attempt 从 1 开始。
    *  未设置时回退到默认 5s → 10s → 15s → 20s → 25s → 30s。测试可注入 0 跳过等待。 */
   streamRetryDelayMs?: (attempt: number) => number;
-  /** 流层重试次数上限，不含首次请求。默认 6 次，0 禁止重试。 */
+  /** 流层重试次数上限，不含首次请求。默认 6 次，0 禁止重试。
+   *  仅显式指定两层预算时，流层才会重试已耗尽 HTTP 预算的连接错误。 */
   streamMaxRetries?: number;
   /** 请求级（连接层失败）每次重试前的回调：attempt 从 1 开始，maxRetries 为总次数。
    *  provider 可据此向 UI 发出 request-retry 事件，让重试过程可见。 */
@@ -81,13 +99,17 @@ export function mergeExtraHeaders(
   return merged;
 }
 
-/** 请求级默认重试次数（连接层失败，如 DNS/TCP/TLS 无法建立连接）。 */
+/** Default deadline for the HTTP connection and protected response bodies. */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+
+/** 请求级默认总尝试次数，含首次连接。 */
 export const DEFAULT_REQUEST_MAX_RETRIES = 6;
+export const MAX_REQUEST_RETRY_DELAY_MS = 30_000;
 
 /** 请求级重试等待时长（毫秒），按重试次序取值：1s→2s→4s→8s→16s→30s。
  *  指数退避封顶 30s，覆盖分钟级的网络波动窗口。 */
 export const DEFAULT_REQUEST_RETRY_DELAYS_MS: readonly number[] = [
-  1_000, 2_000, 4_000, 8_000, 16_000, 30_000,
+  1_000, 2_000, 4_000, 8_000, 16_000, MAX_REQUEST_RETRY_DELAY_MS,
 ];
 
 export function defaultRequestRetryDelayMs(attempt: number): number {
@@ -126,6 +148,23 @@ export class ProviderRequestError extends Error {
     this.attempts = options.attempts;
     this.maxRetries = options.maxRetries;
   }
+}
+
+// Node fetch rejects these before any network I/O. Never attach the original
+// URL or exception text as both can contain credentials.
+function endpointError(error: unknown, url: string): string | undefined {
+  if (!(error instanceof TypeError) || !('cause' in error) || !(error.cause instanceof Error)) return;
+  const cause = error.cause;
+  if ('code' in cause && cause.code === 'ERR_INVALID_URL') {
+    return 'Invalid API address. Check the hostname and port.';
+  }
+  if (cause.message === 'unknown scheme') return 'Invalid API address. Use an HTTP or HTTPS URL.';
+  if (cause.message === 'bad port') {
+    let port = '';
+    try { port = new URL(url).port; } catch { /* no valid port to display */ }
+    return `The runtime blocks this API port${port ? ' ' + port : ''}. Check the port in the model settings.`;
+  }
+  return undefined;
 }
 
 function truncateErrorBody(body: string): string {
@@ -176,24 +215,55 @@ export abstract class BaseLLMProvider implements ILLMProvider {
   abstract models: string[];
 
   protected config: ProviderConfig;
+  private readonly retryExhaustedRequests: boolean;
 
   constructor(config: ProviderConfig) {
+    this.retryExhaustedRequests = Number.isSafeInteger(config.maxRetries) && (config.maxRetries ?? -1) >= 0
+      && Number.isSafeInteger(config.streamMaxRetries) && (config.streamMaxRetries ?? -1) >= 0;
+    const attempts = config.maxRetries ?? DEFAULT_REQUEST_MAX_RETRIES;
     this.config = {
-      timeout: 60000,
-      maxRetries: DEFAULT_REQUEST_MAX_RETRIES,
       ...config,
+      timeout: config.timeout ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      maxRetries: Number.isSafeInteger(attempts) ? Math.max(1, attempts) : DEFAULT_REQUEST_MAX_RETRIES,
     };
   }
 
   abstract chat(request: IChatRequest, signal?: AbortSignal): Promise<IChatResponse>;
   abstract streamChat?(
     request: IChatRequest,
-    onEvent: (event: import('@codepapr/types').IChatStreamEvent) => void,
+    onEvent: (event: IChatStreamEvent) => void,
     signal?: AbortSignal
   ): Promise<IChatResponse>;
 
   protected applyRequestBodyOverrides(payload: Record<string, unknown>): Record<string, unknown> {
     return applyRequestBodyOverrides(payload, this.config.requestBodyOverrides);
+  }
+
+  protected safeErrorText(message: string): string {
+    return connectionErrorText(String(message), this.config);
+  }
+
+  protected requestRetryEvents(onEvent: (event: IChatStreamEvent) => void) {
+    return (attempt: number, maxRetries: number, _error: Error, delayMs: number) =>
+      onEvent({ type: 'request-retry', attempt, maxRetries, delayMs });
+  }
+
+  protected streamRetryOptions(
+    onEvent: (event: IChatStreamEvent) => void,
+    signal?: AbortSignal
+  ): StreamIdleRetryOptions {
+    return {
+      signal,
+      maxRetries: this.config.streamMaxRetries,
+      retryExhaustedRequests: this.retryExhaustedRequests,
+      retryDelayMs: this.config.streamRetryDelayMs,
+      onRetry: (attempt, error, maxRetries) => {
+        onEvent({ type: 'stream-restart', attempt, maxRetries });
+        log.warn(`${this.name} stream interrupted, retrying`, {
+          attempt, maxRetries, status: error instanceof ProviderRequestError ? error.status : undefined,
+        });
+      },
+    };
   }
 
   validate(): boolean {
@@ -219,6 +289,33 @@ export abstract class BaseLLMProvider implements ILLMProvider {
     });
   }
 
+  /** 非流式响应保留保护直到正文消费完毕。超时不能冒充用户取消，
+   *  也不在已收到成功响应后自动重新发送整次推理。 */
+  protected async fetchJson<T>(url: string, options: RequestInit, signal?: AbortSignal): Promise<T> {
+    const protection = { release: (): void => undefined, signal, attempts: 0 };
+    const response = await this.fetchWithRetry(url, options, signal, undefined, protection);
+    try {
+      const data = await readJson(response, protection.signal) as T;
+      if (signal?.aborted) throw new DOMException('Request was cancelled', 'AbortError');
+      return data;
+    } catch (err) {
+      if (signal?.aborted) {
+        throw new DOMException('Request was cancelled', 'AbortError');
+      }
+      const timedOut = err instanceof Error && err.name === 'AbortError';
+      throw new ProviderRequestError({
+        provider: this.name,
+        message: timedOut
+          ? `Request timed out after ${this.config.timeout}ms`
+          : '响应不是合法 JSON',
+        retriable: timedOut && !(err instanceof UnconfirmedAbort),
+        ...(timedOut ? { attempts: protection.attempts, maxRetries: this.config.maxRetries } : {}),
+      });
+    } finally {
+      protection.release();
+    }
+  }
+
   /** 非流式调用方传入该持有器时，2xx 响应返回后超时/取消保护保持激活
    *  （body 由调用方读取：坏中继可能只发 200 响应头后滴灌/挂起 body，
    *  脱离保护的 response.json() 会永久挂起且用户取消无效）。
@@ -228,11 +325,10 @@ export abstract class BaseLLMProvider implements ILLMProvider {
     url: string,
     options: RequestInit,
     signal?: AbortSignal,
-    onRequestRetry?: (attempt: number, maxRetries: number, error: Error) => void,
-    holdProtectionOnOk?: { release: () => void }
+    onRequestRetry?: (attempt: number, maxRetries: number, error: Error, delayMs: number) => void,
+    holdProtectionOnOk?: { release: () => void; signal?: AbortSignal; attempts?: number }
   ): Promise<Response> {
     const maxRetries = this.config.maxRetries ?? DEFAULT_REQUEST_MAX_RETRIES;
-    const notifyRetry = onRequestRetry ?? this.config.onRequestRetry;
     const retryDelayMs = this.config.requestRetryDelayMs ?? defaultRequestRetryDelayMs;
     if (
       this.config.extraHeaders &&
@@ -273,31 +369,45 @@ export abstract class BaseLLMProvider implements ILLMProvider {
         signal?.removeEventListener('abort', abortHandler);
       };
 
+      let serverDelay = 0;
       try {
-        const response = await fetchFn(url, {
-          ...options,
-          signal: controller.signal,
-        });
+        const response = await connect(fetchFn, url, options, controller.signal);
 
+        // 有些原生传输只在请求起点检查 signal，可能在取消之后才交回响应。
+        if (controller.signal.aborted) {
+          void response.body?.cancel().catch(() => undefined);
+          throw new UnconfirmedAbort();
+        }
         if (response.ok) {
           if (holdProtectionOnOk) {
             // 保护移交给调用方：body 读取（response.json()）仍在超时与
             // 取消保护之下。调用方读完必须 release。
             holdProtectionOnOk.release = cleanup;
+            holdProtectionOnOk.signal = controller.signal;
+            holdProtectionOnOk.attempts = attempt + 1;
           } else {
             cleanup();
           }
           return response;
         }
 
-        const responseBody = await response.text();
-        const errorText = truncateErrorBody(responseBody);
-        const requestId = extractRequestId(response.headers);
-        const retriable = response.status >= 500 ||
-          (response.status === 429 && !isBillingErrorBody(responseBody));
+        const { body, timedOut, unconfirmed } = await readErrorBody(response, controller.signal);
+        if (signal?.aborted) throw new DOMException('Request was cancelled', 'AbortError');
+        const errorText = timedOut
+          ? `Request timed out after ${this.config.timeout}ms`
+          : truncateErrorBody(this.safeErrorText(body));
+        const rawRequestId = extractRequestId(response.headers);
+        const requestId = rawRequestId && this.safeErrorText(rawRequestId);
+        serverDelay = retryAfterMs(response);
+        // No automatic replay before a gateway's cooldown. A larger delay
+        // would exceed our bounded wait. A spent budget cannot silently move
+        // a requested delay to a shorter stream restart.
+        const retryAllowed = !serverDelay || (serverDelay <= MAX_REQUEST_RETRY_DELAY_MS && attempt < maxRetries - 1);
+        const retriable = !unconfirmed && retryAllowed && (response.status >= 500 ||
+          (response.status === 429 && !isBillingErrorBody(body)));
         const providerError = new ProviderRequestError({
           provider: this.name,
-          message: `HTTP ${response.status}: ${errorText}`,
+          message: errorText ? `HTTP ${response.status}: ${errorText}` : `HTTP ${response.status}`,
           status: response.status,
           requestId,
           responseBody: errorText,
@@ -306,13 +416,12 @@ export abstract class BaseLLMProvider implements ILLMProvider {
           maxRetries,
         });
 
+        // 网关可能在响应体、响应头或异常中回显凭据。保留原异常给调用方，只记录重试状态。
         log.warn(`${this.name} request failed`, {
           attempt: attempt + 1,
           maxRetries,
           status: response.status,
-          requestId,
           retriable,
-          body: errorText,
         });
 
         cleanup();
@@ -327,20 +436,23 @@ export abstract class BaseLLMProvider implements ILLMProvider {
         lastError = providerError;
       } catch (err) {
         cleanup();
-        lastError = err as Error;
+        lastError = err instanceof Error ? err : new Error(String(err));
         if (signal?.aborted) {
           // 用户主动取消：立即终止，不重试。
           throw new DOMException('Request was cancelled', 'AbortError');
         }
-        if (err instanceof DOMException && err.name === 'AbortError') {
-          // 本函数超时调用 controller.abort() 同样产生 AbortError（含
-          // 响应头已到达但 body 读取被超时中止的情况），但超时 ≠ 用户取消：
-          // 超时可重试。旧实现把它当取消直接重抛，导致慢端点显示「已取消」
-          // 且永不重试。
+        const invalid = endpointError(err, url);
+        if (invalid) {
+          throw new ProviderRequestError({
+            provider: this.name, message: invalid, attempts: attempt + 1, maxRetries,
+          });
+        }
+        if (err instanceof UnconfirmedAbort || (err instanceof DOMException && err.name === 'AbortError')) {
+          // 仅当传输层确认已中止原请求，才允许因超时重新发送。
           lastError = new ProviderRequestError({
             provider: this.name,
             message: `Request timed out after ${this.config.timeout}ms`,
-            retriable: true,
+            retriable: !(err instanceof UnconfirmedAbort),
             attempts: attempt + 1,
             maxRetries,
           });
@@ -349,13 +461,15 @@ export abstract class BaseLLMProvider implements ILLMProvider {
             maxRetries,
             timeout: this.config.timeout,
           });
+          if (err instanceof UnconfirmedAbort) throw lastError;
         } else if (err instanceof ProviderRequestError && !err.retriable) {
           throw err;
         } else {
+          const detail = this.safeErrorText(lastError.message);
+          if (detail !== lastError.message) lastError = new Error(detail);
           log.warn(`${this.name} request attempt failed`, {
             attempt: attempt + 1,
             maxRetries,
-            error: lastError.message,
           });
         }
       }
@@ -364,16 +478,19 @@ export abstract class BaseLLMProvider implements ILLMProvider {
       // 数十秒到数分钟的波动，短退避根本扛不过去）。退避必须可取消：
       // 用户按下停止后，最长 30s 的等待会被立即打断。
       if (attempt < maxRetries - 1) {
-        const delayMs = retryDelayMs(attempt + 1);
-        notifyRetry?.(attempt + 1, maxRetries, lastError);
+        const delayMs = Math.max(serverDelay, retryDelayMs(attempt + 1));
+        if (onRequestRetry) onRequestRetry(attempt + 1, maxRetries, lastError, delayMs);
+        else this.config.onRequestRetry?.(attempt + 1, maxRetries, lastError);
         await this.sleepAbortable(delayMs, signal);
       }
     }
 
-    log.error(`${this.name} request exhausted retries`, lastError);
+    log.error(`${this.name} request exhausted retries`, {
+      maxRetries, status: lastError instanceof ProviderRequestError ? lastError.status : undefined,
+    });
 
     if (lastError instanceof ProviderRequestError) {
-      // 保留 429/5xx/网络层错误的瞬态分类，流式调用方可按流层预算重连。
+      // 保留瞬态分类与请求次数，流层据此识别已耗尽的连接预算。
       throw lastError;
     }
     if (lastError instanceof DOMException && lastError.name === 'AbortError') {
@@ -381,7 +498,7 @@ export abstract class BaseLLMProvider implements ILLMProvider {
     }
     throw new ProviderRequestError({
       provider: this.name,
-      message: `Network error after ${maxRetries} attempts: ${lastError?.message ?? 'unknown'}`,
+      message: `Network error after ${maxRetries} ${maxRetries === 1 ? 'attempt' : 'attempts'}: ${lastError?.message ?? 'unknown'}`,
       retriable: true,
       attempts: maxRetries,
       maxRetries,

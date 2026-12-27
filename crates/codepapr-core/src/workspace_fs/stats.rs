@@ -773,7 +773,7 @@ fn scan_project_stats(
             if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
                 return !should_ignore_stats_dir(name);
             }
-            !should_ignore_file(name)
+            !should_ignore_file(name) && !crate::shared::atomic_write::is_staging(entry.path())
         });
 
     let walker = builder.build_parallel();

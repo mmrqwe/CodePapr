@@ -9,6 +9,20 @@
  *   反馈闭环    : recovery, roundsToConverge, deadLoopCount, fallbackQuality
  */
 
+/** A retry replaces only the unfinished round, including any partial answer. */
+export function messageContent(events) {
+  const parts = [];
+  let completed = 0;
+  for (const line of events) {
+    if (line.type === 'message.restart') parts.length = completed;
+    if (line.type === 'message.end') completed = parts.length;
+    if (line.type === 'message.delta' && line.channel === 'content' && typeof line.delta === 'string') {
+      parts.push(line.delta);
+    }
+  }
+  return parts.join('');
+}
+
 function toolPairs(events) {
   const byId = new Map();
   const order = [];

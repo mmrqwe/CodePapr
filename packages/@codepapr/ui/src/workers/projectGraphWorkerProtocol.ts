@@ -1,8 +1,8 @@
 import type { WorkspaceProjectGraphResult } from '@codepapr/core';
+import type { BuildWorkspaceProjectGraphParams } from '../tools/workspaceProjectGraphShared';
 import type {
   WorkspaceListEntry,
   WorkspaceMapSymbolSummary,
-  WorkspaceProjectMapResult,
 } from '../tools/workspaceToolUtils';
 
 export interface ProjectGraphWorkerBuildRequest {
@@ -31,7 +31,6 @@ export interface ProjectGraphWorkerProgressMessage {
 
 export interface ProjectGraphWorkerResultMessage {
   type: 'result';
-  projectMap: WorkspaceProjectMapResult;
   projectGraph: WorkspaceProjectGraphResult;
 }
 
@@ -40,7 +39,12 @@ export interface ProjectGraphWorkerErrorMessage {
   error: string;
 }
 
-export type ProjectGraphWorkerRequest = ProjectGraphWorkerBuildRequest;
+// Tools have already resolved host and AST symbols. Preserve that map
+// instead of recomputing approximations with the synchronous extractor.
+export type ProjectGraphWorkerRequest = ProjectGraphWorkerBuildRequest | {
+  type: 'from-map';
+  projectGraphParams: BuildWorkspaceProjectGraphParams;
+};
 
 export type ProjectGraphWorkerMessage =
   | ProjectGraphWorkerProgressMessage

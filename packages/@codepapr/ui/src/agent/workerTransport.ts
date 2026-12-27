@@ -34,15 +34,10 @@ export class WorkerTransport implements AgentRuntimeTransport {
 
   post(message: MainToAgentWorkerMessage, transfer?: Transferable[]): void {
     if (this.terminated) return;
-    try {
-      if (transfer && transfer.length > 0) {
-        this.worker.postMessage(message, transfer);
-      } else {
-        this.worker.postMessage(message);
-      }
-    } catch {
-      // worker may already be terminated
-    }
+    // WorkerBackedAgent settles outstanding requests on a failed delivery.
+    // A failed structured clone can leave a perfectly responsive worker.
+    if (transfer?.length) this.worker.postMessage(message, transfer);
+    else this.worker.postMessage(message);
   }
 
   addMessageListener(listener: (message: AgentWorkerToMainMessage) => void): void {

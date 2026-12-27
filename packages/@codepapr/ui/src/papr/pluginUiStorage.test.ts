@@ -4,7 +4,32 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
 }));
 
-import { parsePluginUiState } from './pluginUiStorage';
+import { invoke } from '@tauri-apps/api/core';
+import { waitForAllProjectStateSaves } from '../utils/projectStorage';
+import { loadPluginUi, parsePluginUiState, queueSavePluginUi } from './pluginUiStorage';
+
+it('reads plugin layout after pending writes, and includes those writes in the exit flush', async () => {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const calls: string[] = [];
+  vi.mocked(invoke).mockImplementation(async (cmd) => {
+    if (cmd === 'save_project_meta') {
+      await pending;
+      calls.push('saved');
+    }
+    if (cmd === 'load_project_meta') calls.push('read');
+    return null;
+  });
+  const write = queueSavePluginUi('/ws', { chrome: {} });
+  const read = loadPluginUi('/ws');
+  const exit = waitForAllProjectStateSaves().then(() => calls.push('exit'));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(calls).toEqual([]);
+  release();
+  await Promise.all([write, read, exit]);
+  expect(calls[0]).toBe('saved');
+  expect(calls).toEqual(expect.arrayContaining(['exit', 'read']));
+});
 
 describe('parsePluginUiState', () => {
   it('returns empty chrome for garbage input', () => {

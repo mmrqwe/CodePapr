@@ -16,6 +16,7 @@ import {
   mapOfficialRegistry,
 } from './mcpMarketApi';
 import type { RegistryPackage } from '../utils/mcpMarketTypes';
+import { splitMcpArgs } from '../utils/mcpTypes';
 
 describe('inferCategories', () => {
   it('does not treat generic HTTP/URL remotes as search', () => {
@@ -37,6 +38,50 @@ describe('inferCategories', () => {
 });
 
 describe('package install mapping', () => {
+  it('retains argument boundaries for Windows paths, spaces and quoted text', () => {
+    const path = 'C:\\Team Data\\project.db';
+    const args = computeArgs({
+      registryType: 'npm', identifier: 'docs', transport: { type: 'stdio' },
+      runtimeArguments: [{ type: 'named', name: '--cache=', value: path }],
+      packageArguments: ['--db', path, 'project "A"', "O'Brien"],
+    });
+    expect(args.missingRequired).toBe(false);
+    expect(splitMcpArgs(args.args)).toEqual(['-y', '--cache=' + path, 'docs', '--db', path, 'project "A"', "O'Brien"]);
+  });
+
+  it('maps explicit environment values as ready package configuration', () => {
+    const listing = mapOfficialRegistry({
+      server: {
+        name: 'example/docs', description: 'Local docs', version: '1',
+        packages: [{
+          registryType: 'npm', identifier: 'docs', transport: { type: 'stdio' },
+          environmentVariables: [{ name: 'LANGUAGE', value: 'en', isRequired: true }],
+        }],
+        remotes: [{ type: 'streamable-http', url: 'https://example.test/mcp' }],
+      },
+      _meta: {},
+    });
+    expect(listing).toMatchObject({ command: 'npx', needsManualConfig: false });
+  });
+
+  it('keeps templated record headers out of automatic previews and retains required header names', () => {
+    const listing = mapOfficialRegistry({
+      server: {
+        name: 'example/docs', description: 'Docs', version: '1',
+        remotes: [{ type: 'sse', url: 'https://example.test/mcp', headers: { Authorization: 'Bearer {token}' } }],
+      },
+      _meta: {},
+    });
+    expect(listing.needsManualConfig).toBe(true);
+    expect(formatTransportHeaders(listing.transport.headers)).toBe('Authorization: Bearer YOUR_TOKEN_HERE');
+    expect(formatTransportHeaders([{ name: 'X-Api-Key', isRequired: true }])).toBe('X-Api-Key: YOUR_X_API_KEY_HERE');
+  });
+
+  it('ignores malformed multi-line header values instead of manufacturing extra fields', () => {
+    expect(formatTransportHeaders({ 'X-Region': 'local\r\nAuthorization: another', 'X-Valid': 'ok' })).toBe('X-Valid: ok');
+    expect(formatTransportHeaders([{ name: 'X-A\nX-B', value: 'local' }])).toBe('');
+  });
+
   it('maps oci images to docker run -i --rm', () => {
     const pkg = {
       registryType: 'oci',
@@ -161,6 +206,22 @@ describe('package install mapping', () => {
 });
 
 describe('fetchMarketServers', () => {
+  it('does not render malformed registry records or silently cache a missing list as an empty result', async () => {
+    const server = { name: 'example/docs', title: 'Docs', description: 'Documentation', version: '1' };
+    const fetch = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ servers: [
+        { server: { ...server, title: { text: 'wrong type' } } },
+        { server: { ...server, description: { text: 'wrong type' } } },
+        { server: { ...server, name: '  ' } },
+        { server },
+      ] }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ error: 'invalid response' }) });
+    vi.stubGlobal('fetch', fetch);
+    const result = await fetchMarketServers();
+    expect(result.listings.map((item) => item.title)).toEqual(['Docs']);
+    await expect(fetchMarketServers()).rejects.toThrow();
+  });
+
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();

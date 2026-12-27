@@ -108,6 +108,31 @@ describe('StatsModal', () => {
     expect(container.querySelectorAll('[role="dialog"]').length).toBe(1);
   });
 
+  it('supports keyboard tab navigation and keeps Tab and Shift+Tab within visible controls', async () => {
+    await act(async () => root.render(<StatsModal workspacePath="/ws" lang="en" onClose={vi.fn()} />));
+    const tabs = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    const press = async (key: string, shiftKey = false) => {
+      const event = new KeyboardEvent('keydown', { key, shiftKey, bubbles: true, cancelable: true });
+      await act(async () => { document.activeElement!.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+    };
+    tabs[0].focus();
+    await press('ArrowRight');
+    expect(document.activeElement).toBe(tabs[1]);
+    expect(tabs[1].getAttribute('aria-selected')).toBe('true');
+    expect(tabs.filter(t => t.tabIndex >= 0)).toEqual([tabs[1]]);
+    expect(document.getElementById(tabs[1].getAttribute('aria-controls')!)?.textContent).toContain('project-dashboard');
+    await press('End');
+    expect(document.activeElement).toBe(tabs[2]);
+    await press('Home');
+    await press('ArrowLeft');
+    expect(document.activeElement).toBe(tabs[2]);
+    await press('Tab', true);
+    expect(document.activeElement?.textContent).toBe('×');
+    await press('Tab');
+    expect(document.activeElement).toBe(tabs[2]);
+  });
+
   it('closes on overlay click and Escape', async () => {
     const onClose = vi.fn();
     await act(async () => {
@@ -117,7 +142,7 @@ describe('StatsModal', () => {
     });
 
     act(() => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
     expect(onClose).toHaveBeenCalledTimes(1);
 
@@ -126,6 +151,21 @@ describe('StatsModal', () => {
       overlay.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it('distinguishes a failed context refresh from empty history and retries without exposing the error', async () => {
+    const computeContextSnapshot = vi.fn().mockRejectedValueOnce(new Error('fixture details')).mockResolvedValue(undefined);
+    useAgentStore.setState({ computeContextSnapshot, _latestContextSnapshot: null });
+    await act(async () => root.render(<StatsModal workspacePath="/ws" lang="en" onClose={vi.fn()} />));
+    const find = (label: string) => [...container.querySelectorAll('button')].find(b => b.textContent === label)!;
+    await act(async () => find('View context').click());
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('Could not refresh');
+    expect(container.textContent).not.toContain('fixture details');
+    expect(container.textContent).not.toContain('No context data');
+    await act(async () => find('Retry').click());
+    expect(computeContextSnapshot).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).toContain('No context data');
   });
 
   it('automatically computes context snapshot and displays top header stats', async () => {

@@ -1,11 +1,8 @@
 //! 内置浏览器 JS 注入脚本库。
 //!
 //! WKWebView 的 `evaluateJavaScript` 不会等待 Promise，因此所有脚本必须是
-//! 同步 IIFE，返回纯对象。需要等待元素的操作使用两阶段协议：
-//!
-//! 1. Phase 1 脚本启动一个 setTimeout 轮询，把结果写入
-//!    `window.__codepapr_pending[token]`，立即返回 `{ok, token}`；
-//! 2. Rust 侧循环 eval Phase 2（`poll`）脚本取回结果，直到完成或超时。
+//! 同步 IIFE，返回纯对象。元素未出现时由 Rust 轮询同一页面上的操作。
+//! 找到目标后在本次求值中完成操作并返回结果，避免跨页面取回点击结果。
 //!
 //! 辅助库通过 `WebviewBuilder::initialization_script` 在每个页面加载前注入，
 //! 命令脚本只包含简短的调用。
@@ -61,10 +58,23 @@ pub(crate) const HELPER_INIT_SCRIPT: &str = r#"
       el.dispatchEvent(new Event('change', { bubbles: true }));
     }
     if (editable) {
-      try { document.execCommand('selectAll', false, null); } catch (e) {}
-      try { document.execCommand('insertText', false, text); } catch (e) { el.textContent = text; }
+      let inserted = false;
+      try {
+        const selection = document.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        inserted = document.execCommand('insertText', false, text);
+      } catch (e) {}
+      if (!inserted) {
+        el.append(text);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
     } else {
-      lib.setNativeValue(el, text);
+      lib.setNativeValue(el, clear ? text : (el.value || '') + text);
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
     }
@@ -91,29 +101,27 @@ pub(crate) const HELPER_INIT_SCRIPT: &str = r#"
     return document.documentElement ? document.documentElement.outerHTML : '';
   };
 
-  // run() 返回 undefined 表示继续等待；返回对象表示完成。
+  // Only a missing selector permits another attempt. Consume the pending
+  // operation before dispatch so a navigation or replay cannot click twice.
+  let pending = null;
   lib.startWait = (token, timeoutMs, run) => {
-    window.__codepapr_pending = window.__codepapr_pending || {};
-    const deadline = Date.now() + timeoutMs;
-    const finish = (r) => { window.__codepapr_pending[token] = r; };
-    const attempt = () => {
-      let result;
-      try { result = run(); } catch (e) { finish(lib.fail(e)); return; }
-      if (result !== undefined) { finish(result); return; }
-      if (Date.now() > deadline) { finish({ ok: false, error: 'timeout waiting for condition' }); return; }
-      setTimeout(attempt, 120);
-    };
-    attempt();
-    return { ok: true, token: token };
+    pending = { token, deadline: Date.now() + timeoutMs, run };
+    return lib.poll(token);
   };
 
   lib.poll = (token) => {
-    const store = window.__codepapr_pending;
-    if (store && Object.prototype.hasOwnProperty.call(store, token)) {
-      const r = store[token];
-      delete store[token];
-      return { done: true, result: r };
+    if (!pending || pending.token !== token) {
+      return { done: true, result: lib.fail('document changed or operation already completed') };
     }
+    const action = pending;
+    pending = null;
+    if (Date.now() > action.deadline) {
+      return { done: true, result: lib.fail('timeout waiting for condition') };
+    }
+    let result;
+    try { result = action.run(); } catch (e) { result = lib.fail(e); }
+    if (result !== undefined) return { done: true, result };
+    pending = action;
     return { done: false };
   };
 
@@ -280,7 +288,7 @@ pub(crate) fn poll_script(token: &str) -> String {
     format!(
         r#"(() => {{
   const lib = window.__codepapr_lib;
-  if (!lib) return {{ done: false }};
+  if (!lib) return {{ ok: false, error: 'embedded browser helper not ready' }};
   return lib.poll({token});
 }})()"#,
         token = js_str(token),
@@ -290,6 +298,33 @@ pub(crate) fn poll_script(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scripts_preserve_input_and_deliver_actions_once_across_documents() {
+        use std::process::Stdio;
+        let scripts = serde_json::json!({
+            "helper": HELPER_INIT_SCRIPT,
+            "click": click_script("click", "#go", "css", 1000),
+            "poll": poll_script("click"),
+            "append": input_script("append", "#input", "css", "末", false, false, 1000),
+            "replace": input_script("replace", "#input", "css", "新", true, false, 1000),
+            "ready": crate::browser::page::READY_STATE_SCRIPT,
+        });
+        let mut child = codepapr_core::shell::process_tree::background_command("node")
+            .args(["-e", include_str!("script_fixture.cjs")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        serde_json::to_writer(child.stdin.take().unwrap(), &scripts).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn js_str_escapes_quotes_and_newlines() {
@@ -370,7 +405,7 @@ mod tests {
         assert!(HELPER_INIT_SCRIPT.contains("if (window.__codepapr_lib) return"));
         assert!(HELPER_INIT_SCRIPT.contains("lib.startWait"));
         assert!(HELPER_INIT_SCRIPT.contains("lib.poll"));
-        assert!(HELPER_INIT_SCRIPT.contains("__codepapr_pending"));
+        assert!(HELPER_INIT_SCRIPT.contains("pending.token !== token"));
     }
 
     #[test]

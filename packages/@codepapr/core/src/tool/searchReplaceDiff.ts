@@ -1,3 +1,6 @@
+import { normalizeWorkspacePath } from './workspace/fileUri';
+import { assertValidUtf16 } from './workspace/textSafety';
+
 export interface ApplySearchReplacePatchPlan {
   search: string;
   replace: string;
@@ -40,64 +43,56 @@ export interface SearchOccurrenceLocation {
   column: number;
 }
 
-/** 行起始偏移索引：一次性构建，供任意偏移 O(log n) 定位行号。
- *  旧实现每处匹配都从文件头重扫（O(k·n)），短高频 search 命中 1MB 文件时
- *  字符迭代量达 10^9~10^10，冻结调用线程（工具 handler 跑在 UI 线程）。 */
-function buildLineStarts(content: string): number[] {
-  const starts = [0];
-  for (let i = 0; i < content.length; i += 1) {
-    if (content[i] === '\n') {
-      starts.push(i + 1);
-    }
-  }
-  return starts;
-}
+// 与 workspace_fs::MAX_WRITE_BYTES 一致。LF 归一化后的结果是实际写入量
+// 的下限，先拒绝必然超限的展开，恢复 CRLF 后仍由写入端检查最终字节数。
+const MAX_WRITE_BYTES = 20_000_000;
 
-function offsetToLineColumn(
-  lineStarts: readonly number[],
-  offset: number
-): SearchOccurrenceLocation {
-  let lo = 0;
-  let hi = lineStarts.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (lineStarts[mid] <= offset) {
-      lo = mid;
-    } else {
-      hi = mid - 1;
-    }
+function checkExpandedSize(content: string, search: string, replace: string, count: number): void {
+  const units = content.length + count * (replace.length - search.length);
+  if (units * 3 <= MAX_WRITE_BYTES) return; // 每个 UTF-16 码元至多 3 个 UTF-8 字节
+  const encoder = new TextEncoder();
+  const bytes = (text: string) => encoder.encode(text).length;
+  if (units > MAX_WRITE_BYTES ||
+      bytes(content) + count * (bytes(replace) - bytes(search)) > MAX_WRITE_BYTES) {
+    throw new Error(`替换后内容超过写入上限 ${MAX_WRITE_BYTES} bytes，请缩小替换范围`);
   }
-  const lineStart = lineStarts[lo]!;
-  return { line: lo + 1, column: offset - lineStart + 1 };
 }
 
 export function locateSearchOccurrences(
   content: string,
   search: string
 ): SearchOccurrenceLocation[] {
-  if (!search) {
-    return [];
-  }
+  return summarizeSearchOccurrences(content, search, Infinity).locations;
+}
 
-  const fileHasCrLf = content.includes('\r\n');
-  const searchLf = search.replace(/\r\n/g, '\n');
-  const contentLf = fileHasCrLf ? content.replace(/\r\n/g, '\n') : content;
-
-  const lineStarts = buildLineStarts(contentLf);
+/** 全文计数，仅保留需要显示的命中位置。 */
+export function summarizeSearchOccurrences(
+  content: string, search: string, sampleLimit: number,
+): { total: number; locations: SearchOccurrenceLocation[] } {
   const locations: SearchOccurrenceLocation[] = [];
-  let start = 0;
+  if (!search) return { total: 0, locations };
 
-  while (start <= contentLf.length) {
-    const index = contentLf.indexOf(searchLf, start);
-    if (index === -1) {
-      break;
+  const searchLf = search.replace(/\r\n/g, '\n');
+  const contentLf = content.includes('\r\n') ? content.replace(/\r\n/g, '\n') : content;
+  let total = 0;
+  let line = 1;
+  let lineStart = 0;
+  let cursor = 0;
+  for (let index = contentLf.indexOf(searchLf); index >= 0; index = contentLf.indexOf(searchLf, index + searchLf.length)) {
+    total++;
+    if (total <= sampleLimit) {
+      while (cursor < index) {
+        const code = contentLf.charCodeAt(cursor++);
+        if (code === 10 || code === 13) {
+          line++;
+          lineStart = cursor;
+        }
+      }
+      locations.push({ line, column: index - lineStart + 1 });
     }
-
-    locations.push(offsetToLineColumn(lineStarts, index));
-    start = index + searchLf.length;
   }
 
-  return locations;
+  return { total, locations };
 }
 
 export function applySearchReplacePatch(
@@ -107,13 +102,20 @@ export function applySearchReplacePatch(
   if (!plan.search) {
     throw new Error('search 不能为空');
   }
+  assertValidUtf16(plan.search);
+  assertValidUtf16(plan.replace);
 
   const fileHasCrLf = content.includes('\r\n');
   const searchLf = plan.search.replace(/\r\n/g, '\n');
   const replaceLf = plan.replace.replace(/\r\n/g, '\n');
   const contentLf = fileHasCrLf ? content.replace(/\r\n/g, '\n') : content;
 
-  const occurrences = locateSearchOccurrences(content, plan.search).length;
+  // 数量校验不需要为每次命中分配行列对象和区间数组。
+  const first = contentLf.indexOf(searchLf);
+  let occurrences = 0;
+  for (let i = first; i !== -1; i = contentLf.indexOf(searchLf, i + searchLf.length)) {
+    occurrences++;
+  }
 
   if (occurrences === 0) {
     throw new Error('未找到要替换的文本块，请用 read 重新读取文件并核对 search 的内容和空白');
@@ -139,48 +141,26 @@ export function applySearchReplacePatch(
     );
   }
 
-  const replacements = plan.replaceAll ? occurrences : 1;
-  let resultLf: string;
-  const replacedSpans: Array<[number, number]> = [];
-  if (plan.replaceAll) {
-    resultLf = contentLf.split(searchLf).join(replaceLf);
-    let from = 0;
-    for (let i = 0; i < occurrences; i += 1) {
-      const index = contentLf.indexOf(searchLf, from);
-      replacedSpans.push([index, index + searchLf.length]);
-      from = index + searchLf.length;
-    }
-  } else {
-    // 不能用 String.replace(search, replace)：替换串中的 $& / $' / $` / $$
-    // 会被当作特殊模式展开，导致文件内容被静默损坏。按索引拼接保证字面量替换。
-    const index = contentLf.indexOf(searchLf);
-    replacedSpans.push([index, index + searchLf.length]);
-    resultLf =
-      contentLf.slice(0, index) + replaceLf + contentLf.slice(index + searchLf.length);
-  }
-
-  if (resultLf === contentLf) {
+  if (searchLf === replaceLf) {
     throw new Error('替换前后内容完全一致，search 和 replace 不能相同');
   }
+  checkExpandedSize(contentLf, searchLf, replaceLf, occurrences);
 
-  if (!fileHasCrLf) {
-    // 纯 LF 文件：结果直接使用
-    return { content: resultLf, replacements };
+  // 混合换行时仅改匹配区域，保留未触及行的原始字节。
+  if (fileHasCrLf && /(^|[^\r])\n/.test(content)) {
+    return {
+      content: spliceMixedEol(content, contentLf, searchLf, replaceLf, first),
+      replacements: occurrences,
+    };
   }
 
-  // 纯 CRLF 文件：整体回写 CRLF（旧行为）
-  const isPureCrLf = !/(^|[^\r])\n/.test(content);
-  if (isPureCrLf) {
-    return { content: resultLf.replace(/\n/g, '\r\n'), replacements };
-  }
-
-  // #24：混合换行文件必须在原文上按字节拼接——未匹配区域严格保留原始字节
-  // （含各自行尾），只有替换区间内的行采用被替换首行的行尾风格。旧实现只要
-  // 存在一处 CRLF 就全文规范化；第一版逐行重建在替换改变行数时行尾映射错位
-  // （区间后的行拿到错误行的行尾），均造成 git diff 整文件爆炸。
+  // 按字面量替换，避免 String.replace 展开 $& 等模式。
+  const resultLf = occurrences === 1
+    ? contentLf.slice(0, first) + replaceLf + contentLf.slice(first + searchLf.length)
+    : contentLf.split(searchLf).join(replaceLf);
   return {
-    content: spliceMixedEol(content, contentLf, searchLf, replaceLf, replacedSpans),
-    replacements,
+    content: fileHasCrLf ? resultLf.replace(/\n/g, '\r\n') : resultLf,
+    replacements: occurrences,
   };
 }
 
@@ -195,20 +175,21 @@ function spliceMixedEol(
   contentLf: string,
   searchLf: string,
   replaceLf: string,
-  replacedSpans: ReadonlyArray<readonly [number, number]>
+  first: number
 ): string {
   // LF 规范化偏移 → 原文偏移（\r\n 对应的换行指向 \r）
-  const lfToOrig: number[] = [];
+  const lfToOrig = new Uint32Array(contentLf.length + 1);
+  let offset = 0;
   for (let i = 0; i < original.length; i += 1) {
-    lfToOrig.push(i);
+    lfToOrig[offset++] = i;
     if (original[i] === '\r' && original[i + 1] === '\n') {
       i += 1;
     }
   }
-  lfToOrig.push(original.length);
+  lfToOrig[offset] = original.length;
 
   // 区域行尾：首个替换区间所在行的原始行尾；该行无换行（文件末尾）时用主导行尾
-  const firstNewline = contentLf.indexOf('\n', replacedSpans[0]![0]);
+  const firstNewline = contentLf.indexOf('\n', first);
   const regionEol = firstNewline === -1
     ? dominantLineEnding(original)
     : original[lfToOrig[firstNewline]!] === '\r' ? '\r\n' : '\n';
@@ -216,15 +197,19 @@ function spliceMixedEol(
 
   let out = '';
   let prevOrigEnd = 0;
-  for (const [index, [spanStart, spanEnd]] of replacedSpans.entries()) {
+  let spanStart = first;
+  while (spanStart !== -1) {
+    const spanEnd = spanStart + searchLf.length;
+    const next = contentLf.indexOf(searchLf, spanEnd);
     // 下一处匹配若从这处换行开始，由下一处匹配处理该换行。
     const extendsTrailingEol = !searchLf.endsWith('\n') && contentLf[spanEnd] === '\n'
-      && replacedSpans[index + 1]?.[0] !== spanEnd;
+      && next !== spanEnd;
     const origStart = lfToOrig[spanStart]!;
     const origEnd = lfToOrig[extendsTrailingEol ? spanEnd + 1 : spanEnd]!;
     const piece = extendsTrailingEol ? replaceWithEol + regionEol : replaceWithEol;
     out += original.slice(prevOrigEnd, origStart) + piece;
     prevOrigEnd = origEnd;
+    spanStart = next;
   }
   out += original.slice(prevOrigEnd);
   return out;
@@ -261,7 +246,10 @@ export function applySearchReplaceDiff(
       throw new Error(`补丁 ${index + 1} relativePath 不能为空`);
     }
 
-    const current = pendingFiles.get(patch.relativePath) ?? {
+    // 同一文件的 ./、重复分隔符和 Windows 斜杠写法必须共用编辑进度。
+    // 输出保留首次传入的路径，调用方还要用它取出写前快照做回滚。
+    const key = normalizeWorkspacePath(patch.relativePath);
+    const current = pendingFiles.get(key) ?? {
       path: patch.relativePath,
       content: fileContents[patch.relativePath],
       patches: 0,
@@ -271,11 +259,15 @@ export function applySearchReplaceDiff(
     if (typeof current.content !== 'string') {
       throw new Error(`补丁 ${index + 1} (${patch.relativePath}) 应用失败: 缺少文件内容`);
     }
+    if (current.path !== patch.relativePath &&
+        fileContents[current.path] !== fileContents[patch.relativePath]) {
+      throw new Error(`补丁 ${index + 1} (${patch.relativePath}) 与 ${current.path} 的文件快照不一致，请重新读取`);
+    }
 
     try {
       const patched = applySearchReplacePatch(current.content, patch);
-      pendingFiles.set(patch.relativePath, {
-        path: patch.relativePath,
+      pendingFiles.set(key, {
+        path: current.path,
         content: patched.content,
         patches: current.patches + 1,
         replacements: current.replacements + patched.replacements,

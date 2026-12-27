@@ -53,6 +53,7 @@ export interface SymbolProvider {
   extractSymbols(
     path: string,
     content: string,
+    limit?: number,
   ): Promise<UnifiedSymbolDefinition[]>;
 
   hover?(
@@ -147,20 +148,27 @@ export class UnifiedSymbolDispatcher {
     }) as Promise<T>;
   }
 
-  async extractSymbols(languageId: string, path: string, content: string): Promise<DispatchResult> {
+  async extractSymbols(languageId: string, path: string, content: string, limit?: number): Promise<DispatchResult> {
+    let best: DispatchResult | undefined;
     const providers = this.registry.getProviders(languageId);
     for (const provider of providers) {
       if (!provider.capability.includes('symbols')) continue;
+      if (best && sourcePriority(best.source) <= sourcePriority(provider.source)) return best;
       try {
-        const symbols = await this.withProviderTimeout(provider.extractSymbols(path, content));
+        const symbols = await this.withProviderTimeout(provider.extractSymbols(path, content, limit));
         if (symbols.length > 0) {
-          return { symbols, source: provider.source, confidence: sourceToConfidence(provider.source) };
+          // A native bridge may have fallen back from LSP to AST or regex.
+          // Retain the true source, and try any better remaining providers.
+          const source = symbols[0].symbolSource ?? provider.source;
+          if (!best || sourcePriority(source) < sourcePriority(best.source)) {
+            best = { symbols, source, confidence: sourceToConfidence(source) };
+          }
         }
       } catch {
         continue;
       }
     }
-    return { symbols: [], source: 'none', confidence: 'low' };
+    return best ?? { symbols: [], source: 'none', confidence: 'low' };
   }
 
   async hover(languageId: string, path: string, content: string, line: number, character: number): Promise<HoverResult | null> {

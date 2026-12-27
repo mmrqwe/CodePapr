@@ -19,6 +19,7 @@ export interface IncrementalGraphUpdate {
   summary?: WorkspaceProjectGraphResult['summary'];
   quality?: WorkspaceProjectGraphResult['quality'];
   truncated?: boolean;
+  metadata?: Pick<WorkspaceProjectGraphResult, 'root' | 'tree' | 'degraded' | 'degradedReason'>;
 }
 
 function nodeChanged(prev: ProjectGraphNode, next: ProjectGraphNode): boolean {
@@ -71,7 +72,10 @@ export function computeIncrementalUpdate(
   const removedEdgeIds: string[] = [];
 
   for (const [id, edge] of afterEdgeMap) {
-    if (!beforeEdgeMap.has(id)) {
+    const previous = beforeEdgeMap.get(id);
+    if (!previous || previous.kind !== edge.kind || previous.from !== edge.from ||
+        previous.to !== edge.to || previous.label !== edge.label ||
+      previous.line !== edge.line || previous.character !== edge.character) {
       addedEdges.push(edge);
     }
   }
@@ -98,6 +102,7 @@ export function computeIncrementalUpdate(
     summary: after.summary,
     quality: after.quality,
     truncated: after.truncated,
+    metadata: { root: after.root, tree: after.tree, degraded: after.degraded, degradedReason: after.degradedReason },
   };
 }
 
@@ -133,11 +138,16 @@ export function applyIncrementalUpdate(
 
   return {
     ...graph,
+    ...(update.metadata ? {
+      ...update.metadata,
+      degraded: update.metadata.degraded,
+      degradedReason: update.metadata.degradedReason,
+    } : {}),
     nodes,
     edges: uniqueEdges,
     files: update.files ?? graph.files,
     truncated: update.truncated ?? graph.truncated,
-    quality: update.quality ?? graph.quality,
+    quality: update.metadata ? update.quality : update.quality ?? graph.quality,
     summary: update.summary ?? {
       ...graph.summary,
       files: graph.summary.files + update.summaryDelta.filesDelta,

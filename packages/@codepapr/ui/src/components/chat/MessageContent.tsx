@@ -1,6 +1,5 @@
 import { memo } from 'react';
 import { MarkdownRenderer } from '../MarkdownRenderer';
-import { getTranslation } from '../../utils/i18n';
 import {
   getStreamingPreviewContent,
   MAX_STREAMING_MESSAGE_CHARS,
@@ -28,12 +27,10 @@ export const MessageContent = memo(function MessageContent({
     );
   }
 
-  const t = getTranslation(lang);
-
   return (
     <MarkdownRenderer
       content={content}
-      copyLabel={t.copy}
+      lang={lang}
       onOpenWorkspacePath={onOpenWorkspacePath}
     />
   );

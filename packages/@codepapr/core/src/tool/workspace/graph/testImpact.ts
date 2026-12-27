@@ -1,5 +1,6 @@
-import type { ProjectGraphNode, WorkspaceProjectGraphResult } from '../../projectGraph';
-import { buildEdgeMaps } from './graphTraversal';
+import type { WorkspaceProjectGraphResult } from '../../projectGraph';
+import { buildNodeMap } from './graphTraversal';
+import { normalizeGraphPath } from './graphUtils';
 import { discoverAndMapTests } from './testDiscovery';
 
 export interface ImpactBasedTestSelectionResult {
@@ -10,101 +11,77 @@ export interface ImpactBasedTestSelectionResult {
   summary: string;
 }
 
+// Match sibling tests without an import (notably Go) first. A bare basename
+// can only identify a separate test directory when the source is unique.
+function sourceKey(path: string, test: boolean) {
+  const file = path.slice(path.lastIndexOf('/') + 1);
+  const dot = file.lastIndexOf('.');
+  let stem = dot < 0 ? file : file.slice(0, dot);
+  if (test) stem = stem.replace(/^test[._]/i, '').replace(/[._-](test|spec)$/i, '');
+  const ext = file.slice(dot + 1).replace(/^[cm]?[jt]sx?$/, 'js');
+  return stem + '.' + ext;
+}
+
 export function selectTestsByChangeImpact(
   graph: WorkspaceProjectGraphResult,
   changedFiles: string[],
 ): ImpactBasedTestSelectionResult {
-  const testDiscovery = discoverAndMapTests(graph);
+  const { testFiles, testFunctions, mappedSources } = discoverAndMapTests(graph);
+  const nodes = buildNodeMap(graph);
+  const dependents = new Map<string, Set<string>>();
+  for (const edge of graph.edges) {
+    if (!['imports', 'reexports', 'calls', 'extends', 'implements', 'tested_by'].includes(edge.kind)) continue;
+    const from = nodes.get(edge.from)?.path;
+    const to = nodes.get(edge.to)?.path;
+    if (!from || !to || from === to) continue;
+    const files = dependents.get(to) ?? new Set<string>();
+    files.add(from);
+    dependents.set(to, files);
+  }
+
   const reasoning: string[] = [];
-
-  const impactedFiles = new Set<string>(changedFiles);
-  for (const changedFile of changedFiles) {
-    const impact = analyzeChangeImpactInternal(graph, changedFile);
-    for (const node of impact) {
-      impactedFiles.add(node.path);
-    }
-    reasoning.push(`${changedFile} 变更影响 ${impact.length} 个下游文件`);
-  }
-
-  const selectedTests: Array<{ path: string; name: string; line: number }> = [];
-  const affectedTests = new Set<string>();
-
-  for (const impactedFile of impactedFiles) {
-    for (const [testFile, sources] of testDiscovery.mappedSources) {
-      if (sources.includes(impactedFile)) {
-        affectedTests.add(testFile);
-        break;
+  const impacted = new Set<string>();
+  for (const path of new Set(changedFiles.map(normalizeGraphPath))) {
+    const visited = new Set([path]);
+    let frontier = [path];
+    for (let depth = 0; depth < 6 && frontier.length; depth++) {
+      const next: string[] = [];
+      for (const file of frontier) {
+        for (const other of dependents.get(file) ?? []) {
+          if (visited.has(other)) continue;
+          visited.add(other);
+          next.push(other);
+        }
       }
+      frontier = next;
     }
+    for (const file of visited) impacted.add(file);
+    reasoning.push(`${path} 变更影响 ${visited.size - 1} 个下游文件`);
   }
 
-  // 宽松子串匹配会严重过度选择：短路径（a.ts→"a"、util.ts→"util"）去掉
-  // 扩展名后做 includes 会命中几乎所有测试路径。改为按 basename stem 精确
-  // 等价（剥离 .test/.spec/_test 等后缀后比较）：util.ts 只匹配
-  // util.test.ts/util.spec.ts，不再匹配 utility.test.ts 等无关文件。
-  // 旧实现的第二个条件（用测试函数名反查 impactedFile）误报率更高，直接移除。
-  const stemOf = (p: string): string => {
-    const base = p.split(/[\\/]/).pop() ?? p;
-    return base
-      .replace(/\.[^.]+$/, '')
-      .replace(/[._-]?(test|spec)$/i, '');
-  };
-  const impactedStems = new Set(
-    [...impactedFiles]
-      .map(stemOf)
-      .filter((stem) => stem.length > 0),
-  );
-
-  for (const tf of testDiscovery.testFunctions) {
-    if (affectedTests.has(tf.path)) {
-      selectedTests.push(tf);
-    } else if (impactedStems.has(stemOf(tf.path))) {
-      selectedTests.push(tf);
-      affectedTests.add(tf.path);
-    }
+  const tests = new Set(testFiles);
+  const unique = new Map<string, string | null>();
+  const siblings = new Map<string, string>();
+  for (const node of nodes.values()) {
+    if (node.kind !== 'file' || tests.has(node.path)) continue;
+    const key = sourceKey(node.path, false);
+    unique.set(key, unique.has(key) ? null : node.path);
+    siblings.set(node.path.slice(0, node.path.lastIndexOf('/') + 1) + key, node.path);
   }
-
+  const affectedTests = testFiles.filter((file) => {
+    if (impacted.has(file)) return true;
+    const imports = mappedSources.get(file);
+    if (imports) return imports.some((path) => impacted.has(path));
+    const key = sourceKey(file, true);
+    const source = siblings.get(file.slice(0, file.lastIndexOf('/') + 1) + key) ?? unique.get(key);
+    return !!source && impacted.has(source);
+  });
+  const affected = new Set(affectedTests);
   return {
     changedFiles,
-    affectedTests: [...affectedTests],
-    selectedTests,
+    affectedTests,
+    selectedTests: testFunctions.filter((test) => affected.has(test.path)),
     reasoning,
-    summary: `${changedFiles.length} 个变更文件 → ${impactedFiles.size} 个影响范围 → ${affectedTests.size} 个需运行的测试文件。`,
+    summary: `${changedFiles.length} 个变更文件 → ${impacted.size} 个影响范围 → ${affectedTests.length} 个需运行的测试文件。`,
   };
-}
-
-function analyzeChangeImpactInternal(
-  graph: WorkspaceProjectGraphResult,
-  filePath: string,
-): ProjectGraphNode[] {
-  const edgeMap = buildEdgeMaps(graph);
-  const fileNode = graph.nodes.find(
-    (n) => n.kind === 'file' && n.path === filePath,
-  );
-  if (!fileNode) return [];
-
-  const DEPENDENCY_KINDS = new Set(['imports', 'reexports', 'calls', 'extends', 'implements']);
-  const MAX_DEPTH = 6;
-  const impacted = new Set<string>();
-  const queue: Array<{ id: string; depth: number }> = [{ id: fileNode.id, depth: 0 }];
-
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    if (current.depth >= MAX_DEPTH) continue;
-    const inEdges = edgeMap.incoming.get(current.id) ?? [];
-    for (const edge of inEdges) {
-      if (!DEPENDENCY_KINDS.has(edge.kind)) continue;
-      if (!impacted.has(edge.from)) {
-        impacted.add(edge.from);
-        queue.push({ id: edge.from, depth: current.depth + 1 });
-      }
-    }
-  }
-
-  // 从 file 节点出发经 imports/reexports 反向 BFS 能到达的只有 file 节点
-  // （file→file 边）：旧实现用 kind !== 'file' 恰好把可达节点全部排除，
-  // 导致影响分析恒为空。
-  return graph.nodes.filter(
-    (n) => impacted.has(n.id) && n.kind === 'file',
-  );
 }

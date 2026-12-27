@@ -20,7 +20,7 @@ echo CodePapr Publish
 echo 项目目录: %ROOT_DIR%
 echo ============================================================
 echo.
-echo 1/2 正在生成桌面运行文件和安装包...
+echo 1/2 正在验证并生成桌面安装包...
 call npm run publish
 if errorlevel 1 (
   echo.
@@ -40,6 +40,6 @@ echo 正在打开输出目录...
 start "" "%OUTPUT_DIR%"
 
 echo.
-echo 完成：你可以在打开的文件夹里查看当前平台的运行文件和安装包。
+echo 发布完成，请在打开的 Release 文件夹中查看本次生成的安装包。
 echo.
 pause

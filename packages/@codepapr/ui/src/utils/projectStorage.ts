@@ -1,13 +1,24 @@
 import { invoke } from '@tauri-apps/api/core';
-import { sha256, sortedStringify } from '@codepapr/common';
+import { sortedStringify } from '@codepapr/common';
+import { describeBatch } from './messageBatchDigest';
+import { workspacePathKey, workspaceQueueKey } from './workspaceIdentity';
 import type { QuestionData } from '@codepapr/types';
 import type { ProjectDiagnosticsReport } from './projectDiagnostics';
 import type { ContextCheckpointPayload } from './contextCompaction';
 
-const projectStateSaveTails = new Map<string, Promise<unknown>>();
+interface ProjectSaveTail {
+  done: Promise<unknown>;
+  turnReady?: Promise<void>;
+}
+const projectStateSaveTails = new Map<string, ProjectSaveTail>();
+function messageBatchKey(path: string, sessionId: string) {
+  return JSON.stringify([workspacePathKey(path.trim()), sessionId]);
+}
+
 interface MessageBatchBaseline {
-  hash?: string;
+  hash?: string | Promise<string>;
   revision?: string;
+  sessionJson?: string;
 }
 const persistedMessageBatches = new Map<string, MessageBatchBaseline>();
 
@@ -30,6 +41,7 @@ export interface ProjectSessionMeta {
   activeCharacterId?: string | null;
   /** Millis since epoch when archived. Missing/null means the session is active. */
   archivedAt?: number | null;
+  archivedRevision?: string;
 }
 
 export interface ProjectMessage {
@@ -152,25 +164,19 @@ export function createEmptyProjectState(): ProjectStateSnapshot {
 
 export function enqueueProjectStateSave<T>(
   workspacePath: string,
-  writer: () => Promise<T>
+  writer: () => Promise<T>,
+  turnReady?: Promise<void>,
 ): Promise<T> {
-  workspacePath = workspacePath.trim();
-  const previous = projectStateSaveTails.get(workspacePath) ?? Promise.resolve();
+  const key = workspaceQueueKey(workspacePath.trim());
+  const previous = projectStateSaveTails.get(key)?.done ?? Promise.resolve();
   const next = previous.catch(() => undefined).then(writer);
 
-  projectStateSaveTails.set(workspacePath, next);
-  void next.then(
-    () => {
-      if (projectStateSaveTails.get(workspacePath) === next) {
-        projectStateSaveTails.delete(workspacePath);
-      }
-    },
-    () => {
-      if (projectStateSaveTails.get(workspacePath) === next) {
-        projectStateSaveTails.delete(workspacePath);
-      }
-    }
-  );
+  const tail = { done: next, turnReady };
+  projectStateSaveTails.set(key, tail);
+  const finish = () => {
+    if (projectStateSaveTails.get(key) === tail) projectStateSaveTails.delete(key);
+  };
+  void next.then(finish, finish);
 
   return next;
 }
@@ -178,13 +184,30 @@ export function enqueueProjectStateSave<T>(
 /** 等待指定工作区挂起的项目状态保存队列排空（读前刷新，避免读到旧数据）。
  *  openWorkspace 等读路径必须先调用它：A→B→A 快速切换时，A 的挂起保存
  *  尚未落库就读 A，会读到旧数据并回写覆盖新数据。 */
-export async function waitForPendingProjectStateSave(workspacePath: string): Promise<void> {
-  const pending = projectStateSaveTails.get(workspacePath.trim());
-  if (!pending) {
-    return;
+export async function waitForPendingProjectStateSave(
+  workspacePath: string, until: 'complete' | 'turn' = 'complete',
+): Promise<void> {
+  const path = workspaceQueueKey(workspacePath.trim());
+  for (;;) {
+    const pending = projectStateSaveTails.get(path);
+    if (!pending) return;
+    const done = pending.done.catch(() => undefined);
+    // Only sendMessage can proceed during its own legacy mirror. A newer
+    // queued write must still run before we read the live history.
+    if (until === 'turn' && pending.turnReady) {
+      await Promise.race([pending.turnReady, done]);
+      if (projectStateSaveTails.get(path) === pending) return;
+    } else {
+      await done;
+    }
   }
+}
 
-  await pending.catch(() => undefined);
+/** 关闭窗口前，旧工作区和等候过程中追加的写入也需要落盘。各写入自行报告失败。 */
+export async function waitForAllProjectStateSaves(): Promise<void> {
+  while (projectStateSaveTails.size) {
+    await Promise.allSettled(Array.from(projectStateSaveTails.values(), tail => tail.done));
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -509,7 +532,7 @@ export async function saveSession(workspacePath: string, session: ProjectSession
 }
 
 function withoutSessionCharacterBinding(session: ProjectSessionMeta): ProjectSessionMeta {
-  const { activeCharacterId: _activeCharacterId, ...metadata } = session;
+  const { activeCharacterId: _activeCharacterId, archivedRevision: _archivedRevision, ...metadata } = session;
   return metadata;
 }
 
@@ -530,14 +553,16 @@ export async function clearSessionCharacterBindings(workspacePath: string, chara
 
 interface SessionListResult {
   sessionsJson: string;
+  normalized?: boolean;
 }
 
-export async function loadSessions(workspacePath: string): Promise<ProjectSessionMeta[]> {
+export async function loadSessions(workspacePath: string, onNormalized?: () => void): Promise<ProjectSessionMeta[]> {
   const result = await invoke<SessionListResult>('load_sessions', {
     workspacePath: workspacePath.trim(),
   });
   const parsed: unknown = JSON.parse(result.sessionsJson);
-  if (!Array.isArray(parsed)) return [];
+  if (!Array.isArray(parsed)) throw new Error('Invalid project session list');
+  if (result.normalized) onNormalized?.();
   return parsed as ProjectSessionMeta[];
 }
 
@@ -546,7 +571,7 @@ export async function loadArchivedSessions(workspacePath: string): Promise<Proje
     workspacePath: workspacePath.trim(),
   });
   const parsed: unknown = JSON.parse(result.sessionsJson);
-  if (!Array.isArray(parsed)) return [];
+  if (!Array.isArray(parsed)) throw new Error('Invalid archived session list');
   return parsed as ProjectSessionMeta[];
 }
 
@@ -564,26 +589,45 @@ export async function restoreSessionById(workspacePath: string, sessionId: strin
   });
 }
 
-export async function deleteSessionById(workspacePath: string, sessionId: string): Promise<void> {
-  await invoke('delete_session', {
+export async function deleteSessionById(
+  workspacePath: string,
+  sessionId: string,
+  guard: { createdAt: number; archived: boolean; expectedRevision: string | null; expectedRestoreRevision: string },
+): Promise<string> {
+  const result = await invoke<{ restoreRevision: string }>('delete_session', {
     workspacePath: workspacePath.trim(),
-    sessionId,
+    sessionId, guard,
   });
-  persistedMessageBatches.delete(JSON.stringify([workspacePath.trim(), sessionId]));
+  if (typeof result?.restoreRevision !== 'string') throw new Error('Missing session deletion acknowledgement');
+  persistedMessageBatches.delete(messageBatchKey(workspacePath, sessionId));
+  return result.restoreRevision;
 }
 
 export function rememberLoadedMessageBatch(
   workspacePath: string,
   sessionId: string,
   messages: readonly ProjectMessage[],
-  revision: string
+  revision: string,
+  session?: ProjectSessionMeta,
+  source: readonly ProjectMessage[] = messages,
 ): void {
-  const key = JSON.stringify([workspacePath.trim(), sessionId]);
-  persistedMessageBatches.set(key, { hash: sha256(sortedStringify(messages)), revision });
+  const key = messageBatchKey(workspacePath, sessionId);
+  const batch = describeBatch(messages, source);
+  persistedMessageBatches.set(key, {
+    hash: batch instanceof Promise ? batch.then(({ hash }) => hash) : batch.hash, revision,
+    sessionJson: session && JSON.stringify(withoutSessionCharacterBinding(session)),
+  });
+}
+
+/** A missing row invalidates the local no-change shortcut. Preserve its old
+ *  revision so a retry cannot recreate a session erased in another window. */
+export function invalidateMessageBatchHash(workspacePath: string, sessionId: string): void {
+  const baseline = persistedMessageBatches.get(messageBatchKey(workspacePath, sessionId));
+  if (baseline) delete baseline.hash;
 }
 
 export function captureMessageBatchBaseline(workspacePath: string, sessionId: string): MessageBatchBaseline {
-  const key = JSON.stringify([workspacePath.trim(), sessionId]);
+  const key = messageBatchKey(workspacePath, sessionId);
   let baseline = persistedMessageBatches.get(key);
   if (!baseline) {
     baseline = {};
@@ -596,27 +640,46 @@ export async function saveMessageBatch(
   workspacePath: string,
   session: ProjectSessionMeta,
   messages: ProjectMessage[],
-  baseline = captureMessageBatchBaseline(workspacePath, session.id)
+  baseline = captureMessageBatchBaseline(workspacePath, session.id),
+  restoreHistory?: { expectedRevision: string; value: string },
+  source: readonly ProjectMessage[] = messages,
 ): Promise<{ revision: string; changed: boolean }> {
   const path = workspacePath.trim();
-  const key = JSON.stringify([path, session.id]);
+  const key = messageBatchKey(path, session.id);
   // An accepted reload starts a new baseline. Earlier queued snapshots may
   // advance their own baseline after a save, but cannot adopt a reload's token.
   if (persistedMessageBatches.get(key) !== baseline) throw new Error('session-history-conflict');
-  const messagesJson = sortedStringify(messages);
-  const hash = sha256(messagesJson);
-  if (baseline.revision && baseline.hash === hash) return { revision: baseline.revision, changed: false };
+  const revisionBeforeDigest = baseline.revision;
+  const sessionJson = JSON.stringify(withoutSessionCharacterBinding(session));
+  const batch = describeBatch(messages, source, 'save');
+  const { hash, canonical, json } = batch instanceof Promise ? await batch : batch;
+  const previous = baseline.hash instanceof Promise ? await baseline.hash : baseline.hash;
+  // Reloads or simultaneous writes can advance the baseline during a large digest.
+  if (persistedMessageBatches.get(key) !== baseline || baseline.revision !== revisionBeforeDigest) {
+    throw new Error('session-history-conflict');
+  }
+  if (!restoreHistory && baseline.revision && previous === hash) {
+    // 元数据有独立的写路径，不能把另一个进程更新过的标题用旧副本反复覆盖。
+    if (baseline.sessionJson !== undefined && baseline.sessionJson !== sessionJson) {
+      await saveSession(path, session);
+    }
+    baseline.sessionJson = sessionJson;
+    return { revision: baseline.revision, changed: false };
+  }
 
-  const { revision } = await invoke<{ revision: string }>('save_message_batch', {
+  const result = await invoke<{ revision: string }>('save_message_batch', {
     workspacePath: path,
     sessionId: session.id,
-    sessionJson: JSON.stringify(withoutSessionCharacterBinding(session)),
-    messagesJson,
+    sessionJson,
+    messagesJson: canonical ?? sortedStringify(JSON.parse(json)),
     expectedRevision: baseline.revision ?? null,
+    ...(restoreHistory ? { restoreHistory } : {}),
   });
-  if (!revision) throw new Error('Missing session history revision');
+  const revision = result?.revision;
+  if (typeof revision !== 'string' || !revision) throw new Error('Missing session history revision');
   baseline.revision = revision;
   baseline.hash = hash;
+  baseline.sessionJson = sessionJson;
   return { revision, changed: true };
 }
 
@@ -714,12 +777,24 @@ export async function aggregateSessionRuntimeInDb(
   );
 }
 
-export async function saveProjectMeta(workspacePath: string, key: string, value: unknown): Promise<void> {
+export async function saveProjectMeta(
+  workspacePath: string, key: string, value: unknown, expectedRestoreRevision?: string,
+): Promise<void> {
   await invoke('save_project_meta', {
+    ...(expectedRestoreRevision === undefined ? {} : { expectedRestoreRevision }),
     workspacePath: workspacePath.trim(),
     key,
     value: JSON.stringify(value),
   });
+}
+
+export async function retryProjectMeta(
+  workspacePath: string, key: string, value: string, expected: string | null,
+): Promise<void> {
+  // Old hosts require a top-level value. They must reject this request
+  // rather than silently ignore the precondition and write unconditionally.
+  const retry = key === 'pending_restore_undos' ? { value, expectedRevision: expected } : { value, expected };
+  await invoke('save_project_meta', { workspacePath: workspacePath.trim(), key, retry });
 }
 
 export async function loadProjectMeta(workspacePath: string, key: string): Promise<unknown | null> {
@@ -737,14 +812,20 @@ export async function loadProjectMeta(workspacePath: string, key: string): Promi
 
 interface ProjectMetaResult {
   metaJson: string;
+  restoreWorkspacePath?: string;
 }
 
-export async function loadAllProjectMeta(workspacePath: string): Promise<Record<string, unknown>> {
+export async function loadAllProjectMeta(
+  workspacePath: string, readRestoreValue?: (raw: string, legacyRoot?: string) => void,
+): Promise<Record<string, unknown>> {
   const result = await invoke<ProjectMetaResult>('load_all_project_meta', {
     workspacePath: workspacePath.trim(),
   });
   const parsed: unknown = JSON.parse(result.metaJson);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid project metadata');
+  const raw = (parsed as Record<string, unknown>).pending_restore_undos;
+  if (typeof raw === 'string') readRestoreValue?.(raw,
+    typeof result.restoreWorkspacePath === 'string' ? result.restoreWorkspacePath : undefined);
   return Object.fromEntries(
     Object.entries(parsed as Record<string, string>).map(([k, v]) => {
       try {

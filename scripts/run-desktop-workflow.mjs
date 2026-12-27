@@ -3,19 +3,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import process from 'node:process';
+import { error as reportError, log, warn } from 'node:console';
 import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, '..');
 const uiDir = path.resolve(repoRoot, 'packages/@codepapr/ui');
-const workflow = process.argv[2];
-const extraArgs = process.argv.slice(3);
-
-if (!workflow) {
-  console.error('Missing desktop workflow name');
-  process.exit(1);
-}
 
 const BOOTSTRAP_ENV_KEY = 'CODEPAPR_DESKTOP_BOOTSTRAPPED';
 
@@ -65,7 +60,18 @@ function prependToPath(dirPath) {
   process.env.PATH = uniquePaths([dirPath, ...segments]).join(path.delimiter);
 }
 
-function resolveExecutable(executable) {
+function isExecutableFile(candidate) {
+  try {
+    if (!fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) return false;
+    if (process.platform !== 'win32') fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    // A stale mount or an inaccessible PATH entry must not hide later tools.
+    return false;
+  }
+}
+
+function* executablePaths(executable) {
   const pathExts = process.platform === 'win32'
     ? (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
     : [''];
@@ -74,19 +80,21 @@ function resolveExecutable(executable) {
     ? ['']
     : ((typeof process.env.PATH === 'string' ? process.env.PATH : '').split(path.delimiter).filter(Boolean));
 
-  for (const dirPath of candidateDirs) {
+  for (const entry of candidateDirs) {
+    const dirPath = process.platform === 'win32' ? entry.replace(/^"(.+)"$/, '$1') : entry;
     const basePath = dirPath ? path.join(dirPath, executable) : executable;
     const candidates = process.platform === 'win32' && path.extname(basePath) === ''
       ? [basePath, ...pathExts.map((ext) => `${basePath}${ext}`)]
       : [basePath];
 
-    for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) {
-        return candidate;
-      }
-    }
+    yield* candidates;
   }
+}
 
+function resolveExecutable(executable) {
+  for (const candidate of executablePaths(executable)) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
   return null;
 }
 
@@ -148,22 +156,28 @@ async function downloadFileWindows(url, outputPath) {
     '-ExecutionPolicy',
     'Bypass',
     '-Command',
-    `$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '${url}' -OutFile '${outputPath.replace(/'/g, "''")}'`,
+    `$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '${url}' -OutFile '${outputPath.replace(/'/g, "''")}'`,
   ]);
+}
+
+// Concurrent bootstraps must never share an installer or a partially written download.
+async function withInstaller(filename, action) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codepapr-bootstrap-'));
+  const installer = path.join(dir, filename);
+  try {
+    await action(installer);
+  } finally {
+    try {
+      if (fs.existsSync(installer)) fs.unlinkSync(installer);
+      fs.rmdirSync(dir);
+    } catch (error) {
+      warn(`[desktop-workflow] Could not clean temporary installer at ${dir}: ${error.message}`);
+    }
+  }
 }
 
 function readJsonFile(filePath) {
   return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-}
-
-function getLockfilePackageVersion(packageName) {
-  const lockfilePath = path.resolve(repoRoot, 'package-lock.json');
-  if (!fs.existsSync(lockfilePath)) {
-    return null;
-  }
-
-  const lockfile = readJsonFile(lockfilePath);
-  return lockfile.packages?.[`node_modules/${packageName}`]?.version ?? null;
 }
 
 function getInstalledPackageVersion(packageName) {
@@ -176,6 +190,8 @@ function getInstalledPackageVersion(packageName) {
 }
 
 async function ensureNodeDependencies() {
+  const lockfilePath = path.resolve(repoRoot, 'package-lock.json');
+  const locked = fs.existsSync(lockfilePath) ? readJsonFile(lockfilePath).packages : undefined;
   const requiredPackages = [
     'typescript',
     '@tauri-apps/cli',
@@ -190,7 +206,7 @@ async function ensureNodeDependencies() {
       return true;
     }
 
-    const lockedVersion = getLockfilePackageVersion(packageName);
+    const lockedVersion = locked?.[`node_modules/${packageName}`]?.version;
     return Boolean(lockedVersion) && lockedVersion !== installedVersion;
   });
 
@@ -198,61 +214,29 @@ async function ensureNodeDependencies() {
     return;
   }
 
-  console.log(`[desktop-workflow] Installing workspace npm dependencies (${stalePackages.join(', ')} missing or stale)...`);
+  log(`[desktop-workflow] Installing workspace npm dependencies (${stalePackages.join(', ')} missing or stale)...`);
   await runNpm(['install'], repoRoot);
 }
 
-function resolveCargoExecutable() {
-  const candidates = [
-    resolveExecutable(process.platform === 'win32' ? 'cargo.exe' : 'cargo'),
-    path.resolve(os.homedir(), '.cargo/bin', process.platform === 'win32' ? 'cargo.exe' : 'cargo'),
-  ].filter(Boolean);
-  const resolved = candidates.find((candidate) => fs.existsSync(candidate));
-  if (resolved) {
-    prependToPath(path.dirname(resolved));
-    return resolved;
-  }
-  return null;
-}
-
-function resolveRustupExecutable() {
-  const commandName = process.platform === 'win32' ? 'rustup.exe' : 'rustup';
-  const candidates = [
-    resolveExecutable(commandName),
-    path.resolve(os.homedir(), '.cargo/bin', commandName),
-    path.resolve(os.homedir(), '.cargo/bin', process.platform === 'win32' ? 'rustup-init.exe' : 'rustup-init'),
-  ].filter(Boolean);
-  const resolved = candidates.find((candidate) => fs.existsSync(candidate));
-  if (resolved) {
-    prependToPath(path.dirname(resolved));
-    return resolved;
-  }
-  return null;
-}
-
-function resolveRustcExecutable() {
-  const candidates = [
-    resolveExecutable(process.platform === 'win32' ? 'rustc.exe' : 'rustc'),
-    path.resolve(os.homedir(), '.cargo/bin', process.platform === 'win32' ? 'rustc.exe' : 'rustc'),
-  ].filter(Boolean);
-  const resolved = candidates.find((candidate) => fs.existsSync(candidate));
-  if (resolved) {
-    prependToPath(path.dirname(resolved));
-    return resolved;
-  }
-  return null;
+function resolveRustTool(name) {
+  const binary = process.platform === 'win32' ? name + '.exe' : name;
+  const home = process.env.CARGO_HOME || path.join(os.homedir(), '.cargo');
+  const resolved = resolveExecutable(binary) ?? path.resolve(home, 'bin', binary);
+  if (!isExecutableFile(resolved)) return null;
+  prependToPath(path.dirname(resolved));
+  return resolved;
 }
 
 async function runWithRetries(actionLabel, attempts, fn) {
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      await fn(attempt);
+      await fn();
       return;
     } catch (error) {
       lastError = error;
       if (attempt < attempts) {
-        console.warn(`[desktop-workflow] ${actionLabel} failed (attempt ${attempt}/${attempts}), retrying...`);
+        warn(`[desktop-workflow] ${actionLabel} failed (attempt ${attempt}/${attempts}), retrying...`);
       }
     }
   }
@@ -260,113 +244,77 @@ async function runWithRetries(actionLabel, attempts, fn) {
   throw lastError;
 }
 
-function cleanupBrokenRustToolchain(stableSpecifier) {
-  const rustupHome = process.env.RUSTUP_HOME
-    ? path.resolve(process.env.RUSTUP_HOME)
-    : path.resolve(os.homedir(), '.rustup');
-  const toolchainDir = path.resolve(rustupHome, 'toolchains', stableSpecifier);
-  const downloadsDir = path.resolve(rustupHome, 'downloads');
-
-  fs.rmSync(toolchainDir, { recursive: true, force: true });
-
-  if (fs.existsSync(downloadsDir)) {
-    for (const name of fs.readdirSync(downloadsDir)) {
-      if (!name.endsWith('.partial')) {
-        continue;
-      }
-      fs.rmSync(path.join(downloadsDir, name), { force: true });
-    }
-  }
-}
-
-async function hasUsableRustToolchain() {
-  const cargo = resolveCargoExecutable();
-  const rustc = resolveRustcExecutable();
+async function hasUsableRustToolchain(toolchain) {
+  const cargo = resolveRustTool('cargo');
+  const rustc = resolveRustTool('rustc');
   if (!cargo || !rustc) {
     return false;
   }
 
   try {
-    await runCommand(cargo, ['-V'], { stdio: 'ignore' });
-    await runCommand(rustc, ['-vV'], { stdio: 'ignore' });
+    const env = toolchain ? { ...process.env, RUSTUP_TOOLCHAIN: toolchain } : process.env;
+    await runCommand(cargo, ['-V'], { stdio: 'ignore', env });
+    await runCommand(rustc, ['-vV'], { stdio: 'ignore', env });
     return true;
   } catch {
     return false;
   }
 }
 
-async function ensureStableRustToolchainSelected() {
-  const rustup = resolveRustupExecutable();
-  if (!rustup) {
-    return false;
-  }
-
-  const stableToolchain = (() => {
-    if (process.platform === 'win32') {
-      const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
-      return `${arch}-pc-windows-msvc`;
-    }
-    if (process.platform === 'darwin') {
-      const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
-      return `${arch}-apple-darwin`;
-    }
-    return 'stable';
-  })();
-  const stableSpecifier = stableToolchain === 'stable' ? 'stable' : `stable-${stableToolchain}`;
-
-  console.log('[desktop-workflow] Ensuring stable Rust toolchain is initialized...');
-  await runWithRetries('Rust toolchain install', 3, async (attempt) => {
-    if (attempt > 1) {
-      cleanupBrokenRustToolchain(stableSpecifier);
-    }
-
-    await runCommand(rustup, ['toolchain', 'install', stableSpecifier, '--profile', 'minimal']);
-  });
-  await runCommand(rustup, ['default', stableSpecifier]);
-  return true;
+function stableToolchainName() {
+  const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
+  if (process.platform === 'win32') return `stable-${arch}-pc-windows-msvc`;
+  if (process.platform === 'darwin') return `stable-${arch}-apple-darwin`;
+  return 'stable';
 }
 
-function resolveDotnetExecutable() {
-  const candidates = [
-    resolveExecutable(process.platform === 'win32' ? 'dotnet.exe' : 'dotnet'),
-    path.resolve(process.env.ProgramFiles || 'C:/Program Files', 'dotnet', 'dotnet.exe'),
-    path.resolve(os.homedir(), '.dotnet', process.platform === 'win32' ? 'dotnet.exe' : 'dotnet'),
+async function hasUsableDotnetSdk() {
+  const command = process.platform === 'win32' ? 'dotnet.exe' : 'dotnet';
+  const candidates = uniquePaths([
+    ...executablePaths(command),
+    process.env.DOTNET_ROOT && path.join(process.env.DOTNET_ROOT, command),
+    process.platform === 'win32' && path.resolve(process.env.ProgramFiles || 'C:/Program Files', 'dotnet', 'dotnet.exe'),
+    path.resolve(os.homedir(), '.dotnet', command),
     '/usr/local/share/dotnet/dotnet',
     '/opt/homebrew/share/dotnet/dotnet',
-  ].filter(Boolean);
-  const resolved = candidates.find((candidate) => fs.existsSync(candidate));
-  if (resolved) {
-    prependToPath(path.dirname(resolved));
-    return resolved;
+  ]);
+  for (const binary of candidates) {
+    if (!isExecutableFile(binary)) continue;
+    // The bundled C# analyzer targets net8.0. A runtime-only dotnet cannot publish it.
+    const usable = await new Promise(resolve => {
+      execFile(binary, ['--version'], {
+        cwd: repoRoot, env: sanitizeSpawnEnv(process.env), windowsHide: true, timeout: 15_000,
+      }, (error, stdout) => resolve(!error && Number(/^(\d+)\./m.exec(stdout)?.[1]) >= 8));
+    });
+    if (usable) {
+      prependToPath(path.dirname(binary));
+      return true;
+    }
   }
-  return null;
+  return false;
 }
 
 async function installRustToolchain() {
+  const initArgs = ['-y', '--no-modify-path', '--default-toolchain', 'none', '--profile', 'minimal'];
   if (process.platform === 'win32') {
-    const installerPath = path.resolve(os.tmpdir(), 'codepapr-rustup-init.exe');
-    console.log('[desktop-workflow] Downloading rustup-init...');
-    await downloadFileWindows(
-      'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe',
-      installerPath,
-    );
-    console.log('[desktop-workflow] Installing Rust toolchain via rustup-init...');
-    await runCommand(installerPath, ['-y', '--default-toolchain', 'stable', '--profile', 'minimal']);
-    return;
+    const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64';
+    return withInstaller('rustup-init.exe', async installer => {
+      log('[desktop-workflow] Downloading rustup-init...');
+      await downloadFileWindows(
+        `https://static.rust-lang.org/rustup/dist/${arch}-pc-windows-msvc/rustup-init.exe`,
+        installer,
+      );
+      await runCommand(installer, initArgs);
+    });
   }
 
   if (process.platform === 'darwin') {
-    const cargo = resolveCargoExecutable();
-    if (cargo) {
-      return;
-    }
-
     const xcodeSelect = resolveExecutable('xcode-select');
     if (xcodeSelect) {
       try {
         await runCommand(xcodeSelect, ['-p'], { stdio: 'ignore' });
       } catch {
-        console.log('[desktop-workflow] Requesting Xcode Command Line Tools installation...');
+        log('[desktop-workflow] Requesting Xcode Command Line Tools installation...');
         try {
           await runCommand(xcodeSelect, ['--install']);
         } catch {
@@ -376,96 +324,97 @@ async function installRustToolchain() {
       }
     }
 
-    const rustup = resolveRustupExecutable();
-    if (rustup) {
-      await ensureStableRustToolchainSelected();
-      return;
-    }
-
-    const installerPath = path.resolve(os.tmpdir(), 'codepapr-rustup-init.sh');
-    console.log('[desktop-workflow] Downloading Rustup installer...');
-    await runCommand('curl', ['-fsSL', 'https://sh.rustup.rs', '-o', installerPath]);
-    await runCommand('sh', [installerPath, '-y', '--profile', 'minimal']);
-    return;
+    return withInstaller('rustup-init.sh', async installer => {
+      log('[desktop-workflow] Downloading Rustup installer...');
+      await runCommand('curl', ['-fsSL', 'https://sh.rustup.rs', '-o', installer]);
+      await runCommand('sh', [installer, ...initArgs]);
+    });
   }
 
   throw new Error(`Automatic Rust installation is not implemented for ${process.platform}.`);
 }
 
 async function installDotnetSdk() {
+  const installDir = path.resolve(os.homedir(), '.dotnet');
   if (process.platform === 'win32') {
-    const installerPath = path.resolve(os.tmpdir(), 'codepapr-dotnet-install.ps1');
-    const installDir = path.resolve(os.homedir(), '.dotnet');
-    console.log('[desktop-workflow] Downloading .NET SDK installer...');
-    await downloadFileWindows('https://dot.net/v1/dotnet-install.ps1', installerPath);
-    console.log('[desktop-workflow] Installing .NET SDK...');
-    await runCommand('powershell.exe', [
-      '-NoProfile',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-File',
-      installerPath,
-      '-Channel',
-      '10.0',
-      '-InstallDir',
-      installDir,
-    ]);
-    prependToPath(installDir);
-    return;
+    await withInstaller('dotnet-install.ps1', async installer => {
+      log('[desktop-workflow] Downloading .NET SDK installer...');
+      await downloadFileWindows('https://dot.net/v1/dotnet-install.ps1', installer);
+      await runCommand('powershell.exe', [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', installer,
+        '-Channel', '10.0', '-InstallDir', installDir,
+      ]);
+    });
+  } else if (process.platform === 'darwin') {
+    await withInstaller('dotnet-install.sh', async installer => {
+      log('[desktop-workflow] Downloading .NET SDK installer...');
+      await runCommand('curl', ['-fsSL', 'https://dot.net/v1/dotnet-install.sh', '-o', installer]);
+      await runCommand('bash', [installer, '--channel', '10.0', '--install-dir', installDir]);
+    });
+  } else {
+    throw new Error(`Automatic .NET SDK installation is not implemented for ${process.platform}.`);
   }
-
-  if (process.platform === 'darwin') {
-    const installerPath = path.resolve(os.tmpdir(), 'codepapr-dotnet-install.sh');
-    console.log('[desktop-workflow] Downloading .NET SDK installer...');
-    await runCommand('curl', ['-fsSL', 'https://dot.net/v1/dotnet-install.sh', '-o', installerPath]);
-    await runCommand('bash', [installerPath, '--channel', '10.0']);
-    prependToPath(path.resolve(os.homedir(), '.dotnet'));
-    return;
-  }
-
-  throw new Error(`Automatic .NET SDK installation is not implemented for ${process.platform}.`);
+  prependToPath(installDir);
 }
 
 async function ensureRustToolchain() {
-  if (await hasUsableRustToolchain()) {
-    return;
+  if (await hasUsableRustToolchain()) return;
+  const pin = ['rust-toolchain.toml', 'rust-toolchain'].find(file => fs.existsSync(path.join(repoRoot, file)));
+  if (process.env.RUSTUP_TOOLCHAIN || pin) {
+    const source = process.env.RUSTUP_TOOLCHAIN ? 'RUSTUP_TOOLCHAIN' : pin;
+    throw new Error(`Rust selected by ${source} is unavailable. Check cargo -V and rustc -vV with that toolchain, then retry.`);
   }
 
-  if (resolveRustupExecutable()) {
-    await ensureStableRustToolchainSelected();
-    if (await hasUsableRustToolchain()) {
-      return;
+  let rustup = resolveRustTool('rustup');
+  if (!rustup) {
+    if (resolveRustTool('cargo') || resolveRustTool('rustc')) {
+      throw new Error('Found an unusable Rust installation without rustup. Check PATH and CARGO_HOME or repair Rust before retrying.');
+    }
+    await installRustToolchain();
+    rustup = resolveRustTool('rustup');
+    if (!rustup) throw new Error('rustup was not found after installation. Check PATH and CARGO_HOME.');
+  }
+
+  const stable = stableToolchainName();
+  if (!await hasUsableRustToolchain(stable)) {
+    log(`[desktop-workflow] Installing ${stable} using rustup...`);
+    try {
+      await runWithRetries('Rust toolchain install', 3, () =>
+        runCommand(rustup, ['toolchain', 'install', stable, '--profile', 'minimal']));
+    } catch (error) {
+      throw new Error(`${error.message}. Check network/proxy access to static.rust-lang.org and retry. Existing toolchains and downloads were left to rustup.`, { cause: error });
+    }
+    if (!await hasUsableRustToolchain(stable)) {
+      throw new Error(`Rust is still unusable after installation. Check rustup show and PATH for ${stable} before retrying.`);
     }
   }
-
-  await installRustToolchain();
-
-  if (!(await hasUsableRustToolchain())) {
-    throw new Error('Rust toolchain installation did not produce a usable cargo/rustc. Check network/proxy access to static.rust-lang.org and rerun.');
-  }
+  // Scope the fallback to this build and its children, leaving other projects' defaults alone.
+  log(`[desktop-workflow] Using ${stable} for this workflow.`);
+  process.env.RUSTUP_TOOLCHAIN = stable;
 }
 
 async function ensureDotnetSdk() {
-  if (resolveDotnetExecutable()) {
-    return;
-  }
-
+  if (await hasUsableDotnetSdk()) return;
   await installDotnetSdk();
-
-  if (!resolveDotnetExecutable()) {
-    throw new Error('.NET SDK installation finished, but dotnet is still unavailable.');
+  if (!await hasUsableDotnetSdk()) {
+    throw new Error('.NET SDK 8 or later is still unavailable. Check dotnet --version and PATH before retrying.');
   }
 }
 
-async function ensureNoLockedCodePaprExecutable() {
-  if (process.platform !== 'win32') {
-    return;
-  }
-
+function checkReleaseBinary() {
+  if (process.platform !== 'win32') return;
+  // Probe the configured release binary without truncation or writes.
+  const target = process.env.CARGO_TARGET_DIR
+    ? path.resolve(repoRoot, process.env.CARGO_TARGET_DIR)
+    : path.join(repoRoot, 'target');
+  const triple = path.basename(process.env.CARGO_BUILD_TARGET || '', '.json');
+  if (triple === '..' || triple === '.') return;
+  const binary = path.join(target, triple, 'release', 'codepapr.exe');
   try {
-    await runCommand('taskkill', ['/F', '/IM', 'codepapr.exe', '/T'], { stdio: 'ignore' });
-  } catch {
-    // Ignore if codepapr.exe is not currently running.
+    fs.closeSync(fs.openSync(binary, 'r+'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw new Error(`Cannot replace ${binary} (${error.code ?? error.message}). Save your work and close this copy of CodePapr if it is running. Check file permissions or set CARGO_TARGET_DIR to another absolute path, then retry.`, { cause: error });
   }
 }
 
@@ -493,54 +442,57 @@ const workflows = {
   'ui-tauri': {
     needsRust: true,
     needsDotnet: false,
-    run: () => runCommand(process.execPath, [path.resolve(uiDir, 'scripts/tauri-cli.mjs'), ...extraArgs], { cwd: uiDir }),
+    run: (extraArgs) => runCommand(process.execPath, [path.resolve(uiDir, 'scripts/tauri-cli.mjs'), ...extraArgs], { cwd: uiDir }),
   },
   'ui-debug': {
     needsRust: true,
     needsDotnet: false,
-    run: () => runCommand(process.execPath, [path.resolve(uiDir, 'scripts/tauri-cli.mjs'), 'dev', ...extraArgs], { cwd: uiDir }),
+    run: (extraArgs) => runCommand(process.execPath, [path.resolve(uiDir, 'scripts/tauri-cli.mjs'), 'dev', ...extraArgs], { cwd: uiDir }),
   },
   'ui-release-dev': {
     needsRust: true,
     needsDotnet: true,
-    run: () => runCommand(process.execPath, [path.resolve(uiDir, 'scripts/tauri-cli.mjs'), 'dev', '--release', ...extraArgs], { cwd: uiDir }),
+    run: (extraArgs) => runCommand(process.execPath, [path.resolve(uiDir, 'scripts/tauri-cli.mjs'), 'dev', '--release', ...extraArgs], { cwd: uiDir }),
   },
   'ui-release-run': {
     needsRust: true,
     needsDotnet: true,
-    run: async () => {
-      await ensureNoLockedCodePaprExecutable();
-      await runCommand(process.execPath, [path.resolve(uiDir, 'scripts/release-run.mjs'), ...extraArgs], { cwd: uiDir });
-    },
+    run: (extraArgs) => runCommand(process.execPath, [path.resolve(uiDir, 'scripts/release-run.mjs'), ...extraArgs], { cwd: uiDir }),
   },
   'ui-build-tauri': {
     needsRust: true,
     needsDotnet: true,
-    run: () => runCommand(process.execPath, [path.resolve(uiDir, 'scripts/tauri-cli.mjs'), 'build', ...extraArgs], { cwd: uiDir }),
+    run: (extraArgs) => runCommand(process.execPath, [path.resolve(uiDir, 'scripts/tauri-cli.mjs'), 'build', ...extraArgs], { cwd: uiDir }),
   },
 };
 
-const selectedWorkflow = workflows[workflow];
-if (!selectedWorkflow) {
-  console.error(`Unknown desktop workflow: ${workflow}`);
-  process.exit(1);
+export async function runDesktopWorkflow(workflow, extraArgs = []) {
+  if (!workflow) throw new Error('Missing desktop workflow name');
+  if (!Object.hasOwn(workflows, workflow)) throw new Error(`Unknown desktop workflow: ${workflow}`);
+  const selectedWorkflow = workflows[workflow];
+  if (workflow === 'root-release' || workflow === 'ui-release-run') checkReleaseBinary();
+  const previous = ['PATH', 'RUSTUP_TOOLCHAIN', BOOTSTRAP_ENV_KEY].map(key => [key, process.env[key]]);
+  try {
+    if (process.env[BOOTSTRAP_ENV_KEY] !== '1') {
+      await ensureNodeDependencies();
+      if (selectedWorkflow.needsRust) await ensureRustToolchain();
+      if (selectedWorkflow.needsDotnet) await ensureDotnetSdk();
+    }
+    process.env[BOOTSTRAP_ENV_KEY] = '1';
+    await selectedWorkflow.run(extraArgs);
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 }
 
-if (process.env[BOOTSTRAP_ENV_KEY] !== '1') {
-  await ensureNodeDependencies();
-  if (selectedWorkflow.needsRust) {
-    await ensureRustToolchain();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    await runDesktopWorkflow(process.argv[2], process.argv.slice(3));
+  } catch (error) {
+    reportError(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
   }
-  if (selectedWorkflow.needsDotnet) {
-    await ensureDotnetSdk();
-  }
-}
-
-process.env[BOOTSTRAP_ENV_KEY] = '1';
-
-try {
-  await selectedWorkflow.run();
-} catch (error) {
-  console.error(error instanceof Error ? error.message : error);
-  process.exit(1);
 }

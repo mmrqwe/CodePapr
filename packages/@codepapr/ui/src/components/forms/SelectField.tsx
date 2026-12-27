@@ -1,4 +1,4 @@
-import type { ReactNode, SelectHTMLAttributes } from 'react';
+import { useId, type ReactNode, type SelectHTMLAttributes } from 'react';
 import { FieldLabel } from './FieldLabel';
 
 const SELECT_BASE =
@@ -20,20 +20,25 @@ export function SelectField({
   pointer = true,
   className = '',
   title,
+  id,
   children,
   ...rest
 }: SelectFieldProps) {
+  const generated = useId();
+  const controlId = id ?? generated;
   return (
     <div>
-      <FieldLabel hint={labelTitle}>{label}</FieldLabel>
+      <FieldLabel htmlFor={controlId} hint={labelTitle}>{label}</FieldLabel>
       <select
         className={`${SELECT_BASE} ${pointer ? 'cursor-pointer' : ''} ${className}`}
         title={labelTitle ?? title}
+        id={controlId}
+        aria-describedby={hint ? generated + '-hint' : undefined}
         {...rest}
       >
         {children}
       </select>
-      {hint && <p className="mt-1 text-[10px] leading-relaxed text-fg-dim">{hint}</p>}
+      {hint && <p id={generated + '-hint'} className="mt-1 text-[10px] leading-relaxed text-fg-dim">{hint}</p>}
     </div>
   );
 }

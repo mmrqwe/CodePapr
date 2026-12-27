@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
+import type { BrowserPageCloseResult } from '../tools/workspaceToolHelpers';
 
 export type BrowserEngine = 'embedded' | 'headless';
 
@@ -23,11 +24,44 @@ interface BrowserViewState {
   setEngine: (engine: BrowserEngine) => void;
 }
 
+// 清空已经为空的会话也必须使旧请求失效，例如切换工作区后又切回原项目。
+let pageRevision = 0;
+export function beginBrowserPageRequest(workspacePath: string) {
+  const page = useBrowserViewStore.getState().pageSession;
+  if (page && page.workspacePath !== workspacePath) return () => false;
+  const revision = ++pageRevision;
+  return () => revision === pageRevision;
+}
+
+let closingPage: { workspacePath: string; current: () => boolean } | null = null;
+
+export function acceptBrowserPageEvent(session: BrowserPageSession) {
+  // 已提交关闭后，旧导航最后一次发出的标题变化不代表用户打开了新页面。
+  if (closingPage?.workspacePath === session.workspacePath && closingPage.current()) return;
+  useBrowserViewStore.getState().setPageSession(session);
+}
+
+export async function closeBrowserPage(workspacePath: string) {
+  const request = { workspacePath, current: beginBrowserPageRequest(workspacePath) };
+  if (request.current()) closingPage = request;
+  try {
+    const result = await invoke<BrowserPageCloseResult>('close_browser_page', { workspacePath });
+    const current = request.current();
+    if (current) useBrowserViewStore.getState().setPageSession(null);
+    return { result, current };
+  } finally {
+    if (closingPage === request) closingPage = null;
+  }
+}
+
 export const useBrowserViewStore = create<BrowserViewState>()((set) => ({
   pageSession: null,
   panelOpen: false,
   engine: 'embedded',
-  setPageSession: (session) => set({ pageSession: session }),
+  setPageSession: (session) => {
+    pageRevision++;
+    set({ pageSession: session });
+  },
   openPanel: () => set({ panelOpen: true }),
   closePanel: () => set({ panelOpen: false }),
   setEngine: (engine) =>

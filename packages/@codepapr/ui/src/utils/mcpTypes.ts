@@ -1,8 +1,19 @@
 import type { IToolDefinition } from '@codepapr/types';
+import { sha256 } from '@codepapr/common';
 
 export type McpTransportType = 'stdio' | 'sse' | 'streamable-http';
 export type McpServerCategory = 'search' | 'database' | 'custom';
 export type McpPermissionMode = 'read-only' | 'read-write' | 'dangerous';
+
+export const MCP_LIMITS = {
+  resultMaxBytes: { min: 1_000, max: 5_000_000 },
+  timeoutSeconds: { min: 5, max: 600 },
+} as const;
+
+function bounded(value: number, key: keyof typeof MCP_LIMITS) {
+  const { min, max } = MCP_LIMITS[key];
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
 
 export interface McpServerConfig {
   id: string;
@@ -71,6 +82,8 @@ export interface McpTestServerResult {
 }
 
 export const MCP_TOOL_PREFIX = 'mcp__';
+// mcp_host 从发出请求开始计时，队列等待也占用期限。
+export const MCP_CONFIRM_TIMEOUT_MS = 120_000;
 
 /** 稳定短哈希（FNV-1a，base36）：用于给"有损消毒"的 MCP 工具名追加唯一后缀。
  *  旧实现直接替换非法字符——foo.bar 与 foo_bar 都变成 foo_bar，工具注册时
@@ -129,9 +142,10 @@ export function mcpSearchHidesNativeWeb(
 }
 
 export function createMcpSettingsCacheKey(settings: McpSettings): string {
-  return JSON.stringify(settings.servers
+  // 缓存只需判断配置是否相同，不应再保存一份明文 URL、凭据和启动参数。
+  const input = JSON.stringify(settings.servers
     .filter((server) => server.enabled)
-    .map((server) => ({ 
+    .map((server) => ({
       id: server.id,
       name: server.name,
       enabled: server.enabled,
@@ -150,6 +164,7 @@ export function createMcpSettingsCacheKey(settings: McpSettings): string {
       requireConfirmation: server.requireConfirmation,
       timeoutSeconds: server.timeoutSeconds,
     })));
+  return sha256(input);
 }
 
 export function mcpToolInfoToDefinition(tool: McpToolInfo): IToolDefinition {
@@ -320,7 +335,7 @@ export function normalizeMcpSettings(input?: Partial<McpSettings>): McpSettings 
     exposeTools: input?.exposeTools ?? defaults.exposeTools,
     resultMaxBytes:
       typeof input?.resultMaxBytes === 'number' && Number.isFinite(input.resultMaxBytes)
-        ? Math.max(1_000, Math.min(5_000_000, Math.floor(input.resultMaxBytes)))
+        ? bounded(input.resultMaxBytes, 'resultMaxBytes')
         : defaults.resultMaxBytes,
     servers: [...byId.values()],
   };
@@ -361,7 +376,7 @@ export function normalizeMcpServer(input: Partial<McpServerConfig>): McpServerCo
     requireConfirmation: input.requireConfirmation ?? false,
     timeoutSeconds:
       typeof input.timeoutSeconds === 'number' && Number.isFinite(input.timeoutSeconds)
-        ? Math.max(5, Math.min(600, Math.floor(input.timeoutSeconds)))
+        ? bounded(input.timeoutSeconds, 'timeoutSeconds')
         : 60,
   };
 }

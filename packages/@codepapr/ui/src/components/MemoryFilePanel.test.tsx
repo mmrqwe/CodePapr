@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 
-import { act } from 'react';
+import { act, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { hasUnsavedDrafts } from '../hooks/useUnsavedDraft';
 import { getTranslation } from '../utils/i18n';
 import { MemoryFilePanel } from './MemoryFilePanel';
 
@@ -27,11 +28,13 @@ describe('MemoryFilePanel workspace reads', () => {
     document.body.append(container);
     root = createRoot(container);
     invokeMock.mockReset();
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
   });
 
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    vi.restoreAllMocks();
   });
 
   function button(label: string): HTMLButtonElement {
@@ -58,6 +61,29 @@ describe('MemoryFilePanel workspace reads', () => {
     expect(container.textContent).toContain('read failed');
   });
 
+  it('allows cancelling a reload and does not discard the draft or start a read', async () => {
+    invokeMock.mockResolvedValueOnce({ content: '# Original', revision: firstRevision })
+      .mockResolvedValueOnce({ content: '# External change', revision: secondRevision });
+    await act(async () => root.render(<MemoryFilePanel workspacePath="/a" lang="en" />));
+    await editDraft('# Unsaved');
+    vi.mocked(window.confirm).mockReturnValueOnce(false);
+    await act(async () => button(text.memoryFileReload).click());
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('textarea')?.value).toBe('# Unsaved');
+    await act(async () => button(text.memoryFileReload).click());
+    expect(container.querySelector('textarea')?.value).toBe('# External change');
+  });
+
+  it('ignores a superseded StrictMode read that finishes after the user starts editing', async () => {
+    let release!: (value: unknown) => void;
+    invokeMock.mockImplementationOnce(() => new Promise(done => { release = done; }))
+      .mockResolvedValueOnce({ content: '# Current', revision: secondRevision });
+    await act(async () => root.render(<StrictMode><MemoryFilePanel workspacePath="/a" lang="en" /></StrictMode>));
+    await editDraft('# Unsaved');
+    await act(async () => release({ content: '# Old', revision: firstRevision }));
+    expect(container.querySelector('textarea')?.value).toBe('# Unsaved');
+  });
+
   it('uses the persisted baseline for subsequent saves and preserves edits during an in-flight save', async () => {
     let disk = '# Project A\n- Existing entry\n';
     let revision = firstRevision;
@@ -74,13 +100,16 @@ describe('MemoryFilePanel workspace reads', () => {
     await act(async () => root.render(<MemoryFilePanel workspacePath="/a" lang="en" />));
     const first = '# Project A\n- First edit';
     const second = `${first}\n- Second edit`;
+    expect(hasUnsavedDrafts()).toBe(false);
     await editDraft(first);
     await act(async () => button(text.memoryFileSave).click());
     expect(button(text.memoryFileSave).disabled).toBe(true);
     await editDraft(second);
     await act(async () => finishFirstWrite());
+    expect(hasUnsavedDrafts()).toBe(true);
     expect(container.querySelector('textarea')?.value).toBe(second);
     expect(button(text.memoryFileSave).disabled).toBe(false);
+    expect(container.textContent).not.toContain(text.memoryFileSaved);
 
     await act(async () => button(text.memoryFileSave).click());
     const writes = invokeMock.mock.calls.filter(([method]) => method === 'write_text_file');
@@ -90,6 +119,7 @@ describe('MemoryFilePanel workspace reads', () => {
       content: `${second}\n`,
     });
     expect(container.querySelector('textarea')?.value).toBe(`${second}\n`);
+    expect(hasUnsavedDrafts()).toBe(false);
     expect(button(text.memoryFileSave).disabled).toBe(true);
   });
 

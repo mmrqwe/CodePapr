@@ -6,6 +6,7 @@ import type {
   RegistryServerEntry,
   RegistryPackage,
   RegistryArgument,
+  RegistryEnvVar,
   RegistryTransport,
 } from '../utils/mcpMarketTypes';
 import { cacheGet, cacheSet } from '../utils/cacheStorage';
@@ -16,14 +17,22 @@ function cacheKey(namespace: string): string {
   return `codepapr.market.${namespace}`;
 }
 
-async function fetchJson<T>(url: string): Promise<T> {
-  const response = await fetch(url, {
-    headers: { Accept: 'application/json' },
-  });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const timer = setTimeout(abort, 30_000);
+  signal?.addEventListener('abort', abort, { once: true });
+  try {
+    signal?.throwIfAborted();
+    const response = await fetch(url, {
+      headers: { Accept: 'application/json' }, signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+    return await response.json() as T;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
-  return response.json() as Promise<T>;
 }
 
 function mapOfficialRegistry(entry: RegistryServerEntry): MarketMCPListing {
@@ -54,7 +63,8 @@ function mapOfficialRegistry(entry: RegistryServerEntry): MarketMCPListing {
   const needsManualConfig = unmappedRuntime || argsResult.missingRequired || missingRemoteConfig || missingEnvironment;
 
   return {
-    id: server.name.replace(/[./]/g, '_'),
+    // 保留原名，normalizeMcpServer 会为有损转换添加稳定后缀。
+    id: server.name,
     name: server.name,
     title: server.title || server.name.split('/').pop() || server.name,
     description: server.description,
@@ -96,13 +106,44 @@ function looksLikeTemplate(value: string): boolean {
   return /\{[^{}]+\}/.test(value);
 }
 
+function placeholder(name: string): string {
+  return 'YOUR_' + name.replace(/[^a-z0-9]+/gi, '_').toUpperCase() + '_HERE';
+}
+
+/** 清单中的单个字段只能生成一行配置。就绪判断和安装必须采用相同的值及占位符。 */
+export function formatRegistryFields(fields: RegistryEnvVar[], kind: 'env' | 'header') {
+  const lines: string[] = [];
+  let missingRequired = false;
+  const keyPattern = kind === 'env' ? /^[a-z_][a-z0-9_.-]*$/i : /^[a-z0-9!#$%&'*+.^_|~-]+$/i;
+  const separator = kind === 'env' ? '=' : ': ';
+  for (const field of fields) {
+    const name = field.name;
+    const raw = field.value ?? field.default ?? '';
+    if (typeof name !== 'string' || !keyPattern.test(name) || typeof raw !== 'string' || /[\r\n]/.test(raw)) {
+      missingRequired = true;
+      continue;
+    }
+    let value = raw.trim();
+    if (!value || looksLikeTemplate(value)) {
+      if (!field.isRequired) continue;
+      missingRequired = true;
+      value = value
+        ? value.replace(/\$?\{([^{}]+)\}/g, (_, token: string) => placeholder(token))
+        : placeholder(name);
+    }
+    lines.push(name + separator + value);
+  }
+  return { text: lines.join('\n'), missingRequired };
+}
+
+function registryHeaders(headers: RegistryTransport['headers']) {
+  const fields = Array.isArray(headers) ? headers
+    : Object.entries(headers ?? {}).map(([name, value]) => ({ name, value, isRequired: true }));
+  return formatRegistryFields(fields, 'header');
+}
+
 function remoteRequiresConfiguration(remote: RegistryTransport): boolean {
-  return looksLikeTemplate(remote.url ?? '') || (
-    Array.isArray(remote.headers) && remote.headers.some((header) => {
-      const value = (header.value ?? header.default ?? '').trim();
-      return header.isRequired && (!value || looksLikeTemplate(value));
-    })
-  );
+  return looksLikeTemplate(remote.url ?? '') || registryHeaders(remote.headers).missingRequired;
 }
 
 function isReadyRemote(remote: RegistryTransport | undefined): boolean {
@@ -117,9 +158,7 @@ function isReadyRemote(remote: RegistryTransport | undefined): boolean {
 }
 
 function needsPackageEnvironment(pkg: RegistryPackage): boolean {
-  return (pkg.environmentVariables ?? []).some(({ isRequired, default: value }) =>
-    isRequired && (!value?.trim() || looksLikeTemplate(value))
-  );
+  return formatRegistryFields(pkg.environmentVariables ?? [], 'env').missingRequired;
 }
 
 export function flattenRegistryArgs(args?: Array<string | RegistryArgument>): {
@@ -164,21 +203,7 @@ export function flattenRegistryArgs(args?: Array<string | RegistryArgument>): {
 }
 
 export function formatTransportHeaders(headers?: RegistryTransport['headers']): string {
-  if (!headers) return '';
-  if (Array.isArray(headers)) {
-    return headers
-      .map((item) => {
-        const value = (item.value ?? item.default ?? '').trim();
-        if (!item.name || !value || looksLikeTemplate(value)) return '';
-        return `${item.name}: ${value}`;
-      })
-      .filter(Boolean)
-      .join('\n');
-  }
-  return Object.entries(headers)
-    .filter(([key, value]) => key.trim() && String(value).trim())
-    .map(([key, value]) => `${key}: ${value}`)
-    .join('\n');
+  return registryHeaders(headers).text;
 }
 
 export function computeCommand(pkg?: RegistryPackage): string {
@@ -228,7 +253,15 @@ export function computeArgs(pkg?: RegistryPackage): { args: string; missingRequi
     parts.push(identifier);
     parts.push(...pack.parts);
   }
-  return { args: parts.join(' '), missingRequired };
+  // 参数框以空格分词。Windows 路径不转义反斜杠，使用与 splitMcpArgs 对应的引号。
+  const unsupported = parts.some(part => /[\r\n]/.test(part) || (part.includes("'") && part.includes('"')));
+  if (unsupported) return { args: '', missingRequired: true };
+  const args = parts.map(part => {
+    if (part.includes('"')) return "'" + part + "'";
+    if (!part || /[\s']/.test(part)) return '"' + part + '"';
+    return part;
+  }).join(' ');
+  return { args, missingRequired };
 }
 
 function inferCategories(name: string, description: string): ('search' | 'database' | 'custom')[] {
@@ -250,7 +283,7 @@ function inferCategories(name: string, description: string): ('search' | 'databa
   return categories;
 }
 
-function dedupListings(listings: MarketMCPListing[]): MarketMCPListing[] {
+export function dedupListings(listings: MarketMCPListing[]): MarketMCPListing[] {
   const seen = new Set<string>();
   return listings.filter((item) => {
     const key = item.name.toLowerCase();
@@ -260,7 +293,16 @@ function dedupListings(listings: MarketMCPListing[]): MarketMCPListing[] {
   });
 }
 
-export async function fetchOfficialRegistry(cursor?: string, search?: string): Promise<{
+function isDisplayable(item: MarketMCPListing | null): item is MarketMCPListing {
+  if (!item || typeof item.name !== 'string' || !item.name.trim() || !item.transport?.type) return false;
+  return [item.title, item.id, item.description, item.version, item.url, item.command, item.args,
+    item.identifier, item.registryType, item.runtimeHint, item.manualConfigNote].every(value => typeof value === 'string')
+    && Array.isArray(item.categories) && item.categories.every(value => typeof value === 'string')
+    && Array.isArray(item.envVars) && item.envVars.every(field => typeof field?.name === 'string'
+      && [field.value, field.default, field.description].every(value => value == null || typeof value === 'string'));
+}
+
+export async function fetchOfficialRegistry(cursor?: string, search?: string, signal?: AbortSignal): Promise<{
   listings: MarketMCPListing[];
   pagination: MarketPagination;
 }> {
@@ -270,12 +312,14 @@ export async function fetchOfficialRegistry(cursor?: string, search?: string): P
   if (query) params.set('search', query);
   const url = `${OFFICIAL_REGISTRY_URL}?${params.toString()}`;
 
-  const ck = `official_ready_route_${query || 'all'}_${cursor || 'page1'}`;
+  const ck = `official_v2_${params.toString()}`;
   const cached = await cacheGet<Awaited<ReturnType<typeof fetchOfficialRegistry>>>(cacheKey(ck));
-  if (cached) return cached;
+  signal?.throwIfAborted();
+  if (cached?.pagination && Array.isArray(cached.listings) && cached.listings.every(isDisplayable)) return cached;
 
-  const data = await fetchJson<RegistryListResponse>(url);
-  const listings = (data.servers || [])
+  const data = await fetchJson<RegistryListResponse>(url, signal);
+  if (!Array.isArray(data?.servers)) throw new Error('Invalid MCP registry response');
+  const listings = data.servers
     .filter((entry) => {
       const status = entry?._meta?.['io.modelcontextprotocol.registry/official']?.status;
       return status === undefined || status === 'active';
@@ -287,13 +331,15 @@ export async function fetchOfficialRegistry(cursor?: string, search?: string): P
         return null;
       }
     })
-    .filter((item): item is MarketMCPListing => item !== null);
+    .filter(isDisplayable);
+  const cursorValue = data.metadata?.nextCursor;
+  const nextCursor = typeof cursorValue === 'string' ? cursorValue : undefined;
   const result = {
     listings,
     pagination: {
-      nextCursor: data.metadata?.nextCursor,
+      nextCursor,
       currentPage: 1,
-      hasMore: !!data.metadata?.nextCursor,
+      hasMore: !!nextCursor,
     },
   };
 
@@ -306,13 +352,14 @@ export interface FetchMarketOptions {
   cursor?: string;
   pageSize?: number;
   search?: string;
+  signal?: AbortSignal;
 }
 
 export async function fetchMarketServers(options: FetchMarketOptions = {}): Promise<{
   listings: MarketMCPListing[];
   pagination: MarketPagination;
 }> {
-  const o = await fetchOfficialRegistry(options.cursor, options.search);
+  const o = await fetchOfficialRegistry(options.cursor, options.search, options.signal);
   return {
     listings: dedupListings(o.listings),
     pagination: o.pagination,

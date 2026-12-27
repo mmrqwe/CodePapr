@@ -1,120 +1,75 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useAgentStore } from './store/agentStore';
 import { useAppRuntimeStore } from './store/appRuntimeStore';
-import { isPluginApp, pluginIsEnabled, readAppManifest } from './papr/pluginSurface';
+import { mountDiscoveredApp, reconnectBackendInQueue, type DiscoveredApp, type MountApp } from './papr/discoveredApps';
+import { watchPermissionChanges } from './papr/watchPermissionChanges';
 import { loadPluginUi } from './papr/pluginUiStorage';
-import { findPreviewProcessForPort, processPreviewUrl } from './utils/loopbackPreview';
+import {
+  appCatalogRevision, appChangedSince, appProcessScope, beginAppWorkspace, queueAppOperation, registerAppWorkspace,
+} from './papr/appWorkspaceLifecycle';
+import type { PreviewProcess } from './utils/loopbackPreview';
+import { stopManagedProcess } from './utils/stopManagedProcess';
 
-type DiscoveredApp = {
-  app_id: string;
-  title: string;
-  html: string;
-  manifest_json: string | null;
-  command: string | null;
-  args: string[] | null;
-  port: number | null;
-  icon: string | null;
-  scope?: 'workspace' | 'global';
-};
-
-type MountApp = (app: {
-  appId: string;
-  title: string;
-  icon?: string;
-  html: string;
-  filePath: string;
-  manifestJson?: string;
-  command?: string;
-  args?: string[];
-  port?: number;
-  scope?: 'workspace' | 'global';
-}, opts?: { silent?: boolean }) => void;
+/** 同步清除旧界面，随后恢复新项目。同名原生映射通过队列串行，不阻塞其它应用。 */
+export function switchWorkspaceApps(workspacePath: string): () => void {
+  const lifetime = beginAppWorkspace();
+  watchPermissionChanges(workspacePath, lifetime.signal);
+  const { apps, clearApps, mountApp } = useAppRuntimeStore.getState();
+  clearApps();
+  for (const { appId, pid, processScope } of apps) {
+    void queueAppOperation(appId, async () => {
+      await Promise.allSettled([
+        invoke('unregister_app_workspace', { appId }),
+        ...(pid ? [stopManagedProcess(pid, 'workspace-change-effect', undefined, processScope)] : []),
+      ]);
+    });
+  }
+  void restoreWorkspaceApps(workspacePath, mountApp, lifetime.signal);
+  return () => lifetime.abort();
+}
 
 export async function restoreWorkspaceApps(
   workspacePath: string,
   mountApp: MountApp,
+  signal?: AbortSignal,
 ): Promise<void> {
+  const isCurrent = () => !signal?.aborted && useAgentStore.getState().workspacePath === workspacePath;
+  const scanRevision = appCatalogRevision();
   try {
     const discovered = await invoke<DiscoveredApp[]>(
       'scan_workspace_apps',
       { workspacePath },
     );
-    if (useAgentStore.getState().workspacePath !== workspacePath) return;
+    if (!isCurrent()) return;
     const pluginUi = await loadPluginUi(workspacePath);
-    if (useAgentStore.getState().workspacePath !== workspacePath) return;
+    if (!isCurrent()) return;
     useAppRuntimeStore.getState().hydratePluginUi(pluginUi);
+    const mounted: DiscoveredApp[] = [];
     for (const app of discovered) {
-      if (useAgentStore.getState().workspacePath !== workspacePath) return;
-      await invoke('register_app_workspace', {
+      if (!isCurrent()) return;
+      const registered = await registerAppWorkspace({
         appId: app.app_id,
         workspacePath,
-      }).catch(() => {});
-      // #15：入口文件尊重 manifest.entry（与 Rust scan_workspace_apps 一致），
-      // 旧实现硬编码 index.html。
-      let appEntryFile = 'index.html';
-      let appIcon: string | undefined;
-      if (app.icon && app.icon.trim().length > 0) {
-        appIcon = app.icon.trim();
-      }
-      if (app.manifest_json) {
-        try {
-          const parsedManifest = JSON.parse(app.manifest_json) as { entry?: string; icon?: string };
-          const rawEntry = parsedManifest.entry?.trim();
-          if (rawEntry && !rawEntry.includes('..') && !rawEntry.includes('\\')) {
-            appEntryFile = rawEntry;
-          }
-          if (!appIcon) {
-            const rawIcon = parsedManifest.icon?.trim();
-            if (rawIcon) appIcon = rawIcon;
-          }
-        } catch {
-          // keep default
-        }
-      }
-      const appScope = app.scope === 'global' ? 'global' : 'workspace';
-      const baseDir = appScope === 'global' ? '~/.codepapr/apps' : '.CodePapr/apps';
-      mountApp({
-        appId: app.app_id,
-        title: app.title || app.app_id,
-        icon: appIcon,
-        html: '',
-        filePath: `${baseDir}/${app.app_id}/${appEntryFile}`,
         manifestJson: app.manifest_json ?? undefined,
-        command: app.command ?? undefined,
-        args: app.args ?? undefined,
-        port: app.port ?? undefined,
-        scope: appScope,
-      }, { silent: true });
-      if (isPluginApp({ manifestJson: app.manifest_json ?? undefined })) {
-        const manifest = readAppManifest({ manifestJson: app.manifest_json ?? undefined });
-        const runtime = useAppRuntimeStore.getState();
-        const chrome = runtime.pluginChrome[app.app_id];
-        if (pluginIsEnabled(manifest, chrome)) {
-          runtime.enablePlugin(app.app_id);
-          // 只有该项目已明确记录 visible=true 才恢复 overlay；
-          // 新项目（无 chrome 记录）不自动弹出，即开即用一次后由 pinPlugin 持久化。
-          if (chrome?.visible === true) {
-            runtime.pinPlugin(app.app_id);
-          }
-        }
-      }
+      }, () => isCurrent() && !appChangedSince(app.app_id, scanRevision)).catch(() => false);
+      if (!isCurrent()) return;
+      if (!registered) continue;
+      mountDiscoveredApp(app, mountApp, true);
+      if (app.command) mounted.push(app);
     }
 
-    // The Rust background-process registry survives webview reloads even
-    // though the in-memory JS store does not. Re-associate any surviving
-    // backend (matched by its preview URL / port) so start/stop/delete and
-    // running-state stay accurate after a reload.
+    // WebView 重载后 Rust 进程注册表仍在，按应用规范目录恢复实际分配的端口。
     try {
-      const procs = await invoke<Array<{ pid: number; previewUrl?: string; preview_url?: string }>>(
+      if (!mounted.length) return;
+      const procs = await invoke<PreviewProcess[]>(
         'list_background_processes',
-        { workspacePath },
+        appProcessScope(workspacePath),
       );
-      for (const app of discovered) {
-        if (useAgentStore.getState().workspacePath !== workspacePath) return;
-        const match = findPreviewProcessForPort(procs, app.port);
-        if (!match) continue;
-        const url = processPreviewUrl(match) ?? `http://127.0.0.1:${app.port}/`;
-        useAppRuntimeStore.getState().setAppRunning(app.app_id, match.pid, url);
+      for (const app of mounted) {
+        if (!isCurrent()) return;
+        await queueAppOperation(app.app_id, () =>
+          reconnectBackendInQueue(app, procs, workspacePath, () => isCurrent() && !appChangedSince(app.app_id, scanRevision)),
+        ).catch(() => undefined);
       }
     } catch {
       // 对账失败不影响应用列表恢复

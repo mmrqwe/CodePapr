@@ -6,13 +6,14 @@ import { test as base, type Page } from '@playwright/test';
 import { tauriMockInitScript } from './tauriMock';
 
 export const test = base.extend({
-  page: async ({ page }, use) => {
+  page: async ({ page }, runTest) => {
     await page.addInitScript(tauriMockInitScript);
-    await use(page);
+    await runTest(page);
   },
 });
 
 export { expect } from '@playwright/test';
+export type { Page } from '@playwright/test';
 
 export async function configureVoiceTest(page: Page, playbackMode?: string) {
   const settings = {

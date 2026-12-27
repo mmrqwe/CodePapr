@@ -1,14 +1,14 @@
-import { memo, useEffect, useMemo, useState, type MouseEvent, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useState, type MouseEvent } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
-import * as monaco from 'monaco-editor/esm/vs/editor/editor.api';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
 import { normalizeMarkdownCodeLanguage } from '../utils/markdownCodeLanguage';
-import { configureMonacoLanguageServices } from './MonacoTextEditor';
-import { applyActiveMonacoTheme } from '../theme/monacoThemes';
+import { markdownUrlTransform, remarkWorkspaceFiles, workspaceFileHref } from '../utils/markdownFileLinks';
+import { copyText } from '../utils/copyText';
+import { getTranslation, type Lang } from '../utils/i18n';
 import { useThemeStore } from '../store/themeStore';
 import { toast } from '../store/toastStore';
 
@@ -22,59 +22,44 @@ function openDesktopWebLink(event: MouseEvent<HTMLAnchorElement>) {
   void invoke('open_browser_target', { url: link.href }).catch((error) => toast.error(String(error)));
 }
 
-function decodeWorkspaceFileHref(href: string | undefined): string | null {
-  if (!href || !href.startsWith('codepapr-file:')) {
-    return null;
-  }
-
-  try {
-    return decodeURIComponent(href.slice('codepapr-file:'.length));
-  } catch {
-    return href.slice('codepapr-file:'.length);
-  }
-}
-
 function CodeBlock({
   code,
   language,
   copyLabel,
+  lang,
   skipColorize,
 }: {
   code: string;
   language: string;
   copyLabel: string;
+  lang?: Lang;
   skipColorize?: boolean;
 }) {
   const normalizedLanguage = normalizeMarkdownCodeLanguage(language);
   const usesMonacoColorize = !skipColorize && normalizedLanguage !== 'plaintext';
-  const [highlightedHtml, setHighlightedHtml] = useState('');
+  const [highlight, setHighlight] = useState<{ code: string; language: string; html: string }>();
+  const highlightedHtml = usesMonacoColorize && highlight?.code === code
+    && highlight.language === normalizedLanguage ? highlight.html : '';
   const resolvedThemeId = useThemeStore((state) => state.resolvedThemeId);
   const accent = useThemeStore((state) => state.accent);
 
   useEffect(() => {
     if (!usesMonacoColorize) {
-      setHighlightedHtml('');
+      setHighlight(undefined);
       return;
     }
 
     let cancelled = false;
-    configureMonacoLanguageServices();
-    // 按当前应用主题（含强调色）生成 monaco 主题，colorize 输出的内联
-    // token 颜色与主题一致，无需任何 CSS 重映射。
-    applyActiveMonacoTheme();
-
-    void monaco.editor
-      .colorize(code, normalizedLanguage, {
-        tabSize: 2,
-      })
+    void import('./MonacoTextEditor')
+      .then(({ colorizeMarkdownCode }) => cancelled ? '' : colorizeMarkdownCode(code, normalizedLanguage))
       .then((html) => {
         if (!cancelled) {
-          setHighlightedHtml(html);
+          setHighlight({ code, language: normalizedLanguage, html });
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setHighlightedHtml('');
+          setHighlight(undefined);
         }
       });
 
@@ -83,17 +68,13 @@ function CodeBlock({
     };
   }, [code, normalizedLanguage, usesMonacoColorize, resolvedThemeId, accent]);
 
-  const copy = async () => {
-    await navigator.clipboard.writeText(code);
-  };
-
   return (
     <div className="my-2 overflow-hidden rounded-xl border border-line bg-base">
       <div className="flex items-center justify-between border-b border-line px-3 py-1.5">
         <span className="text-[11px] text-fg-muted">{normalizedLanguage || 'code'}</span>
         <button
           type="button"
-          onClick={copy}
+          onClick={() => void copyText(code, lang)}
           className="text-[11px] text-fg-muted transition-colors hover:text-fg"
         >
           {copyLabel}
@@ -113,24 +94,10 @@ function CodeBlock({
   );
 }
 
-function preprocessFileLinks(content: string): string {
-  return content.replace(
-    /`([\w./-]+\.\w{1,8}(?::\d+)?)`/g,
-    (match, path) => {
-      const cleanedPath = (path as string).replace(/:\d+$/, '');
-      // Require at least one directory separator to avoid matching
-      // single words with dots (e.g. `true` in a backtick-delimited code span).
-      if (!/\//.test(cleanedPath)) {
-        return match;
-      }
-      return `[\`${path}\`](codepapr-file:${encodeURIComponent(cleanedPath)})`;
-    }
-  );
-}
-
 interface MarkdownRendererProps {
   content: string;
-  copyLabel: string;
+  copyLabel?: string;
+  lang?: Lang;
   onOpenWorkspacePath?: (path: string) => void;
   className?: string;
 }
@@ -167,14 +134,14 @@ const STATIC_MARKDOWN_COMPONENTS: Partial<Components> = {
   pre: ({ children }) => <>{children}</>,
   em: ({ children }) => <em className="italic text-fg-muted">{children}</em>,
   strong: ({ children }) => <strong className="font-semibold text-fg">{children}</strong>,
-  img: ({ src, alt }) => (
+  img: ({ src, alt }) => src ? (
     <img
       src={src}
       alt={alt}
       className="my-2 max-w-full rounded-lg border border-line"
       loading="lazy"
     />
-  ),
+  ) : <>{alt}</>,
   // react-markdown 会传入 node prop，直接展开到 DOM 会触发
   // "unknown DOM property" 告警；这里显式剔除。
   input: ({ checked, type, node, ...rest }) => {
@@ -196,16 +163,18 @@ const STATIC_MARKDOWN_COMPONENTS: Partial<Components> = {
 
 export const MarkdownRenderer = memo(function MarkdownRenderer({
   content,
-  copyLabel,
+  lang,
+  copyLabel = getTranslation(lang).copy,
   onOpenWorkspacePath,
   className,
 }: MarkdownRendererProps) {
-  // 依赖 props 的组件用 useMemo 记忆化，只在 copyLabel/回调变化时重建。
+  // 依赖 props 的组件用 useMemo 记忆化，只在语言、文案或回调变化时重建。
   const markdownComponents = useMemo<Components>(
     () => ({
       ...STATIC_MARKDOWN_COMPONENTS,
       a: ({ href, children }) => {
-        const workspacePath = decodeWorkspaceFileHref(href);
+        if (!href) return <>{children}</>;
+        const workspacePath = workspaceFileHref(href);
 
         if (workspacePath && onOpenWorkspacePath) {
           return (
@@ -219,6 +188,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
           );
         }
 
+        if (href.startsWith('codepapr-file:')) return <>{children}</>;
         return (
           <a
             href={href}
@@ -233,7 +203,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
         );
       },
       code: ({ className: codeClassName, children }) => {
-        const text = String(children as ReactNode).replace(/\n$/, '');
+        const text = String(children ?? '');
         const language = /language-([\w.+-]+)/.exec(codeClassName || '')?.[1] ?? '';
         const isInline = !codeClassName && !text.includes('\n');
 
@@ -245,16 +215,21 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
           );
         }
 
-        return <CodeBlock code={text} language={language} copyLabel={copyLabel} />;
+        return <CodeBlock code={text.replace(/\n$/, '')} language={language} copyLabel={copyLabel} lang={lang} />;
       },
     }),
-    [copyLabel, onOpenWorkspacePath]
+    [copyLabel, lang, onOpenWorkspacePath]
   );
 
   return (
     <div className={`markdown-body text-sm leading-relaxed${className ? ` ${className}` : ''}`}>
-      <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]} components={markdownComponents}>
-        {preprocessFileLinks(content)}
+      <ReactMarkdown
+        remarkPlugins={onOpenWorkspacePath ? [remarkGfm, remarkMath, remarkWorkspaceFiles] : [remarkGfm, remarkMath]}
+        rehypePlugins={[rehypeKatex]}
+        urlTransform={markdownUrlTransform}
+        components={markdownComponents}
+      >
+        {content}
       </ReactMarkdown>
     </div>
   );

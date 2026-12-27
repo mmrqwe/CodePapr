@@ -1,5 +1,6 @@
 use crate::rpc_client::RpcClient;
-use serde_json::json;
+use codepapr_core::snapshot::GitOperationResult;
+use serde_json::{json, Value};
 
 #[derive(clap::Subcommand, Debug)]
 pub enum GitSubcommand {
@@ -49,6 +50,22 @@ pub enum GitSubcommand {
     },
 }
 
+// Git domain failures are successful RPC replies carrying ok=false.
+// Keep JSON machine readable and return a nonzero process status in both modes.
+fn print_operation(res: Value, json_mode: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    }
+    let operation: GitOperationResult = serde_json::from_value(res)?;
+    if !operation.ok {
+        return Err(operation.message.into());
+    }
+    if !json_mode {
+        println!("{}", operation.message);
+    }
+    Ok(())
+}
+
 pub async fn run(
     client: &RpcClient,
     workspace: &str,
@@ -68,12 +85,22 @@ pub async fn run(
 
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&res)?);
-            } else {
+            }
+            if res["available"] == false || res["message"].is_string() {
+                return Err(res["message"].as_str().unwrap_or("Git diff unavailable").to_owned().into());
+            }
+            if !json_mode {
                 let diff_text = res.get("diff").and_then(|v| v.as_str()).unwrap_or("");
                 if diff_text.is_empty() {
-                    println!("No differences found.");
+                    match res["stat"].as_str().filter(|stat| !stat.is_empty()) {
+                        Some(stat) => print!("{stat}"),
+                        None => println!("No differences found."),
+                    }
                 } else {
                     println!("{diff_text}");
+                }
+                if res["truncated"] == true {
+                    eprintln!("Warning: diff output truncated.");
                 }
             }
         }
@@ -83,17 +110,7 @@ pub async fn run(
                 "all": all,
                 "pathspecs": if pathspecs.is_empty() { None } else { Some(pathspecs) },
             })).await?;
-
-            if json_mode {
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            } else {
-                let success = res.get("success").and_then(|v| v.as_bool()).unwrap_or(true);
-                if success {
-                    println!("Files staged successfully.");
-                } else if let Some(msg) = res.get("message").and_then(|v| v.as_str()) {
-                    println!("Stage warning: {msg}");
-                }
-            }
+            print_operation(res, json_mode)?;
         }
         GitSubcommand::Commit { message, stage_all, allow_empty, pathspecs } => {
             let res = client.call("git/commit", json!({
@@ -103,13 +120,7 @@ pub async fn run(
                 "allowEmpty": allow_empty,
                 "pathspecs": if pathspecs.is_empty() { None } else { Some(pathspecs) },
             })).await?;
-
-            if json_mode {
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            } else {
-                let commit_id = res.get("commitId").and_then(|v| v.as_str()).unwrap_or("unknown");
-                println!("Committed successfully: [{commit_id}] {message}");
-            }
+            print_operation(res, json_mode)?;
         }
         GitSubcommand::Branch { checkout, create } => {
             if let Some(branch_name) = checkout {
@@ -118,12 +129,7 @@ pub async fn run(
                     "branchName": branch_name,
                     "create": create,
                 })).await?;
-
-                if json_mode {
-                    println!("{}", serde_json::to_string_pretty(&res)?);
-                } else {
-                    println!("Checked out branch: {branch_name}");
-                }
+                print_operation(res, json_mode)?;
             } else {
                 let res = client.call("git/branchList", json!({
                     "workspacePath": workspace,

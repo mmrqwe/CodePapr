@@ -2,6 +2,9 @@ use git2::BranchType;
 use crate::snapshot::types::{GitBranch, GitOperationResult};
 use super::{open_repo, validate_git_ref};
 
+mod switch;
+mod switch_index;
+
 /// 校验分支名，与 TS 侧 `assertValidGitBranchName` 对齐，作为纵深防御。
 /// 拒绝：空、`@`、以 `-`/`/` 开头、以 `/`/`.`/`.lock` 结尾、含 `..`/`//`/`@{`/`[`/
 /// 空白/`~^:?*\\`/控制字符。
@@ -62,143 +65,58 @@ pub fn git_branch_checkout_impl(
     create_if_missing: bool,
     start_point: Option<&str>,
 ) -> GitOperationResult {
-    if let Err(e) = validate_branch_name(branch_name) {
-        return GitOperationResult {
-            ok: false, action: "branch_checkout".to_string(), message: e, backup_ref: None,
-        };
+    let fail = |message| super::operation_result("branch_checkout", Err(message));
+    if let Err(error) = validate_branch_name(branch_name) {
+        return fail(error);
+    }
+    let result = checkout(workspace, branch_name, create, create_if_missing, start_point)
+        .map(|()| format!("已切换到分支 {branch_name}"));
+    super::operation_result("branch_checkout", result)
+}
+
+fn checkout(
+    workspace: &std::path::Path,
+    name: &str,
+    create: bool,
+    create_if_missing: bool,
+    start_point: Option<&str>,
+) -> Result<(), String> {
+    // This operation has always required the independent snapshot repository.
+    // Never switch an enclosing project discovered from a nested workspace.
+    let (repo, _lease) = crate::snapshot::shadow::open_for_update(workspace)?;
+    crate::snapshot::shadow::require_idle(repo.path())?;
+    if !git2::Branch::name_is_valid(name).map_err(|e| e.to_string())? {
+        return Err(format!("非法分支名: {name}"));
     }
 
-    let repo = match open_repo(workspace) {
-        Ok(r) => r,
-        Err(e) => return GitOperationResult {
-            ok: false, action: "branch_checkout".to_string(), message: e, backup_ref: None,
-        },
-    };
-
-    // 解析起始点引用：优先用 start_point，否则回退到 HEAD
-    let resolve_start_oid = || -> Result<git2::Oid, String> {
-        if let Some(sp) = start_point {
-            validate_git_ref(sp, "startPoint")?;
-            let obj = repo.revparse_single(sp)
-                .map_err(|e| format!("resolve startPoint {}: {}", sp, e.message()))?;
-            let commit = obj.into_commit()
-                .map_err(|_| format!("startPoint {} 不是一个有效的提交对象", sp))?;
-            Ok(commit.id())
-        } else {
-            repo.head().ok()
-                .and_then(|h| h.target())
-                .ok_or_else(|| "no HEAD".to_string())
+    let ref_name = format!("refs/heads/{name}");
+    let mut refs = repo.transaction().map_err(|e| e.to_string())?;
+    refs.lock_ref("HEAD").map_err(|e| format!("锁定 HEAD 失败: {e}"))?;
+    refs.lock_ref(&ref_name).map_err(|e| format!("锁定分支 {name} 失败: {e}"))?;
+    let current = repo.head().and_then(|head| head.peel_to_commit()).map_err(|e| e.to_string())?;
+    let target = match repo.find_branch(name, BranchType::Local) {
+        Ok(_) if create => return Err(format!("create branch: 分支 {name} 已存在")),
+        Ok(branch) => branch.get().peel_to_commit().map_err(|e| e.to_string())?,
+        Err(e) if e.code() == git2::ErrorCode::NotFound && (create || create_if_missing) => {
+            let start = start_point.unwrap_or("HEAD");
+            validate_git_ref(start, "startPoint")?;
+            let commit = repo.revparse_single(start).and_then(|obj| obj.peel_to_commit())
+                .map_err(|e| format!("resolve startPoint {start}: {}", e.message()))?;
+            refs.set_target(&ref_name, commit.id(), None, "create branch")
+                .map_err(|e| format!("创建分支 {name} 失败: {e}"))?;
+            commit
         }
+        Err(e) => return Err(format!("branch not found: {}", e.message())),
     };
+    refs.set_symbolic_target("HEAD", &ref_name, None, "switch branch")
+        .map_err(|e| format!("设置分支失败: {e}"))?;
 
-    let branch = repo.find_branch(branch_name, BranchType::Local);
-    let _target_oid = if create || (create_if_missing && branch.is_err()) {
-        let start_oid = match resolve_start_oid() {
-            Ok(o) => o,
-            Err(e) => return GitOperationResult {
-                ok: false, action: "branch_checkout".to_string(), message: e, backup_ref: None,
-            },
-        };
-        let commit = match repo.find_commit(start_oid) {
-            Ok(c) => c, Err(e) => return GitOperationResult {
-                ok: false, action: "branch_checkout".to_string(),
-                message: format!("find commit: {}", e.message()), backup_ref: None,
-            },
-        };
-        match repo.branch(branch_name, &commit, false) {
-            Ok(b) => b.get().target().unwrap_or(start_oid),
-            Err(e) => return GitOperationResult {
-                ok: false, action: "branch_checkout".to_string(),
-                message: format!("create branch: {}", e.message()), backup_ref: None,
-            },
-        }
-    } else {
-        match &branch {
-            Ok(b) => match b.get().target() {
-                Some(oid) => oid,
-                None => return GitOperationResult {
-                    ok: false, action: "branch_checkout".to_string(),
-                    message: "branch has no target".to_string(), backup_ref: None,
-                },
-            },
-            Err(e) => return GitOperationResult {
-                ok: false, action: "branch_checkout".to_string(),
-                message: format!("branch not found: {}", e.message()), backup_ref: None,
-            },
-        }
-    };
-
-    // shadow repo 的 workdir 就是用户工作区：force checkout 会直接覆盖工作区文件。
-    // 备份必须在 set_head 之前完成：set_head 会移动 HEAD，若备份失败中止切换，
-    // HEAD 必须尚未移动——否则 HEAD 指向新分支而工作区未变，status 会显示
-    // 全部文件为改动，后续 checkpoint 还会提交到错误的分支上。
-    // 备份失败且工作区确有可快照文件时中止切换（fail-closed，防无安全网覆盖）。
-    let backup_ref = match crate::snapshot::RestoreEngine::new(workspace).backup_current_state() {
-        Ok(oid) => Some(oid),
-        Err(e) => {
-            if crate::snapshot::SnapshotEngine::new(workspace).has_snapshotable_files() {
-                return GitOperationResult {
-                    ok: false, action: "branch_checkout".to_string(),
-                    message: format!("切换前备份工作区失败，已中止以防数据丢失: {e}"),
-                    backup_ref: None,
-                };
-            }
-            None
-        }
-    };
-
-    // force checkout 会静默覆盖工作区未提交改动：在 set_head 之前按"旧 HEAD"
-    // 统计将被覆盖的改动文件数，在结果消息中显式告知用户（改动已备份到
-    // BACKUP_REF，可 restore_undo 找回）。set_head 之后统计会相对新分支的树
-    // 计算，语义错误。
-    let dirty_count = repo
-        .statuses(None)
-        .map(|statuses| {
-            statuses
-                .iter()
-                .filter(|entry| {
-                    let st = entry.status();
-                    st.is_wt_new()
-                        || st.is_wt_modified()
-                        || st.is_wt_deleted()
-                        || st.is_wt_renamed()
-                        || st.is_wt_typechange()
-                        || st.is_conflicted()
-                })
-                .count()
-        })
-        .unwrap_or(0);
-
-    let ref_name = format!("refs/heads/{}", branch_name);
-    if let Err(e) = repo.set_head(&ref_name) {
-        return GitOperationResult {
-            ok: false, action: "branch_checkout".to_string(),
-            message: format!("set_head: {}", e.message()), backup_ref,
-        };
+    // An identical tree must leave both the worktree and index alone.
+    let publish = || refs.commit().map_err(|e| format!("更新分支引用失败: {e}"));
+    if current.tree_id() == target.tree_id() {
+        return publish();
     }
-
-    let mut checkout = git2::build::CheckoutBuilder::new();
-    checkout.force();
-    if let Err(e) = repo.checkout_head(Some(&mut checkout)) {
-        // HEAD 已移动：把备份引用返回给调用方，便于通过 restore_undo 恢复。
-        return GitOperationResult {
-            ok: false, action: "branch_checkout".to_string(),
-            message: format!("checkout: {}", e.message()), backup_ref,
-        };
-    }
-
-    GitOperationResult {
-        ok: true, action: "branch_checkout".to_string(),
-        message: if dirty_count > 0 {
-            format!(
-                "已切换到分支 {}（覆盖 {} 个未提交改动文件，已备份，可撤销恢复）",
-                branch_name, dirty_count
-            )
-        } else {
-            format!("已切换到分支 {}", branch_name)
-        },
-        backup_ref,
-    }
+    switch::apply(&repo, workspace, &current, &target, publish)
 }
 
 pub async fn git_branch_list(workspace_path: String) -> Vec<GitBranch> {
@@ -221,7 +139,7 @@ pub async fn git_branch_checkout(
     start_point: Option<String>,
 ) -> GitOperationResult {
     // git2 切换分支是重阻塞操作，放阻塞线程池，别卡 tokio 共享 runtime。
-    // 写锁：备份→set_head→force checkout 是多步流程，必须独占。
+    // 写锁覆盖冲突检查、工作树切换与发布引用。
     crate::shared::run_blocking_workspace_task(move || -> Result<GitOperationResult, String> {
         let workspace = std::path::PathBuf::from(workspace_path);
         Ok(crate::shared::with_workspace_git_write_lock(&workspace, || {
@@ -241,6 +159,9 @@ pub async fn git_branch_checkout(
         backup_ref: None,
     })
 }
+
+#[cfg(test)]
+mod checkout_tests;
 
 #[cfg(test)]
 mod tests {
@@ -335,11 +256,9 @@ mod tests {
         fs::remove_dir_all(&workspace).ok();
     }
 
-    /// 回归：备份失败中止切换时，HEAD 必须尚未移动。旧实现先 set_head 再备份，
-    /// 备份失败中止后 HEAD 已指向新分支而工作区未变——status 显示全部文件为
-    /// 改动，后续 checkpoint 还会提交到错误的分支上。
+    /// 索引锁定时，既不能把 HEAD 指向新分支，也不能创建目标分支。
     #[test]
-    fn test_branch_checkout_abort_leaves_head_untouched_when_backup_fails() {
+    fn test_branch_checkout_abort_leaves_head_untouched_when_index_locked() {
         let workspace = temp_workspace("backup-fail");
         let engine = SnapshotEngine::new(&workspace);
         engine.ensure();
@@ -355,18 +274,13 @@ mod tests {
             .to_string();
         drop(repo);
 
-        // 新鲜的 index.lock（未超陈旧阈值，不会被 open_repo 清理）会让
-        // 备份快照的 index.write() 失败，从而触发 fail-closed 中止。
+        // 新鲜的 index.lock 不得被清理。
         let lock_path = workspace.join(".CodePapr/git/.git/index.lock");
         fs::write(&lock_path, "locked").unwrap();
 
         let result = git_branch_checkout_impl(&workspace, "feature/x", false, true, None);
-        assert!(!result.ok, "备份失败时必须中止切换: {}", result.message);
-        assert!(
-            result.message.contains("备份工作区失败"),
-            "错误消息应说明备份失败: {}",
-            result.message
-        );
+        assert!(!result.ok, "索引锁定时必须中止切换: {}", result.message);
+        assert!(result.message.contains("index"), "{}", result.message);
 
         let repo = git2::Repository::open(workspace.join(".CodePapr/git")).unwrap();
         assert_eq!(
@@ -374,6 +288,7 @@ mod tests {
             original_branch,
             "中止切换后 HEAD 必须仍在原分支"
         );
+        assert!(repo.find_branch("feature/x", BranchType::Local).is_err());
         drop(repo);
         assert_eq!(fs::read_to_string(workspace.join("a.txt")).unwrap(), "a\n");
 
@@ -381,18 +296,22 @@ mod tests {
         fs::remove_dir_all(&workspace).ok();
     }
 
-    /// 回归 #12：带未提交改动切换分支时，force checkout 会覆盖工作区文件——
-    /// 结果消息必须显式告知覆盖了多少改动文件（不得无声丢弃），且必须有
-    /// 备份引用（restore_undo 可找回）。
+    /// 回归 #12：创建分支不覆盖本地未提交工作，也不顶掉上次可用的备份。
     #[test]
-    fn test_branch_checkout_with_dirty_worktree_reports_overwritten_files() {
+    fn test_branch_checkout_with_dirty_worktree_keeps_changes() {
         let workspace = temp_workspace("dirty");
         let engine = SnapshotEngine::new(&workspace);
         engine.ensure();
         fs::write(workspace.join("a.txt"), "a\n").unwrap();
         engine.create("baseline").expect("baseline");
 
-        // 制造未提交改动（a.txt 修改 + 新文件 b.txt）
+        fs::write(workspace.join("a.txt"), "staged\n").unwrap();
+        assert!(crate::git_operations::stage::git_stage_impl(
+            &workspace, false, &["a.txt".into()],
+        ).ok);
+        let git = workspace.join(".CodePapr/git/.git");
+        let previous = crate::snapshot::RestoreEngine::new(&workspace).backup_current_state().unwrap();
+        let index = fs::read(git.join("index")).unwrap();
         fs::write(workspace.join("a.txt"), "a-modified\n").unwrap();
         fs::write(workspace.join("b.txt"), "b\n").unwrap();
 
@@ -404,14 +323,11 @@ mod tests {
             None,
         );
         assert!(result.ok, "切换应成功: {}", result.message);
-        assert!(
-            result.message.contains("覆盖"),
-            "消息必须说明覆盖了未提交改动: {}", result.message
-        );
-        assert!(
-            result.backup_ref.is_some(),
-            "覆盖未提交改动前必须创建备份引用（可撤销恢复）"
-        );
+        assert_eq!(fs::read(workspace.join("a.txt")).unwrap(), b"a-modified\n");
+        assert_eq!(fs::read(workspace.join("b.txt")).unwrap(), b"b\n");
+        assert_eq!(fs::read(git.join("index")).unwrap(), index);
+        assert!(result.backup_ref.is_none());
+        assert_eq!(fs::read_to_string(git.join("refs/codepapr-backup-before-reset")).unwrap().trim(), previous);
 
         fs::remove_dir_all(&workspace).ok();
     }

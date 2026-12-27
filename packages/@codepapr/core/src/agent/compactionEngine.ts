@@ -24,7 +24,7 @@
  * token 口径是文本估算（选型用）；最终缩容校验由调用方按 wire 口径执行。
  */
 
-import { estimateTokens } from '@codepapr/common';
+import { estimateTokens, getByteLength } from '@codepapr/common';
 import type { IMessage } from '@codepapr/types';
 
 export const CONTEXT_COMPACTION_VERSION_V4 = 4;
@@ -119,7 +119,7 @@ export interface SkeletonPlan {
   /** 逐字保留部分的 token 估算（wire 换算由调用方按消息 id 精确执行）。 */
   retainedTokens: number;
   needsSummary: boolean;
-  /** 二级摘要输入（needsSummary 时非空，已预瘦身）。 */
+  /** 二级摘要输入。扣除完整工具组与当前问题后仍有空间才发起请求。 */
   summaryInput: string | null;
   /** 估算口径的装配后总 token（fixed + prior + 骨架/摘要 + 逐字保留）。 */
   estimatedTokensAfter: number;
@@ -137,6 +137,13 @@ export interface SkeletonPlanParams {
   /** 二级摘要输入上限（通常 窗口 × 0.9）。 */
   summaryInputTokens: number;
   lang: CompactionEngineLang;
+  /** Use the actual wire cost of a complete tail when log metadata is available. */
+  measureRetainedTokens?: (boundaryMessageId: string) => number;
+  /** Current question carried by a checkpoint from the same unfinished turn. */
+  continuedQuestion?: string;
+  /** An upstream overflow can occur below the local budget. Skip a whole-round
+   *  boundary if the caller's wire measurement would not shrink the request. */
+  acceptsRoundPlan?: (plan: Pick<SkeletonPlan, 'boundaryMessageId' | 'skeletonText' | 'estimatedTokensAfter'>) => boolean;
 }
 
 function copy(lang: CompactionEngineLang) {
@@ -183,10 +190,15 @@ function copy(lang: CompactionEngineLang) {
   }
 }
 
+/** Keep the existing UTF-16 length limits without returning half a code point. */
+function clipSlice(text: string, start: number, end?: number): string {
+  return text.slice(start, end).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, '');
+}
+
 function clip(text: string, maxChars: number): string {
   const normalized = text.replace(/\s+/g, ' ').trim();
   if (normalized.length <= maxChars) return normalized;
-  return `${normalized.slice(0, Math.max(1, maxChars - 1))}…`;
+  return `${clipSlice(normalized, 0, Math.max(1, maxChars - 1))}…`;
 }
 
 /** 行内空白折叠、保留换行与段落（结构信息是标题/代码围栏识别的前提）。 */
@@ -211,7 +223,7 @@ function extractPrioritySnippets(dropped: string, budget: number): string[] {
   let remaining = budget;
   const heading = /^#{1,6}\s+\S.*$/m.exec(dropped)?.[0]?.trim();
   if (heading) {
-    const clipped = heading.length > 60 ? `${heading.slice(0, 59)}…` : heading;
+    const clipped = heading.length > 60 ? `${clipSlice(heading, 0, 59)}…` : heading;
     snippets.push(clipped);
     remaining -= clipped.length + 1;
   }
@@ -222,7 +234,7 @@ function extractPrioritySnippets(dropped: string, budget: number): string[] {
     if (bodyBudget > 16) {
       let body = fence[2]!.trim();
       if (body.length > bodyBudget) {
-        body = `${body.slice(0, Math.max(1, bodyBudget - 1)).trimEnd()}…`;
+        body = `${clipSlice(body, 0, Math.max(1, bodyBudget - 1)).trimEnd()}…`;
       }
       snippets.push(`${openLine}\n${body}\n\`\`\``);
     }
@@ -244,7 +256,7 @@ function clipHeadTail(text: string, headChars: number, tailChars: number): strin
   if (!normalized.includes('\n')) {
     const flat = normalized.replace(/\s+/g, ' ').trim();
     if (flat.length <= headChars + tailChars) return flat;
-    return `${flat.slice(0, headChars)}…${flat.slice(-tailChars)}`;
+    return `${clipSlice(flat, 0, headChars)}…${clipSlice(flat, -tailChars)}`;
   }
   if (normalized.length <= headChars + tailChars) return normalized;
 
@@ -263,8 +275,8 @@ function clipHeadTail(text: string, headChars: number, tailChars: number): strin
     headEnd = Math.min(headEnd, Math.max(minHead, headChars - extras.join('\n').length));
     extras = extractPrioritySnippets(normalized.slice(headEnd, tailStart), extraBudget);
   }
-  let head = normalized.slice(0, headEnd).trimEnd();
-  let tail = normalized.slice(tailStart).trimStart();
+  let head = clipSlice(normalized, 0, headEnd).trimEnd();
+  let tail = clipSlice(normalized, tailStart).trimStart();
   if (countFenceLines(head) % 2 === 1) head = `${head}\n\`\`\``;
   if (countFenceLines(normalized.slice(0, tailStart)) % 2 === 1) tail = `\`\`\`\n${tail}`;
   const middle = extras.length > 0 ? `\n…\n${extras.join('\n')}` : '';
@@ -285,7 +297,9 @@ export function roundsFromCoreMessages(messages: readonly IMessage[]): EngineRou
   };
   for (const message of messages) {
     const contentText = typeof message.content === 'string' ? message.content : JSON.stringify(message.content ?? '');
-    if (message.role === 'user') {
+    // 工具图片只是为兼容模型协议借用 user 角色，属于上一工具组。
+    const toolImage = message.role === 'user' && message.metadata?.toolImage === true && current !== null;
+    if (message.role === 'user' && !toolImage) {
       current = ensureRound(message.content ?? '', message.id);
       current.sourceMessageIds.push(message.id);
       current.originalTokens += estimateTokens(contentText);
@@ -308,7 +322,7 @@ export function roundsFromCoreMessages(messages: readonly IMessage[]): EngineRou
       lastTurn = turn;
       continue;
     }
-    if (message.role === 'tool') {
+    if (message.role === 'tool' || toolImage) {
       if (!current) continue;
       current.sourceMessageIds.push(message.id);
       const toolTokens = estimateTokens(contentText);
@@ -387,8 +401,51 @@ export function foldRoundActivity(
   };
 }
 
-/** 预瘦身：摘要输入压进 token 上限——从最老的行起整块丢弃并加省略注记。
- *  最新一行无条件保留（单行自身上限由上游 toolOutputTruncation/骨架截断保证）。 */
+/** Bytes inside the JSON string, excluding the quotes already in the message envelope. */
+function escapedBytes(text: string): number {
+  return getByteLength(JSON.stringify(text)) - 2;
+}
+
+// Keep complete lines from the tail. The last oversized line keeps its
+// beginning, never splitting a surrogate pair or a serialized escape.
+function fitSummaryLines(
+  lines: readonly string[],
+  headers: readonly string[],
+  tokenLimit: number,
+  marker: string,
+  escaped = false,
+): { text: string; omitted: number } {
+  const bytes = escaped ? escapedBytes : getByteLength;
+  const newline = escaped ? 2 : 1;
+  const full = [...headers, ...lines].join('\n');
+  const budget = Math.max(0, Math.floor(tokenLimit)) * 4;
+  if (full.length <= budget && bytes(full) <= budget) return { text: full, omitted: 0 };
+  const marked = [...headers, marker, ''].join('\n');
+  const prefix = [marked, marker + '\n'].find(value => bytes(value) + 16 <= budget) ?? '';
+  let remaining = budget - bytes(prefix);
+  let start = lines.length;
+  while (start > 0) {
+    const size = bytes(lines[start - 1]!) + (start === lines.length ? 0 : newline);
+    if (size > remaining) break;
+    remaining -= size;
+    start--;
+  }
+  if (start < lines.length) {
+    return { text: prefix + lines.slice(start).join('\n'), omitted: start };
+  }
+  const line = lines.at(-1) ?? full;
+  let lo = 0;
+  let hi = Math.min(line.length, remaining - 3);
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (bytes(clipSlice(line, 0, mid)) <= remaining - 3) lo = mid;
+    else hi = mid - 1;
+  }
+  const clipped = clipSlice(line, 0, lo);
+  return { text: prefix + clipped + (remaining >= 3 ? '…' : ''), omitted: Math.max(0, start - 1) };
+}
+
+/** 摘要输入上限包含标题、分隔符与省略注记。 */
 export function preSizeSummaryInput(
   lines: readonly string[],
   headerLines: readonly string[],
@@ -396,49 +453,17 @@ export function preSizeSummaryInput(
   lang: CompactionEngineLang
 ): { text: string; omitted: number } {
   const c = copy(lang);
-  let headerTokens = 0;
-  for (const line of headerLines) headerTokens += estimateTokens(line);
-  const budget = Math.max(0, tokenLimit - headerTokens);
-  const kept: string[] = [];
-  let tokens = 0;
-  let omitted = 0;
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const line = lines[index]!;
-    const lineTokens = estimateTokens(line);
-    if (tokens + lineTokens > budget && kept.length > 0) {
-      omitted = index + 1;
-      break;
-    }
-    kept.unshift(line);
-    tokens += lineTokens;
-    if (tokens > budget) {
-      omitted = index;
-      break;
-    }
-  }
-  if (omitted === 0 && kept.length < lines.length) omitted = lines.length - kept.length;
-  const body = omitted > 0 ? [c.omittedMark, ...kept] : kept;
-  return { text: [...headerLines, c.droppedSummary, ...body].join('\n'), omitted };
+  return fitSummaryLines(lines, [...headerLines, c.droppedSummary], tokenLimit, c.omittedMark);
 }
 
-/** 二级摘要不可用（LLM 失败）时的确定性降级：按行保尾截断到预算内，
- *  最新一行永远保留。 */
-export function deterministicSummary(text: string, budgetTokens: number, lang: CompactionEngineLang): string {
+/** 二级摘要不可用时按行保尾，单行过大也不突破预算。 */
+export function deterministicSummary(
+  text: string, budgetTokens: number, lang: CompactionEngineLang, escaped = false,
+): string {
   const c = copy(lang);
   const budget = Math.max(1, Math.floor(budgetTokens * SUMMARY_FIT_RATIO));
   const lines = text.split('\n').filter(Boolean);
-  const kept: string[] = [];
-  let tokens = 0;
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const line = lines[index]!;
-    const lineTokens = estimateTokens(line);
-    if (tokens + lineTokens > budget && kept.length > 0) break;
-    kept.unshift(line);
-    tokens += lineTokens;
-    if (tokens > budget) break;
-  }
-  if (kept.length < lines.length) kept.unshift(c.omittedMark);
-  return kept.join('\n');
+  return fitSummaryLines(lines, [], budget, c.omittedMark, escaped).text;
 }
 
 function tailTokensOf(rounds: readonly EngineRound[]): number {
@@ -454,111 +479,60 @@ export function renderCompactedBlock(plan: {
   return [plan.skeletonText, plan.questionLine, plan.activityText].filter((part) => part.trim()).join('\n');
 }
 
-/**
- * 对最后一轮做轮内折叠：checkpoint 边界落在回合内部（首个保留 turn 之前），
- * 更早的 turn 折成活动行、用户问题重建为 [当前任务] 行。回合全部进骨架。
- */
-function tryInRoundFold(
-  params: SkeletonPlanParams,
-  fixedPlusPrior: number
-): SkeletonPlan | null {
-  const { rounds, lang, triggerTokens } = params;
-  const lastRound = rounds[rounds.length - 1];
-  if (!lastRound || lastRound.turns.length < 2) return null;
-  const skeletonRounds = rounds.slice(0, rounds.length - 1);
-  const skeleton = skeletonRounds.map((round) => skeletonEntryFromRound(round, lang));
-  const skeletonText = renderSkeletonEntries(skeleton, lang);
-  const questionLine = renderRoundQuestionLine(lastRound, lang);
-  for (let keep = Math.min(TAIL_TURNS_VERBATIM, lastRound.turns.length - 1); keep >= 1; keep -= 1) {
-    const fold = foldRoundActivity(lastRound, keep, lang);
-    if (!fold.activityText || fold.retainedTurnIds.length === 0) continue;
-    const keptIds = new Set(fold.retainedTurnIds);
-    const keptTurnTokens = lastRound.turns
-      .filter((turn) => keptIds.has(turn.id))
-      .reduce((sum, turn) => sum + turn.tokens, 0);
-    const estimated =
-      fixedPlusPrior +
-      estimateTokens(skeletonText) +
-      estimateTokens(questionLine) +
-      estimateTokens(fold.activityText) +
-      keptTurnTokens;
-    if (estimated <= triggerTokens) {
-      const retainedLast: EngineRound = {
-        ...lastRound,
-        turns: lastRound.turns.filter((turn) => keptIds.has(turn.id)),
-        sourceMessageIds: fold.retainedTurnIds,
-        originalTokens: keptTurnTokens,
-      };
-      return {
-        retainedRounds: [retainedLast],
-        boundaryMessageId: fold.retainedTurnIds[0]!,
-        inRoundFold: fold,
-        questionLine,
-        skeleton,
-        skeletonText,
-        activityText: fold.activityText,
-        retainedTokens: keptTurnTokens,
-        needsSummary: false,
-        summaryInput: null,
-        estimatedTokensAfter: estimated,
-      };
-    }
-  }
-  return null;
+type SkeletonBlock = Pick<SkeletonPlan, 'skeleton' | 'skeletonText'>;
+
+/** Wire sizing includes JSON escapes as well as the message envelope. */
+function blockBytes(text: string, params: SkeletonPlanParams) {
+  return params.measureRetainedTokens ? escapedBytes(text) : getByteLength(text);
 }
 
-/** 确定性手段用尽 → 一次二级摘要（输入已预瘦身；摘要块上限另给）。 */
-function makeSummaryPlan(params: SkeletonPlanParams, fixedPlusPrior: number): SkeletonPlan {
-  const { rounds, lang, summaryInputTokens, priorFoldedText } = params;
-  const skeletonRounds = rounds.slice(0, rounds.length - 1);
-  const skeleton = skeletonRounds.map((round) => skeletonEntryFromRound(round, lang));
-  const skeletonText = renderSkeletonEntries(skeleton, lang);
-  const lastRound = rounds[rounds.length - 1]!;
-  const canFold = lastRound.turns.length >= 2;
-  const fold = canFold ? foldRoundActivity(lastRound, Math.min(TAIL_TURNS_VERBATIM, lastRound.turns.length - 1), lang) : null;
-  const activityText = fold?.activityText ?? '';
-  const questionLine = fold && fold.activityText && fold.retainedTurnIds.length > 0
-    ? renderRoundQuestionLine(lastRound, lang)
-    : '';
-  const boundaryMessageId =
-    fold && fold.activityText && fold.retainedTurnIds.length > 0
-      ? fold.retainedTurnIds[0]!
-      : lastRound.userId;
-  const keptTurnTokens =
-    fold && questionLine
-      ? lastRound.turns
-          .filter((turn) => fold.retainedTurnIds.includes(turn.id))
-          .reduce((sum, turn) => sum + turn.tokens, 0)
-      : lastRound.originalTokens;
-  const lines = [
-    ...(priorFoldedText.trim() ? priorFoldedText.trim().split('\n') : []),
-    ...skeletonText.split('\n').filter(Boolean),
-    ...(questionLine ? [questionLine] : []),
-    ...(activityText ? activityText.split('\n') : []),
-  ];
-  const preSized = preSizeSummaryInput(lines, [], summaryInputTokens, lang);
-  const retainedLast: EngineRound =
-    questionLine && fold
-      ? {
-          ...lastRound,
-          turns: lastRound.turns.filter((turn) => fold.retainedTurnIds.includes(turn.id)),
-          sourceMessageIds: fold.retainedTurnIds,
-          originalTokens: keptTurnTokens,
-        }
-      : lastRound;
-  return {
-    retainedRounds: [retainedLast],
-    boundaryMessageId,
-    inRoundFold: questionLine && fold ? fold : null,
-    questionLine,
-    skeleton,
-    skeletonText,
-    activityText,
-    retainedTokens: keptTurnTokens,
-    needsSummary: true,
-    summaryInput: preSized.text,
-    estimatedTokensAfter: fixedPlusPrior + estimateTokens(preSized.text) + keptTurnTokens,
-  };
+/** Try three complete groups down to one. A secondary summary can shrink
+ * earlier activity but never the verbatim tail or the current question. */
+function planLastRound(params: SkeletonPlanParams, fixedPlusSkeleton: number, block: SkeletonBlock): SkeletonPlan {
+  const { rounds, lang, triggerTokens, fixedOverheadTokens, summaryInputTokens } = params;
+  const round = rounds[rounds.length - 1]!;
+  const foldable = Math.min(TAIL_TURNS_VERBATIM, round.turns.length - 1);
+  const questionLine = foldable < 1 ? '' : params.continuedQuestion ??
+    (round.sourceMessageIds[0] === round.userId ? renderRoundQuestionLine(round, lang) : '');
+  const questionTokens = Math.ceil(blockBytes(questionLine, params) / 4);
+  let fallback: SkeletonPlan | undefined;
+
+  for (let keep = Math.max(0, foldable); ; keep--) {
+    const fold = keep ? foldRoundActivity(round, keep, lang) : null;
+    const boundaryMessageId = fold?.retainedTurnIds[0] ?? round.userId;
+    const activityText = fold?.activityText ?? '';
+    const turns = fold ? round.turns.slice(-keep) : round.turns;
+    const retainedTokens = params.measureRetainedTokens?.(boundaryMessageId) ??
+      (fold ? turns.reduce((sum, turn) => sum + turn.tokens, 0) : round.originalTokens);
+    const estimatedTokensAfter = fixedPlusSkeleton + questionTokens +
+      Math.ceil(blockBytes(activityText, params) / 4) + retainedTokens;
+    const candidate: SkeletonPlan = {
+      ...block, boundaryMessageId, inRoundFold: fold, questionLine, activityText,
+      retainedRounds: [fold
+        ? { ...round, turns, sourceMessageIds: fold.retainedTurnIds, originalTokens: retainedTokens }
+        : round],
+      retainedTokens, estimatedTokensAfter, needsSummary: false, summaryInput: null,
+    };
+    if (fold && estimatedTokensAfter <= triggerTokens) return candidate;
+    if (!fallback && (keep <= 1 || fixedOverheadTokens + retainedTokens + questionTokens < triggerTokens)) {
+      fallback = candidate;
+    }
+    if (keep <= 1) break;
+  }
+
+  const plan = fallback!;
+  // Reserve the question before adding headers and the omission marker.
+  // A smaller summarizer may have a different window than the main model.
+  const available = triggerTokens - fixedOverheadTokens - plan.retainedTokens;
+  const promptBudget = summaryInputTokens - (questionLine ? estimateTokens(questionLine + '\n') : 0);
+  let summaryInput: string | null = null;
+  if (promptBudget > 0 && (!params.measureRetainedTokens || available > questionTokens)) {
+    const lines = [params.priorFoldedText, block.skeletonText, plan.activityText]
+      .flatMap(text => text.split('\n').filter(Boolean));
+    const history = preSizeSummaryInput(lines, [], promptBudget, lang).text;
+    summaryInput = [history, questionLine].filter(Boolean).join('\n');
+  }
+  return { ...plan, needsSummary: true, summaryInput };
 }
 
 /**
@@ -573,26 +547,43 @@ function makeSummaryPlan(params: SkeletonPlanParams, fixedPlusPrior: number): Sk
 export function planSkeletonCompaction(params: SkeletonPlanParams): SkeletonPlan | null {
   const { rounds, priorFoldedText, fixedOverheadTokens, triggerTokens, lang } = params;
   if (rounds.length === 0) return null;
-  const fixedPlusPrior = fixedOverheadTokens + estimateTokens(priorFoldedText);
+  const fixedPlusPrior = fixedOverheadTokens + Math.ceil(blockBytes(priorFoldedText, params) / 4);
+  const block: SkeletonBlock = { skeleton: [], skeletonText: '' };
+  let skeletonBytes = 0;
+  let rejectedBoundary = false;
 
   // 回合级：tail 从 min(5, n-1) 降到 1（骨架非空的前提下逐字保真最大化的
   // 首个达标方案即返回；1 轮逐字仍超限才交给轮内折叠）。
   for (let tailRounds = Math.min(TAIL_ROUNDS_VERBATIM, rounds.length - 1); tailRounds >= 1; tailRounds -= 1) {
-    const skeletonRounds = rounds.slice(0, rounds.length - tailRounds);
     const tail = rounds.slice(rounds.length - tailRounds);
-    const skeleton = skeletonRounds.map((round) => skeletonEntryFromRound(round, lang));
-    const skeletonText = renderSkeletonEntries(skeleton, lang);
-    const estimated = fixedPlusPrior + estimateTokens(skeletonText) + tailTokensOf(tail);
+    // Each smaller tail adds one earlier round. Keep the already clipped and
+    // numbered prefix for the next trial and for either fallback plan.
+    const start = block.skeleton.length;
+    for (let i = start; i < rounds.length - tailRounds; i++) {
+      block.skeleton.push(skeletonEntryFromRound(rounds[i]!, lang));
+    }
+    const entries = start ? block.skeleton.slice(start) : block.skeleton;
+    const added = (start ? '\n' : '') + renderSkeletonEntries(entries, lang, start + 1);
+    block.skeletonText += added;
+    // Round only once for the entire UTF-8 block, as estimateTokens does.
+    skeletonBytes += blockBytes(added, params);
+    const retainedTokens = params.measureRetainedTokens?.(tail[0]!.userId) ?? tailTokensOf(tail);
+    const estimated = fixedPlusPrior + Math.ceil(skeletonBytes / 4) + retainedTokens;
     if (estimated <= triggerTokens) {
+      if (params.acceptsRoundPlan && !params.acceptsRoundPlan({
+        boundaryMessageId: tail[0]!.userId, skeletonText: block.skeletonText, estimatedTokensAfter: estimated,
+      })) {
+        rejectedBoundary = true;
+        continue;
+      }
       return {
         retainedRounds: tail,
         boundaryMessageId: tail[0]!.userId,
         inRoundFold: null,
         questionLine: '',
-        skeleton,
-        skeletonText,
+        ...block,
         activityText: '',
-        retainedTokens: tailTokensOf(tail),
+        retainedTokens,
         needsSummary: false,
         summaryInput: null,
         estimatedTokensAfter: estimated,
@@ -600,8 +591,7 @@ export function planSkeletonCompaction(params: SkeletonPlanParams): SkeletonPlan
     }
   }
 
-  const folded = tryInRoundFold(params, fixedPlusPrior);
-  if (folded) return folded;
-
-  return makeSummaryPlan(params, fixedPlusPrior);
+  // Do not turn an otherwise in-budget, unprofitable fold into a paid summary.
+  if (rejectedBoundary) return null;
+  return planLastRound(params, fixedPlusPrior + Math.ceil(skeletonBytes / 4), block);
 }

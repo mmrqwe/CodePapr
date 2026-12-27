@@ -1,3 +1,9 @@
+export function preferredScrollBehavior(): ScrollBehavior {
+  return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+    ? 'auto'
+    : 'smooth';
+}
+
 export function getChatAutoScrollBehavior(params: {
   previousTailMessageId: string | null;
   nextTailMessageId: string | null;
@@ -12,7 +18,7 @@ export function getChatAutoScrollBehavior(params: {
     return 'auto';
   }
 
-  return 'smooth';
+  return preferredScrollBehavior();
 }
 
 interface ScrollMetricsLike {
@@ -38,7 +44,7 @@ export function scrollContainerToBottom(
   container: ScrollContainerLike,
   behavior: ScrollBehavior
 ): void {
-  if (behavior === 'auto') {
+  if (behavior === 'auto' || (behavior === 'smooth' && preferredScrollBehavior() === 'auto')) {
     container.scrollTop = container.scrollHeight;
     return;
   }

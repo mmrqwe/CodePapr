@@ -1,70 +1,66 @@
+import { useState } from 'react';
+import { version } from '../../package.json';
+import license from '../../../../../LICENSE?raw';
+import notices from '../../../../../THIRD_PARTY_NOTICES.md?raw';
+import { MarkdownRenderer } from './MarkdownRenderer';
+import { normalizeLang } from '../utils/i18n';
+import { useSettingsDialog } from './settings/useSettingsDialog';
+
 interface AboutModalProps {
   lang: string | undefined;
   onClose: () => void;
 }
 
+const labels = {
+  en: {
+    title: 'About CodePapr', close: 'Close', license: 'Project license', notices: 'Third-party notices',
+    intro: 'CodePapr brings chat, code editing, project analysis and multi-agent collaboration into a local workspace.',
+  },
+  'zh-TW': {
+    title: '關於 CodePapr', close: '關閉', license: '專案授權', notices: '第三方軟體聲明',
+    intro: '在本機工作區與 AI 對話、編輯程式碼、分析專案，並讓多個 Agent 分工協作。',
+  },
+  'zh-CN': {
+    title: '关于 CodePapr', close: '关闭', license: '项目许可证', notices: '第三方软件声明',
+    intro: '在本地工作区与 AI 对话、编辑代码、分析项目，并让多个 Agent 分工协作。',
+  },
+};
+
 export function AboutModal({ lang, onClose }: AboutModalProps) {
+  const locale = normalizeLang(lang);
+  const c = labels[locale];
+  const [section, setSection] = useState<'license' | 'notices'>('license');
+  const { dialogProps, titleId } = useSettingsDialog(onClose);
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-overlay p-6" onClick={onClose}>
-      <div
-        className="flex max-h-[80vh] w-full max-w-lg flex-col rounded-2xl border border-line bg-base shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center justify-between border-b border-line px-5 py-4">
-          <h2 className="text-base font-semibold text-fg">
-            {lang === 'en' ? 'About CodePapr' : lang === 'zh-TW' ? '關於 CodePapr' : '关于 CodePapr'}
-          </h2>
-          <button
-            onClick={onClose}
-            className="rounded-lg p-1 text-fg-muted transition-colors hover:text-fg"
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-              <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
-            </svg>
-          </button>
-        </div>
-        <div className="overflow-y-auto px-5 py-5 text-sm leading-relaxed text-fg-muted">
-          <div className="mb-4">
-            <p className="text-lg font-bold text-fg">CodePapr</p>
-            <p className="text-xs text-fg-muted">v0.1.3</p>
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-overlay p-4" onClick={onClose}>
+      <div {...dialogProps} onClick={(e) => e.stopPropagation()}
+        className="flex max-h-[84vh] w-full max-w-xl flex-col rounded-2xl border border-line bg-base shadow-2xl">
+        <div className="flex shrink-0 items-center gap-3 border-b border-line px-5 py-4">
+          <img alt="" width={44} height={44} src="/icon.svg" />
+          <div className="flex-1">
+            <h2 id={titleId} className="text-base font-semibold text-fg">{c.title}</h2>
+            <p className="select-text font-mono text-xs text-fg-muted">v{version}</p>
           </div>
-          <p className="mb-4">
-            {lang === 'en'
-              ? 'A local-first coding agent workbench optimized for the DeepSeek model cache. Multi-agent collaboration with Explore, Scout, and Mentor sub-agents.'
-              : lang === 'zh-TW'
-              ? '一個面向 DeepSeek 緩存優化的本地編程 Agent 工作台。支援 Explore、Scout、Mentor 子代理多智能體協作。'
-              : '一个面向 DeepSeek 缓存优化的本地编程 Agent 工作台。支持 Explore、Scout、Mentor 子代理多智能体协作。'}
-          </p>
-
-          <h3 className="mb-2 mt-5 text-xs font-semibold uppercase tracking-[0.15em] text-fg-muted">
-            {lang === 'en' ? 'License' : lang === 'zh-TW' ? '許可證' : '许可证'}
-          </h3>
-          <p className="mb-4">MIT License</p>
-          <p className="mb-2 text-xs">
-            Copyright (c) 2025 CodePapr
-          </p>
-          <p className="mb-2 text-xs">
-            Permission is hereby granted, free of charge, to any person obtaining a copy
-            of this software and associated documentation files (the "Software"), to deal
-            in the Software without restriction, including without limitation the rights
-            to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-            copies of the Software, and to permit persons to whom the Software is
-            furnished to do so.
-          </p>
-          <p className="mb-2 text-xs">
-            THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-            IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-            FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-            AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-            LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-            OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-            SOFTWARE.
-          </p>
-
-          <h3 className="mb-2 mt-5 text-xs font-semibold uppercase tracking-[0.15em] text-fg-muted">
-            {lang === 'en' ? 'Built With' : lang === 'zh-TW' ? '技術棧' : '技术栈'}
-          </h3>
-          <p className="text-xs">Tauri 2 · React · TypeScript · Rust · DeepSeek · Monaco Editor</p>
+          <button type="button" onClick={onClose} aria-label={c.close}
+            className="h-8 w-8 rounded-lg text-fg-muted hover:bg-hover hover:text-fg">✕</button>
+        </div>
+        <div className="shrink-0 px-5 pt-4">
+          <p className="text-sm leading-relaxed text-fg-soft">{c.intro}</p>
+          <p className="mt-2 text-xs text-fg-muted">Tauri 2 · React · TypeScript · Rust · Monaco Editor</p>
+          <div className="mt-5 flex flex-wrap gap-1 border-b border-line pb-2">
+            {(['license', 'notices'] as const).map((item) => (
+              <button key={item} type="button" aria-pressed={section === item} onClick={() => setSection(item)}
+                className={`rounded-lg px-3 py-2 text-xs font-medium ${
+                  section === item ? 'bg-accent-bg text-accent-text' : 'text-fg-muted hover:bg-hover hover:text-fg'
+                }`}>{c[item]}</button>
+            ))}
+          </div>
+        </div>
+        <div key={section} role="region" tabIndex={0} aria-label={c[section]}
+          className="thin-scrollbar min-h-0 select-text overflow-auto px-5 py-4 text-xs leading-relaxed text-fg-muted">
+          {section === 'license'
+            ? <pre className="whitespace-pre-wrap break-words font-sans">{license.trim()}</pre>
+            : <MarkdownRenderer content={notices} lang={locale} />}
         </div>
       </div>
     </div>

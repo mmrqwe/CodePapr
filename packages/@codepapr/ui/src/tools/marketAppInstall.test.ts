@@ -20,6 +20,7 @@ import {
 } from './marketAppInstall';
 import type { PaprAppListing } from '../utils/marketAppTypes';
 import { useAppRuntimeStore } from '../store/appRuntimeStore';
+import { beginAppWorkspace } from '../papr/appWorkspaceLifecycle';
 
 const mockListing: PaprAppListing = {
   id: 'weather-hud',
@@ -355,7 +356,7 @@ describe('marketAppInstall supply-chain guards', () => {
     stubManifestAndEntry('{"spec":"papr/0.1","name":"Weather"}');
     invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
       if (command === 'read_text_file' && args?.relativePath === '.CodePapr/apps-lock.json') {
-        throw new Error('no lock yet');
+        throw new Error('No such file or directory (os error 2)');
       }
       if (command === 'papr_install_app_files') return '/tmp/ws/.CodePapr/apps/weather-hud';
       if (command === 'scan_workspace_apps') return [];
@@ -386,9 +387,56 @@ describe('uninstallMarketApp stops the backend process (B3)', () => {
   beforeEach(() => {
     invokeMock.mockReset();
     invokeMock.mockResolvedValue('');
+    useAppRuntimeStore.getState().clearApps();
+  });
+
+  it('卸载隐藏的全局副本时保留项目副本的运行进程和插件状态', async () => {
+    const runtime = useAppRuntimeStore.getState();
+    runtime.mountApp({ appId: 'weather-hud', title: 'local', filePath: 'index.html', html: '', scope: 'workspace' });
+    runtime.setAppRunning('weather-hud', 123, 'http://localhost:5001/');
+    const result = await uninstallMarketApp({ appId: 'weather-hud', scope: 'global', workspacePath: '/tmp/ws' });
+    expect(result.ok).toBe(true);
+    expect(invokeMock).not.toHaveBeenCalledWith('stop_background_process', expect.anything());
+    expect(useAppRuntimeStore.getState().apps[0]?.pid).toBe(123);
+  });
+
+  it('卸载项目副本后重新注册同名全局副本，不重载其它应用', async () => {
+    const runtime = useAppRuntimeStore.getState();
+    runtime.mountApp({ appId: 'other', title: 'other', filePath: 'index.html', html: '' });
+    runtime.mountApp({ appId: 'weather-hud', title: 'local', filePath: 'index.html', html: '', scope: 'workspace' });
+    const untouched = useAppRuntimeStore.getState().apps[0];
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'scan_workspace_apps') return [
+        { app_id: 'other', title: 'other', scope: 'workspace' },
+        { app_id: 'weather-hud', title: 'global', scope: 'global', manifest_json: '{"entry":"main.html"}' },
+      ];
+      return {};
+    });
+    await uninstallMarketApp({ appId: 'weather-hud', scope: 'workspace', workspacePath: '/tmp/ws' });
+    expect(invokeMock).toHaveBeenCalledWith('register_app_workspace', expect.objectContaining({
+      appId: 'weather-hud', workspacePath: '/tmp/ws',
+    }));
+    expect(useAppRuntimeStore.getState().apps[0]).toBe(untouched);
+    expect(useAppRuntimeStore.getState().apps[1]).toMatchObject({
+      title: 'global', scope: 'global', filePath: '~/.codepapr/apps/weather-hud/main.html',
+    });
+  });
+
+  it('卸载期间切换工作区不移除新工作区的同名应用', async () => {
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'papr_uninstall_app') {
+        beginAppWorkspace();
+        useAppRuntimeStore.getState().mountApp({ appId: 'weather-hud', title: 'new', filePath: 'index.html', html: '' });
+      }
+      return {};
+    });
+    await uninstallMarketApp({ appId: 'weather-hud', scope: 'workspace', workspacePath: '/tmp/ws' });
+    expect(useAppRuntimeStore.getState().apps[0]?.title).toBe('new');
   });
 
   it('stops the running backend by pid before removing files', async () => {
+    invokeMock.mockImplementation(async command =>
+      command === 'stop_background_process' ? { pid: 9001, stopped: true } : '');
     useAppRuntimeStore.setState((state) => ({
       ...state,
       apps: [

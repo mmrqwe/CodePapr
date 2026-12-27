@@ -1,9 +1,12 @@
+import { filePathFromFileUri, relativePathFromFileUri } from '@codepapr/core';
 import type { ProjectDiagnosticStageResult } from './projectDiagnostics';
 
 export interface PreviewLocation {
   path: string;
   line: number;
   column: number;
+  /** Rust 文件检索按 Unicode 码点计列。LSP 与 Monaco 默认使用 UTF-16。 */
+  columnEncoding?: 'codepoint' | 'utf16';
 }
 
 export interface ProjectDiagnosticLocation extends PreviewLocation {
@@ -13,61 +16,15 @@ export interface ProjectDiagnosticLocation extends PreviewLocation {
   stageLabel: string;
 }
 
-function normalizeSlashes(value: string): string {
-  return value.replace(/\\/g, '/');
-}
-
-function normalizeCandidatePath(value: string): string {
-  const trimmed = value.trim().replace(/^at\s+/, '').replace(/^-->\s*/, '');
-  const decoded = trimmed.startsWith('file://')
-    ? decodeURIComponent(trimmed.replace(/^file:\/\/+/, '/'))
-    : trimmed;
-  return normalizeSlashes(decoded).replace(/^\.\/+/, '');
-}
-
-function normalizeWorkspacePath(value: string): string {
-  return normalizeSlashes(value).replace(/\/+$/, '');
-}
-
-function looksLikeFilePath(value: string): boolean {
-  if (!value || /^https?:\/\//i.test(value)) {
-    return false;
-  }
-
-  return (
-    value.startsWith('/') ||
-    value.startsWith('./') ||
-    value.startsWith('../') ||
-    /^[A-Za-z]:\//.test(value) ||
-    /[\\/]/.test(value) ||
-    /[A-Za-z0-9_-]+\.[A-Za-z0-9]+$/.test(value)
-  );
-}
-
 function toWorkspaceRelativePath(candidate: string, workspacePath: string): string | null {
-  const normalized = normalizeCandidatePath(candidate);
-  if (!looksLikeFilePath(normalized)) {
-    return null;
+  const raw = candidate.trim().replace(/^at\s+/, '').replace(/^-->\s*/, '');
+  if (/^[a-z][\w+.-]+:/i.test(raw) && !/^file:/i.test(raw)) return null;
+  const path = filePathFromFileUri(raw);
+  if (!path || /(?:^|\/)\.\.(?:\/|$)|\p{Cc}/u.test(path)) return null;
+  if (path.startsWith('/') || /^[A-Za-z]:\//.test(path)) {
+    return workspacePath ? relativePathFromFileUri(workspacePath, raw) || null : path;
   }
-
-  const workspace = normalizeWorkspacePath(workspacePath);
-  if (!workspace) {
-    return normalized;
-  }
-
-  if (normalized === workspace) {
-    return null;
-  }
-
-  if (normalized.startsWith(`${workspace}/`)) {
-    return normalized.slice(workspace.length + 1);
-  }
-
-  if (normalized.startsWith('/')) {
-    return null;
-  }
-
-  return normalized;
+  return path.includes('/') || /\.[A-Za-z0-9]+$/.test(path) ? path : null;
 }
 
 function resolveSeverity(text: string): ProjectDiagnosticLocation['severity'] {
@@ -170,16 +127,9 @@ export function parseProjectDiagnosticLocations(
       continue;
     }
 
-    if (!trimmed.includes(':') && !trimmed.includes('(')) {
-      const pathCandidate = toWorkspaceRelativePath(trimmed, workspacePath);
-      if (pathCandidate) {
-        stylishPath = pathCandidate;
-        continue;
-      }
-    }
-
     const stylishMatch = line.match(/^\s*(\d+):(\d+)\s+(error|warning|info)\s+(.*?)(?:\s{2,}\S.*)?$/i);
-    if (stylishMatch && stylishPath) {
+    if (stylishMatch) {
+      if (!stylishPath) continue;
       pushLocation(
         buildLocation(
           workspacePath,
@@ -193,6 +143,7 @@ export function parseProjectDiagnosticLocations(
       continue;
     }
 
+    stylishPath = null;
     // cargo 位置行：`--> src/main.rs:10:5`；无消息时用头部行记录的严重级别
     // 作为占位消息，保证 severity 正确（normalizeCandidatePath 也会剥离 --> 前缀）。
     const cargoMatch = trimmed.match(/^-->\s*(.+):(\d+):(\d+)(?::?\s*)(.*)$/);
@@ -253,6 +204,12 @@ export function parseProjectDiagnosticLocations(
           `${mavenMatch[1]} ${mavenMatch[5]}`.trim()
         )
       );
+      continue;
+    }
+
+    // ESLint stylish 的标题可包含 Windows 盘符，必须在带行号的诊断之后判定。
+    if (!trimmed.includes('(') && (!trimmed.includes(':') || /^(?:[a-z]:[/\\]|file:)/i.test(trimmed))) {
+      stylishPath = toWorkspaceRelativePath(trimmed, workspacePath);
     }
   }
 

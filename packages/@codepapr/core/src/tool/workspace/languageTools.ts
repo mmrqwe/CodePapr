@@ -1,6 +1,11 @@
 import type { WorkspaceHost } from './host';
 import type { SymbolConfidence, SymbolSource } from '../unifiedSymbols';
-import { relativePathFromFileUri, workspaceFileUri } from './fileUri';
+import { relativePathFromFileUri, workspaceFileUri, workspacePathKey } from './fileUri';
+import {
+  applyWorkspaceEdit, documentPath, failedOperation, isPartialDocument, readEditSource, unavailableOperation,
+  type EditSource, type LspPosition, type LspRange, type LspTextEdit, type LspWorkspaceEdit,
+  type WorkspaceCodeOperationResult,
+} from './languageEdits';
 import {
   planProjectGraphRename,
   computeRenameEditsForContent,
@@ -11,6 +16,8 @@ import {
   type ProjectGraphRenameParams,
   type ProjectGraphRenamePlan,
 } from './graphQuery';
+
+export type { WorkspaceCodeOperationResult } from './languageEdits';
 
 export interface WorkspaceSymbolLocation {
   relativePath: string;
@@ -35,51 +42,12 @@ export interface WorkspaceLanguagePositionArgs {
   column?: number;
 }
 
-export interface WorkspaceCodeOperationResult {
-  available: boolean;
-  ok: boolean;
-  changedFiles: string[];
-  appliedEdits: number;
-  message: string;
-  actionTitle?: string;
-  failedFiles?: string[];
-}
-
-interface LspPosition {
-  line: number;
-  character: number;
-}
-
-interface LspRange {
-  start: LspPosition;
-  end: LspPosition;
-}
-
-interface LspTextEdit {
-  range: LspRange;
-  newText: string;
-}
-
-interface LspWorkspaceEdit {
-  changes?: Record<string, LspTextEdit[]>;
-  documentChanges?: Array<
-    | {
-        textDocument?: { uri?: string };
-        edits?: LspTextEdit[];
-      }
-    | {
-        kind?: string;
-        uri?: string;
-        oldUri?: string;
-        newUri?: string;
-      }
-  >;
-}
-
 interface LspCodeAction {
   title?: string;
   kind?: string;
   isPreferred?: boolean;
+  disabled?: { reason: string };
+  command?: unknown;
   edit?: LspWorkspaceEdit;
 }
 
@@ -87,59 +55,6 @@ function toLspPosition(line: number, column?: number): LspPosition {
   return {
     line: Math.max(0, line - 1),
     character: Math.max(0, (column ?? 1) - 1),
-  };
-}
-
-// 将 LSP 位置转换为 JS 字符串偏移。LSP 的 character 以「编码单元」计，具体编码由客户端与服务器
-// 在 initialize 阶段通过 general.positionEncodings 协商。本项目的 Rust 客户端【没有】声明支持
-// utf-8/utf-32（见 src-tauri/src/lsp.rs 的 initialize capabilities），因此服务器一律回退到规范默认的
-// UTF-16；而 JS 字符串索引恰好就是 UTF-16 编码单元，故这里直接用字符串下标换算是正确的。
-// 注意：若将来在 Rust 侧加入 positionEncodings 协商（如支持 utf-8），必须同步在此按协商结果转换 character，
-// 否则含非 ASCII 字符（CJK/emoji）的文件会出现偏移错位。
-function positionToOffset(content: string, position: LspPosition): number {
-  const targetLine = Math.max(0, position.line);
-  const targetCharacter = Math.max(0, position.character);
-  let line = 0;
-  let offset = 0;
-
-  while (line < targetLine && offset < content.length) {
-    const nextBreak = content.indexOf('\n', offset);
-    if (nextBreak < 0) {
-      return content.length;
-    }
-    offset = nextBreak + 1;
-    line += 1;
-  }
-
-  return Math.min(content.length, offset + targetCharacter);
-}
-
-function applyTextEdits(content: string, edits: readonly LspTextEdit[]): { content: string; appliedEdits: number } {
-  const normalized = edits
-    .map((edit, index) => ({
-      edit,
-      index,
-      startOffset: positionToOffset(content, edit.range.start),
-      endOffset: positionToOffset(content, edit.range.end),
-    }))
-    .sort(
-      (left, right) =>
-        right.startOffset - left.startOffset ||
-        right.endOffset - left.endOffset ||
-        right.index - left.index,
-    );
-
-  let nextContent = content;
-  for (const item of normalized) {
-    nextContent =
-      nextContent.slice(0, item.startOffset) +
-      item.edit.newText +
-      nextContent.slice(item.endOffset);
-  }
-
-  return {
-    content: nextContent,
-    appliedEdits: normalized.length,
   };
 }
 
@@ -212,16 +127,14 @@ async function requestLanguageService<TResult>(
   host: WorkspaceHost,
   args: WorkspaceLanguagePositionArgs,
   method: string,
-  params: Record<string, unknown>
-): Promise<TResult> {
+  params: Record<string, unknown>,
+  source?: EditSource,
+): Promise<TResult | null> {
   if (!host.languageService) {
     throw new Error('当前运行时没有可用的语言服务能力。');
   }
 
-  const file = await host.readTextFile({
-    relativePath: args.relativePath,
-    maxBytes: 1_000_000,
-  });
+  const file = source ?? await host.readTextFile({ relativePath: args.relativePath, maxBytes: 1_000_000 });
 
   return await withTimeout(
     host.languageService.request<TResult>({
@@ -244,16 +157,6 @@ function unavailableNavigation(message: string): WorkspaceNavigationResult {
   return {
     available: false,
     locations: [],
-    message,
-  };
-}
-
-function unavailableOperation(message: string): WorkspaceCodeOperationResult {
-  return {
-    available: false,
-    ok: false,
-    changedFiles: [],
-    appliedEdits: 0,
     message,
   };
 }
@@ -686,95 +589,6 @@ export async function requestWorkspaceOutgoingCalls(
   return requestCallHierarchyCalls(host, args, 'outgoingCalls');
 }
 
-function collectWorkspaceEditChanges(
-  workspacePath: string,
-  edit: LspWorkspaceEdit | null | undefined
-): Map<string, LspTextEdit[]> {
-  const changes = new Map<string, LspTextEdit[]>();
-  if (!edit) {
-    return changes;
-  }
-
-  const hasDocumentChanges = Array.isArray(edit.documentChanges) && edit.documentChanges.length > 0;
-
-  if (!hasDocumentChanges) {
-    for (const [uri, edits] of Object.entries(edit.changes ?? {})) {
-      const relativePath = relativePathFromFileUri(workspacePath, uri);
-      if (!relativePath || !Array.isArray(edits) || edits.length === 0) {
-        continue;
-      }
-      changes.set(relativePath, edits);
-    }
-    return changes;
-  }
-
-  for (const change of edit.documentChanges ?? []) {
-    if (!change || typeof change !== 'object' || !('textDocument' in change)) {
-      continue;
-    }
-    const relativePath = relativePathFromFileUri(workspacePath, change.textDocument?.uri);
-    if (!relativePath || !Array.isArray(change.edits) || change.edits.length === 0) {
-      continue;
-    }
-    const existing = changes.get(relativePath) ?? [];
-    existing.push(...change.edits);
-    changes.set(relativePath, existing);
-  }
-
-  return changes;
-}
-
-async function applyWorkspaceEdit(host: WorkspaceHost, edit: LspWorkspaceEdit | null | undefined): Promise<WorkspaceCodeOperationResult> {
-  if (!host.writeTextFile) {
-    return unavailableOperation('当前运行时不支持应用语言服务返回的文件修改。');
-  }
-
-  const groupedChanges = collectWorkspaceEditChanges(host.workspacePath, edit);
-  if (groupedChanges.size === 0) {
-    return {
-      available: true,
-      ok: false,
-      changedFiles: [],
-      appliedEdits: 0,
-      message: '语言服务没有返回可应用的文本改动。',
-    };
-  }
-
-  const changedFiles: string[] = [];
-  const failedFiles: string[] = [];
-  let appliedEdits = 0;
-  for (const [relativePath, edits] of groupedChanges.entries()) {
-    try {
-      const current = await host.readTextFile({ relativePath, maxBytes: 1_000_000 });
-      if (current.truncatedByBytes) {
-        failedFiles.push(relativePath);
-        continue;
-      }
-      const next = applyTextEdits(current.content, edits);
-      await host.writeTextFile({ relativePath, content: next.content });
-      changedFiles.push(relativePath);
-      appliedEdits += next.appliedEdits;
-    } catch {
-      failedFiles.push(relativePath);
-    }
-  }
-
-  const failedNote = failedFiles.length > 0
-    ? `（${failedFiles.length} 个文件未能应用：${failedFiles.join('、')}）`
-    : '';
-
-  return {
-    available: true,
-    ok: changedFiles.length > 0,
-    changedFiles,
-    appliedEdits,
-    message: changedFiles.length > 0
-      ? `已应用 ${appliedEdits} 处语言服务改动。${failedNote}`
-      : `没有可应用的改动。${failedNote}`,
-    ...(failedFiles.length > 0 ? { failedFiles } : {}),
-  };
-}
-
 function buildCodeActionRange(args: WorkspaceLanguagePositionArgs): { range: LspRange } {
   const position = toLspPosition(args.line, args.column);
   return {
@@ -793,7 +607,7 @@ function chooseCodeAction(actions: readonly LspCodeAction[], options: {
   const desiredTitle = options.title?.trim().toLowerCase();
   const desiredKind = options.kind?.trim().toLowerCase();
   const matches = actions.filter((action) => {
-    if (!action.edit) {
+    if (!action?.edit || action.disabled) {
       return false;
     }
     if (options.preferredOnly === true && action.isPreferred !== true) {
@@ -802,7 +616,8 @@ function chooseCodeAction(actions: readonly LspCodeAction[], options: {
     if (desiredTitle && action.title?.trim().toLowerCase() !== desiredTitle) {
       return false;
     }
-    if (desiredKind && !action.kind?.trim().toLowerCase().startsWith(desiredKind)) {
+    const kind = action.kind?.trim().toLowerCase();
+    if (desiredKind && kind !== desiredKind && !kind?.startsWith(desiredKind + '.')) {
       return false;
     }
     return true;
@@ -814,40 +629,30 @@ function chooseCodeAction(actions: readonly LspCodeAction[], options: {
   return matches.find((action) => action.isPreferred) ?? matches[0];
 }
 
-async function requestWorkspaceCodeActions(
-  host: WorkspaceHost,
-  args: WorkspaceLanguagePositionArgs,
-  only: string[] | undefined
-): Promise<LspCodeAction[]> {
-  const result = await requestLanguageService<unknown>(host, args, 'textDocument/codeAction', {
-    ...buildCodeActionRange(args),
-    context: {
-      diagnostics: [],
-      ...(only && only.length > 0 ? { only } : {}),
-    },
-  });
-  return Array.isArray(result) ? (result as LspCodeAction[]) : [];
+async function requestEdit<TResult>(
+  host: WorkspaceHost, args: WorkspaceLanguagePositionArgs, method: string, params: Record<string, unknown>,
+): Promise<{ source: EditSource; result: TResult | null } | WorkspaceCodeOperationResult> {
+  const relativePath = documentPath(host.workspacePath, args.relativePath);
+  if (!relativePath) return failedOperation('请指定工作区内的文件。', args.relativePath);
+  try {
+    const source = await readEditSource(host, relativePath);
+    const result = await requestLanguageService<TResult>(host, { ...args, relativePath }, method, params, source);
+    return { source, result };
+  } catch (error) {
+    return failedOperation(error instanceof Error ? error.message : String(error), relativePath);
+  }
 }
 
 export async function performWorkspaceRename(
   host: WorkspaceHost,
   args: WorkspaceLanguagePositionArgs & { newName: string }
 ): Promise<WorkspaceCodeOperationResult> {
-  if (!host.languageService) {
-    return unavailableOperation('当前运行时没有可用的重命名能力。');
-  }
+  if (!host.languageService) return unavailableOperation('当前运行时没有可用的重命名能力。');
 
-  const edit = await requestLanguageService<LspWorkspaceEdit | null>(host, args, 'textDocument/rename', {
-    newName: args.newName,
-  });
-  const result = await applyWorkspaceEdit(host, edit);
-  const failureNote = result.failedFiles?.length
-    ? `（${result.failedFiles.length} 个文件未能应用：${result.failedFiles.join('、')}）`
-    : '';
-  return {
-    ...result,
-    message: result.ok ? `已重命名符号为 ${args.newName}。${failureNote}` : result.message,
-  };
+  const response = await requestEdit<LspWorkspaceEdit>(host, args, 'textDocument/rename', { newName: args.newName });
+  if ('ok' in response) return response;
+  const applied = await applyWorkspaceEdit(host, response.source, response.result);
+  return applied.ok ? { ...applied, message: `已重命名符号为 ${args.newName}。` } : applied;
 }
 
 export async function performWorkspaceFormatFiles(
@@ -855,48 +660,41 @@ export async function performWorkspaceFormatFiles(
   files: Array<{ relativePath: string; languageId: string }>,
   options: { tabSize?: number; insertSpaces?: boolean } = {}
 ): Promise<WorkspaceCodeOperationResult> {
-  if (!host.languageService) {
-    return unavailableOperation('当前运行时没有可用的格式化能力。');
-  }
+  if (!host.languageService) return unavailableOperation('当前运行时没有可用的格式化能力。');
+  if (!host.writeTextFile) return unavailableOperation('当前运行时没有可用的文件写入能力。');
 
   const changedFiles: string[] = [];
+  const failures: string[] = [];
+  const failedFiles: string[] = [];
+  const seen = new Set<string>();
   let appliedEdits = 0;
   for (const file of files) {
-    const editResult = await requestLanguageService<LspTextEdit[] | null>(
-      host,
-      {
-        relativePath: file.relativePath,
-        languageId: file.languageId,
-        line: 1,
-        column: 1,
-      },
-      'textDocument/formatting',
-      {
-        options: {
-          tabSize: options.tabSize ?? 2,
-          insertSpaces: options.insertSpaces ?? true,
-        },
-      }
-    );
-    const applied = await applyWorkspaceEdit(host, {
-      changes: editResult
-        ? {
-            [workspaceFileUri(host.workspacePath, file.relativePath)]: editResult,
-          }
-        : undefined,
+    const relativePath = documentPath(host.workspacePath, file.relativePath) ?? file.relativePath;
+    const key = workspacePathKey(host.workspacePath, relativePath);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const response = await requestEdit<LspTextEdit[]>(host, { ...file, line: 1 }, 'textDocument/formatting', {
+      options: { tabSize: options.tabSize ?? 2, insertSpaces: options.insertSpaces ?? true },
     });
-    if (applied.ok) {
-      changedFiles.push(...applied.changedFiles);
-      appliedEdits += applied.appliedEdits;
+    const applied = 'ok' in response ? response : await applyWorkspaceEdit(host, response.source, {
+      changes: { [workspaceFileUri(host.workspacePath, response.source.relativePath)]: response.result ?? [] },
+    });
+    changedFiles.push(...applied.changedFiles);
+    appliedEdits += applied.appliedEdits;
+    if (applied.failedFiles?.length) {
+      failedFiles.push(...applied.failedFiles);
+      failures.push(`${relativePath}: ${applied.message}`);
     }
   }
 
+  const summary = changedFiles.length || failures.length ? `已格式化 ${changedFiles.length} 个文件。` : '没有需要格式化的改动。';
   return {
     available: true,
-    ok: changedFiles.length > 0,
+    ok: changedFiles.length > 0 && !failures.length,
     changedFiles,
     appliedEdits,
-    message: changedFiles.length > 0 ? `已格式化 ${changedFiles.length} 个文件。` : '没有需要格式化的改动。',
+    message: failures.length ? `${summary}格式化失败：${failures.join('；')}` : summary,
+    ...(failedFiles.length ? { failedFiles } : {}),
   };
 }
 
@@ -904,28 +702,8 @@ export async function performWorkspaceOrganizeImports(
   host: WorkspaceHost,
   args: WorkspaceLanguagePositionArgs
 ): Promise<WorkspaceCodeOperationResult> {
-  if (!host.languageService) {
-    return unavailableOperation('当前运行时没有可用的导入整理能力。');
-  }
-
-  const actions = await requestWorkspaceCodeActions(host, args, ['source.organizeImports']);
-  const action = chooseCodeAction(actions, { kind: 'source.organizeImports' });
-  if (!action?.edit) {
-    return {
-      available: true,
-      ok: false,
-      changedFiles: [],
-      appliedEdits: 0,
-      message: '没有可应用的 organize imports 动作。',
-    };
-  }
-
-  const result = await applyWorkspaceEdit(host, action.edit);
-  return {
-    ...result,
-    actionTitle: action.title,
-    message: result.ok ? `已整理导入：${action.title ?? 'source.organizeImports'}` : result.message,
-  };
+  const applied = await performWorkspaceApplyCodeAction(host, { ...args, kind: 'source.organizeImports' });
+  return applied.ok ? { ...applied, message: `已整理导入：${applied.actionTitle ?? 'source.organizeImports'}` } : applied;
 }
 
 export async function performWorkspaceApplyCodeAction(
@@ -936,27 +714,18 @@ export async function performWorkspaceApplyCodeAction(
     preferredOnly?: boolean;
   }
 ): Promise<WorkspaceCodeOperationResult> {
-  if (!host.languageService) {
-    return unavailableOperation('当前运行时没有可用的代码动作能力。');
-  }
+  if (!host.languageService) return unavailableOperation('当前运行时没有可用的代码动作能力。');
 
-  const actions = await requestWorkspaceCodeActions(host, args, args.kind ? [args.kind] : undefined);
-  const action = chooseCodeAction(actions, {
-    title: args.title,
-    kind: args.kind,
-    preferredOnly: args.preferredOnly,
+  const response = await requestEdit<LspCodeAction[]>(host, args, 'textDocument/codeAction', {
+    ...buildCodeActionRange(args),
+    context: { diagnostics: [], ...(args.kind ? { only: [args.kind] } : {}) },
   });
-  if (!action?.edit) {
-    return {
-      available: true,
-      ok: false,
-      changedFiles: [],
-      appliedEdits: 0,
-      message: '没有找到匹配的可应用代码动作。',
-    };
-  }
+  if ('ok' in response) return response;
+  const action = Array.isArray(response.result) ? chooseCodeAction(response.result, args) : null;
+  if (!action?.edit) return failedOperation('没有找到匹配的可应用代码动作。');
+  if (action.command) return failedOperation('此代码动作还需执行语言服务命令，未应用任何改动。');
 
-  const result = await applyWorkspaceEdit(host, action.edit);
+  const result = await applyWorkspaceEdit(host, response.source, action.edit);
   return {
     ...result,
     actionTitle: action.title,
@@ -968,19 +737,8 @@ export async function performWorkspaceFixDiagnostics(
   host: WorkspaceHost,
   args: WorkspaceLanguagePositionArgs
 ): Promise<WorkspaceCodeOperationResult> {
-  const preferred = await performWorkspaceApplyCodeAction(host, {
-    ...args,
-    kind: 'quickfix',
-    preferredOnly: true,
-  });
-  if (preferred.ok) {
-    return preferred;
-  }
-  return await performWorkspaceApplyCodeAction(host, {
-    ...args,
-    kind: 'quickfix',
-    preferredOnly: false,
-  });
+  // chooseCodeAction 已在同一批候选里优先选择 preferred，失败后不能再发一遍相同写请求。
+  return performWorkspaceApplyCodeAction(host, { ...args, kind: 'quickfix' });
 }
 
 export async function performProjectGraphRename(
@@ -1001,13 +759,13 @@ export async function performProjectGraphRename(
       relativePath: args.relativePath,
       maxBytes: 1_000_000,
     });
-    if (sourceRead.truncatedByBytes) {
+    if (isPartialDocument(sourceRead)) {
       return {
         available: true, ok: false, changedFiles: [], appliedEdits: 0,
-        message: '源文件过大被截断，无法确认重命名位置，已跳过。',
+        message: '源文件读取被截断或带行号，无法确认重命名位置，已跳过。',
       };
     }
-    const identifier = identifierAtPosition(sourceRead.content ?? '', args.line, args.character);
+    const identifier = identifierAtPosition(sourceRead.content ?? '', args.line, args.character, args.relativePath);
     if (!identifier) {
       return {
         available: true, ok: false, changedFiles: [], appliedEdits: 0,
@@ -1039,13 +797,13 @@ export async function performProjectGraphRename(
 
   for (const relativePath of plan.targetFiles) {
     const readResult = await host.readTextFile({ relativePath, maxBytes: 1_000_000 });
-    if (readResult.truncatedByBytes) {
+    if (isPartialDocument(readResult)) {
       skippedFiles.push(relativePath);
       continue;
     }
     const content = readResult.content;
     if (!content) continue;
-    const edits = computeRenameEditsForContent(content, plan.oldName, args.newName);
+    const edits = computeRenameEditsForContent(content, plan.oldName, args.newName, relativePath);
     if (edits.length === 0) continue;
     const next = applyRenameEditsToContent(content, edits);
     if (next === content) continue;
@@ -1055,7 +813,7 @@ export async function performProjectGraphRename(
   }
 
   const skippedNote = skippedFiles.length > 0
-    ? `（跳过 ${skippedFiles.length} 个过大而被截断的文件，避免数据丢失）`
+    ? `（跳过 ${skippedFiles.length} 个读取被截断或带行号的文件：${skippedFiles.join('、')}）`
     : '';
 
   return {

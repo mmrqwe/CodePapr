@@ -35,6 +35,18 @@ describe('finalizeStreamingToolCalls（P3：稀疏 delta 空洞）', () => {
 });
 
 describe('safeParseToolArguments JSON 修复（P2-18：字符串感知）', () => {
+  it('preserves Markdown inside tool arguments when fixing an outer trailing comma', () => {
+    const content = 'Example\n```json\n{"key":1}\n```\n';
+    const raw = JSON.stringify({ content }).slice(0, -1) + ',}';
+    expect(safeParseToolArguments(raw)).toEqual({ content });
+    expect(safeParseToolArguments('```json\n' + raw + '\n```')).toEqual({ content });
+  });
+
+  it('balances nested arrays and objects in reverse opening order', () => {
+    expect(safeParseToolArguments('{"items":[{"values":[1,2,')).toEqual({ items: [{ values: [1, 2] }] });
+    expect(safeParseToolArguments('{"items":[1,2}')._parseError).toBe(true);
+  });
+
   it('does not corrupt string values containing ", }" while repairing trailing commas', () => {
     // 旧实现全局替换 /,\s*([}\]])/ 且括号计数不避字符串字面量，会把
     // "enum E { A, }" 里的 ", }" 改成 "}"，产出「合法但语义不同」的 JSON。
@@ -101,6 +113,37 @@ function streamResponse(
     headers: { 'Content-Type': 'text/event-stream' },
   });
 }
+
+describe('readSseStream chunk boundaries', () => {
+  it.each(['\n', '\r\n', '\r'])('keeps multiline data split into single bytes with %j delimiters', async (newline) => {
+    const wire = [': keepalive', '', 'event: chunk', 'data: 图表', 'data: 🙂', '', 'data: end'].join(newline);
+    const response = streamResponse((c) => {
+      for (const byte of encoder.encode(wire)) {
+        c.enqueue(Uint8Array.of(byte));
+        c.enqueue(new Uint8Array());
+      }
+      c.close();
+    });
+    const output: string[] = [];
+    await readSseStream(response, (s) => { output.push(s); return true; });
+    expect(output).toEqual(['图表\n🙂', 'end']);
+  });
+
+  it('decodes one large argument event and stops before the next event in the same chunk', async () => {
+    const payload = JSON.stringify({ arguments: '图表 🙂'.repeat(32_000) });
+    const bytes = encoder.encode('data: ' + payload + '\r\n\r\ndata: [DONE]\n\ndata: ignored\n\n');
+    const response = streamResponse((c) => {
+      for (let i = 0; i < bytes.length; i += 1021) c.enqueue(bytes.subarray(i, i + 1021));
+    });
+    const values: string[] = [];
+    await readSseStream(response, (s) => {
+      if (s === '[DONE]') return 'done';
+      values.push(s);
+      return true;
+    }, undefined, { idleTimeoutMs: 2_000 });
+    expect(values).toEqual([payload]);
+  });
+});
 
 describe('readSseStream idle timeout', () => {
   it('throws StreamIdleTimeoutError when the stream stalls mid-body', async () => {

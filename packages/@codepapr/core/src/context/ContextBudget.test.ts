@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildContextBudgetBreakdown,
+  ContextBudgetRejectedError,
   decideContextBudgetAction,
   type ContextBudgetStageTokens,
 } from './ContextBudget';
@@ -18,6 +19,13 @@ const stages: ContextBudgetStageTokens = {
   currentUserInputTokens: 500,
   suffixTokens: 0,
 };
+
+it('distinguishes an upstream model limit from a measured local budget overrun', () => {
+  const unknown = new ContextBudgetRejectedError(0, 'heuristic');
+  expect(unknown.message).not.toContain('0 token');
+  expect(unknown.message).toContain('模型');
+  expect(new ContextBudgetRejectedError(321, 'heuristic').message).toContain('321 token');
+});
 
 describe('buildContextBudgetBreakdown', () => {
   it('sums all input stages plus output reserve', () => {

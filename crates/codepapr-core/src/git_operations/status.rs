@@ -1,6 +1,6 @@
 use git2::StatusOptions;
 use crate::snapshot::types::{GitStatusResult, GitStatusEntry};
-use super::open_repo;
+use super::scope::Scope;
 
 fn index_status_char(status: git2::Status) -> String {
     let mut s = String::new();
@@ -23,7 +23,7 @@ fn worktree_status_char(status: git2::Status) -> String {
 }
 
 pub fn git_status_impl(workspace: &std::path::Path) -> GitStatusResult {
-    let repo = match open_repo(workspace) {
+    let scope = match Scope::open(workspace, false) {
         Ok(r) => r,
         Err(e) => return GitStatusResult {
             available: false, is_repo: false, branch: None, head_short: None,
@@ -31,7 +31,11 @@ pub fn git_status_impl(workspace: &std::path::Path) -> GitStatusResult {
         },
     };
 
+    let repo = &scope.repo;
     let mut opts = StatusOptions::new();
+    if scope.nested() {
+        opts.disable_pathspec_match(true).pathspec(scope.prefix.as_path());
+    }
     opts.include_untracked(true);
     opts.renames_head_to_index(true);
     // 新目录下的未跟踪文件必须展开成具体路径，否则面板会把 `pkg/` 当目录条目丢掉。
@@ -76,7 +80,12 @@ pub fn git_status_impl(workspace: &std::path::Path) -> GitStatusResult {
             }
             old_path = delta.old_file().path().map(|p| p.to_string_lossy().to_string());
         }
+        let Some(path) = scope.relative(std::path::Path::new(&path)) else { continue };
+        let old_path = old_path.and_then(|p| scope.relative(std::path::Path::new(&p)));
         let is_untracked = status.contains(git2::Status::WT_NEW) && !status.contains(git2::Status::INDEX_NEW);
+        if is_untracked && crate::shared::atomic_write::is_staging(&workspace.join(&path)) {
+            continue;
+        }
         entries.push(GitStatusEntry {
             path,
             old_path,

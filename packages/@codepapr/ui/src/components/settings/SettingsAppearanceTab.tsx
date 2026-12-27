@@ -1,14 +1,15 @@
-import { useState } from 'react';
+import { useId } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
-import { validateCustomTheme } from '../../theme/themeEngine';
 import { BUILTIN_THEMES, getBuiltinTheme } from '../../theme/themes';
 import type { CustomThemeRecord, ThemeMode } from '../../theme/types';
 import { useThemeStore } from '../../store/themeStore';
 import { useAgentStore } from '../../store/agentStore';
 import { toast } from '../../store/toastStore';
-import { FieldCard, FieldLabel, TextField, ToggleField } from '../forms';
-import type { SettingsTabProps } from './types';
+import { FieldCard, FieldLabel, ToggleField } from '../forms';
+import { IntegerSettingField } from './IntegerSettingField';
+import { ThemeImportFields, type ThemeImportProps } from './ThemeImportFields';
+import { SettingsConfirmButton } from './SettingsConfirmButton';
 
 const ACCENT_PRESETS = [
   '#6366F1',
@@ -45,127 +46,15 @@ function themeOptions(
   return [...builtin, ...custom];
 }
 
-function jsonPlaceholder(lang: string): string {
-  const sample = {
-    'bg-deep': '#002b36',
-    'bg-base': '#002b36',
-    'bg-raised': '#073642',
-    'foreground': '#93a1a1',
-  };
-  const note =
-    lang === 'en'
-      ? 'token map'
-      : lang === 'zh-TW'
-        ? 'token 映射'
-        : 'token 映射';
-  return `${note} — ${JSON.stringify(sample, null, 2)}`;
-}
-
-function parseImportedJson(raw: string, lang: string): { ok: true; tokens: Record<string, string> } | { ok: false; error: string } {
-  const invalid = lang === 'en' ? 'Invalid JSON' : lang === 'zh-TW' ? 'JSON 無效' : 'JSON 无效';
-  const notObject =
-    lang === 'en'
-      ? 'Expected a flat token map object'
-      : lang === 'zh-TW'
-        ? '需要扁平的 token 映射對象'
-        : '需要扁平的 token 映射对象';
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { ok: false, error: notObject };
-    }
-    const tokens: Record<string, string> = {};
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof value !== 'string') {
-        return {
-          ok: false,
-          error: `${key}: ${lang === 'en' ? 'value must be a string' : lang === 'zh-TW' ? '值必須是字符串' : '值必须是字符串'}`,
-        };
-      }
-      tokens[key] = value;
-    }
-    return { ok: true, tokens };
-  } catch {
-    return { ok: false, error: invalid };
-  }
-}
-
-export function SettingsAppearanceTab({ local, update, t, currentLang }: SettingsTabProps) {
-  const [importName, setImportName] = useState('');
-  const [importMode, setImportMode] = useState<ThemeMode>('dark');
-  const [importJson, setImportJson] = useState('');
-  const [importError, setImportError] = useState('');
-  const [importSuccess, setImportSuccess] = useState('');
-
+export function SettingsAppearanceTab(props: ThemeImportProps) {
+  const { local, update, t, currentLang } = props;
+  const lightSelect = useId();
+  const darkSelect = useId();
   const lightOptions = themeOptions('light', local.customThemes, currentLang);
   const darkOptions = themeOptions('dark', local.customThemes, currentLang);
 
   const selectAccent = (accent: string | null) => {
     update({ accent });
-  };
-
-  const importCustomTheme = () => {
-    setImportError('');
-    setImportSuccess('');
-    // 支持两种格式：扁平 token 映射；或导出产生的完整包 {name, mode, tokens}。
-    let tokensJson = importJson;
-    let envelopeName: string | null = null;
-    let envelopeMode: ThemeMode | null = null;
-    try {
-      const raw = JSON.parse(importJson) as Record<string, unknown>;
-      if (
-        raw &&
-        typeof raw === 'object' &&
-        !Array.isArray(raw) &&
-        raw.tokens &&
-        typeof raw.tokens === 'object' &&
-        !Array.isArray(raw.tokens)
-      ) {
-        envelopeName = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : null;
-        envelopeMode = raw.mode === 'light' || raw.mode === 'dark' ? raw.mode : null;
-        tokensJson = JSON.stringify(raw.tokens);
-      }
-    } catch {
-      // 非法 JSON 交给 parseImportedJson 统一报错
-    }
-    const name = envelopeName ?? importName.trim();
-    const mode = envelopeMode ?? importMode;
-    const missingName =
-      currentLang === 'en'
-        ? 'Name is required'
-        : currentLang === 'zh-TW'
-          ? '需要名稱'
-          : '需要名称';
-    if (!name) {
-      setImportError(missingName);
-      return;
-    }
-    const parsed = parseImportedJson(tokensJson, currentLang);
-    if (!parsed.ok) {
-      setImportError(parsed.error);
-      return;
-    }
-    const id = `custom-${Math.random().toString(36).slice(2, 8)}`;
-    const record: CustomThemeRecord = { name, mode, tokens: parsed.tokens };
-    const validation = validateCustomTheme(id, record);
-    if (!validation.ok) {
-      setImportError(
-        `${t.themeCustomImportInvalid}${
-          validation.missingTokens
-            ? `missing tokens: ${validation.missingTokens.join(', ')}`
-            : validation.error ?? ''
-        }`,
-      );
-      return;
-    }
-    // 导入即接入对应深浅槽位，上方主题选择中随时可换。
-    update({
-      customThemes: { ...local.customThemes, [id]: record },
-      ...(mode === 'light' ? { lightTheme: id } : { darkTheme: id }),
-    });
-    setImportName('');
-    setImportJson('');
-    setImportSuccess(t.themeCustomImportSuccess);
   };
 
   const exportThemeRecord = async (record: CustomThemeRecord) => {
@@ -225,10 +114,11 @@ export function SettingsAppearanceTab({ local, update, t, currentLang }: Setting
         <FieldLabel className="mb-3">{t.themeSelect}</FieldLabel>
         <div className="space-y-4">
           <div>
-            <label className="mb-1 block text-xs font-medium text-fg-muted">
+              <label htmlFor={lightSelect} className="mb-1 block text-xs font-medium text-fg-muted">
               {t.themeLightSelect}
             </label>
             <select
+                id={lightSelect}
               value={local.lightTheme}
               onChange={(e) => update({ lightTheme: e.target.value })}
               title={t.themeLightSelectDesc}
@@ -242,10 +132,11 @@ export function SettingsAppearanceTab({ local, update, t, currentLang }: Setting
             </select>
           </div>
           <div>
-            <label className="mb-1 block text-xs font-medium text-fg-muted">
+              <label htmlFor={darkSelect} className="mb-1 block text-xs font-medium text-fg-muted">
               {t.themeDarkSelect}
             </label>
             <select
+                id={darkSelect}
               value={local.darkTheme}
               onChange={(e) => update({ darkTheme: e.target.value })}
               title={t.themeDarkSelectDesc}
@@ -260,7 +151,9 @@ export function SettingsAppearanceTab({ local, update, t, currentLang }: Setting
           </div>
           <ToggleField
             checked={local.followSystem}
-            onChange={(checked) => update({ followSystem: checked })}
+            onChange={(checked) => update(checked
+              ? { followSystem: true }
+              : { followSystem: false, themeMode: useThemeStore.getState().mode })}
             label={t.themeFollowSystem}
             desc={t.themeFollowSystemDesc}
             title={t.themeFollowSystemDesc}
@@ -279,19 +172,10 @@ export function SettingsAppearanceTab({ local, update, t, currentLang }: Setting
       </FieldCard>
 
       <FieldCard>
-        <TextField
-          label={t.chatRenderBatchRounds}
-          type="number"
-          min="1"
-          max="50"
-          step="1"
-          value={local.chatRenderBatchRounds}
-          onChange={(e) => {
-            const parsed = parseInt(e.target.value, 10);
-            update({ chatRenderBatchRounds: Number.isFinite(parsed) ? parsed : local.chatRenderBatchRounds });
-          }}
-          title={t.chatRenderBatchRounds}
-          hint={t.chatRenderBatchRoundsHint}
+        <IntegerSettingField
+          label={t.chatRenderBatchRounds} hint={t.chatRenderBatchRoundsHint}
+          min={1} max={50} value={local.chatRenderBatchRounds}
+          change={chatRenderBatchRounds => update({ chatRenderBatchRounds })}
         />
       </FieldCard>
 
@@ -369,60 +253,21 @@ export function SettingsAppearanceTab({ local, update, t, currentLang }: Setting
                   <span className="text-sm font-medium text-fg">{record.name}</span>
                 </div>
                 <span className="rounded bg-control px-1.5 py-0.5 text-[10px] text-fg-muted">
-                  {record.mode === 'dark' ? '🌙 dark' : '☀️ light'}
+                  {record.mode === 'dark' ? t.themeDarkSelect : t.themeLightSelect}
                 </span>
                 {inUse && <span className="text-xs text-accent-text">✓</span>}
                 <div className="flex-1" />
-                <button
-                  type="button"
-                  onClick={() => deleteCustomTheme(id)}
-                  title={t.themeCustomDelete}
+                <SettingsConfirmButton t={t} title={t.themeCustomDelete} confirmLabel={t.themeCustomDelete}
+                  warning={t.themeCustomDeleteConfirm.replace('{name}', () => record.name)}
+                  onApply={() => deleteCustomTheme(id)}
                   className="rounded-lg border border-line px-3 py-1.5 text-xs text-fg-muted transition-colors hover:border-danger-bg hover:text-danger"
-                >
-                  {t.themeCustomDelete}
-                </button>
+                />
               </div>
             );
           })}
         </div>
 
-        <div className="grid grid-cols-2 gap-3">
-          <input
-            value={importName}
-            onChange={(e) => setImportName(e.target.value)}
-            placeholder={t.themeCustomName}
-            className="w-full rounded-xl border border-line bg-base px-4 py-2.5 text-sm text-fg focus:border-accent-soft focus:outline-none"
-          />
-          <select
-            value={importMode}
-            onChange={(e) => setImportMode(e.target.value as ThemeMode)}
-            className="w-full cursor-pointer rounded-xl border border-line bg-base px-4 py-2.5 text-sm text-fg focus:border-accent-soft focus:outline-none"
-          >
-            <option value="dark">{t.themeCustomMode}: dark</option>
-            <option value="light">{t.themeCustomMode}: light</option>
-          </select>
-        </div>
-        <textarea
-          value={importJson}
-          onChange={(e) => setImportJson(e.target.value)}
-          placeholder={jsonPlaceholder(currentLang)}
-          rows={6}
-          spellCheck={false}
-          className="mt-3 w-full resize-y rounded-xl border border-line bg-base px-4 py-2.5 font-mono text-xs text-fg focus:border-accent-soft focus:outline-none"
-        />
-        {importError && (
-          <p className="mt-2 break-all text-xs text-danger">{importError}</p>
-        )}
-        {importSuccess && (
-          <p className="mt-2 text-xs text-ok">{importSuccess}</p>
-        )}
-        <button
-          type="button"
-          onClick={importCustomTheme}
-          className="mt-3 rounded-xl bg-accent px-5 py-2 text-sm font-medium text-white transition-colors hover:bg-accent"
-        >
-          {t.themeCustomImportBtn}
-        </button>
+        <ThemeImportFields {...props} />
       </FieldCard>
     </div>
   );

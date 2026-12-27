@@ -1,37 +1,11 @@
-import { useEffect, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
 import { MonacoDiffEditor } from './MonacoDiffEditor';
 import { useAgentStore } from '../store/agentStore';
-import {
-  fileEntriesFromSnapshotDiffs,
-  isWorktreeRef,
-  type ReviewFileEntry,
-  type ReviewScope,
-} from '../utils/codeReview';
+import { isWorktreeRef, type ReviewFileEntry, type ReviewScope } from '../utils/codeReview';
 import { languageFromPath } from '../utils/editorLanguage';
-import { diffSnapshots, snapshotFileContent } from '../utils/snapshot';
-
-async function loadFileContent(workspacePath: string, ref: string, filePath: string): Promise<string> {
-  if (isWorktreeRef(ref)) {
-    const result = await invoke<{ content: string }>('read_text_file', {
-      workspacePath,
-      relativePath: filePath,
-      maxBytes: 5_000_000,
-    });
-    return result.content ?? '';
-  }
-  return snapshotFileContent(workspacePath, ref, filePath);
-}
-
-/**
- * 列出 base..head 之间的改动文件列表。
- * 数据来自 `.CodePapr/git` 影子仓库：head === 'WORKTREE' 时对比 base 树
- * 与当前工作区（含未跟踪文件），否则对比两个提交。
- */
-async function loadFileList(workspacePath: string, base: string, head: string): Promise<ReviewFileEntry[]> {
-  const files = await diffSnapshots(workspacePath, base, head);
-  return fileEntriesFromSnapshotDiffs(files);
-}
+import { getTranslation, normalizeLang } from '../utils/i18n';
+import { useSettingsDialog } from './settings/useSettingsDialog';
+import { DiffReadError } from './readDiffFile';
+import { useReviewRange } from './useReviewRange';
 
 const STATUS_COLORS: Record<ReviewFileEntry['status'], string> = {
   added: 'text-ok',
@@ -56,78 +30,44 @@ function shortRef(ref: string, lang: 'zh-CN' | 'zh-TW' | 'en'): string {
   return ref;
 }
 
-export function CodeReviewPanel({ scope, onClose }: CodeReviewPanelProps) {
+export function CodeReviewPanel(props: CodeReviewPanelProps) {
   const workspacePath = useAgentStore((state) => state.workspacePath);
-  const settings = useAgentStore((state) => state.settings);
-  const lang = settings.lang ?? 'zh-CN';
+  // 切换工作区或比较范围时同步清空选择，避免用上一份文件列表请求新工作区。
+  const key = JSON.stringify([workspacePath, props.scope.baseRef, props.scope.headRef]);
+  return <ReviewRange key={key} {...props} workspacePath={workspacePath} />;
+}
 
-  const [files, setFiles] = useState<ReviewFileEntry[]>([]);
-  const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
-  const [originalContent, setOriginalContent] = useState('');
-  const [modifiedContent, setModifiedContent] = useState('');
-  const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  // scope 切换时重置激活文件，避免上一次审查的状态污染。
-  useEffect(() => {
-    setActiveFilePath(null);
-  }, [scope.baseRef, scope.headRef]);
-
-  useEffect(() => {
-    if (!workspacePath) return;
-    setIsLoading(true);
-    setError(null);
-    loadFileList(workspacePath, scope.baseRef, scope.headRef)
-      .then((entries) => {
-        setFiles(entries);
-        setActiveFilePath((current) => current ?? entries[0]?.path ?? null);
-      })
-      .catch((err) => {
-        setError(err instanceof Error ? err.message : String(err));
-      })
-      .finally(() => setIsLoading(false));
-  }, [workspacePath, scope.baseRef, scope.headRef]);
-
-  useEffect(() => {
-    if (!workspacePath || !activeFilePath) return;
-    setIsLoading(true);
-    setError(null);
-    Promise.all([
-      loadFileContent(workspacePath, scope.baseRef, activeFilePath).catch(() => ''),
-      loadFileContent(workspacePath, scope.headRef, activeFilePath).catch(() => ''),
-    ])
-      .then(([original, modified]) => {
-        setOriginalContent(original);
-        setModifiedContent(modified);
-      })
-      .finally(() => setIsLoading(false));
-  }, [workspacePath, activeFilePath, scope.baseRef, scope.headRef]);
-
-  const fileLanguage = activeFilePath ? languageFromPath(activeFilePath) : 'markdown';
+function ReviewRange({ workspacePath, scope, onClose }: CodeReviewPanelProps & { workspacePath: string }) {
+  const lang = useAgentStore((state) => normalizeLang(state.settings.lang));
+  const t = getTranslation(lang);
+  const { titleId, dialogProps } = useSettingsDialog(onClose);
+  const { files, activeFile, content, error, selectFile, retry, refreshing } = useReviewRange(workspacePath, scope, t);
   const baseLabel = shortRef(scope.baseRef, lang);
   const headLabel = shortRef(scope.headRef, lang);
+  const title = lang === 'en' ? 'Code Comparison' : lang === 'zh-TW' ? '程式碼對比' : '代码对比';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-overlay p-4 backdrop-blur-sm">
-      <div className="flex h-[88vh] w-full max-w-7xl flex-col overflow-hidden rounded-2xl border border-line bg-base shadow-2xl">
+      <div {...dialogProps} className="flex h-[88vh] w-full max-w-7xl flex-col overflow-hidden rounded-2xl border border-line bg-base shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-line px-5 py-4">
           <div className="flex items-center gap-3">
-            <h2 className="text-sm font-semibold text-fg">
-              {lang === 'en' ? 'Code Comparison' : lang === 'zh-TW' ? '程式碼對比' : '代码对比'}
+            <h2 id={titleId} className="text-sm font-semibold text-fg">
+              {title}
             </h2>
             <span className="rounded-full border border-line bg-raised px-2.5 py-0.5 font-mono text-[10px] text-fg-muted">
               {baseLabel} → {headLabel}
             </span>
-            {files.length > 0 && (
+            {files && files.length > 0 && (
               <span className="text-[11px] text-fg-muted">
-                {files.length} {lang === 'en' ? (files.length === 1 ? 'file' : 'files') : '个文件'}
+                {files.length} {lang === 'en' ? (files.length === 1 ? 'file' : 'files') : lang === 'zh-TW' ? '個檔案' : '个文件'}
               </span>
             )}
           </div>
           <button
             type="button"
             onClick={onClose}
+            aria-label={t.appModalClose}
             className="text-lg leading-none text-fg-muted transition-colors hover:text-fg"
           >
             ×
@@ -136,19 +76,15 @@ export function CodeReviewPanel({ scope, onClose }: CodeReviewPanelProps) {
 
         <div className="flex min-h-0 flex-1">
           {/* File list sidebar */}
-          <div className="w-56 shrink-0 overflow-y-auto border-r border-line bg-base">
-            {files.length === 0 && !isLoading && !error && (
-              <div className="p-4 text-xs text-fg-muted">
-                {lang === 'en' ? 'No file changes in this range.' : '此范围内没有文件改动。'}
-              </div>
-            )}
-            {files.map((file) => (
+          <div className="w-[min(36%,14rem)] shrink-0 overflow-y-auto border-r border-line bg-base">
+            {files?.map((file) => (
               <button
                 key={file.path}
                 type="button"
-                onClick={() => setActiveFilePath(file.path)}
+                onClick={() => selectFile(file)}
+                aria-current={activeFile?.path === file.path}
                 className={`flex w-full items-center gap-2 border-l-2 px-3 py-2 text-left text-xs transition-colors ${
-                  activeFilePath === file.path
+                  activeFile?.path === file.path
                     ? 'border-accent bg-accent-soft text-fg'
                     : 'border-transparent text-fg-muted hover:bg-slate-700/30'
                 }`}
@@ -163,29 +99,36 @@ export function CodeReviewPanel({ scope, onClose }: CodeReviewPanelProps) {
 
           {/* Diff viewer */}
           <div className="flex min-w-0 flex-1 flex-col">
-            {error && (
-              <div className="border-b border-danger-bg bg-danger-bg px-4 py-2 text-xs text-danger">
-                {error}
+            {activeFile && (
+              <div className="break-all border-b border-line px-4 py-2 font-mono text-xs text-fg-soft">
+                {activeFile.oldPath && `${activeFile.oldPath} → `}{activeFile.path}
               </div>
             )}
-            {activeFilePath && (
-              <>
-                <div className="flex items-center gap-2 border-b border-line px-4 py-2">
-                  <span className="font-mono text-xs text-fg-soft">{activeFilePath}</span>
-                </div>
-                <div className="min-h-0 flex-1">
-                  <MonacoDiffEditor
-                    originalValue={originalContent}
-                    modifiedValue={modifiedContent}
-                    language={fileLanguage}
-                    minHeight={300}
-                  />
-                </div>
-              </>
-            )}
-            {!activeFilePath && !isLoading && !error && (
-              <div className="flex h-full items-center justify-center text-xs text-fg-muted">
-                {lang === 'en' ? 'Select a file to view its diff.' : '选择左侧文件查看差异。'}
+            {error ? (
+              <div role="alert" className="overflow-auto break-words border-b border-danger-bg bg-danger-bg px-4 py-2 text-xs text-danger">
+                {error instanceof DiffReadError ? error.message
+                  : error.message ? t.workspaceGitCommitFilesErrorPrefix + error.message : t.workspaceGitActionFailed}
+                <button type="button" className="ml-2 underline" onClick={() => {
+                  dialogProps.ref.current?.focus({ preventScroll: true });
+                  retry();
+                }}>{t.onboardingRetry}</button>
+              </div>
+            ) : activeFile && content ? (
+              <div className="relative min-h-0 flex-1" aria-busy={refreshing}>
+                {refreshing && <div role="status" className="absolute right-1 top-1 z-10 bg-base text-xs text-fg-muted">{t.workspaceGitFileDiffLoading}</div>}
+                <MonacoDiffEditor
+                  closeAction={{ label: t.appModalClose, run: onClose }}
+                  originalValue={content[0]}
+                  modifiedValue={content[1]}
+                  language={languageFromPath(activeFile.path)}
+                  ariaLabel={title}
+                  minHeight={0}
+                />
+              </div>
+            ) : (
+              <div role="status" className="flex h-full items-center justify-center text-xs text-fg-muted">
+                {files === null ? t.workspaceGitCommitFilesLoading : activeFile ? t.workspaceGitFileDiffLoading
+                  : lang === 'en' ? 'No file changes in this range.' : lang === 'zh-TW' ? '此範圍內沒有檔案改動。' : '此范围内没有文件改动。'}
               </div>
             )}
           </div>

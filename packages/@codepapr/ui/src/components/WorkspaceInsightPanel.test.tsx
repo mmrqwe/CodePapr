@@ -12,6 +12,7 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: invokeMock,
 }));
 
+import { useAgentStore } from '../store/agentStore';
 import { WorkspaceInsightPanel } from './WorkspaceInsightPanel';
 
 Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
@@ -108,6 +109,59 @@ describe('WorkspaceInsightPanel', () => {
       root.unmount();
     });
     container.remove();
+  });
+
+  const cs = { path: 'src/Program.cs', name: 'Program.cs', isDir: false, bytes: 69 };
+
+  async function show(workspacePath: string, entries = [cs]) {
+    await act(async () => {
+      root.render(<WorkspaceInsightPanel workspacePath={workspacePath} entries={entries} lang="zh-CN"
+        selectedPath={null} onSelectPath={() => undefined} />);
+    });
+  }
+  async function settle() {
+    for (let n = 0; n < 22; n++) await flushEffects();
+  }
+  function calls(name: string) { return invokeMock.mock.calls.filter(([cmd]) => cmd === name); }
+
+  it('actually re-reads files when Refresh is clicked, even with an unchanged key', async () => {
+    await show('/one');
+    await settle();
+    expect(calls('save_projectgraph_cache')).toHaveLength(1);
+    const saved = calls('save_projectgraph_cache')[0][1].cacheData;
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd, args) => cmd === 'load_projectgraph_cache'
+      ? Promise.resolve(saved) : original(cmd, args));
+    const refresh = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('刷新'));
+    expect(refresh).toBeTruthy();
+    await act(async () => refresh!.click());
+    await settle();
+    expect(calls('read_text_files_batch')).toHaveLength(2);
+  });
+
+  it('removes the previous project while the next project cache is pending', async () => {
+    await show('/one');
+    await settle();
+    expect(container.textContent).toContain('src/Program.cs');
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd, args) => cmd === 'load_projectgraph_cache'
+      ? new Promise(() => undefined) : original(cmd, args));
+    await show('/two', [{ ...cs, path: 'src/Second.cs' }]);
+    await flushEffects();
+    expect(container.textContent).not.toContain('src/Program.cs');
+  });
+
+  it('never starts a disabled language server and does not duplicate per-file LSP warmup', async () => {
+    const settings = useAgentStore.getState().settings;
+    useAgentStore.setState({ settings: { ...settings, lspDisabledFamilies: ['csharp'] } });
+    try {
+      await show('/one');
+      await settle();
+      expect(calls('read_text_files_batch')).toHaveLength(1);
+      expect(invokeMock.mock.calls.map(([cmd]) => cmd).filter((cmd) => cmd.startsWith('lsp_'))).toEqual([]);
+    } finally {
+      await act(async () => { useAgentStore.setState({ settings }); });
+    }
   });
 
   it('renders project insights after ProjectGraph builds', async () => {

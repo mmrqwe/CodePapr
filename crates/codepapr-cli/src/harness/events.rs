@@ -5,26 +5,44 @@
 //! format stays decoupled from the internal worker protocol.
 
 use serde_json::{json, Value};
-use std::io::{BufWriter, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+
+mod tail;
 
 pub const PROTOCOL_VERSION: u64 = 1;
 
 pub struct EventWriter {
-    inner: Option<BufWriter<std::fs::File>>,
+    inner: Option<File>,
+    error: Option<io::Error>,
     session_id: String,
 }
 
 impl EventWriter {
     pub fn null(session_id: String) -> Self {
-        Self { inner: None, session_id }
+        Self { inner: None, error: None, session_id }
     }
 
     pub fn new(path: &std::path::Path, session_id: String) -> Result<Self, std::io::Error> {
-        let file = std::fs::File::create(path)?;
+        let mut file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
+        tail::finish_last_record(&mut file)?;
         Ok(Self {
-            inner: Some(BufWriter::new(file)),
+            inner: Some(file),
+            error: None,
             session_id,
         })
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn error(&self) -> Option<&io::Error> {
+        self.error.as_ref()
     }
 
     pub fn line(&mut self, fields: Value) {
@@ -42,10 +60,12 @@ impl EventWriter {
         record.insert("v".into(), json!(PROTOCOL_VERSION));
         record.insert("ts".into(), json!(now_ms()));
         record.insert("sessionId".into(), json!(self.session_id));
-        let mut line = serde_json::to_string(&Value::Object(record)).unwrap_or_default();
-        line.push('\n');
-        let _ = writer.write_all(line.as_bytes());
-        let _ = writer.flush();
+        let mut line = serde_json::to_vec(&record).expect("JSON value");
+        line.push(b'\n');
+        if let Err(err) = writer.write_all(&line) {
+            self.error = Some(err);
+            self.inner = None;
+        }
     }
 
     pub fn run_start(&mut self, mode: &str, model: &str, provider: &str, workspace: &str, tools: &[String]) {
@@ -84,13 +104,19 @@ fn now_ms() -> u64 {
 const PREVIEW_CHARS: usize = 2048;
 
 pub fn truncate_preview(value: &str) -> String {
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= PREVIEW_CHARS {
-        return value.to_string();
+    let mut chars = value.chars();
+    let mut out: String = chars.by_ref().take(PREVIEW_CHARS).collect();
+    if chars.next().is_some() {
+        out.push('…');
     }
-    let mut out: String = chars[..PREVIEW_CHARS].iter().collect();
-    out.push('…');
     out
+}
+
+fn preview(value: &Value) -> String {
+    match value {
+        Value::String(text) => truncate_preview(text),
+        other => truncate_preview(&other.to_string()),
+    }
 }
 
 /// Translate one outgoing sidecar frame (the `message` inside
@@ -105,6 +131,11 @@ pub fn frame_to_lines(message: &Value) -> Vec<Value> {
             };
             let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
             match event_type {
+                "stream-restart" => vec![json!({
+                    "type": "message.restart",
+                    "attempt": event["attempt"],
+                    "maxRetries": event["maxRetries"],
+                })],
                 "content-delta" => vec![json!({
                     "type": "message.delta",
                     "channel": "content",
@@ -129,14 +160,10 @@ pub fn frame_to_lines(message: &Value) -> Vec<Value> {
                         "success": event.get("success").cloned().unwrap_or(json!(true)),
                     });
                     if let Some(error) = event.get("error") {
-                        line["errorPreview"] = json!(truncate_preview(
-                            error.as_str().unwrap_or(&error.to_string())
-                        ));
+                        line["errorPreview"] = json!(preview(error));
                     }
                     if let Some(output) = event.get("output") {
-                        line["outputPreview"] = json!(truncate_preview(
-                            output.as_str().unwrap_or(&output.to_string())
-                        ));
+                        line["outputPreview"] = json!(preview(output));
                     }
                     vec![line]
                 }
@@ -158,127 +185,9 @@ pub fn frame_to_lines(message: &Value) -> Vec<Value> {
     }
 }
 
-/// Collapse duplicate `tool.start` lines. The provider stream emits a
-/// placeholder start (empty arguments) as soon as a tool call id appears
-/// in the stream, and the agent loop then emits the authoritative start
-/// (full arguments) right before executing the call — exactly one id can
-/// therefore produce two starts. The desktop side deduplicates the same
-/// way (WorkerBackedAgent tracks by toolCallId); the trace must carry at
-/// most one start per id, preferring the version with arguments. A
-/// deferred placeholder is flushed before its matching end, or at
-/// teardown (e.g. the call was interrupted mid-stream by a timeout).
-#[derive(Default)]
-pub struct ToolEventDeduper {
-    started: std::collections::HashSet<String>,
-    pending: std::collections::HashMap<String, Value>,
-}
-
-fn tool_line_id(line: &Value) -> &str {
-    line.get("toolCallId").and_then(Value::as_str).unwrap_or("")
-}
-
-fn tool_start_args_empty(line: &Value) -> bool {
-    match line.get("arguments") {
-        None | Some(Value::Null) => true,
-        Some(Value::Object(map)) => map.is_empty(),
-        _ => false,
-    }
-}
-
-impl ToolEventDeduper {
-    pub fn filter(&mut self, lines: Vec<Value>) -> Vec<Value> {
-        let mut out = Vec::with_capacity(lines.len());
-        for line in lines {
-            match line.get("type").and_then(Value::as_str).unwrap_or("") {
-                "tool.start" => {
-                    let id = tool_line_id(&line).to_string();
-                    if id.is_empty() {
-                        out.push(line);
-                    } else if self.started.contains(&id) {
-                        // duplicate start: drop
-                    } else if tool_start_args_empty(&line) {
-                        self.pending.insert(id, line);
-                    } else {
-                        self.pending.remove(&id);
-                        self.started.insert(id);
-                        out.push(line);
-                    }
-                }
-                "tool.end" => {
-                    let id = tool_line_id(&line).to_string();
-                    if !id.is_empty() && self.started.insert(id.clone()) {
-                        if let Some(start) = self.pending.remove(&id) {
-                            out.push(start);
-                        }
-                    } else {
-                        self.pending.remove(&id);
-                    }
-                    out.push(line);
-                }
-                _ => out.push(line),
-            }
-        }
-        out
-    }
-
-    /// Deferred placeholder starts that never saw a full start or an end.
-    pub fn flush(&mut self) -> Vec<Value> {
-        let mut rest: Vec<Value> = self.pending.drain().map(|(_, line)| line).collect();
-        rest.sort_by_key(|line| tool_line_id(line).to_string());
-        for line in &rest {
-            self.started.insert(tool_line_id(line).to_string());
-        }
-        rest
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn deduper_prefers_full_arguments_start() {
-        let mut d = ToolEventDeduper::default();
-        let placeholder = d.filter(vec![json!({
-            "type": "tool.start", "toolCallId": "c1", "toolName": "grep", "arguments": {}
-        })]);
-        assert!(placeholder.is_empty(), "placeholder is deferred");
-        let authoritative = d.filter(vec![json!({
-            "type": "tool.start", "toolCallId": "c1", "toolName": "grep", "arguments": {"query": "x"}
-        })]);
-        assert_eq!(authoritative.len(), 1);
-        assert_eq!(authoritative[0]["arguments"]["query"], "x");
-        let rest = d.filter(vec![json!({
-            "type": "tool.start", "toolCallId": "c1", "toolName": "grep", "arguments": {"query": "x"}
-        })]);
-        assert!(rest.is_empty(), "third start for the same id is dropped");
-        let end = d.filter(vec![json!({
-            "type": "tool.end", "toolCallId": "c1", "toolName": "grep", "success": true
-        })]);
-        assert_eq!(end.len(), 1);
-        assert!(d.flush().is_empty());
-    }
-
-    #[test]
-    fn deduper_flushes_placeholder_before_end_and_at_teardown() {
-        let mut d = ToolEventDeduper::default();
-        d.filter(vec![json!({
-            "type": "tool.start", "toolCallId": "c1", "toolName": "read", "arguments": {}
-        })]);
-        let end = d.filter(vec![json!({
-            "type": "tool.end", "toolCallId": "c1", "toolName": "read", "success": false
-        })]);
-        assert_eq!(end[0]["type"], "tool.start", "start must be written before its end");
-        assert_eq!(end[1]["type"], "tool.end");
-
-        let mut d = ToolEventDeduper::default();
-        d.filter(vec![json!({
-            "type": "tool.start", "toolCallId": "c2", "toolName": "read", "arguments": {}
-        })]);
-        let flushed = d.flush();
-        assert_eq!(flushed.len(), 1);
-        assert_eq!(flushed[0]["toolCallId"], "c2");
-    }
 
     #[test]
     fn maps_stream_frames() {

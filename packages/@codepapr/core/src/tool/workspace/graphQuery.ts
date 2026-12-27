@@ -38,4 +38,4 @@ export * from './graph/semanticDiff';
 export * from './graph/testGeneration';
 export * from './graph/refactorPlans';
 export * from './graph/incrementalUpdate';
-export * from './graph/graphNodeId';
+export { fileIdFromGraphNodeId } from './graph/graphNodeId';

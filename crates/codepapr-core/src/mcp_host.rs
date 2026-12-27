@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use rmcp::{
-    model::{CallToolRequestParams, ClientRequest, PingRequest, Tool},
+    model::{CallToolRequestParams, Tool},
     object,
     service::RunningService,
     transport::{
@@ -21,45 +21,32 @@ use std::{
     time::Duration,
 };
 use crate::events::SharedEventSink;
+use crate::mcp_sse;
 use crate::shell::process_tree::background_command;
 use tokio::{process::Command, sync::Mutex as AsyncMutex};
 use futures_util::future::join_all;
 
+mod connections;
+mod session;
+mod standalone;
+pub use connections::disconnect_all_blocking;
+pub use standalone::{
+    call_tool, disconnect_all, disconnect_server, health_check, list_status, list_tools,
+    resolve_confirmation, test_server, update_settings,
+};
+use standalone::default_session;
+
 #[path = "mcp_duckduckgo.rs"]
 mod mcp_duckduckgo;
-#[path = "mcp_sse.rs"]
-mod mcp_sse;
 
 const DEFAULT_RESULT_MAX_BYTES: usize = 200_000;
+pub const MCP_CONFIRM_REQUEST_EVENT: &str = "mcp-confirm-request";
+pub const MCP_CONFIRM_CANCEL_EVENT: &str = "mcp-confirm-cancel";
 
 pub(crate) type McpRunningClient = RunningService<RoleClient, ()>;
-pub(crate) type SharedMcpClient = Arc<AsyncMutex<McpRunningClient>>;
+pub(crate) type SharedMcpClient = Arc<McpRunningClient>;
 
-static MCP_CLIENTS: OnceLock<AsyncMutex<HashMap<String, SharedMcpClient>>> = OnceLock::new();
 static EXPANDED_PATH_CACHE: OnceLock<String> = OnceLock::new();
-static PENDING_CONFIRMATIONS: OnceLock<AsyncMutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>> = OnceLock::new();
-static STORED_SETTINGS: OnceLock<AsyncMutex<Option<McpSettings>>> = OnceLock::new();
-static HEALTH_FAILS: OnceLock<AsyncMutex<HashMap<String, u8>>> = OnceLock::new();
-
-fn stored_settings() -> &'static AsyncMutex<Option<McpSettings>> {
-    STORED_SETTINGS.get_or_init(|| AsyncMutex::new(None))
-}
-
-pub async fn update_settings(settings: McpSettings) {
-    *stored_settings().lock().await = Some(settings);
-}
-
-async fn resolve_settings(explicit: Option<McpSettings>) -> Result<McpSettings, String> {
-    if let Some(s) = explicit {
-        update_settings(s.clone()).await;
-        return Ok(s);
-    }
-    stored_settings()
-        .lock()
-        .await
-        .clone()
-        .ok_or_else(|| "MCP settings not initialized. Call list_tools or update_settings first.".to_string())
-}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,18 +58,21 @@ pub struct McpConfirmRequest {
     pub arguments: Value,
 }
 
-fn pending_confirmations() -> &'static AsyncMutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>> {
-    PENDING_CONFIRMATIONS.get_or_init(|| AsyncMutex::new(HashMap::new()))
+struct Confirmation {
+    server: Arc<McpServerConfig>,
+    owner: SharedEventSink,
+    sender: tokio::sync::oneshot::Sender<bool>,
 }
 
-pub async fn resolve_confirmation(request_id: String, approved: bool) -> Result<(), String> {
-    let sender = pending_confirmations()
-        .lock()
-        .await
-        .remove(&request_id)
-        .ok_or_else(|| format!("No pending confirmation with id: {request_id}"))?;
-    let _ = sender.send(approved);
-    Ok(())
+type ConfirmationMap = HashMap<String, Confirmation>;
+
+/// Each server connection owns its MCP state. Dropping the session releases
+/// its remaining peers without affecting a different desktop or CLI client.
+#[derive(Default)]
+pub struct McpSession {
+    settings: AsyncMutex<Option<McpSettings>>,
+    pending: std::sync::Mutex<ConfirmationMap>,
+    clients: std::sync::Mutex<connections::Clients>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -94,7 +84,13 @@ pub struct McpSettings {
     pub servers: Vec<McpServerConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+impl McpSettings {
+    fn contains_active(&self, server: &McpServerConfig) -> bool {
+        self.enabled && self.expose_tools && server.enabled && self.servers.contains(server)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 pub struct McpServerConfig {
@@ -191,10 +187,6 @@ pub struct McpServerStatus {
     pub connected: bool,
     pub transport: String,
     pub permission_mode: String,
-}
-
-fn clients() -> &'static AsyncMutex<HashMap<String, SharedMcpClient>> {
-    MCP_CLIENTS.get_or_init(|| AsyncMutex::new(HashMap::new()))
 }
 
 fn sanitize_name_part(value: &str) -> String {
@@ -581,8 +573,6 @@ async fn with_server_timeout<T>(
 
 async fn list_client_tools(client: &SharedMcpClient) -> Result<Vec<Tool>, String> {
     client
-        .lock()
-        .await
         .list_all_tools()
         .await
         .map_err(|err| format!("Failed to list tools: {err}"))
@@ -611,6 +601,7 @@ async fn connect_stdio(
     let env = server.env.clone();
     let path = expanded_path();
     let transport = TokioChildProcess::new(Command::from(background_command(command_name)).configure(move |cmd| {
+        cmd.kill_on_drop(true);
         cmd.args(args);
         cmd.env("PATH", path);
         for (key, value) in env {
@@ -626,7 +617,7 @@ async fn connect_stdio(
         .map_err(|_| format!("Timed out connecting to MCP server '{}'", server.name))?
         .map_err(|err| format!("Failed to initialize MCP server '{}': {err}", server.name))?;
 
-    Ok(Arc::new(AsyncMutex::new(client)))
+    Ok(Arc::new(client))
 }
 
 async fn connect_http(
@@ -681,52 +672,10 @@ async fn connect_http(
             )
         })?;
 
-    Ok(Arc::new(AsyncMutex::new(client)))
+    Ok(Arc::new(client))
 }
 
-async fn get_or_connect_client(server: &McpServerConfig) -> Result<SharedMcpClient, String> {
-    let key = server_cache_key(server);
-    let server_id = sanitize_name_part(&server.id);
-    // 全局 map 锁只用于查找/清理，clone 出 Arc 后立即释放，绝不跨 await 持有：
-    // client 子锁可能被长时间的 call_tool/list_tools 占用，若在持有 map 锁时
-    // await 它，会把所有其他服务器的访问一并阻塞。
-    let existing = {
-        let mut guard = clients().lock().await;
-        let stale_keys: Vec<String> = guard
-            .iter()
-            .filter_map(|(existing_key, client)| {
-                let same_server = existing_key.starts_with(&format!("{server_id}\u{1e}"));
-                let closed = client
-                    .try_lock()
-                    .map(|locked| locked.is_closed())
-                    .unwrap_or(false);
-                if closed || (same_server && existing_key != &key) {
-                    Some(existing_key.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for stale_key in stale_keys {
-            guard.remove(&stale_key);
-        }
-        guard.get(&key).cloned()
-    };
-
-    if let Some(client) = existing {
-        let closed = client.lock().await.is_closed();
-        if !closed {
-            return Ok(client);
-        }
-        // 释放窗口期内可能已有并发重连插入了新 client，仅当仍是同一个 Arc 时才移除
-        let mut guard = clients().lock().await;
-        if let Some(current) = guard.get(&key) {
-            if Arc::ptr_eq(current, &client) {
-                guard.remove(&key);
-            }
-        }
-    }
-
+async fn connect_with_retry(server: &McpServerConfig) -> Result<SharedMcpClient, String> {
     const MAX_RETRIES: u32 = 2;
     let mut last_err = String::new();
     for attempt in 0..=MAX_RETRIES {
@@ -740,11 +689,7 @@ async fn get_or_connect_client(server: &McpServerConfig) -> Result<SharedMcpClie
             tokio::time::sleep(backoff).await;
         }
         match connect_client(server).await {
-            Ok(client) => {
-                let mut guard = clients().lock().await;
-                guard.insert(key, client.clone());
-                return Ok(client);
-            }
+            Ok(client) => return Ok(client),
             Err(err) => {
                 last_err = err;
                 if server.transport != "stdio" {
@@ -757,22 +702,6 @@ async fn get_or_connect_client(server: &McpServerConfig) -> Result<SharedMcpClie
     Err(last_err)
 }
 
-async fn invalidate_cached_client(server: &McpServerConfig) {
-    let _ = take_cached_client(server).await;
-}
-
-async fn take_cached_client(server: &McpServerConfig) -> Option<SharedMcpClient> {
-    let key = server_cache_key(server);
-    let mut guard = clients().lock().await;
-    guard.remove(&key)
-}
-
-async fn close_cached_client(server: &McpServerConfig) {
-    if let Some(client) = take_cached_client(server).await {
-        let mut locked = client.lock().await;
-        let _ = locked.close_with_timeout(Duration::from_secs(2)).await;
-    }
-}
 
 fn truncate_json(mut value: Value, max_bytes: usize) -> Value {
     let total_len = match serde_json::to_string(&value) {
@@ -867,49 +796,14 @@ fn truncate_json(mut value: Value, max_bytes: usize) -> Value {
     envelope
 }
 
-pub async fn list_tools(
-    settings: McpSettings,
-    refresh: bool,
-) -> Result<McpListToolsResult, String> {
-    update_settings(settings.clone()).await;
-
-    if !settings.enabled || !settings.expose_tools {
-        let _ = disconnect_all().await;
-        return Ok(McpListToolsResult {
-            tools: vec![],
-            errors: vec![],
-        });
-    }
-
-    let enabled_servers: Vec<McpServerConfig> = settings
-        .servers
-        .iter()
-        .filter(|server| server.enabled)
-        .cloned()
-        .collect();
-
-    if refresh {
-        for server in &enabled_servers {
-            close_cached_client(server).await;
-        }
-    }
-
-    let futures = enabled_servers.iter().map(|server| async move {
-        let server_id = sanitize_name_part(&server.id);
-        let result = with_server_timeout(server, "listing tools", async {
-            let client = get_or_connect_client(server).await?;
-            list_client_tools(&client).await
-        })
-        .await;
-        (server, server_id, result)
-    });
-
-    let results = join_all(futures).await;
-
+fn tool_listing<'a>(
+    results: impl IntoIterator<Item = (&'a McpServerConfig, Result<Vec<Tool>, String>)>,
+) -> McpListToolsResult {
     let mut tools = Vec::new();
     let mut errors = Vec::new();
 
-    for (server, server_id, result) in results {
+    for (server, result) in results {
+        let server_id = sanitize_name_part(&server.id);
         match result {
             Ok(list) => {
                 let mut filtered = 0u32;
@@ -947,156 +841,7 @@ pub async fn list_tools(
     }
 
     tools.sort_by(|left, right| left.display_name.cmp(&right.display_name));
-    Ok(McpListToolsResult { tools, errors })
-}
-
-pub async fn call_tool(
-    event_sink: Option<SharedEventSink>,
-    settings: Option<McpSettings>,
-    server_id: String,
-    tool_name: String,
-    arguments: Value,
-) -> Result<McpCallToolResult, String> {
-    let settings = resolve_settings(settings).await?;
-
-    if !settings.enabled || !settings.expose_tools {
-        let _ = disconnect_all().await;
-        return Err("MCP is disabled".to_string());
-    }
-    let server = find_server(&settings, &server_id)
-        .ok_or_else(|| format!("MCP server not found: {server_id}"))?;
-    validate_tool_policy(&server, &tool_name)?;
-
-    // #20：read-only 模式不再整体跳过确认。read-only 下变更工具默认被策略
-    // 拦截（无需确认），但 allowed_tools 显式放行的变更工具仍会执行——此时
-    // require_confirmation 必须生效，否则配合 allowed_tools 可无确认执行变更。
-    // Dangerous 强制确认，且忽略 force_readonly。
-    if confirmation_required(&server, &tool_name) {
-        // Fail-closed：没有 UI 通道就无法向用户要确认。旧实现在 app 为 None
-        // 时直接跳过确认执行，会把需要确认的工具放行。
-        let Some(sink) = &event_sink else {
-            return Err(format!(
-                "MCP tool '{tool_name}' on server '{}' requires user confirmation, but no UI channel is available",
-                server.name
-            ));
-        };
-        let request_id = format!("mcp_{}_{}", sanitize_name_part(&server_id), uuid_v4());
-        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
-        pending_confirmations().lock().await.insert(request_id.clone(), tx);
-
-        sink.emit(
-            "mcp-confirm-request",
-            serde_json::to_value(McpConfirmRequest {
-                request_id: request_id.clone(),
-                server_id: sanitize_name_part(&server_id),
-                server_name: server.name.clone(),
-                tool_name: tool_name.clone(),
-                arguments: arguments.clone(),
-            })
-            .unwrap_or_default(),
-        );
-
-        let approved = match tokio::time::timeout(Duration::from_secs(120), rx).await {
-            Ok(Ok(approved)) => approved,
-            Ok(Err(_)) => {
-                pending_confirmations().lock().await.remove(&request_id);
-                return Err("Confirmation channel closed".to_string());
-            }
-            Err(_) => {
-                pending_confirmations().lock().await.remove(&request_id);
-                return Err("Confirmation timed out".to_string());
-            }
-        };
-
-        if !approved {
-            return Err(format!(
-                "MCP tool '{tool_name}' on server '{}' was denied by user",
-                server.name
-            ));
-        }
-    }
-
-    let max_bytes = settings
-        .result_max_bytes
-        .unwrap_or(DEFAULT_RESULT_MAX_BYTES)
-        .clamp(1_000, 5_000_000);
-    let args_object = match arguments {
-        Value::Object(map) => map,
-        _ => object!({}),
-    };
-
-    let timeout = server_timeout(&server);
-    let mut last_err = String::new();
-    let mut result_value = None;
-
-    for attempt in 0..2 {
-        let client = match get_or_connect_client(&server).await {
-            Ok(c) => c,
-            Err(e) => {
-                last_err = e;
-                break;
-            }
-        };
-
-        let deadline = tokio::time::Instant::now() + timeout;
-        let call_res = tokio::time::timeout_at(deadline, async {
-            let client = client.lock().await;
-            client
-                .call_tool(
-                    CallToolRequestParams::new(tool_name.clone())
-                        .with_arguments(args_object.clone()),
-                )
-                .await
-        })
-        .await;
-
-        match call_res {
-            Ok(Ok(result)) => {
-                let result = if result.is_error == Some(true) {
-                    mcp_duckduckgo::fallback(&server, &tool_name, &args_object, deadline)
-                        .await
-                        .unwrap_or(result)
-                } else {
-                    result
-                };
-                result_value = Some(
-                    serde_json::to_value(result)
-                        .map_err(|err| format!("Failed to encode MCP result: {err}"))?,
-                );
-                break;
-            }
-            Ok(Err(err)) => {
-                last_err = format!("Failed to call MCP tool: {err}");
-                invalidate_cached_client(&server).await;
-                let mutating = is_mutating_with_overrides(&server, &tool_name);
-                let retryable = is_retryable_transport_error(&err.to_string());
-                if attempt == 0 && !mutating && retryable {
-                    eprintln!(
-                        "[MCP] Tool call failed on transport ({err}), invalidating client and retrying once..."
-                    );
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                } else {
-                    break;
-                }
-            }
-            Err(_) => {
-                last_err = format!("Timed out calling MCP tool '{tool_name}'");
-                invalidate_cached_client(&server).await;
-                break; // Do not retry if timed out
-            }
-        }
-    }
-
-    let value = match result_value {
-        Some(v) => v,
-        None => return Err(last_err),
-    };
-
-    Ok(McpCallToolResult {
-        server_id: sanitize_name_part(&server_id),
-        tool_name,
-        result: truncate_json(value, max_bytes),
-    })
+    McpListToolsResult { tools, errors }
 }
 
 fn uses_npx_package(server: &McpServerConfig, id: &str, package: &str) -> bool {
@@ -1116,255 +861,35 @@ fn uses_npx_package(server: &McpServerConfig, id: &str, package: &str) -> bool {
             .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('@'))
 }
 
-fn uuid_v4() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    let counter = {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    };
-    format!("{nanos:08x}_{counter:08x}")
-}
 
-pub async fn list_status(settings: McpSettings) -> Vec<McpServerStatus> {
-    let guard = clients().lock().await;
-    let mut result = Vec::new();
-    for server in settings.servers.iter() {
-        let key = server_cache_key(server);
-        let connected = match guard.get(&key) {
-            Some(client) => match client.try_lock() {
-                Ok(locked) => !locked.is_closed(),
-                Err(_) => true, // locked by another operation → considered connected
-            },
-            None => false,
-        };
-        result.push(McpServerStatus {
-            server_id: sanitize_name_part(&server.id),
-            server_name: server.name.clone(),
-            enabled: server.enabled,
-            connected,
-            transport: server.transport.clone(),
-            permission_mode: server.permission_mode.clone(),
-        });
-    }
-    result
-}
-
-/// Prune dead and hung connections. Closed sockets are dropped immediately;
-/// idle clients that fail a short ping twice in a row are also removed.
-pub async fn health_check() -> Vec<String> {
-    let mut pruned = prune_closed_clients().await;
-
-    let idle: Vec<(String, SharedMcpClient)> = {
-        let guard = clients().lock().await;
-        guard
-            .iter()
-            .filter_map(|(key, client)| match client.try_lock() {
-                Ok(locked) if !locked.is_closed() => Some((key.clone(), client.clone())),
-                _ => None,
-            })
-            .collect()
-    };
-
-    for (key, client) in idle {
-        let ping_ok = {
-            let Ok(locked) = client.try_lock() else {
-                continue;
-            };
-            if locked.is_closed() {
-                false
-            } else {
-                matches!(
-                    tokio::time::timeout(
-                        Duration::from_secs(3),
-                        locked.send_request(ClientRequest::PingRequest(PingRequest::default())),
-                    )
-                    .await,
-                    Ok(Ok(_))
-                )
-            }
-        };
-        if ping_ok {
-            health_fails().lock().await.remove(&key);
-            continue;
-        }
-        let fails = {
-            let mut map = health_fails().lock().await;
-            let entry = map.entry(key.clone()).or_insert(0);
-            *entry = entry.saturating_add(1);
-            *entry
-        };
-        if fails < 2 {
-            continue;
-        }
-        {
-            let mut guard = clients().lock().await;
-            if let Some(stale) = guard.remove(&key) {
-                drop(guard);
-                if let Ok(mut locked) = stale.try_lock() {
-                    let _ = locked.close_with_timeout(Duration::from_secs(2)).await;
-                }
-            }
-        }
-        health_fails().lock().await.remove(&key);
-        let server_id = key.split('\u{1e}').next().unwrap_or(&key).to_string();
-        if !pruned.contains(&server_id) {
-            pruned.push(server_id);
-        }
-    }
-    pruned
-}
-
-fn health_fails() -> &'static AsyncMutex<HashMap<String, u8>> {
-    HEALTH_FAILS.get_or_init(|| AsyncMutex::new(HashMap::new()))
-}
-
-async fn prune_closed_clients() -> Vec<String> {
-    let mut guard = clients().lock().await;
-    let dead_keys: Vec<String> = guard
-        .iter()
-        .filter_map(|(key, client)| {
-            let closed = client
-                .try_lock()
-                .map(|locked| locked.is_closed())
-                .unwrap_or(false);
-            if closed {
-                Some(key.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    let mut pruned = Vec::new();
-    for key in &dead_keys {
-        guard.remove(key);
-        let server_id = key.split('\u{1e}').next().unwrap_or(key).to_string();
-        if !pruned.contains(&server_id) {
-            pruned.push(server_id);
-        }
-    }
-    drop(guard);
-    if !dead_keys.is_empty() {
-        let mut fails = health_fails().lock().await;
-        for key in dead_keys {
-            fails.remove(&key);
-        }
-    }
-    pruned
-}
-
-pub async fn disconnect_all() -> Result<usize, String> {
-    disconnect_all_with_timeout(Duration::from_secs(2)).await
-}
-
-async fn disconnect_all_with_timeout(timeout: Duration) -> Result<usize, String> {
-    let mut guard = clients().lock().await;
-    let clients_to_close: Vec<_> = guard.drain().map(|(_, client)| client).collect();
-    drop(guard);
-
-    let mut closed = 0;
-    for client in clients_to_close {
-        let mut locked = client.lock().await;
-        let _ = locked.close_with_timeout(timeout).await;
-        closed += 1;
-    }
-    Ok(closed)
-}
-
-pub fn disconnect_all_blocking() {
-    // 由退出路径调用，该线程不在 tokio runtime 上下文里：
-    // 旧实现 Handle::try_current() 在此必然失败而静默 return，MCP stdio
-    // 子进程退出时从不被关闭。改用一次性 current-thread runtime 阻塞执行——
-    // 无论本线程是否已有 runtime 都安全（独立实例，不构成嵌套 block_on）。
-    // 宿主退出时用短超时：stdio 子进程随后会被 SIGKILL，不必每人等 2s。
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return;
-    };
-    let timeout = crate::shared::child_reap_timeout();
-    let _ = runtime.block_on(disconnect_all_with_timeout(timeout));
-}
-
-/** Test connection to a single server: connect, list tools, return summary.
- *  Used by the per-server "Test" button in the UI. */
-pub async fn test_server(
+/// Draft discovery never installs settings, evicts a live connection or runs a tool.
+/// The user may test an enabled server before enabling global tool exposure.
+pub async fn preview_draft(
     settings: McpSettings,
     server_id: String,
-) -> Result<McpTestServerResult, String> {
-    let server = find_server_any(&settings, &server_id)
-        .ok_or_else(|| format!("MCP server not found: {server_id}"))?;
-    let server_id_sanitized = sanitize_name_part(&server.id);
-
+) -> Result<McpListToolsResult, String> {
+    let mut matches = settings
+        .servers
+        .iter()
+        .filter(|server| server.id == server_id);
+    let server = matches.next().ok_or("MCP draft server not found")?;
+    if server_id.trim().is_empty() || matches.next().is_some() {
+        return Err("MCP draft requires a unique server ID".into());
+    }
     if !server.enabled {
-        return Ok(McpTestServerResult {
-            server_id: server_id_sanitized,
-            server_name: server.name.clone(),
-            success: false,
-            tool_count: 0,
-            filtered_count: 0,
-            message: "Server is disabled — enable it and configure the transport before testing.".to_string(),
-        });
+        return Err("MCP draft server is disabled".into());
     }
+    Ok(tool_listing([(server, preview_tools(server).await)]))
+}
 
-    let result = with_server_timeout(&server, "testing connection", async {
-        let client = get_or_connect_client(&server).await?;
-        let tools = list_client_tools(&client).await?;
-        let total = tools.len();
-        let allowed = tools
-            .iter()
-            .filter(|tool| validate_tool_policy(&server, &tool.name).is_ok())
-            .count();
-        if uses_npx_package(&server, "postgres", "@modelcontextprotocol/server-postgres")
-            && tools.iter().any(|tool| tool.name == "query")
-            && validate_tool_policy(&server, "query").is_ok()
-            && !confirmation_required(&server, "query")
-        {
-            let probe = CallToolRequestParams::new("query")
-                .with_arguments(object!({ "sql": "SELECT 1" }));
-            let response = client.lock().await.call_tool(probe).await;
-            if !matches!(response, Ok(result) if result.is_error != Some(true)) {
-                return Err(concat!(
-                    "MCP initialized, but the Postgres database check failed. ",
-                    "Check that Postgres is running and verify the connection URL and credentials."
-                ).to_string());
-            }
-        }
-        Ok((total, total - allowed))
-    }).await;
-
-    match result {
-        Ok((total, filtered)) => Ok(McpTestServerResult {
-            server_id: server_id_sanitized,
-            server_name: server.name.clone(),
-            success: true,
-            tool_count: total - filtered,
-            filtered_count: filtered,
-            message: format!(
-                "Connected. {} tool(s) available{}",
-                total - filtered,
-                if filtered > 0 {
-                    format!(", {filtered} filtered by policy")
-                } else {
-                    String::new()
-                }
-            ),
-        }),
-        Err(err) => Ok(McpTestServerResult {
-            server_id: server_id_sanitized,
-            server_name: server.name.clone(),
-            success: false,
-            tool_count: 0,
-            filtered_count: 0,
-            message: err,
-        }),
-    }
+async fn preview_tools(server: &McpServerConfig) -> Result<Vec<Tool>, String> {
+    with_server_timeout(server, "previewing tools", async {
+        let client = connect_client(server).await?;
+        let listed = list_client_tools(&client).await;
+        connections::close(client, Duration::from_secs(2)).await;
+        listed
+    })
+    .await
 }
 
 pub async fn preview_mcp_server(
@@ -1392,17 +917,7 @@ pub async fn preview_mcp_server(
         timeout_seconds,
     };
 
-    let tools = with_server_timeout(&server, "previewing tools", async {
-        let client = connect_client(&server).await?;
-        let listed = list_client_tools(&client).await;
-        let _ = client
-            .lock()
-            .await
-            .close_with_timeout(Duration::from_secs(2))
-            .await;
-        listed
-    })
-    .await?;
+    let tools = preview_tools(&server).await?;
 
     let previews: Vec<McpToolPreviewItem> = tools
         .iter()
@@ -1428,38 +943,6 @@ pub async fn preview_mcp_server(
     })
 }
 
-/** Disconnect a single server by id. Returns the number of clients closed (0 or 1). */
-pub async fn disconnect_server(settings: McpSettings, server_id: String) -> Result<usize, String> {
-    let server = find_server_any(&settings, &server_id);
-    let sanitized_id = sanitize_name_part(server.as_ref().map(|s| s.id.as_str()).unwrap_or(&server_id));
-    let server_id_prefix = format!("{sanitized_id}\u{1e}");
-    let exact_key = server.as_ref().map(server_cache_key);
-
-    let mut guard = clients().lock().await;
-    let keys_to_close: Vec<String> = if let Some(key) = exact_key.filter(|key| guard.contains_key(key)) {
-        vec![key]
-    } else {
-        guard
-            .keys()
-            .filter(|k| k.starts_with(&server_id_prefix))
-            .cloned()
-            .collect()
-    };
-    let clients_to_close: Vec<_> = keys_to_close
-        .iter()
-        .filter_map(|k| guard.remove(k))
-        .collect();
-    drop(guard);
-
-    let mut closed = 0;
-    for client in clients_to_close {
-        let mut locked = client.lock().await;
-        let _ = locked.close_with_timeout(Duration::from_secs(2)).await;
-        closed += 1;
-    }
-
-    Ok(closed)
-}
 
 #[cfg(test)]
 mod tests {
@@ -1495,7 +978,7 @@ mod tests {
 
     #[test]
     fn resolves_platform_launcher_when_npm_installs_both_shims() {
-        let dir = env::temp_dir().join(format!("codepapr-mcp-launcher-{}", uuid_v4()));
+        let dir = env::temp_dir().join(format!("codepapr-mcp-launcher-{}", crate::shared::unique_id()));
         fs::create_dir(&dir).unwrap();
         let script = dir.join("npx");
         let batch = dir.join("npx.cmd");
@@ -1619,6 +1102,21 @@ mod tests {
     }
 
     #[test]
+    fn confirmation_is_bound_to_the_original_endpoint_and_policy() {
+        let server = make_server("sse", "https://one.invalid", &[]);
+        let mut settings = settings_from(vec![server.clone()]);
+        assert!(settings.contains_active(&server));
+        settings.servers[0].url = "https://two.invalid".into();
+        assert!(!settings.contains_active(&server));
+        settings.servers[0] = server.clone();
+        settings.servers[0].denied_tools.push("write".into());
+        assert!(!settings.contains_active(&server));
+        settings.servers[0] = server.clone();
+        settings.expose_tools = false;
+        assert!(!settings.contains_active(&server));
+    }
+
+    #[test]
     fn matches_pattern_supports_prefix_suffix_exact_and_wildcard() {
         assert!(super::matches_pattern("get_*", "get_user"));
         assert!(super::matches_pattern("*_list", "user_list"));
@@ -1643,6 +1141,97 @@ mod tests {
         server.require_confirmation = confirm;
         server.allowed_tools = allowed.iter().map(|s| s.to_string()).collect();
         server
+    }
+
+    struct PendingWrite {
+        session: Arc<McpSession>,
+        id: String,
+        sink: SharedEventSink,
+        call: tokio::task::JoinHandle<Result<McpCallToolResult, String>>,
+        events: tokio::sync::mpsc::UnboundedReceiver<(String, Value)>,
+    }
+
+    async fn pending_write() -> PendingWrite {
+        let mut server =
+            make_server_with(make_server("sse", "", &[]), "read-only", true, &["write"]);
+        server.id = "cancelled-confirmation".into();
+        let (sent, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let sink: SharedEventSink = Arc::new(crate::events::FnEventSink(
+            move |name: &str, payload: Value| {
+                let _ = sent.send((name.to_string(), payload));
+            },
+        ));
+        let session = Arc::new(McpSession::default());
+        let caller = session.clone();
+        let owner = sink.clone();
+        let call = tokio::spawn(async move {
+            caller
+                .call_tool(
+                    Some(owner),
+                    Some(settings_from(vec![server])),
+                    "cancelled-confirmation".into(),
+                    "write".into(),
+                    serde_json::json!({}),
+                )
+                .await
+        });
+        let (name, request) = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(name, MCP_CONFIRM_REQUEST_EVENT);
+        let id = request["requestId"].as_str().unwrap().to_owned();
+        PendingWrite {
+            session,
+            id,
+            sink,
+            call,
+            events,
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_rpc_removes_confirmation_before_its_deadline() {
+        let mut pending = pending_write().await;
+        pending.call.abort();
+        let _ = pending.call.await;
+        assert!(!crate::shared::lock(&pending.session.pending).contains_key(&pending.id));
+        assert_eq!(
+            pending.events.try_recv().unwrap(),
+            (
+                MCP_CONFIRM_CANCEL_EVENT.to_string(),
+                serde_json::json!({"requestId": pending.id})
+            )
+        );
+        assert!(pending
+            .session
+            .resolve_confirmation(&pending.sink, pending.id, true)
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn removing_a_server_cancels_its_pending_confirmation() {
+        let mut pending = pending_write().await;
+        pending
+            .session
+            .update_settings(settings_from(Vec::new()))
+            .await;
+        assert!(pending
+            .session
+            .resolve_confirmation(&pending.sink, pending.id.clone(), true)
+            .is_err());
+        let result = tokio::time::timeout(Duration::from_secs(1), pending.call)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.unwrap_err().contains("channel closed"));
+        assert_eq!(
+            pending.events.try_recv().unwrap(),
+            (
+                MCP_CONFIRM_CANCEL_EVENT.to_string(),
+                serde_json::json!({"requestId": pending.id})
+            )
+        );
     }
 
     /// #20：read-only 模式不再整体跳过 require_confirmation——allowed_tools
@@ -1787,6 +1376,28 @@ mod tests {
         let settings = settings_from(vec![server]);
         assert!(super::find_server(&settings, "test").is_none());
         assert!(super::find_server_any(&settings, "test").is_some());
+    }
+
+    #[tokio::test]
+    async fn preview_draft_requires_one_unambiguous_enabled_target() {
+        let mut server = make_server("unsupported", "", &[]);
+        server.id = "demo.server".into();
+        let single = || settings_from(vec![server.clone()]);
+        assert!(preview_draft(single(), "demo_server".into()).await.is_err());
+        let mut duplicates = single();
+        duplicates.servers.push(server.clone());
+        assert!(preview_draft(duplicates, server.id.clone()).await.is_err());
+        let mut disabled = single();
+        disabled.servers[0].enabled = false;
+        assert!(preview_draft(disabled, server.id.clone()).await.is_err());
+
+        let listing = preview_draft(single(), server.id.clone()).await.unwrap();
+        assert!(listing.tools.is_empty());
+        assert_eq!(listing.errors.len(), 1);
+        assert_eq!(listing.errors[0].server_id, "demo_server");
+        assert!(listing.errors[0]
+            .message
+            .contains("Unsupported MCP transport"));
     }
 
     fn settings_from(servers: Vec<McpServerConfig>) -> McpSettings {

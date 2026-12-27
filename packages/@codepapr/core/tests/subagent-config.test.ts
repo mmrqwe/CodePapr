@@ -27,6 +27,22 @@ function makeInput(overrides: Partial<SubagentExecutionInput> = {}): SubagentExe
   };
 }
 
+describe('resolveSubagentExecution - explicit model slots', () => {
+  it('keeps literal model IDs on the primary profile even when they match the fast name', () => {
+    const definition = { ...makeInput().definition, model: 'fast-model' };
+    const exec = resolveSubagentExecution(makeInput({ definition }));
+    expect(exec.route.model).toBe('fast-model');
+    expect(exec.tier).toBe('primary');
+  });
+
+  it('does not use a disabled fast model ID on the primary gateway', () => {
+    const definition = { ...makeInput().definition, model: 'fast' };
+    const exec = resolveSubagentExecution(makeInput({ definition, fastModelEnabled: false }));
+    expect(exec.route.model).toBe('base-model');
+    expect(exec.tier).toBe('primary');
+  });
+});
+
 describe('resolveSubagentExecution - 深度', () => {
   it('达到默认深度上限抛错', () => {
     expect(() => resolveSubagentExecution(makeInput({ currentDepth: 2 }))).toThrow(/深度/);

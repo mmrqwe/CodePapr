@@ -27,81 +27,117 @@ interface PermissionCancelPayload {
 
 interface WorkspaceMutatedPayload {
   runtimeId: string;
+  requestId?: string;
   paths: string[];
 }
 
-/**
- * Sidecar P1: Rust asks the UI to show the existing permission dialog, then
- * writes tool-response itself. Workspace mutations still refresh the file tree.
- */
-export async function attachSidecarHostBridge(options: {
-  runtimeId: string;
+type Owner = {
   onWorkspaceMutated?: (paths: string[]) => void;
-}): Promise<() => void> {
-  const controllers = new Map<string, AbortController>();
-  const unlistenPermission = await listen<PermissionRequestPayload>(PERMISSION_EVENT, (event) => {
-    if (event.payload.runtimeId !== options.runtimeId) return;
-    const controller = new AbortController();
-    controllers.set(event.payload.requestId, controller);
-    void (async () => {
-      try {
-        let approved: boolean;
-        let scope: string;
-        if (event.payload.kind === 'dangerousCommand') {
-          // 高危命令确认：Rust 侧批准后自行创建 fail-closed 检查点，
-          // 这里只回报批准与否（scope 用 'once'，不产生任何持久授权）。
-          approved = await usePermissionStore.getState().requestDangerousCommand(
-            event.payload.command ?? event.payload.path,
-            event.payload.reason ?? '该命令具有破坏性，需用户确认。',
-            event.payload.workspacePath,
-            controller.signal,
-          );
-          scope = 'once';
-        } else {
-          const result = await usePermissionStore.getState().requestExternalAccess(
-            event.payload.path,
-            event.payload.operation,
-            event.payload.workspacePath,
-            event.payload.allowFile,
-            controller.signal,
-          );
-          approved = result.approved;
-          scope = result.scope;
-        }
-        await invoke('agent_runtime_permission_respond', {
-          requestId: event.payload.requestId,
-          approved,
-          scope,
-        });
-      } catch {
-        await invoke('agent_runtime_permission_respond', {
-          requestId: event.payload.requestId,
-          approved: false,
-          scope: 'file',
-        }).catch(() => undefined);
-      } finally {
-        controllers.delete(event.payload.requestId);
-      }
-    })();
-  });
-  const unlistenCancel = await listen<PermissionCancelPayload>(PERMISSION_CANCEL_EVENT, (event) => {
-    if (event.payload.runtimeId !== options.runtimeId) return;
-    controllers.get(event.payload.requestId)?.abort();
-  });
-  const unlistenMutated = await listen<WorkspaceMutatedPayload>(WORKSPACE_MUTATED_EVENT, (event) => {
-    if (event.payload.runtimeId !== options.runtimeId) return;
-    options.onWorkspaceMutated?.(event.payload.paths);
-  });
+  ownsRequest?: (requestId: string) => boolean;
+};
+const bridges = new Map<string, ReturnType<typeof createBridge>>();
 
-  return () => {
-    for (const controller of controllers.values()) {
-      controller.abort();
+async function respond(payload: PermissionRequestPayload, signal: AbortSignal) {
+  const { requestId, workspacePath } = payload;
+  let approved = false;
+  try {
+    const store = usePermissionStore.getState();
+    if (payload.kind === 'dangerousCommand') {
+      approved = await store.requestDangerousCommand(
+        payload.command ?? payload.path,
+        payload.reason ?? '该命令具有破坏性，需用户确认。',
+        workspacePath,
+        signal,
+      );
+    } else {
+      ({ approved } = await store.requestExternalAccess(
+        payload.path, payload.operation, workspacePath, payload.allowFile, signal,
+      ));
     }
+  } catch {
+    // A cancelled or failed prompt must fail closed.
+  }
+  // The store has already persisted the selected file or parent directory.
+  // Replaying its scope here would grant the original tool path a second time.
+  await invoke('agent_runtime_permission_respond', {
+    requestId, approved: approved && !signal.aborted, scope: 'once',
+  }).catch(() => undefined);
+}
+
+function createBridge(runtimeId: string) {
+  const owners = new Set<Owner>();
+  const controllers = new Map<string, AbortController>();
+  const unlisteners: Array<() => void> = [];
+  let closed = false;
+
+  async function register<T extends { runtimeId: string }>(name: string, handle: (payload: T) => void) {
+    const unlisten = await listen<T>(name, ({ payload }) => {
+      if (!closed && payload.runtimeId === runtimeId) handle(payload);
+    });
+    if (closed) unlisten();
+    else unlisteners.push(unlisten);
+  }
+
+  const ready = Promise.all([
+    register<PermissionRequestPayload>(PERMISSION_EVENT, (payload) => {
+      const { requestId } = payload;
+      if (controllers.has(requestId)) return;
+      const controller = new AbortController();
+      controllers.set(requestId, controller);
+      void respond(payload, controller.signal).finally(() => controllers.delete(requestId));
+    }),
+    register<PermissionCancelPayload>(PERMISSION_CANCEL_EVENT, ({ requestId }) => {
+      controllers.get(requestId)?.abort();
+    }),
+    register<WorkspaceMutatedPayload>(WORKSPACE_MUTATED_EVENT, payload => {
+      // Only older hosts omit requestId. A late or invalid ID must never
+      // turn into a notification for a different workspace or App.
+      const callbacks = new Set<(paths: string[]) => void>();
+      for (const owner of owners) {
+        if ('requestId' in payload && (typeof payload.requestId !== 'string' ||
+            !payload.requestId.trim() || !owner.ownsRequest?.(payload.requestId))) continue;
+        if (owner.onWorkspaceMutated) callbacks.add(owner.onWorkspaceMutated);
+      }
+      for (const notify of callbacks) notify(payload.paths);
+    }),
+  ]);
+
+  function close() {
+    closed = true;
+    for (const controller of controllers.values()) controller.abort();
     controllers.clear();
-    unlistenPermission();
-    unlistenCancel();
-    unlistenMutated();
+    for (const unlisten of unlisteners.splice(0)) unlisten();
+  }
+
+  return { owners, ready, close };
+}
+
+/** A shared Node process must show exactly one prompt per host request. */
+export async function attachSidecarHostBridge(options: Owner & {
+  runtimeId: string;
+  signal?: AbortSignal;
+}): Promise<() => void> {
+  const { runtimeId, signal } = options;
+  const bridge = bridges.get(runtimeId) ?? createBridge(runtimeId);
+  bridges.set(runtimeId, bridge);
+  const owner: Owner = { onWorkspaceMutated: options.onWorkspaceMutated, ownsRequest: options.ownsRequest };
+  bridge.owners.add(owner);
+  const release = () => {
+    if (!bridge.owners.delete(owner)) return;
+    signal?.removeEventListener('abort', release);
+    if (bridge.owners.size > 0) return;
+    bridges.delete(runtimeId);
+    bridge.close();
   };
+  if (signal?.aborted) release();
+  else signal?.addEventListener('abort', release, { once: true });
+  try {
+    await bridge.ready;
+    return release;
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
 
 export function _sidecarHostBridgeEventsForTest(): {

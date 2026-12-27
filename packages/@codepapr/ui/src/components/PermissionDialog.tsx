@@ -1,5 +1,5 @@
-import { useEffect } from 'react';
-import { usePermissionStore } from '../store/permissionStore';
+import { useEffect, type MouseEvent } from 'react';
+import { externalGrantDirectory, usePermissionStore } from '../store/permissionStore';
 
 export function PermissionDialog() {
   const pendingRequest = usePermissionStore((s) => s.pendingRequest);
@@ -12,10 +12,10 @@ export function PermissionDialog() {
 
   if (!pendingRequest) return null;
 
-  const handleAllowDirectory = () => respondToExternalAccess(true, 'directory');
-  const handleAllowFile = () => respondToExternalAccess(true, 'file');
-  const handleAllowOnce = () => respondToExternalAccess(true, 'file');
-  const handleDeny = () => respondToExternalAccess(false, 'file');
+  const answer = (approved: boolean, scope: 'directory' | 'file') => (event: MouseEvent<HTMLButtonElement>) => {
+    if (event.detail > 1) return;
+    void respondToExternalAccess(approved, scope, pendingRequest.id);
+  };
 
   const operationLabel =
     pendingRequest.operation === 'read'
@@ -28,7 +28,7 @@ export function PermissionDialog() {
 
   if (pendingRequest.kind === 'dangerousCommand') {
     return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-overlay p-4 backdrop-blur-sm">
+      <div key={pendingRequest.id} className="fixed inset-0 z-50 flex items-center justify-center bg-overlay p-4 backdrop-blur-sm">
         <div className="flex w-full max-w-md flex-col overflow-hidden rounded-2xl border border-line bg-base shadow-2xl">
           <div className="border-b border-line px-5 py-4">
             <h2 className="text-sm font-semibold text-danger">高危命令确认</h2>
@@ -49,14 +49,14 @@ export function PermissionDialog() {
           <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">
             <button
               type="button"
-              onClick={handleDeny}
+              onClick={answer(false, 'file')}
               className="rounded-lg border border-line bg-transparent px-3.5 py-1.5 text-xs font-medium text-fg-muted transition-colors hover:border-danger-bg hover:text-danger"
             >
               拒绝
             </button>
             <button
               type="button"
-              onClick={handleAllowOnce}
+              onClick={answer(true, 'file')}
               className="rounded-lg bg-info-bg border border-info-bg px-3.5 py-1.5 text-xs font-medium text-info transition-colors hover:bg-info-bg hover:border-info-bg"
             >
               允许本次执行
@@ -67,8 +67,10 @@ export function PermissionDialog() {
     );
   }
 
+  const allowFile = pendingRequest.operation !== 'list' && pendingRequest.allowFile !== false;
+  const allowDirectory = externalGrantDirectory(pendingRequest) !== null;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-overlay p-4 backdrop-blur-sm">
+    <div key={pendingRequest.id} className="fixed inset-0 z-50 flex items-center justify-center bg-overlay p-4 backdrop-blur-sm">
       <div className="flex w-full max-w-md flex-col overflow-hidden rounded-2xl border border-line bg-base shadow-2xl">
         <div className="border-b border-line px-5 py-4">
           <h2 className="text-sm font-semibold text-fg">外部文件访问</h2>
@@ -80,31 +82,36 @@ export function PermissionDialog() {
           <div className="mb-4 rounded-lg border border-line bg-deep px-3 py-2.5">
             <code className="break-all text-xs text-info">{pendingRequest.path}</code>
           </div>
+          {!allowDirectory && !allowFile && (
+            <p className="text-xs text-fg-soft">无法授权整个根目录。请改用子文件夹中的路径。</p>
+          )}
         </div>
         <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">
           <button
             type="button"
-            onClick={handleDeny}
+            onClick={answer(false, 'file')}
             className="rounded-lg border border-line bg-transparent px-3.5 py-1.5 text-xs font-medium text-fg-muted transition-colors hover:border-danger-bg hover:text-danger"
           >
             拒绝
           </button>
-          {pendingRequest.operation !== 'list' && pendingRequest.allowFile !== false && (
+          {allowFile && (
             <button
               type="button"
-              onClick={handleAllowFile}
+              onClick={answer(true, 'file')}
               className="rounded-lg border border-line bg-transparent px-3.5 py-1.5 text-xs font-medium text-fg-soft transition-colors hover:border-info-bg hover:text-info"
             >
               允许此文件
             </button>
           )}
-          <button
-            type="button"
-            onClick={handleAllowDirectory}
-            className="rounded-lg bg-info-bg border border-info-bg px-3.5 py-1.5 text-xs font-medium text-info transition-colors hover:bg-info-bg hover:border-info-bg"
-          >
-            允许此文件夹
-          </button>
+          {allowDirectory && (
+            <button
+              type="button"
+              onClick={answer(true, 'directory')}
+              className="rounded-lg bg-info-bg border border-info-bg px-3.5 py-1.5 text-xs font-medium text-info transition-colors hover:bg-info-bg hover:border-info-bg"
+            >
+              允许此文件夹
+            </button>
+          )}
         </div>
       </div>
     </div>

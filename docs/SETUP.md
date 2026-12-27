@@ -1,42 +1,42 @@
 # 安装、验证与运维
 
-日常交互见 docs/USAGE.md。架构全貌见 docs/ARCHITECTURE.md。
+日常操作见[使用指南](USAGE.md)，进程和数据流见[架构说明](ARCHITECTURE.md)。本文命令从仓库根目录执行。
+
+## 1. 选择启动方式
+
+首次使用先运行 `npm install`，再按任务选择命令。
+
+| 目标 | 命令 | 结果 |
+| --- | --- | --- |
+| 在浏览器调试界面 | `npm run dev` | Vite 在 `http://localhost:24121` 加载源码 |
+| 调试原生桌面端 | `npm run debug` | 启动 Tauri、桌面宿主和开发页面 |
+| 在本机运行优化版本 | `npm run release` | 从 Cargo 的实际输出目录启动，保留现有 `Release/` |
+| 生成桌面安装包 | `npm run publish` | 先验证，再把新安装包同步到 `Release/` |
+
+浏览器开发服务器只提供页面。需要验证原生文件访问、进程控制或桌面 IPC 时，请运行 `npm run debug`。
 
 ## 2. 支持环境
 
 ### 2.1 开发机要求
 
-- Node.js 20.19+
-- npm 9+
-- Rust toolchain 和 Cargo
+- Node.js 20.19+ 和 npm 9+。页面开发、Vitest、独立构建 Agent sidecar 都可以直接读取内部包源码。
+- `npm run build`、桌面开发和 CLI 需要 Rust 工具链和 Cargo。四个 Rust crate 见[根工作区配置](../Cargo.toml)。
+- Playwright 使用 Chromium。首次运行端到端测试前执行 `npm run test:e2e:ui:install`。
 
-**Rust 不是可选项。** 仓库是 Node workspace + Cargo workspace 双栈：
+### 2.2 桌面平台
 
-- `crates/codepapr-core`、`crates/codepapr-server`、`crates/codepapr-cli`、`packages/@codepapr/ui/src-tauri` 都是 Rust crate（见根 `Cargo.toml`）；
-- CLI（`codepapr-cli`）是 Rust 二进制，不是 Node 脚本，必须 `cargo build -p codepapr-cli`；
-- 连 `npm run build` 都需要 cargo——`@codepapr/ui` 的 build 是 `typecheck && build:host-server && build:sidecar && build:frontend`，其中 `build:host-server` 会调用 `scripts/prepare-host-server.mjs` 编译 `codepapr-server`。
-
-只有单跑 `npm run lint`、`npm run test`（纯 vitest 部分）这类命令时才不碰 Rust。浏览器烟测需要本机 Chrome / Chromium。
-
-### 2.2 当前主要开发环境
-
-- macOS arm64
-- Windows
+仓库提供 Windows MSI 和 macOS DMG 的构建流程。请在目标系统验收对应安装包。Windows 原生烟测需要 WebView2。
 
 ### 2.3 外部依赖
 
-根据你要执行的操作，可能还需要：
+- 真实模型调用需要可用的模型配置。浏览器交互和截图工具需要能检测到的 Chrome 或 Chromium。
+- 可选的 VS Code 任务可启动调试、优化运行和发布流程。GPT-SoVITS 语音合成需要 Python 3.10+ 和 ffmpeg。
+- 打包 C# Roslyn 分析器需要 .NET SDK 8 或更高版本。开发态可以通过 `dotnet run` 运行源码。
+- 桌面安装包包含 Node.js 和常用语言工具，例如 TypeScript、HTML/CSS/JSON、YAML、Python、Shell、C#、Java、C/C++ 和 Rust 的语言服务器。开发态缺少资源时可能触发托管下载。可设置 `CODEPAPR_DISABLE_MANAGED_LSP_DOWNLOAD=1` 禁用运行时托管下载。
 
-- DeepSeek、OpenAI 或 Claude 兼容 provider 的 API key
-- 可用的浏览器二进制，用于页面交互与截图链路
-- VS Code，用于使用工作区任务和调试配置
-- Python 3.10+，用于 TTS 语音合成功能（GPT-SoVITS）；语音功能还需要 ffmpeg（macOS 可通过 Homebrew 安装）
-- .NET SDK，用于 release 打包内置的 C# Roslyn analyzer，或开发态通过 `dotnet run` 拉起 analyzer；debug / test 会优先使用源码 sidecar，release 会优先使用打包 sidecar
-- 桌面端多语言 LSP server：官方桌面 release / publish 构建会把 `typescript-language-server`、`vscode-langservers-extracted`、`yaml-language-server`、`pyright`、`bash-language-server`、Node.js runtime、Roslyn sidecar、`jdtls`、Temurin JRE、`clangd`、`rust-analyzer` 一并打进安装包，用户首次使用这些默认语言时不需要再额外下载。开发态或自定义构建如果缺少这些资产，桌面端仍会按需走托管安装；Go 额外可复用本机 `gopls`
+托管工具的上游许可证包括 Eclipse JDTLS（EPL-2.0）、Eclipse Temurin JRE（GPL-2.0 with Classpath Exception）、clangd（Apache-2.0 with LLVM exception）和 rust-analyzer（MIT / Apache-2.0）。
 
-托管下载/安装的上游工具与许可证：Eclipse JDTLS（EPL-2.0）、Eclipse Temurin JRE（GPL-2.0 with Classpath Exception）、clangd（Apache-2.0 with LLVM exception）、rust-analyzer（MIT / Apache-2.0）。如需禁用自动托管下载，可设置 `CODEPAPR_DISABLE_MANAGED_LSP_DOWNLOAD=1`。
-
-## 3. 安装与引导
+## 3. 安装与构建
 
 ### 3.1 标准安装
 
@@ -45,431 +45,269 @@ npm install
 npm run build
 ```
 
-桌面端构建（`cargo check` / `npm run debug` / `release` / `publish`）通过 crates.io 拉取 tree-sitter 及各语言 grammar 的最新兼容版本，不再依赖 `.cargo-vendor/*` 子模块。
+根构建调用 `@codepapr/ui` 的 `build`。它会准备三类产物。
 
-`npm run build` 已经包含了 `codepapr-server` 的编译，所以这两步跑完你手上就有一个可用的宿主二进制。
-如果你要对仓库做提交级别修改，建议继续跑完整验证。
+1. UI 的 `prebuild` 运行 `npm run build:desktop-deps`，按顺序编译 `types`、`common`、`core`、`api`、`editor`，随后检查 UI 类型。
+2. `build:host-server` 编译 Cargo 的 `codepapr-server`，根据 Cargo 返回的可执行文件位置识别目标平台，在 `packages/@codepapr/ui/src-tauri/binaries/` 暂存 `codepapr-host-<triple>`。Windows 文件带 `.exe`。
+3. `build:sidecar` 和 `build:frontend` 分别生成 `packages/@codepapr/ui/dist-sidecar/agent-runtime.mjs` 和 `packages/@codepapr/ui/dist/`。
+
+首次构建可能从 npm 和 crates.io 下载依赖。安装包由第 7 节的发布命令生成。
 
 ### 3.2 安装验收
 
-最小验收标准：
-
 ```bash
 npm run verify
 ```
 
-通过这一步，说明当前机器至少满足：
+这条命令覆盖静态检查、依赖审计、构建、脚本测试、工作区测试和 `check:tauri`。更完整的回归流程见第 5 节。
 
-- Node 依赖安装正确
-- workspace build 正常（含 codepapr-server 编译）
-- workspace tests 正常
-- Tauri cargo check 正常
-
-### 3.3 只要 Rust 侧
+### 3.3 独立构建 Rust 组件
 
 ```bash
-cargo check --workspace          # core + server + cli + 桌面 crate
-cargo build -p codepapr-server   # 宿主守护进程
-cargo build -p codepapr-cli      # CLI 客户端
-cargo test -p codepapr-core      # 领域库单测，不需要 Tauri
+cargo build --locked -p codepapr-server -p codepapr-cli
+cargo test --locked -p codepapr-core
+cargo run -p codepapr-cli -- ping
 ```
 
-## 4. 配置与本地运行前提
+单独开发宿主、CLI 或核心库时，可以只编译相应 crate。`cargo check --workspace`、`npm run check:tauri` 和 `npm run test:rust` 会涉及桌面端，首次运行前请先用 `npm run build` 准备 Tauri 所需的宿主和 Agent 脚本。
+
+## 4. 配置与本地运行
 
 ### 4.1 应用级配置
 
-CodePapr 当前将应用级配置保存在：
+宿主通过 `codepapr-core::db` 读写 `~/.codepapr/codepapr.sqlite` 中的服务商、模型、系统提示词、语言和采样参数。桌面端通过 `db/loadSettings` 与 `db/saveSettings` 访问。宿主将识别出的 API 密钥字段单独存入 Stronghold 保险库。
 
-- ~/.codepapr/codepapr.sqlite
-
-其中包括 provider、model、API key、system prompt、语言和采样参数。
-
-> 注意所有权：这个库由 `codepapr-core::db` 打开和写入，也就是**宿主进程（codepapr-server）**在写，桌面端通过 `db/loadSettings`、`db/saveSettings` 等 RPC 访问，不再自己拿着 SQLite 句柄。API key 是例外：明文只在客户端的 Stronghold vault / keyring 里，启动后经 `secrets/import` 单向推给宿主的内存态存储。
-
-全局 App（.papr 插件）安装在：
-
-- ~/.codepapr/apps/&lt;appId&gt;/
-
-角色参考音频和 TTS 语音模型数据保存在：
-
-- ~/.codepapr/voices
-- ~/.codepapr/gpt-sovits
+- 全局 .papr 插件位于 `~/.codepapr/apps/<appId>/`。
+- 角色参考音频和语音模型分别位于 `~/.codepapr/voices` 和 `~/.codepapr/gpt-sovits`。
 
 ### 4.2 项目级状态
 
-工作区被打开后，项目级状态保存在：
+`<workspace>/.CodePapr` 包含 `project.sqlite`、项目级存储和技能。旧版 `state.json` 与 `project.json` 会在首次打开或保存时导入 SQLite。工作区插件位于 `<workspace>/.CodePapr/apps/<appId>/`，与全局插件同名时优先使用工作区版本。
 
-- &lt;workspace&gt;/.CodePapr
+### 4.3 模型和网络
 
-这部分现在主要包括 project.sqlite、项目级 store 和 skills；旧版 state.json / project.json 会在首次打开或保存时自动导入到 SQLite。工作区作用域的 App 装在 `&lt;workspace&gt;/.CodePapr/apps/&lt;appId&gt;/`，同 `appId` 时优先于全局安装。
+真实桌面对话、CLI 的 `chat` / `run` 和 `npm run smoke:agent-tools` 需要有效的模型配置。`smoke:runtime` 与 Windows 的 `smoke:desktop-native` 使用回环地址上的模拟服务，无需供应商密钥，也不会把对话发送到外部模型。安装依赖、下载构建资源和 `npm run audit` 仍可能联网。
 
-### 4.3 真实模型相关前提
+### 4.4 宿主、客户端和 Agent
 
-以下场景依赖有效模型配置：
+| 组件 | 用途 |
+| --- | --- |
+| `codepapr-server` | Cargo 编译的宿主程序。CLI 默认拉起它，并通过标准输入输出通信 |
+| `codepapr-host` | 同一宿主的桌面副本。Tauri 根据 `externalBin` 去掉暂存文件名中的目标后缀，保留 Cargo 的原始 `codepapr-server` |
+| `agent-runtime.mjs` | esbuild 生成的 Node.js Agent 运行时。桌面将资源目录传给宿主，宿主负责启动该脚本 |
+| `codepapr` / `codepapr-cli` | Tauri 桌面客户端与独立命令行客户端 |
 
-- 桌面端实际对话与执行
-- CLI 真实 chat / run 调用
-- smoke:agent-tools
+[桌面宿主连接代码](../packages/@codepapr/ui/src-tauri/src/host.rs)优先连接 `CODEPAPR_SERVER_URL` 指定的外部服务。未指定地址时，桌面自行管理宿主。
 
-如果只跑 test、verify:ci，通常不需要真实模型凭据。
+1. 如果设置了 `CODEPAPR_SERVER_BIN`，它必须指向有效文件。否则先在应用和资源目录查找 `codepapr-host`，再兼容查找 `codepapr-server`、开发目录下的 `target/{debug,release}` 和 `PATH`。
+2. 桌面用 `--port 0 --port-file … --auth-stdin --exit-on-stdin-close` 启动宿主，通过管道传递临时令牌。每次启动最多等待 15 秒，从端口文件或标准错误日志读取绑定端口，随后认证并发送 `initialize`。
+3. 自管宿主断开时，后续调用可触发重连。只有确认尚未发送的请求才可自动重试。外部服务由启动它的用户维护。
 
-### 4.4 宿主进程与两个 sidecar
-
-运行期一共会牵扯三个可执行体，别搞混：
-
-| 名字 | 是什么 | 谁编译 / 谁拉起 |
-| --- | --- | --- |
-| `codepapr-server` | Rust 宿主守护进程，Tauri `externalBin` sidecar | `scripts/prepare-host-server.mjs`（`npm run build:host-server`）编译并 stage 到 `src-tauri/binaries`；运行时由桌面端 `host.rs` 拉起 |
-| `agent-runtime.mjs` | Node ESM agent 运行时，Tauri `resources` | `packages/@codepapr/ui/scripts/build-sidecar.mjs`（esbuild）打包；运行时由 **宿主侧** `codepapr-core::agent_runtime` 拉起（桌面端只在 `agent/start` 里把 `resourceDir` 传过去） |
-| `codepapr`（Tauri bin）/ `codepapr-cli` | 客户端 | `cargo` |
-
-桌面端启动宿主的规则（`src-tauri/src/host.rs`）：
-
-1. 设置了 `CODEPAPR_SERVER_URL`（例如 `127.0.0.1:9090`）→ 直接连该地址，**不**拉子进程、退出时也不杀它；
-2. 否则查找二进制：`CODEPAPR_SERVER_BIN` → 与当前可执行文件同目录 → Tauri `resourceDir`（含 `bin/`、`_up_/`）→ `target/{debug,release}` → `../../../../target/{debug,release}` → `PATH`；
-3. 以 `--port 0 --port-file <temp>/codepapr-server-<pid>.port` 拉起，从 port-file 或 stderr 行 `[codepapr-server] listening on <addr>` 拿到实际端口（15s 超时、40ms 轮询）；
-4. 连上后发 `initialize`。
-
-找不到二进制时报错是 `Could not locate 'codepapr-server' binary. Build it with 'cargo build -p codepapr-server' or set CODEPAPR_SERVER_BIN.`
-
-开发时想把宿主拆出来单独调试：
+要单独调试 TCP 宿主，在终端 A 运行以下命令，按需替换工作区路径。
 
 ```bash
-# 终端 A：手工起宿主（带工作区默认值）
 cargo run -p codepapr-server -- --port 9090 --workspace /absolute/path/to/workspace
+```
 
-# 终端 B：让桌面端挂上去，而不是自己再拉一个
+宿主会在标准错误中输出 `auth token written to …`。在单独的终端 B 读取该文件，把示例路径替换为实际路径。令牌只用于本次调试，避免将它写入仓库或命令历史。
+
+```bash
+export CODEPAPR_AUTH_TOKEN="$(cat '/path/from/stderr/server.auth')"
+cargo run -p codepapr-cli -- --server 127.0.0.1:9090 server info
 CODEPAPR_SERVER_URL=127.0.0.1:9090 npm run debug
 ```
 
-不带 `--port` 时 `codepapr-server` 走 stdio 模式，这也是 `codepapr-cli` 在没有 `--server` 时自动拉起的形态。
+在 Windows PowerShell 中，终端 B 可改用以下命令。
+
+```powershell
+$env:CODEPAPR_AUTH_TOKEN = (Get-Content -Raw -LiteralPath 'C:\path\from\stderr\server.auth').Trim()
+$env:CODEPAPR_SERVER_URL = '127.0.0.1:9090'
+npm run debug
+```
+
+调试结束后关闭终端 B，在终端 A 用 Ctrl+C 停止外部宿主。CLI 在没有 `--server` 和 `CODEPAPR_SERVER_URL` 时使用标准输入输出模式。
 
 ## 5. 验证策略
 
-CodePapr 当前的验证链路可以按“范围”和“成本”来理解。
-
 ### 5.1 命令矩阵
 
-| 命令 | 范围 | 适合场景 |
+| 命令 | 覆盖范围 | 运行条件 |
 | --- | --- | --- |
-| npm run build | 全 workspace 构建（含 codepapr-server 编译 + agent sidecar 打包） | 改完源码后确认产物可生成（UI 包构建前会先跑 `tsc --noEmit`） |
-| npm run test | 全 workspace 测试 | 日常主回归 |
-| npm run test:e2e:ui | Playwright UI E2E | 改到桌面端 UI 组件、Toast、权限对话框、代码审查面板 |
-| npm run test:e2e:ui:install | 安装 Playwright Chromium | 首次运行 UI E2E 或 CI 环境准备 |
-| npm run lint | 静态检查 | 提交前质量门禁 |
-| npm run audit | 依赖安全检查 | 发布前或依赖变更后 |
-| cargo check --workspace | Rust 四个 crate 类型检查 | 改到 core / server / cli / 桌面 crate |
-| cargo test -p codepapr-core | 领域库单测 | 改到 fs / git / shell / lsp / db / snapshot 实现 |
-| CODEPAPR_EXTERNAL_WORKSPACE=/absolute/path/to/workspace npm run smoke:desktop-diagnostics | 外部 workspace 桌面烟测 | 改到工作台项目诊断、文件树、代码预览、本地标记降级 |
-| npm run smoke:lsp-preview | 真实多语言 LSP 烟测 | 改到代码预览的 hover、definition、后台预热，或外部 LSP / 内建 fallback 接线 |
-| npm run verify:ci | lint + audit + build + test | 提交前一键本地检查 |
-| npm run verify | verify:ci + check:tauri | 本地最完整验证 |
-| npm run smoke:agent-tools | 真实模型工具烟测 | 改到工具选择、预览、shell、浏览器交互、project diagnostics 或绝对路径文件读取 |
+| `npm run test` | 各工作区的 Vitest 测试 | 安装 npm 依赖 |
+| `npm run test:workflows` | 桌面构建脚本、TypeScript 输出切换、烟测环境和评估脚本 | 在临时目录或模拟环境里验证，保留真实发布目录 |
+| `npm run typecheck` | 先构建内部依赖，再检查各工作区类型 | 安装 npm 依赖 |
+| `npm run test:rust` | Rust 工作区测试 | 先运行 `npm run build` |
+| `npm run smoke:runtime` | 编译 CLI 和宿主，打包 Agent，依次运行 `smoke:cli` 和 `harness:smoke` | 使用 Git、真实子进程和本地模拟模型 |
+| `npm run test:e2e:ui` | Playwright 运行开发页面的 UI 用例 | Chromium，默认 `http://localhost:24120` |
+| `npm run test:e2e:dist` | Playwright 对生产构建执行启动和首次引导测试 | 先运行 `npm run build`，默认 `http://127.0.0.1:24122` |
+| `npm run smoke:desktop-diagnostics` | 工作台诊断、文件树和代码预览 | 默认使用仓库的 UI 包，可通过 `CODEPAPR_EXTERNAL_WORKSPACE` 指定项目 |
+| `npm run smoke:desktop-native` | Windows 原生桌面启动、聊天和恢复 | 先运行 `npm run build`，需要 WebView2 |
+| `npm run smoke:lsp-preview` | 真实语言服务的悬停、定义和符号 | 需要对应的语言工具，可能触发下载 |
+| `npm run smoke:agent-tools` | 真实模型选取与执行工具 | 需要模型配置、浏览器和桌面运行环境 |
 
-> `npm run audit` 对注册表不可达默认**按失败处理**（避免网络波动时静默放行含已知漏洞的依赖进入发布链路）。确需离线跳过时，显式设置 `CODEPAPR_AUDIT_SKIP_ON_NETWORK_FAILURE=1`。
+`npm run verify:ci` 依次执行 `lint`、`audit`、`build`、`test:workflows` 和 `test`。`npm run verify` 追加 `check:tauri`。`npm run verify:full` 接着运行 `test:rust`、`smoke:runtime`、两组 Playwright 测试和 `smoke:desktop-diagnostics`。
+
+`npm run audit` 在注册表不可达时默认失败。离线环境可显式设置 `CODEPAPR_AUDIT_SKIP_ON_NETWORK_FAILURE=1` 跳过此类网络错误，并在验收记录中注明审计未完成。
 
 ### 5.2 推荐回归顺序
 
-提交前推荐顺序：
-
-1. npm run build
-2. npm run test
-3. npm run test:e2e:ui
-4. npm run verify
-
-首次运行 UI E2E 前需要安装浏览器依赖：
+首次安装 Chromium 后，可以直接执行完整回归。`verify:full` 已含构建步骤。
 
 ```bash
 npm run test:e2e:ui:install
+npm run verify:full
 ```
 
-如果你改到了 RPC 路由（`crates/codepapr-server/src/handler.rs`）、领域库或桌面端的 RPC 代理，先补：
+两套 Playwright 配置各自启动服务，均不复用已有进程。端口冲突时，可在对应命令的环境中设置 `CODEPAPR_E2E_PORT`，取值为 1 到 65535 的整数。平时的 `npm run dev` 和 Tauri 调试页面使用独立的 24121 端口。
 
-```bash
-cargo check --workspace
-cargo test -p codepapr-core
+**Windows 原生验收单独运行。** 如果刚运行过 `verify:full` 且产物仍是最新的，可以省略下面的构建步骤。
+
+```powershell
+npm run build
+npm run smoke:desktop-native
 ```
 
-如果你改到了桌面端原生桥接、后台命令、浏览器交互、预览会话或工具选择，再补跑一次：
+测试在隔离目录中启动七次隐藏的 WebView2。每次都使用独立的桌面进程，共用同一份临时项目。模型请求只访问本机模拟服务。
+
+| 启动 | 验证内容 |
+| --- | --- |
+| 1 | 首次引导、中文文件读写、宿主重启、文件通知和应用更新 |
+| 2 | 从输入框发起对话，调用工具，检查回复与回退点 |
+| 3 | 模拟另一个进程占用文件，检查恢复中断后对话保持原样、已完成的删除有备份 |
+| 4 | 解锁后重新打开应用，预览并恢复操作前的文件，核对恢复记录已消费 |
+| 5 | 重新打开会话，修改文件，预览并执行文件和对话重置 |
+| 6 | 输入 `/undo`，核对恢复的对话和磁盘内容 |
+| 7 | 检查撤销记录已消费，归档、恢复、再次归档，然后分别取消和确认永久删除。核对会话、回退点和兼容副本 |
+
+### 5.3 定位失败的环节
+
+- 检查 CLI 与宿主的连接时，先编译 `codepapr-server`，再执行 `cargo run -p codepapr-cli -- doctor` 和 `cargo run -p codepapr-cli -- ping`。前者可在连接失败时输出环境信息。运行时烟测读取 `CARGO_TARGET_DIR` 和 `CARGO_BUILD_TARGET`。如果只在 Cargo 配置文件里指定了目标路径，可设置 `CODEPAPR_CLI_BIN` 和 `CODEPAPR_SERVER_BIN` 指向实际的可执行文件。
+- 验证模型能否正确调用工具时，`npm run smoke:agent-tools` 会执行文件搜索、远程下载、网页交互、持续 shell 会话，以及项目诊断和带绝对路径行号的文件读取。请单独运行并记录结果。
+- 检查**语言服务**时，运行 `npm run smoke:lsp-preview` 创建 TypeScript、C#、Rust、Java、Python、C++ 示例项目，验证悬停、定义跳转和 `documentSymbol`。C++ 用例需要真实的 `clangd`。离线验证前需备好工具并设置 `CODEPAPR_DISABLE_MANAGED_LSP_DOWNLOAD=1`。
+
+### 5.4 桌面端 LSP 检查
+
+代码预览通过 `lsp/*` RPC 访问由宿主 `codepapr-core::lsp` 管理的语言服务。同一工作区中，同一语言族可复用服务进程。更改依赖或 LSP 桥接后运行以下命令。
 
 ```bash
-npm run smoke:agent-tools
-```
-
-如果你改到了桌面工作台里的项目诊断、文件树、代码预览，或者“项目诊断正常、本地编辑器标记降级”这条判定链，再补跑一次：
-
-```bash
-CODEPAPR_EXTERNAL_WORKSPACE=/absolute/path/to/workspace npm run smoke:desktop-diagnostics
-```
-
-如果你改到了代码预览里的 LSP hover、definition、后台预热，或者补了新的语言 server / 缺失安装提示，再补跑一次：
-
-```bash
-npm run smoke:lsp-preview
-```
-
-这条 smoke 会生成 TypeScript、C#、Rust、Java、Python、C++ 小工程，并验证 LSP 的 hover、definition、`documentSymbol`。C++ 测试要求真实的 `clangd`，并核对定义所在的文件和行列。官方桌面发布包随安装包提供默认语言资产。完全离线验证时请先备好所需工具，再设置 `CODEPAPR_DISABLE_MANAGED_LSP_DOWNLOAD=1`。
-
-### 5.3 各验证项说明
-
-#### workspace tests
-
-```bash
-npm run test
-```
-
-这条链路覆盖 core、api、ui 等主路径的 vitest 测试，是最常用的本地回归入口。注意它不覆盖 Rust 侧，Rust 走 `cargo test`。
-
-#### 完整验证
-
-```bash
-npm run verify
-```
-
-这是当前仓库默认的本地发布前验证入口（`verify:ci` 再加 `check:tauri`）。
-
-#### Agent 工具烟测
-
-```bash
-npm run smoke:agent-tools
-```
-
-这条链路更接近真实使用场景，但依赖：
-
-- 真实模型配置
-- 浏览器环境
-- 当前机器的桌面端运行条件
-
-当前 smoke:agent-tools 默认覆盖 5 类强制场景：文件搜索、远程下载、页面交互、持续 shell 会话，以及“必须调用 diagnostics + 使用带绝对路径锚点的 read”。
-
-因此它更像本地运维级回归，不是最基础的 CI 门禁。
-
-#### 宿主连通性自检
-
-```bash
-cargo run -p codepapr-cli -- doctor
-cargo run -p codepapr-cli -- ping
-cargo run -p codepapr-cli -- --server 127.0.0.1:9090 server info
-```
-
-`doctor` 即使连不上宿主也会输出环境报告，适合排查“桌面端起不来到底是前端还是宿主的问题”。
-
-#### 桌面端 LSP 检查
-
-代码预览现在会按语言族启动对应的 stdio LSP server，并在同一工作区内按 family 复用 server。LSP 进程由**宿主侧** `codepapr-core::lsp` 管理，桌面端只通过 `lsp/*` RPC 驱动。默认随 `npm install` 安装的语言族包括：
-
-- TypeScript / TSX / JavaScript / JSX
-- HTML / CSS / SCSS / LESS
-- JSON / JSONC
-- YAML
-- Python
-
-此外，TypeScript / JavaScript、HTML / CSS / JSON、YAML、Python、ShellScript 这组 Node 系语言会优先使用安装包内置的 Node.js runtime 和内置语言服务器，其次才回退到本机 `node` 或托管缓存；C# 会按优先级依次尝试系统 `csharp-ls`（dotnet tool）、应用内置的 `CodePapr.CSharp.Analyzer`（Roslyn sidecar）、`omnisharp -lsp`，均支持跨文件与跨 `ProjectReference` 解析；Java / C/C++ 会先查找应用打包资源，再尝试托管下载 `jdtls` / `clangd`，然后才退回到本机 PATH 里的同名 server，最后落到应用内建 fallback。Rust 会优先使用安装包内置的 `rust-analyzer`，缺失时才回退到 rustup 或系统 PATH。Go 仍优先依赖本机 `gopls`。Swift 在 macOS 上走 Xcode toolchain 的 `sourcekit-lsp`。SQL 和 Markdown 分别走内置的 `sqls` 和 `marksman`。依赖变更或 LSP 桥接改动后，至少确认：
-
-```bash
+npm run build
 npm run check:tauri
-node ./scripts/run-module-bin.mjs typescript/bin/tsc -p packages/@codepapr/ui/tsconfig.json --noEmit
 ```
 
-运行桌面端时至少打开一个 `.ts`/`.tsx`/`.js`/`.jsx`/`.html`/`.css`/`.json`/`.yaml`/`.py` 文件，预览应先尽快显示文件内容；随后只有当前打开文件才会在后台异步懒加载 LSP、符号和 diagnostics，工作区启动本身不应批量触发 `lsp/openDocument`、lint、typecheck 或项目诊断。再分别打开 `.cs`、`.rs`、`.java`、`.c` 或 `.cpp`、`.sh` 文件确认：`.cs` 会按优先级依次尝试系统 `csharp-ls`、内置 Roslyn sidecar 和 `omnisharp`，并能跨文件 / 跨项目跳转；`.rs` 会优先接到内置或缓存的 `rust-analyzer`；`.java` / `.c` / `.cpp` 会优先查找打包资源，再回退到托管缓存。代码区不再常驻显示行数、LSP 成功态、静态检查或项目诊断；没有问题就不提示，只有 LSP 不可用、托管安装失败、安装进行中或检测到问题才会显示提示。若上层 server 不可用，CodePapr 会继续回退到内建符号能力；对没有内建 fallback 的语言，预览会明确提示缺哪个 server。
+打开工作区时，预热只向 `lsp/batchSymbols` 提交完整样本，避免批量触发 `lsp/openDocument`、lint、类型检查或项目诊断。打开单个文件时，预览应先展示内容，再异步加载符号和诊断。
 
-## 6. 日常开发运维
+临时查询走 `lsp/requestDocument`，传入 `workspacePath`、`document`（含 `path`、`languageId`、`content`）、`method` 和 `params`。`lsp/workspaceDiagnostics` 传同样的工作区和文档即可查询文件，省略文档时只汇总当前连接在该项目中已打开的编辑器文档。
+
+回归时可在编辑器中保留未保存内容，同时触发项目图查询和跨文件重命名。确认查询结束后编辑器内容仍可用，版本冲突时没有文件被写入。再模拟语言服务不响应，确认取消写后诊断时已写入的文件仍有撤销记录。按涉及的语言核对以下服务。
+
+| 语言 | 检查内容 |
+| --- | --- |
+| TypeScript / JavaScript、HTML / CSS、JSON、YAML、Python、Shell | 打包的 Node.js 和语言服务是否可用，缺少资源时检查本机 Node.js 与托管缓存 |
+| C# | 检查 `csharp-ls`、Roslyn 分析器或 `omnisharp`，验证跨文件和跨 `ProjectReference` 跳转 |
+| Java、C/C++、Rust | 检查 `jdtls`、`clangd`、`rust-analyzer` 的打包资源和托管缓存 |
+| Go、SQL、Markdown | 检查 `gopls`、`sqls` 和 `marksman` |
+| Swift | 检查 macOS 的 Xcode 工具链是否提供 `sourcekit-lsp` |
+
+语言服务不可用时，检查内建符号功能是否接手，或预览是否提示缺少哪个服务。
+
+## 6. 日常开发
 
 ### 6.1 桌面端调试
 
-```bash
-npm run debug
-```
+`npm run debug` 启动 Tauri 开发模式。桌面启动脚本先准备 debug 宿主，再由 `beforeDevCommand` 构建 Agent sidecar、启动 Vite。`npm run release:dev` 使用优化过的 Rust 代码和同一套开发页面。VS Code 工作区也提供 `CodePapr: Debug`、`CodePapr: Release` 和 `CodePapr: Publish` 任务。
 
-从当前版本开始，`debug / release / publish` 都会先走统一的桌面前置检查脚本：
+[桌面工作流](../scripts/run-desktop-workflow.mjs)会检查关键 npm 依赖。版本与锁文件不一致或依赖缺失时，脚本会运行 `npm install`。脚本优先沿用可用的 Rust 工具链。未固定工具链时，它可通过 rustup 为当前工作流选择或安装 stable。显式指定的工具链不可用时，请检查 `RUSTUP_TOOLCHAIN`、项目工具链文件、`CARGO_HOME` 和 `PATH`。
 
-- 缺少 workspace `node_modules` 时会自动执行 `npm install`
-- 缺少或损坏 Rust toolchain（`cargo/rustc` 不可用）时会自动尝试修复或安装
-- release / publish 额外会检查 `.NET SDK`，缺失时自动安装
+优化运行和打包还会检查 .NET SDK。在 Windows 和 macOS 上，工作流可尝试安装缺失的工具链。首次准备可能需要访问 Rust、.NET 和语言工具下载源。
 
-`packages/@codepapr/ui/scripts/tauri-cli.mjs` 会在 `dev` 和 `build` 两条路径上都先调用 `prepareHostServerBinary()`，所以开发态也能拿到最新编译的 `codepapr-server`——改了 `crates/codepapr-*` 之后重启 `npm run debug` 即可生效，不需要手工 `cargo build`。
+### 6.2 修改源码后如何刷新
 
-如果自动安装失败，通常是网络或代理导致无法访问官方源（例如 `static.rust-lang.org` 或 `dot.net`），排除网络后重新执行同一命令即可继续。
+| 改动 | 操作 |
+| --- | --- |
+| 共享 TypeScript 包、浏览器 UI | Vite 开发服务器和 Vitest 直接读取源码。生产构建或依赖 `dist` 的调用方需要重新构建 |
+| Agent 运行时 | 执行 `npm run build:sidecar -w @codepapr/ui` 并重启运行时，或重新运行 `npm run debug` |
+| Rust 核心库或宿主 | 重启 `npm run debug`，让桌面端重新编译、暂存并启动宿主。手动启动的外部宿主也需单独重启 |
+| 生产页面或原生烟测 | 重新运行 `npm run build` 后再测试 |
 
-VS Code 工作区提供三种同名任务和调试配置：`CodePapr: Debug`、`CodePapr: Release`、`CodePapr: Publish`。
+### 6.3 本机优化运行
 
-如果需要以 release profile 编译并直接运行优化过的桌面端（不打包安装包）：
+`npm run release` 通过 Tauri 的 `beforeBuildCommand` 运行 UI 构建。它包含共享包、类型检查、Agent 和前端构建。Tauri 启动前已按当前 profile 和目标平台准备宿主，内层脚本会核对已暂存的文件。若另一个构建替换了它，本次构建会停止。
 
-```bash
-npm run release
-```
+Windows 本机运行使用 `--no-bundle`，macOS 使用 `--bundles app`。脚本从 Cargo 报告的输出位置启动刚构建的程序，支持自定义 `CARGO_TARGET_DIR`。本机运行不会向 `Release/` 复制文件。跨目标构建请使用打包命令，在目标平台运行。
 
-`release` 会先执行根 workspace 的 `npm run build`，然后构建并启动当前平台的优化桌面程序，因此在你改了很多共享包、前端或 Rust 代码之后，能确保最新代码已经被重新编译，同时保留应用图标等 bundle 资源。Roslyn release sidecar 的最终产物会生成到 `packages/@codepapr/ui/generated/lsp-tools`，dotnet 中间产物会写到 `packages/@codepapr/ui/src-tauri/target/csharp-analyzer-dotnet`。这些生成产物和 dotnet `bin/obj` 目录不应提交到 Git；发布或 smoke 流程会按需重新生成。
-
-### 6.2 修改源码后的构建原则
-
-这个仓库的一个重要约束是：不少 package 在测试和引用时会通过各自的 dist 入口参与执行。
-
-这意味着：
-
-- 改了源码，不一定立刻反映在所有下游验证里
-- 当结果看起来像“没生效”时，先怀疑 build 没补，而不是先怀疑运行时异常
-
-对 Rust 侧同理：改了 `crates/codepapr-core` 或 `crates/codepapr-server` 之后，运行中的桌面端不会热更新宿主；必须重启（或重新 `npm run debug`）让新的 `codepapr-server` 被 stage 和拉起。
-
-推荐做法：
-
-- 改动后先跑 build
-- 再跑受影响测试
-- 再跑更大范围验证
-
-### 6.3 工作区运行方式
-
-CLI / 烟测工具启动：
-
-```bash
-npm run smoke:agent-tools
-cargo run -p codepapr-cli -- chat
-```
-
-桌面端常用启动：
-
-```bash
-npm run debug
-```
-
-Release 原生版本直接启动：
-
-```bash
-npm run release
-```
-
-桌面端发布主入口：
-
-```bash
-npm run publish
-```
-
-桌面端发布脚本：
-
-- macOS: `./publish-codepapr.command`
-- Windows: `publish-codepapr.cmd`
+Roslyn 成品位于 `packages/@codepapr/ui/generated/lsp-tools`，.NET 中间文件位于 `packages/@codepapr/ui/src-tauri/target/csharp-analyzer-dotnet`。请勿提交这些生成文件及 `bin/obj` 目录。
 
 ## 7. 发布运维
 
 ### 7.1 发布前检查
 
-```bash
-npm run release:prep
-```
+`npm run release:prep` 依次执行 `npm run verify` 和[发布准备检查](../scripts/release-readiness.mjs)，核对包版本、必需脚本和关键文件。
 
-这一步会执行：
+### 7.2 npm 包预检
 
-- npm run verify
-- node scripts/release-readiness.mjs
+`npm run publish:dry-run` 先执行 `release:prep`，随后只对公开的工作区包执行 `npm pack --dry-run --json`。当前六个包均为 private，打包列表可以为空。验证桌面安装包请使用下一节的命令。
 
-### 7.2 发布 dry-run
-
-```bash
-npm run publish:dry-run
-```
-
-这一步会先执行 `release:prep`，再对所有非 private workspace 包逐个运行 `npm pack --dry-run --json`。桌面 UI 包是 private 包，不进入 npm 包发布 dry-run。
-
-### 7.3 构建桌面包
+### 7.3 构建桌面安装包
 
 ```bash
 npm run publish
 ```
 
-也可以直接使用根目录脚本：
+Windows 的 [publish-codepapr.cmd](../publish-codepapr.cmd) 和 macOS 的 [publish-codepapr.command](../publish-codepapr.command) 都调用上述命令，并在成功后打开 `Release/`。`npm run publish` 通过 `release:desktop` 先执行 `verify` 再调用 Tauri。已经完成独立验证时，可用 `npm run build:desktop` 直接构建。
 
-- macOS: `./publish-codepapr.command`
-- Windows: `publish-codepapr.cmd`
+- 默认生成 Windows `.msi` 或 macOS `.dmg`。安装包包含 `codepapr-host`、`agent-runtime.mjs`、Node.js 和语言工具。显式选择 `--bundles app` 时可以输出完整的 `.app`。单独复制桌面可执行文件会缺少相邻的宿主和资源。
+- 脚本只向 `Release/` 同步本次新生成的安装包，替换同名产物，保留其他版本和无关文件。替换失败时尝试回滚。手动使用 `--no-bundle` 时，输出留在 Cargo 目录。
+- 在 **macOS** 上，默认本机打包流程先生成应用，再在临时目录创建 DMG。Finder 设置 660 × 400 的窗口布局，左边是 CodePapr，右边是 Applications。Finder 不可用或超过 25 秒时采用预存布局。脚本只读挂载成品，检查应用、快捷方式、`.DS_Store` 和图标。显式使用 Tauri 原生 DMG 构建时，脚本只暂存与本次构建同名的冲突镜像，失败时尝试恢复。
+- **Windows MSI** 包含语言工具。默认安装流程在缺少 WebView2 时下载运行时。离线安装可通过 Tauri 的 `--config` 指定 [Windows 离线配置](../packages/@codepapr/ui/src-tauri/tauri.windows-offline.conf.json)，将 WebView2 安装程序纳入安装包。构建机仍需准备相应资源。
 
-`tauri.conf.json` 里 `codepapr-server` 是 `externalBin`、`agent-runtime.mjs` 是 `resources`，两者都会被打进安装包，所以最终用户不需要装 Rust 或 Node 也能跑起完整的宿主链路。
+`npm run audit` 检查工作区和 `packages/@codepapr/ui/lsp-node` 的锁文件。安装包使用后者安装 Node 语言工具，并附带 Node.js 22.24.0。单独执行 `npm run prebuild:lsp -w @codepapr/ui` 时需用系统的 `tar` 解压经过校验的归档。
 
-桌面端打包现在会在 `tauri build` 前自动清理 `target/*/bundle/macos` 与 `target/*/bundle/dmg` 中残留的 `.dmg` / `rw.*.dmg` 临时产物，避免上一次失败或中断后，下一次 macOS DMG 构建继续被旧产物污染。构建成功后，最终运行文件和安装包会从 Tauri 默认 target 目录同步到仓库根目录 `Release/`，作为统一对外输出目录。
+### 7.4 发布前人工验收
 
-macOS 的 `npm run publish` 和 `npm run build:desktop` 先构建应用，再让 Finder 设置 660 × 400 的安装窗口。CodePapr 位于左边，Applications 快捷方式位于右边。Finder 无法响应或超过 25 秒时，打包脚本会写入预先保存的同款布局。磁盘使用系统默认卷图标，应用保留 CodePapr 图标。
+检查文档链接和版本号，在目标系统安装本次产物，确认首次启动、模型配置与会话恢复。记录 `verify:full`、平台专用烟测以及需要外部服务的测试结果，标明未运行的项目。
 
-发布前脚本会只读挂载成品 DMG，检查根目录仅含 `CodePapr.app`、指向 `/Applications` 的快捷方式和 Finder 布局文件 `.DS_Store`，并比对应用图标与原始 `icon.icns`。检查失败会中止发布。
+## 8. 持续集成
 
-`npm run audit` 会检查工作区和 `packages/@codepapr/ui/lsp-node` 的锁文件。桌面安装包从该锁文件安装 Node 语言工具，并附带 Node.js 22.24.0 LTS。单独运行 `npm run prebuild:lsp --workspace=@codepapr/ui` 时使用系统的 `tar` 解压经校验的归档。
-
-Windows MSI 随包提供语言工具，仅在缺少 WebView2 时下载运行时。完全离线打包可通过 `--config` 加载 [Windows 离线配置](../packages/@codepapr/ui/src-tauri/tauri.windows-offline.conf.json)。相同版本的已展开语言工具可跨升级复用。
-
-### 7.4 发布前人工检查建议
-
-建议在正式发布前再次确认：
-
-- README 与 docs 没有残留旧链接
-- release-readiness 通过
-- verify 通过
-- 如果改到了桌面端工具链，smoke:agent-tools 也已通过或已明确说明未跑原因
-
-## 8. CI / CD
-
-当前仓库没有配置自动化 CI 工作流，所有验证都在本地手动执行：
-
-- `npm run verify`（= `verify:ci` + `check:tauri`）是本地最完整的验证，覆盖 lint、audit、build、test 与 Tauri crate 检查。
-- `cargo check --workspace` / `cargo test -p codepapr-core` 覆盖 Rust 四个 crate。
-- `scripts/release-readiness.mjs` 是发布前文档与关键资源完整性的最后一道静态门禁，由 `npm run release:prep` 调用。
-
-如果后续需要接入 CI，建议至少覆盖：PR 门禁（lint + build + test + cargo check）、定期依赖安全扫描（audit / cargo audit）、以及打 tag 时的发布前校验。
+仓库内的 `verify:ci` 是可在本地执行的 npm 脚本。需要覆盖 Rust、真实子进程与浏览器回归时，先安装 Chromium，再运行 `npm run verify:full`。Windows 原生验收和真实模型工具测试分别运行。
 
 ## 9. 运维注意事项
 
-### 9.1 OneDrive 工作区注意事项
+### 9.1 同步目录
 
-这个仓库当前位于 OneDrive 路径下。已知问题是 npm .bin shim 可能被同步层压平为普通文本文件，因此仓库脚本尽量通过 scripts/run-module-bin.mjs 或 UI 内部脚本调用 Node CLI，而不是直接依赖 .bin 软链接。
+OneDrive 等同步工具可能改变 `node_modules/.bin` 中的链接。仓库脚本优先通过 [run-module-bin.mjs](../scripts/run-module-bin.mjs) 调用 Node CLI。
 
-### 9.2 浏览器环境注意事项
+### 9.2 浏览器环境
 
-浏览器交互和截图工具当前依赖本机可检测到的 Chrome 或 Chromium 兼容浏览器。
-如果机器上没有可用浏览器，相关工具链会直接失败。
+Playwright 测试使用 Chromium。实际浏览器交互和截图工具还需要本机可检测到的 Chrome 或 Chromium 兼容浏览器。
 
-### 9.3 真实模型烟测注意事项
+### 9.3 真实模型烟测
 
-smoke:agent-tools 更适合本地回归，不建议把它当作最基础 CI 门禁，因为它依赖真实模型配置和本机环境。
+`npm run smoke:agent-tools` 会访问真实模型及外部资源。常规自动回归可优先运行 `npm run smoke:runtime`。
 
-### 9.4 宿主进程残留
+### 9.4 宿主退出与清理
 
-桌面端正常退出时会依次发 `lsp/stopAll`、`agent/stopAll`、`fs/stopWatcher`、`shell/stopAllBackground`、`mcp/disconnectAll`，然后 kill 并回收它自己拉起的 `codepapr-server`。强杀桌面端（或用 `CODEPAPR_SERVER_URL` 挂外部宿主）时不会走这套清理，可能留下宿主进程和它管理的 LSP / shell 子进程，需要手工确认。
+正常退出时，桌面关闭与自管宿主相连的标准输入管道，最多等待 5 秒后再尝试终止和回收进程。宿主检测到管道关闭后，会清理 Agent、LSP、shell 会话、后台任务、文件监听和 MCP 连接。桌面意外退出也会让管道关闭。通过 `CODEPAPR_SERVER_URL` 连接的外部宿主继续运行，由其启动者负责关闭。
 
-## 10. 常见问题运行手册
+## 10. 常见问题
 
-### 10.1 npm install 后某些脚本仍异常
+### 10.1 依赖或文件被占用
 
-优先排查：
+- 安装后脚本仍异常时，检查 Node.js 版本、工作区依赖和同步目录中的 `.bin` 链接。
+- TypeScript 构建遇到 `EPERM`、`EBUSY` 或 `EACCES` 时会短暂重试。持续失败时先关闭占用 `dist` 的监听进程，检查目录权限。若自动恢复也失败，按错误信息中的 `.tmp-tsc-*-previous` 路径找回旧输出。
+- Windows 提示 `codepapr.exe` 正在使用时，先保存工作并关闭对应实例，或指定另一个绝对路径作为 `CARGO_TARGET_DIR`。
 
-- OneDrive 下的 .bin shim 是否失真
-- 仓库脚本是否仍通过 run-module-bin.mjs 调起 Node CLI
+### 10.2 源码改动没有生效
 
-### 10.2 改完源码后测试像没更新
+按第 6.2 节确认所用入口。生产预览使用 `dist`，Agent 使用已打包的 `agent-runtime.mjs`，运行中的宿主需要重启。
 
-优先排查：
+### 10.3 Rust 检查或桌面启动失败
 
-- 是否已经重新 build 受影响包
-- 下游测试是否走了 dist 入口
-- 改的是 Rust 侧的话，桌面端是否重启过（宿主不热更新）
+检查 `cargo -V`、`rustc -vV` 和工具链选择。新检出时先运行 `npm run build`，再检查 Tauri。优化构建还需确认 `dotnet --version` 输出 SDK 8 或更高版本。
 
-### 10.3 cargo check 或桌面端调试失败
+### 10.4 桌面无法连接宿主
 
-优先排查：
-
-- Rust toolchain 是否安装完整
-- Cargo 是否在 PATH 中
-
-### 10.4 桌面端启动后报“codepapr-server 尚未连接”或定位不到二进制
-
-优先排查：
-
-- 是否跑过 `npm run build`（或至少 `npm run build:host-server --workspace=@codepapr/ui` / `cargo build -p codepapr-server`）
-- `CODEPAPR_SERVER_BIN` 指向的路径是否真实存在
-- 设了 `CODEPAPR_SERVER_URL` 但对应端口上没有宿主在听
-- 15 秒内没拿到端口：看桌面端 stderr 里有没有 `[codepapr-server] listening on ...`，以及临时目录里的 `codepapr-server-<pid>.port`
+检查 `CODEPAPR_SERVER_BIN` 指向的文件，或运行 `npm run build:host-server -w @codepapr/ui -- --debug` 重新暂存调试宿主，再运行 `npm run debug`。使用外部宿主时，请检查监听地址和 `CODEPAPR_AUTH_TOKEN`。自管宿主无法绑定端口时，检查桌面标准错误中 `[codepapr-server] listening on …` 附近的日志。临时端口文件会在发现端口后清理。
 
 ### 10.5 Agent 工具烟测失败
 
-优先排查：
-
-- API key 是否有效
-- 默认模型配置是否可用
-- 浏览器是否可检测
-- 当前失败是否来自环境问题而不是仓库逻辑问题
+先检查模型配置、密钥和浏览器是否可用。再运行 `npm run smoke:runtime`，用本地模拟服务检查宿主、工具和会话链路。

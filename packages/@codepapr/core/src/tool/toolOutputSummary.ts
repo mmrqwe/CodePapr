@@ -28,6 +28,9 @@
 
 import type { IMessage } from '@codepapr/types';
 import { sortedStringify } from '@codepapr/common';
+import { describeOutput, previewSlice, truncatePreview, withOutputNotice } from './toolOutputPreview';
+
+export { headTailPreview } from './toolOutputPreview';
 
 export type ToolContextMode = 'full' | 'summary' | 'auto';
 
@@ -83,11 +86,6 @@ export function resolveToolContextMode(
   return config.overrides[toolName] ?? config.defaultMode;
 }
 
-function truncatePreview(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  return text.slice(0, maxChars) + '…';
-}
-
 function str(value: unknown): string {
   if (typeof value === 'string') return value;
   if (value === null || value === undefined) return '';
@@ -104,27 +102,6 @@ function pathArg(args: Record<string, unknown>): string {
   return arg(args, 'relativePath') || arg(args, 'path') || arg(args, 'filePath');
 }
 
-/**
- * 头+尾预览：前 maxLines 行 + 后 maxLines 行（各钳制 headChars/tailChars）。
- * 输出行数 ≤ 2*maxLines 时不分头尾，单块展示全文。
- */
-export function headTailPreview(
-  text: string,
-  opts?: { maxLines?: number; headChars?: number; tailChars?: number }
-): string {
-  const maxLines = opts?.maxLines ?? 3;
-  const headChars = opts?.headChars ?? 150;
-  const tailChars = opts?.tailChars ?? 150;
-  const lines = text.split('\n');
-  if (lines.length <= maxLines * 2) {
-    const body = truncatePreview(lines.join('\n'), headChars + tailChars);
-    return body ? `全文 ${lines.length} 行:\n${body}` : '';
-  }
-  const head = truncatePreview(lines.slice(0, maxLines).join('\n'), headChars);
-  const tail = truncatePreview(lines.slice(-maxLines).join('\n'), tailChars);
-  return [`前 ${maxLines} 行:\n${head}`, `后 ${maxLines} 行:\n${tail}`].join('\n');
-}
-
 function readRangeSuffix(args: Record<string, unknown>): string {
   const symbol = arg(args, 'symbol');
   if (symbol) return ` (symbol: ${truncatePreview(symbol, 40)})`;
@@ -137,27 +114,51 @@ function readRangeSuffix(args: Record<string, unknown>): string {
   return '';
 }
 
+function asObject(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? value as Record<string, unknown> : {};
+}
+
 function summarizeBash(args: Record<string, unknown>, result: unknown, success: boolean): string {
   const cmd = truncatePreview(arg(args, 'command'), 120);
-  const status = success ? '✓' : '✗';
+  const data = asObject(result);
+  if (typeof data.stdout === 'string' || typeof data.stderr === 'string') {
+    const failed = !success || data.timedOut === true || data.status === null ||
+      (typeof data.status === 'number' && data.status !== 0);
+    const status = data.timedOut === true ? '超时' : typeof data.status === 'number'
+      ? `退出码 ${data.status}` : data.status === null ? '未返回退出码' : '';
+    const stdout = arg(data, 'stdout');
+    const stderr = arg(data, 'stderr');
+    const limit = stdout && stderr ? 60 : 120;
+    const channels = [`[bash] ${failed ? '✗' : '✓'}`, status, cmd].filter(Boolean).join(' | ');
+    const lines = [channels];
+    for (const [name, text] of [['stdout', stdout], ['stderr', stderr]] as const) {
+      if (!text) continue;
+      const detail = describeOutput(text, { headChars: limit, tailChars: limit });
+      lines.push(`${name} ${detail.lines} 行 / ${text.length} 字符`, detail.preview);
+    }
+    return lines.join('\n');
+  }
   const output = str(result);
-  const lines = output.split('\n');
+  const detail = describeOutput(output);
   return [
-    `[bash] ${status} | ${cmd}`,
-    `输出 ${output.length.toLocaleString()} 字符 / ${lines.length} 行`,
-    headTailPreview(output),
+    `[bash] ${success ? '✓' : '✗'} | ${cmd}`,
+    `输出 ${output.length.toLocaleString()} 字符 / ${detail.lines} 行`,
+    detail.preview,
   ].filter(Boolean).join('\n');
 }
 
 function summarizeRead(args: Record<string, unknown>, result: unknown, success: boolean): string {
-  const path = pathArg(args);
-  const status = success ? '✓' : '✗';
-  const output = str(result);
-  const lines = output.split('\n');
+  const data = asObject(result);
+  const output = typeof data.content === 'string' ? data.content : str(result);
+  const detail = describeOutput(output);
+  const partial = data.truncatedByRange || data.truncatedByBytes;
+  const range = partial && typeof data.startLine === 'number' && typeof data.endLine === 'number'
+    ? ` L${data.startLine}-${data.endLine}` : '';
+  const total = partial && typeof data.totalLines === 'number' ? ` / 共 ${data.totalLines} 行` : '';
   return [
-    `[read] ${status} | ${path}${readRangeSuffix(args)}`,
-    `${lines.length} 行 / ${output.length.toLocaleString()} 字符`,
-    headTailPreview(output),
+    `[read] ${success ? '✓' : '✗'} | ${pathArg(args) || arg(data, 'path')}${readRangeSuffix(args)}`,
+    `${detail.lines} 行 / ${output.length.toLocaleString()} 字符${partial ? '（已截断' + range + total + '）' : ''}`,
+    detail.preview,
   ].filter(Boolean).join('\n');
 }
 
@@ -194,31 +195,45 @@ function summarizePatch(args: Record<string, unknown>, result: unknown, success:
   return `[patch] ${status} | ${files.size} 个文件 / ${patches.length} 块 | -${oldChars}/+${newChars} 字符`;
 }
 
-function summarizeGrep(args: Record<string, unknown>, result: unknown, success: boolean): string {
+function summarizeSearch(
+  tool: 'grep' | 'glob', args: Record<string, unknown>, result: unknown, success: boolean,
+): string {
+  const data = asObject(result);
   const query = arg(args, 'query') || arg(args, 'pattern');
-  const semantic = args.semantic === true ? ' (语义)' : '';
-  const status = success ? '✓' : '✗';
-  const output = str(result);
-  const lines = output.split('\n').filter(Boolean);
-  const preview = lines.slice(0, 5).join('\n');
-  return [
-    `[grep] ${status} | ${query}${semantic}`,
-    `${lines.length} 条匹配`,
-    preview ? truncatePreview(preview, 300) : '',
-  ].filter(Boolean).join('\n');
-}
-
-function summarizeGlob(args: Record<string, unknown>, result: unknown, success: boolean): string {
-  const query = arg(args, 'query') || arg(args, 'pattern');
-  const status = success ? '✓' : '✗';
-  const output = str(result);
-  const lines = output.split('\n').filter(Boolean);
-  const preview = lines.slice(0, 5).join('\n');
-  return [
-    `[glob] ${status} | ${query}`,
-    `${lines.length} 个文件`,
-    preview ? truncatePreview(preview, 300) : '',
-  ].filter(Boolean).join('\n');
+  const semantic = tool === 'grep' && args.semantic === true ? ' (语义)' : '';
+  const header = `[${tool}] ${success ? '✓' : '✗'} | ${query}${semantic}`;
+  const flags = [
+    data.truncated && '已截断',
+    (data.degraded || data.regexDegraded) && '已降级',
+    typeof data.skippedFiles === 'number' && data.skippedFiles > 0 && `跳过 ${data.skippedFiles} 个文件`,
+  ].filter(Boolean);
+  const matches = data.matches ?? data.symbols;
+  let count: number;
+  let directories = 0;
+  let preview: string;
+  if (Array.isArray(matches)) {
+    count = matches.length;
+    if (tool === 'glob') {
+      for (const entry of matches) if (entry?.isDir === true) directories++;
+    }
+    preview = matches.slice(0, 5).map(entry => {
+      if (typeof entry === 'string') return entry;
+      const item = asObject(entry);
+      const path = arg(item, 'path') || arg(item, 'relativePath');
+      if (tool === 'glob') return path + (item.isDir ? '/' : '');
+      const line = typeof item.line === 'number' ? ':' + item.line : '';
+      return `${path}${line} ${arg(item, 'preview') || arg(item, 'name')}`.trim();
+    }).join('\n');
+  } else if (success && typeof result === 'string') {
+    const lines = result.split('\n').filter(Boolean);
+    count = lines.length;
+    preview = lines.slice(0, 5).join('\n');
+  } else {
+    return [header, truncatePreview(arg(data, 'error') || str(result), 300)].join('\n');
+  }
+  const stats = tool === 'grep' ? `${count} 条匹配`
+    : `${count - directories} 个文件` + (directories ? ` / ${directories} 个目录` : '');
+  return [header, [stats, ...flags].join(' | '), truncatePreview(preview, 300)].filter(Boolean).join('\n');
 }
 
 function summarizeBrowser(args: Record<string, unknown>, result: unknown, success: boolean): string {
@@ -246,7 +261,7 @@ function summarizeWebfetch(args: Record<string, unknown>, result: unknown, succe
   const n = Math.floor((available - 2) / 3);
   const middle = Math.floor((text.length - n) / 2);
   const preview = text.length <= available ? text :
-    [text.slice(0, n), text.slice(middle, middle + n), text.slice(-n)].join('…');
+    [previewSlice(text, 0, n), previewSlice(text, middle, middle + n), previewSlice(text, text.length - n)].join('…');
   return header + '\n' + preview;
 }
 
@@ -273,22 +288,21 @@ function summarizeTask(args: Record<string, unknown>, result: unknown, success: 
   const record = result && typeof result === 'object' ? (result as Record<string, unknown>) : null;
   const content = record && typeof record.content === 'string' ? record.content : str(result);
   const stepCount = record && Array.isArray(record.steps) ? (record.steps as unknown[]).length : undefined;
-  const lines = content.split('\n');
+  const detail = describeOutput(content);
   return [
     `[task] ${status} | ${agentName}${stepCount !== undefined ? ` | ${stepCount} 步` : ''}`,
-    `${lines.length} 行 / ${content.length.toLocaleString()} 字符`,
-    headTailPreview(content),
+    `${detail.lines} 行 / ${content.length.toLocaleString()} 字符`,
+    detail.preview,
   ].filter(Boolean).join('\n');
 }
 
-function summarizeGeneric(toolName: string, args: Record<string, unknown>, result: unknown, success: boolean): string {
+function summarizeGeneric(toolName: string, args: Record<string, unknown>, outputChars: number, success: boolean): string {
   const status = success ? '✓' : '✗';
-  const output = str(result);
   const argKeys = Object.keys(args).slice(0, 3);
   const argSummary = argKeys.map((k) => `${k}=${truncatePreview(str(args[k]), 60)}`).join(', ');
   return [
     `[${toolName}] ${status}${argSummary ? ` | ${argSummary}` : ''}`,
-    `输出 ${output.length.toLocaleString()} 字符`,
+    `输出 ${outputChars.toLocaleString()} 字符`,
   ].join('\n');
 }
 
@@ -301,25 +315,31 @@ const SUMMARIZERS: Record<
   write: summarizeWrite,
   edit: summarizeEdit,
   patch: summarizePatch,
-  grep: summarizeGrep,
-  glob: summarizeGlob,
+  grep: (args, result, success) => summarizeSearch('grep', args, result, success),
+  glob: (args, result, success) => summarizeSearch('glob', args, result, success),
   browser: summarizeBrowser,
   webfetch: summarizeWebfetch,
   git: summarizeGit,
   task: summarizeTask,
 };
 
+function summaryLimit(value: number) {
+  return Number.isFinite(value) ? Math.max(1, Math.floor(value)) : DEFAULT_SUMMARY_MAX_CHARS;
+}
+
 export function summarizeToolOutput(
   toolName: string,
   args: Record<string, unknown>,
   result: unknown,
   success: boolean,
-  maxChars: number
+  maxChars: number,
+  originalChars?: number,
 ): string {
+  maxChars = summaryLimit(maxChars);
   const summarizer = SUMMARIZERS[toolName];
   const raw = summarizer
     ? summarizer(args, result, success, maxChars)
-    : summarizeGeneric(toolName, args, result, success);
+    : summarizeGeneric(toolName, args, originalChars ?? str(result).length, success);
   return truncatePreview(raw, maxChars);
 }
 
@@ -349,13 +369,11 @@ export function prepareHistorySummary(
     mode === 'summary' || input.originalChars > config.autoThresholdChars;
   if (!shouldSummarize) return undefined;
 
-  const lines = [
-    summarizeToolOutput(input.toolName, input.args, input.result, input.success, config.summaryMaxChars),
-  ];
-  if (input.spilledPath) {
-    lines.push(`完整输出: ${input.spilledPath}（可用 read 回读）`);
-  }
-  return lines.join('\n');
+  const limit = summaryLimit(config.summaryMaxChars);
+  const body = summarizeToolOutput(input.toolName, input.args, input.result, input.success, limit, input.originalChars);
+  return input.spilledPath
+    ? withOutputNotice(body, `完整输出: ${input.spilledPath}（可用 read 回读）`, limit, input.spilledPath)
+    : body;
 }
 
 // 从持久化的卡片识别网页，旧版只含 URL 和字数的摘要也适用。
@@ -393,15 +411,16 @@ export function recentWebPages<T>(items: readonly T[], info: (item: T) => Return
  * 只修改返回的副本，不修改入参数组。
  */
 export function applyHistoryToolSummaries(messages: IMessage[]): IMessage[] {
-  let latestBatch: Set<string> | null = null;
+  // Gateways can restart generated IDs at tool-call-0 in every reply.
+  // Keep the same positional batch boundary as measureLogWireFootprint.
+  let latestBatchStart = messages.length;
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]!;
     if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
-      latestBatch = new Set(msg.toolCalls.map((tc) => tc.id));
+      latestBatchStart = i + 1;
       break;
     }
   }
-  const protectedIds = latestBatch ?? new Set<string>();
 
   let changed = false;
   const pages = recentWebPages(messages, webPageInfo);
@@ -409,7 +428,7 @@ export function applyHistoryToolSummaries(messages: IMessage[]): IMessage[] {
     if (msg.role !== 'tool' || !msg.toolResult) return msg;
     const summary = msg.metadata?.[TOOL_SUMMARY_METADATA_KEY];
     if (typeof summary !== 'string') return msg;
-    if (protectedIds.has(msg.toolResult.toolCallId) || pages.has(index)) return msg;
+    if (index >= latestBatchStart || pages.has(index)) return msg;
     changed = true;
     return {
       ...msg,

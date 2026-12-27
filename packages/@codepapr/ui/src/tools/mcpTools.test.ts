@@ -1,9 +1,11 @@
 import { ToolRegistry } from '@codepapr/core';
 import type { IToolDefinition } from '@codepapr/types';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useMcpConfirmStore, cancelPendingMcpConfirms } from '../store/mcpConfirmStore';
 import {
   clearMcpToolDefinitionCache,
   disposeMcpConfirmListener,
+  disconnectMcpServer,
   initMcpConfirmListener,
   loadMcpToolDefinitions,
   registerMcpTools,
@@ -103,26 +105,39 @@ describe('initMcpConfirmListener', () => {
   afterEach(() => {
     disposeMcpConfirmListener();
     setMcpConfirmHandler(null);
+    cancelPendingMcpConfirms();
+    vi.useRealTimers();
   });
 
-  it('registers a single listener for mcp-confirm-request events', async () => {
+  it('registers one listener per event including host cancellations', async () => {
     listenMock.mockImplementation(async () => () => undefined);
     await initMcpConfirmListener();
     await initMcpConfirmListener();
 
-    expect(listenMock).toHaveBeenCalledTimes(1);
-    expect(listenMock.mock.calls[0][0]).toBe('mcp-confirm-request');
+    expect(listenMock.mock.calls.map(([name]) => name)).toEqual(['mcp-confirm-cancel', 'mcp-confirm-request']);
+  });
+
+  it('removes a listener whose registration finishes after disposal', async () => {
+    const unlisten = vi.fn();
+    const cancel = vi.fn();
+    listenMock.mockResolvedValueOnce(cancel).mockResolvedValueOnce(unlisten);
+    const pending = initMcpConfirmListener();
+    disposeMcpConfirmListener();
+    await pending;
+    expect(unlisten).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
   });
 
   it('shares one in-flight registration when init races (StrictMode double-mount)', async () => {
     let resolveListen: ((unlisten: () => void) => void) | undefined;
-    listenMock.mockImplementation(async () => {
+    listenMock.mockResolvedValue(() => undefined).mockImplementationOnce(async () => {
       return await new Promise<() => void>((resolve) => {
         resolveListen = resolve;
       });
     });
 
     const first = initMcpConfirmListener();
+    disposeMcpConfirmListener();
     const second = initMcpConfirmListener();
     await Promise.resolve();
 
@@ -133,7 +148,78 @@ describe('initMcpConfirmListener', () => {
     await first;
     await second;
 
-    expect(listenMock).toHaveBeenCalledTimes(1);
+    expect(listenMock).toHaveBeenCalledTimes(2);
+    disposeMcpConfirmListener();
+    expect(unlisten).toHaveBeenCalledOnce();
+  });
+
+  async function queueFixture() {
+    const { requestConfirm, respondToConfirm } = useMcpConfirmStore.getState();
+    listenMock.mockResolvedValue(() => undefined);
+    setMcpConfirmHandler(requestConfirm);
+    await initMcpConfirmListener();
+    const listener = (name: string) => {
+      const callback = listenMock.mock.calls.find(call => call[0] === name)?.[1];
+      if (!callback) throw new Error('Missing listener ' + name);
+      return callback;
+    };
+    const add = listener('mcp-confirm-request');
+    const cancel = listener('mcp-confirm-cancel');
+    return {
+      add: (requestId: string) => add({ payload: { requestId, serverId: 'srv', serverName: 'Docs', toolName: 'write', arguments: {} } }),
+      cancel: (requestId: string) => cancel({ payload: { requestId } }),
+      current: () => useMcpConfirmStore.getState().pendingConfirm?.requestId,
+      respondToConfirm,
+    };
+  }
+
+  it('cancels the exact active or queued dialog and never answers a withdrawn request', async () => {
+    vi.useFakeTimers();
+    const { add, cancel, current, respondToConfirm } = await queueFixture();
+    const pending = [add('first'), add('second'), add('third')];
+    cancel('second');
+    expect(current()).toBe('first');
+    cancel('first');
+    expect(current()).toBe('third');
+    cancel('first');
+    respondToConfirm(true, 'first');
+    expect(current()).toBe('third');
+    respondToConfirm(true, 'third');
+    await Promise.all(pending);
+    expect(invokeMock.mock.calls).toEqual([['mcp_confirm_response', { requestId: 'third', approved: true }]]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('ignores cancellation after a response, duplicate events, and a withdrawn stale approval', async () => {
+    const { add, cancel, current, respondToConfirm } = await queueFixture();
+    const pending = [add('a'), add('a')];
+    respondToConfirm(true, 'a');
+    cancel('a');
+    await Promise.all(pending);
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(current()).toBeUndefined();
+    const second = add('b');
+    respondToConfirm(false, 'b');
+    await second;
+    cancel('b');
+    expect(invokeMock.mock.calls).toEqual([['mcp_confirm_response', { requestId: 'b', approved: false }]]);
+  });
+
+  it('expires the UI on legacy hosts and ignores callbacks from an earlier mount', async () => {
+    vi.useFakeTimers();
+    const { add, current } = await queueFixture();
+    const expired = add('expire');
+    await vi.advanceTimersByTimeAsync(120_000);
+    await expired;
+    expect(current()).toBeUndefined();
+    const obsolete = add('old');
+    disposeMcpConfirmListener();
+    await initMcpConfirmListener();
+    await add('stale');
+    await obsolete;
+    expect(current()).toBeUndefined();
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('swallows a late reply rejection when the backend already timed out', async () => {
@@ -267,6 +353,54 @@ describe('initMcpConfirmListener', () => {
 });
 
 describe('loadMcpToolDefinitions', () => {
+  it('sends configured credentials to the host without copying them into the tool cache', async () => {
+    const settings = norm({
+      enabled: true, exposeTools: true, servers: [{
+        id: 'search', enabled: true, env: 'KEY=fixture-env', headers: 'Authorization: Bearer fixture-header',
+        url: 'https://example.test/mcp?name=fixture-url', args: '--config fixture-args',
+      }],
+    });
+    invokeMock.mockResolvedValue(SAMPLE_TOOLS_RESULT);
+    await loadMcpToolDefinitions(settings);
+    const host = invokeMock.mock.calls[0][1].settings.servers.find((server: { id: string }) => server.id === 'search');
+    expect(host.env.KEY).toBe('fixture-env');
+    expect(host.headers.Authorization).toBe('Bearer fixture-header');
+    expect(JSON.stringify(storedCache)).not.toContain('fixture-');
+    settings.servers.find(server => server.id === 'search')!.headers = 'Authorization: Bearer updated';
+    await loadMcpToolDefinitions(settings);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'mcp_list_tools')).toHaveLength(2);
+  });
+
+  it('removes legacy plaintext cache entries even when discovery then fails', async () => {
+    const key = 'codepapr.mcp.toolCache.v1';
+    storedCache[key] = JSON.stringify({
+      cacheKey: JSON.stringify([{ headers: 'fixture-old' }]), ...SAMPLE_TOOLS_RESULT, expiresAt: Date.now() + 60_000,
+    });
+    invokeMock.mockRejectedValueOnce(new Error('offline'));
+    await expect(loadMcpToolDefinitions(ENABLED_SETTINGS)).rejects.toThrow('offline');
+    expect(storedCache[key]).toBeUndefined();
+  });
+
+  it('re-discovers a disconnected server instead of keeping an empty cache for 24 hours', async () => {
+    invokeMock.mockResolvedValueOnce(SAMPLE_TOOLS_RESULT).mockResolvedValueOnce(1).mockResolvedValueOnce(SAMPLE_TOOLS_RESULT);
+    await loadMcpToolDefinitions(ENABLED_SETTINGS);
+    await disconnectMcpServer(ENABLED_SETTINGS, 'search');
+    const refreshed = await loadMcpToolDefinitions(ENABLED_SETTINGS);
+    expect(refreshed.definitions).toHaveLength(1);
+    expect(invokeMock.mock.calls.map(([cmd]) => cmd)).toEqual(['mcp_list_tools', 'mcp_disconnect_server', 'mcp_list_tools']);
+  });
+
+  it('keeps the last complete tool list on a failed refresh without persisting error text', async () => {
+    invokeMock.mockResolvedValueOnce(SAMPLE_TOOLS_RESULT).mockResolvedValueOnce({
+      tools: [], errors: [{ serverId: 'search', message: 'fixture-private' }],
+    });
+    await loadMcpToolDefinitions(ENABLED_SETTINGS);
+    const failed = await loadMcpToolDefinitions(ENABLED_SETTINGS, { refresh: true });
+    expect(failed.errors[0]?.message).toBe('fixture-private');
+    expect(JSON.stringify(storedCache)).not.toContain('fixture-private');
+    expect((await loadMcpToolDefinitions(ENABLED_SETTINGS)).definitions).toHaveLength(1);
+  });
+
   it('returns empty arrays when MCP is disabled', async () => {
     const disabled = createDefaultMcpSettings();
     const result = await loadMcpToolDefinitions(disabled);
@@ -400,6 +534,20 @@ describe('registerMcpTools', () => {
     );
   });
 
+  it('does not invoke a cancelled tool after async mapping and validation', async () => {
+    const name = 'mcp__search__find';
+    const registry = new ToolRegistry();
+    registerMcpTools(registry, ENABLED_SETTINGS, [
+      { name, description: 'test', parameters: { type: 'object', properties: {} } },
+    ], [{ serverId: 'search', toolName: 'find', displayName: name }]);
+    invokeMock.mockResolvedValueOnce(SAMPLE_CALL_RESULT);
+    const controller = new AbortController();
+    const pending = registry.execute(name, {}, { signal: controller.signal });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(invokeMock).not.toHaveBeenCalledWith('mcp_call_tool', expect.anything());
+  });
+
   it('extracts images from MCP tool result content', async () => {
     invokeMock.mockResolvedValueOnce({
       serverId: 'image_server',
@@ -436,6 +584,13 @@ describe('registerMcpTools', () => {
     };
 
     expect(result.serverId).toBe('image_server');
+    expect(result).toMatchObject({
+      result: {
+        content: [{ type: 'text', text: 'Generated image:' }, { type: 'image', mimeType: 'image/png' }],
+        isError: false,
+      },
+    });
+    expect(result).not.toHaveProperty('result.content.1.data');
     expect(result.__images).toEqual([
       { mediaType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUg==' },
     ]);

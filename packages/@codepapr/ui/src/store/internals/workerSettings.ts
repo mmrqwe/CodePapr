@@ -3,13 +3,15 @@
  * headless harness 共用）。独立成文件：headlessHarness 需要在 Node 侧
  * 复用同一映射，不能连带 import providerFactory 的 env/主题依赖。
  */
-import type { WorkerAgentSettings } from '../../agent/agentWorkerProtocol';
-import { resolveProviderName } from './settingsNormalizer';
-import type { Settings } from './types';
+import type { WorkerAgentRuntimeConfig, WorkerAgentSettings } from '../../agent/agentWorkerProtocol';
+import { effectiveMaxContextTokens } from '../../utils/contextLimits';
+import { resolveFastProfile, resolveMentorProfile, resolveProviderName, sanitizeExtraHeaders } from './settingsNormalizer';
+import type { CompactionSettings, Settings } from './types';
 
 type PrimaryProviderRoute = Pick<WorkerAgentSettings, 'apiMode' | 'apiFormat' | 'apiKey' | 'baseURL'>;
 type FastProviderRouteSettings = PrimaryProviderRoute & Pick<WorkerAgentSettings,
-  'extraHeaders' | 'fastApiMode' | 'fastApiFormat' | 'fastApiKey' | 'fastBaseURL'>;
+  'extraHeaders' | 'fastApiMode' | 'fastApiFormat' | 'fastApiKey' | 'fastBaseURL' | 'fastExtraHeaders'>
+  & Partial<Pick<Settings, 'fastProfileId' | 'modelProfiles'>>;
 type MentorProviderRouteSettings = PrimaryProviderRoute & Pick<WorkerAgentSettings,
   'mentorApiMode' | 'mentorApiFormat' | 'mentorApiKey' | 'mentorBaseURL'>;
 
@@ -41,7 +43,18 @@ export function resolveFastProviderRoute(settings: FastProviderRouteSettings) {
     settings.fastBaseURL,
     settings.fastApiKey,
   );
-  return { ...route, extraHeaders: sameRoute ? settings.extraHeaders : undefined };
+  // Resolve profile-specific routing headers before crossing the worker boundary.
+  // A CLI or runtime override can replace the flattened endpoint independently.
+  if (settings.fastProfileId) {
+    const profile = settings.modelProfiles?.find(item => item.id === settings.fastProfileId);
+    const matches = profile && profile.apiMode === route.apiMode && profile.apiFormat === route.apiFormat
+      && profile.baseURL.trim().replace(/\/+$/, '') === route.baseURL;
+    return { ...route, extraHeaders: matches ? sanitizeExtraHeaders(profile.extraHeaders) : undefined };
+  }
+  const extraHeaders = settings.fastExtraHeaders !== undefined
+    ? settings.fastExtraHeaders ?? undefined
+    : sameRoute && route.apiKey === settings.apiKey.trim() ? settings.extraHeaders : undefined;
+  return { ...route, extraHeaders };
 }
 
 export function resolveMentorProviderRoute(settings: MentorProviderRouteSettings) {
@@ -53,6 +66,46 @@ export function resolveMentorProviderRoute(settings: MentorProviderRouteSettings
     settings.mentorApiKey,
   );
   return { apiMode, apiFormat, baseURL, apiKey };
+}
+
+/** The flattened settings already contain the primary profile's effective values. */
+export function chatProfileOverride(settings: Settings, tier: WorkerAgentRuntimeConfig['chatTier']) {
+  if (tier === 'fast') return resolveFastProfile(settings);
+  if (tier === 'mentor') return resolveMentorProfile(settings);
+  return undefined;
+}
+
+export function profileContextWindow(settings: Settings | WorkerAgentSettings, tier: 'primary' | 'fast' | 'mentor'): number {
+  if (tier === 'primary') return effectiveMaxContextTokens(settings);
+  const override = 'modelProfiles' in settings
+    ? chatProfileOverride(settings, tier)?.maxContextTokens : settings.subagentContextTokens?.[tier];
+  return effectiveMaxContextTokens({ maxContextTokens: override ?? settings.maxContextTokens });
+}
+
+/** Resolve the summarizer's original window before applying a chat-specific override. */
+export function chatCompactionSettings(
+  settings: Settings | WorkerAgentSettings,
+  window = settings.maxContextTokens,
+): CompactionSettings {
+  return {
+    ...settings,
+    maxContextTokens: window,
+    compactorMaxContextTokens: profileContextWindow(settings, settings.compactionModel),
+  };
+}
+
+/** The same slot supplies endpoint, credentials, format and overrides on both runtimes. */
+export function resolveChatProviderRoute(
+  settings: Settings | WorkerAgentSettings,
+  tier: WorkerAgentRuntimeConfig['chatTier'],
+) {
+  const route = tier === 'fast'
+    ? { ...resolveFastProviderRoute(settings), requestBodyOverrides: settings.fastRequestBodyOverrides }
+    : tier === 'mentor'
+      ? { ...resolveMentorProviderRoute(settings), extraHeaders: settings.mentorExtraHeaders, requestBodyOverrides: settings.mentorRequestBodyOverrides }
+      : { apiMode: settings.apiMode, apiFormat: settings.apiFormat, apiKey: settings.apiKey,
+          baseURL: settings.baseURL, extraHeaders: settings.extraHeaders, requestBodyOverrides: settings.requestBodyOverrides };
+  return { ...route, provider: resolveProviderName(route), streamIdleTimeoutMs: settings.streamIdleTimeoutMs };
 }
 
 export function toWorkerAgentSettings(settings: Settings): WorkerAgentSettings {
@@ -80,6 +133,7 @@ export function toWorkerAgentSettings(settings: Settings): WorkerAgentSettings {
     fastApiFormat: settings.fastApiFormat,
     fastApiKey: settings.fastApiKey,
     fastBaseURL: settings.fastBaseURL,
+    fastExtraHeaders: resolveFastProviderRoute(settings).extraHeaders ?? null,
     fastRequestBodyOverrides: settings.fastRequestBodyOverrides,
     mentorEnabled: settings.mentorEnabled,
     mentorModel: settings.mentorModel,
@@ -127,6 +181,10 @@ export function toWorkerAgentSettings(settings: Settings): WorkerAgentSettings {
     toolContextSummaryMaxChars: settings.toolContextSummaryMaxChars,
     toolContextAutoThresholdChars: settings.toolContextAutoThresholdChars,
     maxContextTokens: settings.maxContextTokens,
+    subagentContextTokens: {
+      fast: resolveFastProfile(settings).maxContextTokens,
+      mentor: resolveMentorProfile(settings).maxContextTokens,
+    },
     compactionModel: settings.compactionModel,
     compactionMaxTokens: settings.compactionMaxTokens,
     compactionTemperature: settings.compactionTemperature,

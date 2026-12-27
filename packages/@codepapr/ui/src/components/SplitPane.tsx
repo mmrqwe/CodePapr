@@ -1,14 +1,20 @@
 import {
-  useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
-  type PointerEvent as ReactPointerEvent,
+  type KeyboardEvent,
   type ReactNode,
 } from 'react';
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
+}
+
+interface Drag {
+  pointerId: number;
+  position: number;
+  ratio: number;
 }
 
 export interface SplitPaneProps {
@@ -24,6 +30,7 @@ export interface SplitPaneProps {
   /** 隐藏分隔条：第一面板占满剩余空间，第二面板按内容高度收缩（折叠态布局）。
    *  用于"折叠/展开"两种布局共用同一组件树，避免切换时子组件被卸载重建。 */
   hideSeparator?: boolean;
+  separatorLabel?: string;
 }
 
 export function SplitPane({
@@ -37,136 +44,89 @@ export function SplitPane({
   firstPaneClassName = '',
   secondPaneClassName = '',
   hideSeparator = false,
+  separatorLabel,
 }: SplitPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const dragStateRef = useRef<{ startPosition: number; startRatio: number } | null>(null);
+  const separatorRef = useRef<HTMLDivElement | null>(null);
   const isHorizontal = direction === 'horizontal';
-  const [ratio, setRatio] = useState(defaultRatio);
-  const [isDragging, setIsDragging] = useState(false);
+  const [available, setAvailable] = useState(0);
+  const [wanted, setWanted] = useState(defaultRatio);
+  const [drag, setDrag] = useState<Drag | null>(null);
 
-  // defaultRatio 变化时重置比例（如面板折叠/展开切换布局档位）。原实现靠改
-  // key 强制重挂载来获得同样的效果，但那会卸载子组件、丢失面板内部状态。
-  useEffect(() => {
-    setRatio(defaultRatio);
-  }, [defaultRatio]);
+  // 切换折叠布局时保留子组件，仅在默认比例变化时重置拖动偏好。
+  useEffect(() => { setWanted(defaultRatio); }, [defaultRatio]);
+  useEffect(() => { setDrag(null); }, [direction, hideSeparator]);
 
-  const clampRatio = useCallback((nextRatio: number) => {
+  useLayoutEffect(() => {
     const container = containerRef.current;
-    if (!container) {
-      return clamp(nextRatio, 0.1, 0.9);
+    const separator = separatorRef.current;
+    if (!container || !separator) return;
+    const dimension = isHorizontal ? 'width' : 'height';
+    const measure = () => {
+      const total = container.getBoundingClientRect()[dimension];
+      setAvailable(Math.max(0, total - separator.getBoundingClientRect()[dimension]));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure);
+      return () => window.removeEventListener('resize', measure);
     }
-
-    const rect = container.getBoundingClientRect();
-    const totalSize = isHorizontal ? rect.width : rect.height;
-    if (totalSize <= 0) {
-      return clamp(nextRatio, 0.1, 0.9);
-    }
-
-    const minRatio = minFirstSize / totalSize;
-    const maxRatio = 1 - minSecondSize / totalSize;
-    if (maxRatio <= minRatio) {
-      return 0.5;
-    }
-
-    return clamp(nextRatio, minRatio, maxRatio);
-  }, [isHorizontal, minFirstSize, minSecondSize]);
-
-  useEffect(() => {
-    setRatio((currentRatio) => clampRatio(currentRatio));
-  }, [clampRatio]);
-
-  useEffect(() => {
-    const container = containerRef.current;
-    if (!container || typeof ResizeObserver === 'undefined') {
-      return;
-    }
-
-    const observer = new ResizeObserver(() => {
-      setRatio((currentRatio) => clampRatio(currentRatio));
-    });
+    const observer = new ResizeObserver(measure);
     observer.observe(container);
+    observer.observe(separator);
+    return () => observer.disconnect();
+  }, [isHorizontal, hideSeparator]);
 
-    return () => {
-      observer.disconnect();
-    };
-  }, [clampRatio]);
-
-  useEffect(() => {
-    const remeasure = () => {
-      setRatio((currentRatio) => clampRatio(currentRatio));
-    };
-
-    window.addEventListener('resize', remeasure);
-    return () => {
-      window.removeEventListener('resize', remeasure);
-    };
-  }, [clampRatio]);
+  // 嵌套分栏可能比两侧最小尺寸之和还小。这时按最小尺寸比例分配，
+  // 视口变大后恢复用户拖动位置，不把临时限制记成用户偏好。
+  const minimum = minFirstSize + minSecondSize;
+  const min = available ? minFirstSize / Math.max(available, minimum) : 0;
+  const max = available ? Math.max(min, 1 - minSecondSize / available) : 1;
+  const ratio = clamp(wanted, min, max);
 
   useEffect(() => {
-    if (!isDragging) {
-      return;
-    }
-
-    const stopDrag = () => {
-      dragStateRef.current = null;
-      setIsDragging(false);
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
+    if (!drag || !available || hideSeparator) return;
+    const stop = (event?: PointerEvent) => {
+      if (!event || event.pointerId === drag.pointerId) setDrag(null);
     };
-
-    const handlePointerMove = (event: PointerEvent) => {
-      const container = containerRef.current;
-      const dragState = dragStateRef.current;
-      if (!container || !dragState) {
-        return;
-      }
-
-      const rect = container.getBoundingClientRect();
-      const totalSize = isHorizontal ? rect.width : rect.height;
-      if (totalSize <= 0) {
-        return;
-      }
-
-      const pointerPosition = isHorizontal ? event.clientX : event.clientY;
-      const deltaRatio = (pointerPosition - dragState.startPosition) / totalSize;
-      setRatio(clampRatio(dragState.startRatio + deltaRatio));
+    const blur = () => stop();
+    const move = (event: PointerEvent) => {
+      if (event.pointerId !== drag.pointerId) return;
+      const position = isHorizontal ? event.clientX : event.clientY;
+      setWanted(clamp(drag.ratio + (position - drag.position) / available, min, max));
     };
-
-    document.body.style.cursor = isHorizontal ? 'col-resize' : 'row-resize';
-    document.body.style.userSelect = 'none';
-
-    window.addEventListener('pointermove', handlePointerMove);
-    window.addEventListener('pointerup', stopDrag);
-    window.addEventListener('pointercancel', stopDrag);
-
+    const style = document.body.style;
+    const { cursor, userSelect } = style;
+    style.cursor = isHorizontal ? 'col-resize' : 'row-resize';
+    style.userSelect = 'none';
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', stop);
+    window.addEventListener('pointercancel', stop);
+    window.addEventListener('blur', blur);
     return () => {
-      window.removeEventListener('pointermove', handlePointerMove);
-      window.removeEventListener('pointerup', stopDrag);
-      window.removeEventListener('pointercancel', stopDrag);
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', stop);
+      window.removeEventListener('pointercancel', stop);
+      window.removeEventListener('blur', blur);
+      style.cursor = cursor;
+      style.userSelect = userSelect;
     };
-  }, [clampRatio, isDragging, isHorizontal]);
+  }, [drag, isHorizontal, available, min, max, hideSeparator]);
 
-  const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (!available || drag || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    const step = 16 / available;
+    let next: number;
+    if (event.key === 'Home') next = min;
+    else if (event.key === 'End') next = max;
+    else if (event.key === (isHorizontal ? 'ArrowLeft' : 'ArrowUp')) next = ratio - step;
+    else if (event.key === (isHorizontal ? 'ArrowRight' : 'ArrowDown')) next = ratio + step;
+    else return;
     event.preventDefault();
-    dragStateRef.current = {
-      startPosition: isHorizontal ? event.clientX : event.clientY,
-      startRatio: ratio,
-    };
-    setIsDragging(true);
+    setWanted(clamp(next, min, max));
   };
 
-  const firstPaneStyle = hideSeparator
-    ? { minHeight: `${minFirstSize}px` }
-    : isHorizontal
-      ? { flexBasis: `${ratio * 100}%`, minWidth: `${minFirstSize}px` }
-      : { flexBasis: `${ratio * 100}%`, minHeight: `${minFirstSize}px` };
-  const secondPaneStyle = hideSeparator
-    ? {}
-    : isHorizontal
-      ? { minWidth: `${minSecondSize}px` }
-      : { minHeight: `${minSecondSize}px` };
+  const flexBasis = available ? `${ratio * available}px` : `${ratio * 100}%`;
 
   return (
     <div
@@ -177,23 +137,36 @@ export function SplitPane({
         className={`min-h-0 min-w-0 ${
           hideSeparator ? 'flex-1' : 'shrink-0'
         } ${firstPaneClassName}`.trim()}
-        style={firstPaneStyle}
+        style={hideSeparator ? undefined : { flexBasis }}
       >
         {first}
       </div>
 
       {!hideSeparator && (
         <div
+          ref={separatorRef}
           role="separator"
+          aria-label={separatorLabel}
+          aria-keyshortcuts={isHorizontal ? 'ArrowLeft ArrowRight Home End' : 'ArrowUp ArrowDown Home End'}
+          tabIndex={0}
           aria-orientation={isHorizontal ? 'vertical' : 'horizontal'}
-          onPointerDown={handlePointerDown}
-          className={`group flex-shrink-0 bg-base ${
+          aria-valuemin={Math.round(min * 100)}
+          aria-valuemax={Math.round(max * 100)}
+          aria-valuenow={Math.round(ratio * 100)}
+          onKeyDown={onKeyDown}
+          onPointerDown={event => {
+            if (event.button !== 0 || drag || !available) return;
+            event.preventDefault();
+            event.currentTarget.setPointerCapture?.(event.pointerId);
+            setDrag({ pointerId: event.pointerId, position: isHorizontal ? event.clientX : event.clientY, ratio });
+          }}
+          className={`group touch-none flex-shrink-0 bg-base ${
             isHorizontal ? 'w-2 cursor-col-resize px-[3px]' : 'h-2 cursor-row-resize py-[3px]'
           }`}
         >
           <div
             className={`h-full w-full rounded-full transition-colors ${
-              isDragging ? 'bg-accent-soft' : 'bg-control group-hover:bg-accent-soft'
+              drag ? 'bg-accent-soft' : 'bg-control group-hover:bg-accent-soft'
             }`}
           />
         </div>
@@ -203,7 +176,6 @@ export function SplitPane({
         className={`min-h-0 min-w-0 ${
           hideSeparator ? 'shrink-0' : 'flex-1'
         } ${secondPaneClassName}`.trim()}
-        style={secondPaneStyle}
       >
         {second}
       </div>

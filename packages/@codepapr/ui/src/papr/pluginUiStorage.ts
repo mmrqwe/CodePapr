@@ -1,4 +1,6 @@
-import { loadProjectMeta, saveProjectMeta } from '../utils/projectStorage';
+import {
+  enqueueProjectStateSave, loadProjectMeta, saveProjectMeta, waitForPendingProjectStateSave,
+} from '../utils/projectStorage';
 import {
   OVERLAY_DEFAULT_HEIGHT,
   OVERLAY_DEFAULT_WIDTH,
@@ -96,7 +98,9 @@ export function layoutsFromChrome(chrome: Record<string, PluginChrome>): Record<
 }
 
 export async function loadPluginUi(workspacePath: string): Promise<PluginUiState> {
+  if (!workspacePath) return emptyPluginUiState();
   try {
+    await waitForPendingProjectStateSave(workspacePath);
     const raw = await loadProjectMeta(workspacePath, PLUGIN_UI_META_KEY);
     return parsePluginUiState(raw);
   } catch {
@@ -104,16 +108,7 @@ export async function loadPluginUi(workspacePath: string): Promise<PluginUiState
   }
 }
 
-let saveQueue: Promise<void> = Promise.resolve();
-
 export function queueSavePluginUi(workspacePath: string, state: PluginUiState): Promise<void> {
-  const next = saveQueue.then(
-    () => saveProjectMeta(workspacePath, PLUGIN_UI_META_KEY, state),
-    () => saveProjectMeta(workspacePath, PLUGIN_UI_META_KEY, state),
-  );
-  saveQueue = next.then(
-    () => undefined,
-    () => undefined,
-  );
-  return next;
+  if (!workspacePath) return Promise.resolve();
+  return enqueueProjectStateSave(workspacePath, () => saveProjectMeta(workspacePath, PLUGIN_UI_META_KEY, state));
 }

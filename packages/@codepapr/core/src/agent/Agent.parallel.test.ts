@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { Agent, PARALLEL_TOOL_CHUNK_SIZE, type IRequestBuilder, type ICacheValidator } from './Agent';
+import { Agent, PARALLEL_TOOL_CHUNK_SIZE, type AgentOptions, type IRequestBuilder, type ICacheValidator } from './Agent';
 import { Session } from './Session';
 import { ImmutablePrefix } from '../cache/ImmutablePrefix';
 import { AppendOnlyLog } from '../cache/AppendOnlyLog';
+import { stripConsumedImages } from '../context/wireShape';
+import { MessageFactory } from '../message/Message';
 import { ToolRegistry } from '../tool/ToolRegistry';
 import type {
   ICacheValidation,
@@ -25,6 +27,8 @@ function makeToolDefinition(name: string): IToolDefinition {
 function buildAgent(opts: {
   provider: ILLMProvider;
   tools: Array<{ def: IToolDefinition; handler: (args: Record<string, unknown>) => unknown }>;
+  toolOutputTruncation?: AgentOptions['toolOutputTruncation'];
+  toolContextConfig?: AgentOptions['toolContextConfig'];
 }) {
   const registry = new ToolRegistry();
   for (const tool of opts.tools) {
@@ -82,6 +86,8 @@ function buildAgent(opts: {
     requestBuilder,
     cacheValidator,
     maxToolRounds: 10,
+    toolOutputTruncation: opts.toolOutputTruncation,
+    toolContextConfig: opts.toolContextConfig,
   });
 
   return { agent, log };
@@ -140,6 +146,294 @@ async function waitFor(cond: () => boolean, timeoutMs = 2000): Promise<void> {
 }
 
 describe('Agent parallel tool execution', () => {
+  it('keeps the large-result comparison stable when a runtime digest fails', async () => {
+    const digest = vi.spyOn(globalThis.crypto.subtle, 'digest').mockRejectedValueOnce(new Error('not supported'));
+    try {
+      const call = readCall('same', 'report');
+      const provider = providerWithOneToolRound([]);
+      provider.chat = vi.fn(async () => responseWithToolCalls([call]));
+      const { agent } = buildAgent({
+        provider, tools: [{ def: makeToolDefinition('read'), handler: () => '结果'.repeat(40_000) }],
+        toolOutputTruncation: {},
+      });
+      const events: IChatStreamEvent[] = [];
+      await agent.chat('report', event => events.push(event));
+      expect(events).toContainEqual({ type: 'tool-rounds-stopped', reason: 'repetition', rounds: 3 });
+      expect(digest).toHaveBeenCalledTimes(3);
+    } finally {
+      digest.mockRestore();
+    }
+  });
+
+  it('pairs the completed result when cancelling during a large-result comparison', async () => {
+    let release!: (bytes: ArrayBuffer) => void;
+    const pending = new Promise<ArrayBuffer>(resolve => { release = resolve; });
+    const digest = vi.spyOn(globalThis.crypto.subtle, 'digest').mockReturnValueOnce(pending);
+    const provider = providerWithOneToolRound([readCall('large', 'report')]);
+    const { agent, log } = buildAgent({
+      provider, tools: [{ def: makeToolDefinition('read'), handler: () => 'a'.repeat(70_000) }],
+      toolOutputTruncation: {},
+    });
+    let finished = false;
+    const chat = agent.chat('read').then(() => { finished = true; });
+    try {
+      await waitFor(() => digest.mock.calls.length > 0);
+      agent.cancel();
+      await waitFor(() => finished, 250);
+    } finally {
+      release(new ArrayBuffer(32));
+      digest.mockRestore();
+      await chat;
+    }
+    expect(provider.chat).toHaveBeenCalledOnce();
+    expect(log.getAllMessages().at(-1)?.toolResult).toMatchObject({ toolCallId: 'large', success: true });
+  });
+
+  it.each([
+    { chars: 120_000, changed: false, spill: true, executions: 3 },
+    { chars: 120_000, changed: true, spill: true, executions: 5 },
+    { chars: 80_000, changed: true, spill: false, executions: 5 },
+    { chars: 80_000, changed: false, spill: false, executions: 3 },
+  ])('checks the original $chars-char result for repetition (changed=$changed, spill=$spill)', async sample => {
+    const pad = 'x'.repeat(sample.chars / 2);
+    let calls = 0;
+    let requests = 0;
+    const provider = providerWithOneToolRound([]);
+    provider.chat = vi.fn(async () => ++requests <= 5
+      ? responseWithToolCalls([readCall('r' + requests, 'log.txt')]) : FINAL_RESPONSE);
+    const { agent, log } = buildAgent({
+      provider,
+      tools: [{ def: makeToolDefinition('read'), handler: () => {
+        calls++;
+        return pad + (sample.changed ? String(calls) : '-') + pad;
+      } }],
+      toolOutputTruncation: sample.spill ? { spillToDisk: async () => `output-${calls}.txt` } : {},
+    });
+    const events: IChatStreamEvent[] = [];
+    await agent.chat('poll', event => events.push(event));
+    expect(calls).toBe(sample.executions);
+    expect(events.filter(event => event.type === 'tool-rounds-stopped')).toHaveLength(sample.changed ? 0 : 1);
+    const saved = log.getAllMessages().filter(message => message.role === 'tool');
+    expect(saved).toHaveLength(sample.executions);
+    expect(saved.every(message => message.content.length < sample.chars)).toBe(true);
+    if (sample.spill) saved.forEach((message, i) => expect(message.content).toContain(`output-${i + 1}.txt`));
+  });
+
+  it('summarizes only text sent by image tools and retains the original image until the next request', async () => {
+    const image = { path: '图像.png', mediaType: 'image/png', data: 'QUJD'.repeat(10_000) };
+    const result = { path: image.path, __images: [image], nested: { __images: [image] } };
+    const call = { id: 'one', name: 'read_image', arguments: { path: image.path } };
+    const provider = providerWithOneToolRound([call]);
+    const { agent } = buildAgent({
+      provider, tools: [{ def: makeToolDefinition(call.name), handler: () => result }],
+      toolContextConfig: { defaultMode: 'summary', overrides: {}, summaryMaxChars: 500, autoThresholdChars: 100 },
+    });
+    const events: IChatStreamEvent[] = [];
+    await agent.chat('inspect', event => events.push(event));
+    const end = events.find(event => event.type === 'tool-call-end')!;
+    expect(end.contextSummary).toContain(`输出 ${end.contextContent!.length} 字符`);
+    const redacted = { ...image, data: '' };
+    expect(JSON.parse(end.output!)).toEqual({
+      path: image.path, __images: [redacted], nested: { __images: [redacted] },
+    });
+    expect(vi.mocked(provider.chat).mock.calls[1][0].messages.at(-1)?.images?.[0].data.length).toBe(40_000);
+  });
+
+  it('stops waiting for a spill on cancellation without dropping completed work or starting another spill', async () => {
+    let release!: (path: string) => void;
+    const pending = new Promise<string>(resolve => { release = resolve; });
+    const spillToDisk = vi.fn(() => pending);
+    const provider = providerWithOneToolRound([readCall('one', 'one'), readCall('two', 'two')]);
+    const { agent, log } = buildAgent({
+      provider, tools: [{ def: makeToolDefinition('read'), handler: () => 'x'.repeat(5_000) }],
+      toolOutputTruncation: { interceptChars: 100, offloadChars: 200, spillToDisk },
+    });
+    let finished = false;
+    const task = agent.chat('read').then(() => { finished = true; });
+    try {
+      await waitFor(() => spillToDisk.mock.calls.length === 1);
+      agent.cancel();
+      await waitFor(() => finished, 250);
+    } finally {
+      release('late.txt');
+      await task;
+    }
+    expect(spillToDisk).toHaveBeenCalledOnce();
+    expect(provider.chat).toHaveBeenCalledOnce();
+    const tools = log.getAllMessages().filter(message => message.role === 'tool');
+    expect(tools.map(message => message.toolResult?.toolCallId)).toEqual(['one', 'two']);
+    expect(tools.every(message => message.toolResult?.success && !message.content.includes('late.txt'))).toBe(true);
+  });
+
+  it.each(['read', 'write'])('publishes a completed %s before a slower sibling and never publishes it twice', async name => {
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const waiting = new Promise<void>((resolve) => { started = resolve; });
+    const provider = providerWithOneToolRound([
+      { id: 'first', name, arguments: { index: 1 } },
+      { id: 'second', name, arguments: { index: 2 } },
+    ]);
+    const handler = vi.fn(async ({ index }) => {
+      if (index === 2) { started(); await gate; }
+      return { index };
+    });
+    const { agent, log } = buildAgent({ provider, tools: [{ def: makeToolDefinition(name), handler }] });
+    const ends: string[] = [];
+    const logged = () => log.getAllMessages().filter(m => m.role === 'tool').map(m => m.toolResult?.toolCallId);
+    const run = agent.chat('do both', event => {
+      if (event.type === 'tool-call-end') ends.push(event.toolCallId);
+    });
+    try {
+      await waiting;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect([...ends]).toEqual(['first']);
+      expect(logged()).toEqual(['first']);
+      expect(provider.chat).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      await run;
+    }
+    expect(ends).toEqual(['first', 'second']);
+    expect(logged()).toEqual(ends);
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(provider.chat).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(provider.chat).mock.calls[1][0].messages.filter(m => m.role === 'tool')
+      .map(m => m.toolResult?.toolCallId)).toEqual(ends);
+  });
+
+  it.each(['cancel', 'disconnect'])('does not dispatch the next write after %s at the first end event', async action => {
+    const provider = providerWithOneToolRound([
+      { id: 'done', name: 'write', arguments: { index: 1 } },
+      { id: 'unstarted', name: 'write', arguments: { index: 2 } },
+    ]);
+    const handler = vi.fn(() => ({ saved: true }));
+    const { agent, log } = buildAgent({ provider, tools: [{ def: makeToolDefinition('write'), handler }] });
+    const events: string[] = [];
+    const run = agent.chat('write both', event => {
+      if (event.type !== 'tool-call-end') return;
+      events.push(event.toolCallId);
+      if (event.toolCallId !== 'done') return;
+      if (action === 'disconnect') throw new Error('fixture disconnected');
+      agent.cancel();
+    });
+    if (action === 'disconnect') await expect(run).rejects.toThrow('fixture disconnected');
+    else await expect(run).resolves.toMatchObject({ cacheStats: { newInputTokens: 100, outputTokens: 10 } });
+    expect(handler.mock.calls).toEqual([[{ index: 1 }]]);
+    expect(provider.chat).toHaveBeenCalledOnce();
+    expect(events).toEqual(action === 'cancel' ? ['done', 'unstarted'] : ['done']);
+    expect(log.getAllMessages().filter(m => m.role === 'tool').map(m => m.toolResult)).toMatchObject([
+      { toolCallId: 'done', success: true }, { toolCallId: 'unstarted', success: false },
+    ]);
+  });
+
+  it('keeps completed parallel results in order and never starts the next chunk after cancellation', async () => {
+    const calls = Array.from({ length: PARALLEL_TOOL_CHUNK_SIZE + 2 }, (_, i) => readCall(String(i), String(i)));
+    const provider = providerWithOneToolRound(calls);
+    let release!: () => void;
+    const delay = new Promise<void>(resolve => { release = resolve; });
+    const handler = vi.fn(async ({ relativePath }) => {
+      if (relativePath === '0') await delay;
+      return { relativePath };
+    });
+    const { agent, log } = buildAgent({ provider, tools: [{ def: makeToolDefinition('read'), handler }] });
+    const ends: string[] = [];
+    const run = agent.chat('read', event => {
+      if (event.type !== 'tool-call-end') return;
+      ends.push(event.toolCallId);
+      if (event.toolCallId === '0') agent.cancel();
+    });
+    try {
+      await waitFor(() => handler.mock.calls.length === PARALLEL_TOOL_CHUNK_SIZE);
+      expect([...ends]).toEqual([]);
+      expect(log.getAllMessages().some(m => m.role === 'tool')).toBe(false);
+    } finally {
+      release();
+      await run;
+    }
+    expect(handler).toHaveBeenCalledTimes(PARALLEL_TOOL_CHUNK_SIZE);
+    expect(ends).toEqual(calls.map(c => c.id));
+    expect(log.getAllMessages().filter(m => m.role === 'tool').map(m => m.toolResult?.success))
+      .toEqual(calls.map((_, i) => i < PARALLEL_TOOL_CHUNK_SIZE));
+    expect(provider.chat).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('only retries a rejected image on the wire and keeps history (current=%s)', async current => {
+    const provider = providerWithOneToolRound([]);
+    const error = Object.assign(new Error('expected a string'), { status: 400 });
+    vi.mocked(provider.chat).mockRejectedValueOnce(error).mockResolvedValueOnce(FINAL_RESPONSE);
+    const { agent, log } = buildAgent({ provider, tools: [] });
+    const image = { data: 'AAAA', mediaType: 'image/png' };
+    await log.appendBatch([MessageFactory.user('old', [image]), MessageFactory.assistant('seen')]);
+    const capture = log.startAppendCapture();
+    const response = agent.chat('next', undefined, current ? [image] : undefined);
+    if (current) {
+      await expect(response).resolves.toMatchObject({ content: 'done' });
+      const retried = vi.mocked(provider.chat).mock.calls[1][0].messages;
+      expect(retried.at(-1)?.content).toBe('next');
+      expect(retried.at(-1)?.images).toBeUndefined();
+      expect(log.getMessageAt(2)?.images).toEqual([image]);
+    } else {
+      await expect(response).rejects.toBe(error);
+      expect(provider.chat).toHaveBeenCalledOnce();
+    }
+    expect(capture.replaced).toBe(false);
+    expect(log.getMessageAt(0)?.images).toEqual([image]);
+  });
+
+  it('forwards every image in a batch to the next request in tool-call order', async () => {
+    const provider = providerWithOneToolRound([readCall('a', 'AAAA'), readCall('b', 'BBBB')]);
+    const { agent } = buildAgent({
+      provider,
+      tools: [{
+        def: makeToolDefinition('read'),
+        handler: ({ relativePath }) => ({ __images: [{ mediaType: 'image/png', data: relativePath }] }),
+      }],
+    });
+    await agent.chat('compare');
+    const wire = stripConsumedImages(vi.mocked(provider.chat).mock.calls[1][0].messages);
+    expect(wire.flatMap((m) => m.images?.map((i) => i.data) ?? [])).toEqual(['AAAA', 'BBBB']);
+  });
+
+  it('does not dispatch a write after cancellation on the start event', async () => {
+    const controller = new AbortController();
+    const write = vi.fn();
+    const { agent, log } = buildAgent({
+      provider: providerWithOneToolRound([{ name: 'write', id: 'w', arguments: {} }]),
+      tools: [{ def: makeToolDefinition('write'), handler: write }],
+    });
+    await agent.chat('write', (event) => {
+      if (event.type === 'tool-call-start') controller.abort();
+    }, undefined, controller.signal);
+    expect(write).not.toHaveBeenCalled();
+    expect(log.getAllMessages().at(-1)?.toolResult).toMatchObject({ toolCallId: 'w', success: false });
+  });
+
+  it.each([
+    { value: ['one', 'two'], expected: '["one","two"]' },
+    { value: undefined, expected: '{}' },
+  ])('keeps $expected consistent in the transcript and model context', async ({ value, expected }) => {
+    const { agent, log } = buildAgent({
+      provider: providerWithOneToolRound([readCall('a', 'a')]),
+      tools: [{ def: makeToolDefinition('read'), handler: () => value }],
+    });
+    const outputs: unknown[] = [];
+    await agent.chat('read', (event) => {
+      if (event.type === 'tool-call-end') outputs.push(event.output);
+    });
+    expect(outputs).toEqual([expected]);
+    expect(log.getAllMessages().find((m) => m.role === 'tool')?.content).toBe(expected);
+  });
+
+  it('retains the reason of a string rejection from the host', async () => {
+    const { agent, log } = buildAgent({
+      provider: providerWithOneToolRound([readCall('a', 'a')]),
+      tools: [{ def: makeToolDefinition('read'), handler: () => Promise.reject('host error') }],
+    });
+    await agent.chat('read');
+    expect(log.getAllMessages().find((m) => m.role === 'tool')?.content).toContain('host error');
+  });
+
   it.each([
     { tool: 'bash', progress: { updates: [{ id: 'verify', status: 'running' }] } },
     { tool: 'task', progress: { tasks: [{ id: 'verify', title: 'Verify' }] } },

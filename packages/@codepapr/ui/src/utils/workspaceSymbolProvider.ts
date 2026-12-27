@@ -16,17 +16,26 @@ export interface WorkspaceMapSymbolSummary {
   kind: string;
   signature: string;
   line: number;
+  containerName?: string;
   exported: boolean;
   symbolSource?: SymbolSource;
 }
 
-function unifiedToMapSymbol(def: UnifiedSymbolDefinition): WorkspaceMapSymbolSummary {
+function unifiedToMapSymbol(def: UnifiedSymbolDefinition, languageId: string): WorkspaceMapSymbolSummary {
+  // Native tree-sitter symbols do not carry export metadata. Mirror the
+  // structural graph's public names without promoting nested declarations.
+  const topLevel = !def.containerName && def.kind !== 6;
+  const exported = topLevel && (
+    (languageId === 'go' && /^\p{Lu}/u.test(def.name)) ||
+    (languageId === 'python' && (!def.name.startsWith('_') || def.name.startsWith('__')))
+  );
   return {
     name: def.name,
     kind: LSP_KIND_LABELS[def.kind] ?? 'symbol',
     signature: def.signature,
     line: def.line + 1,
-    exported: def.exported,
+    containerName: def.containerName ?? undefined,
+    exported: def.exported || exported,
     symbolSource: def.symbolSource,
   };
 }
@@ -76,7 +85,7 @@ export class WorkspaceSymbolProvider {
         path,
         content,
       });
-      return defs.map(unifiedToMapSymbol);
+      return defs.map((def) => unifiedToMapSymbol(def, languageId));
     } catch {
       return [];
     }

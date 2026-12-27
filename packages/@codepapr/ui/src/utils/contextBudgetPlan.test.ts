@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { maybeGenerateContextCheckpoint } from '../store/internals/contextCheckpoint';
 import type { CompactionSettings, UIMessage } from '../store/internals/types';
 import type { ContextCheckpointPayload, ContextMessageLike } from './contextCompaction';
+import { buildEffectiveContextMessages, measureWireTokens } from './contextCompaction';
 import { estimateTokens } from '@codepapr/common';
 import { setTodoListContext, resetTodoListContext } from '../tools/todoListRegistry';
 
@@ -51,10 +52,9 @@ describe('v4 压缩触发线（窗口 × 90%，取代轮数/软硬分层）', ()
     expect(result).toBeNull();
   });
 
-  it('达到 90% 线：产出 v4 骨架检查点，最近 5 回合逐字', async () => {
+  it.each([[2_250, 5], [1_500, 2]])('窗口 %i 达到 90%% 线时保留最近 %i 个完整回合', async (hard, kept) => {
     const messages: ContextMessageLike[] = [];
     for (let i = 1; i <= 8; i += 1) messages.push(...round(i, 400));
-    const hard = 1_500;
     const result = await maybeGenerateContextCheckpoint(
       settings(hard),
       asUI(messages),
@@ -79,7 +79,11 @@ describe('v4 压缩触发线（窗口 × 90%，取代轮数/软硬分层）', ()
     // 边界落在某条 user 消息之前（回合级 tail）
     const boundary = messages[result!.insertIndex];
     expect(boundary?.role).toBe('user');
-    expect(messages.length - result!.insertIndex).toBe(10); // 最近 5 回合逐字（10 条 UI 消息）
+    const retained = messages.slice(result!.insertIndex);
+    expect(retained).toHaveLength(kept * 2);
+    const log = buildEffectiveContextMessages([result!.message, ...retained]);
+    expect(measureWireTokens(log)).toBeLessThanOrEqual(Math.floor(hard * 0.9));
+    expect(log.filter(m => m.toolResult)).toHaveLength(kept);
   });
 
   it('force（/compact）低于触发线也压，trigger=manual；无内容可压则 null', async () => {

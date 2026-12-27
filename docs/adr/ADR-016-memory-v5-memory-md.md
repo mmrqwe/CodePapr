@@ -57,7 +57,19 @@ internal 子代理（零工具、fast 档、复用压缩模型/温度、prompt �
 
 ### 6. v9 迁移
 
-`migrate_project_db_v9`：`confirmed + active` 条目按内容去重导出为 MEMORY.md 种子（文件已存在则跳过，不覆盖用户手写），随后 `DROP memory_entries / memory_candidates / memory_recalls / memory_entries_fts`。`PROJECT_SCHEMA_VERSION` 8 → 9。
+`migrate_project_db_v9` 将仍有效的已确认条目按内容去重，首次写入 `.CodePapr/MEMORY.md`。若文件已存在，保留原文。迁移完成后，项目数据库版本从 8 升至 9，旧版候选、召回和全文索引表退役。
+
+**后续兼容说明（2026-12-27）**　当旧账本没有有效的已确认条目，或读回的文件与完整导出内容一致时，删除旧表 `memory_entries`。若文件由用户或另一窗口写入、无法完整读取，或导出时超出预算，保留仍有效的已确认原始条目供人工核对。若旧表本身无法解码且文件已存在，保留原表以便修复。
+
+需要找回旧记忆时，先关闭正在使用项目的 CodePapr 窗口和命令行进程。用 SQLite 工具以只读方式打开项目内的 `.CodePapr/project.sqlite`。在表列表中找到 `memory_entries` 后，可运行以下查询。
+
+```sql
+SELECT category, content FROM memory_entries
+WHERE status = 'active' AND confidence = 'confirmed'
+ORDER BY created_at;
+```
+
+在记忆面板中只补入仍需要的内容。若库中没有这张表，需从升级前的备份查找。迁移后应用只读取 `MEMORY.md`，不会自动重新导入旧表。用户随后清空文件、删除文件或删除聊天记录，旧内容都不会因此回到会话中。
 
 ### 7. 面板即编辑器
 

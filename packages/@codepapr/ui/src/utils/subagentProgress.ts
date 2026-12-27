@@ -26,7 +26,15 @@ const listeners = new Set<ProgressListener>();
 const runs: SubAgentRun[] = [];
 let nextRunSeq = 0;
 
+// Keep a stable snapshot for React until the next progress event. An input
+// keystroke must not invalidate the whole message list.
+let snapshot: readonly SubAgentRun[] = [];
+export function getSubagentProgressSnapshot() {
+  return snapshot;
+}
+
 function notify(): void {
+  snapshot = [...runs];
   listeners.forEach((fn) => fn([...runs]));
 }
 
@@ -51,9 +59,12 @@ export function getSubagentRuns(): SubAgentRun[] {
 }
 
 /** 当前会话可见的子代理进度。无 sessionId 的条目不展示，防止跨对话串台。 */
-export function getSubagentRunsForSession(sessionId: string | null | undefined): SubAgentRun[] {
+export function getSubagentRunsForSession(
+  sessionId: string | null | undefined,
+  source: readonly SubAgentRun[] = runs,
+): SubAgentRun[] {
   if (!sessionId) return [];
-  return getSubagentRuns().filter((run) => run.sessionId === sessionId);
+  return source.filter((run) => run.sessionId === sessionId);
 }
 
 export function startSubagentProgress(
@@ -77,7 +88,7 @@ export function startSubagentProgress(
 export function pushSubagentStep(runId: string, step: SubagentStep): void {
   const current = findRun(runId);
   if (current) {
-    current.steps.push(step);
+    runs[runs.indexOf(current)] = { ...current, steps: [...current.steps, step] };
     notify();
   }
 }
@@ -111,7 +122,7 @@ export function toggleSubagentCollapse(target: number | string): void {
         ? runs[target]
         : undefined;
   if (targetRun) {
-    targetRun.collapsed = !targetRun.collapsed;
+    runs[runs.indexOf(targetRun)] = { ...targetRun, collapsed: !targetRun.collapsed };
     notify();
   }
 }

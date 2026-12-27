@@ -3,9 +3,9 @@ import { BUILTIN_AGENTS, resolveAgentPrompt } from '@codepapr/core';
 import type { Settings } from '../../store/agentStore';
 import { SelectField } from '../forms';
 import type { SettingsTabProps } from './types';
-
-const FIELD_CLASS =
-  'w-full rounded-xl border border-line bg-base px-4 py-3 text-sm text-fg placeholder-slate-700 focus:border-accent-soft focus:outline-none';
+import { profileDisplayName } from './profileDisplayName';
+import { SettingsConfirmButton } from './SettingsConfirmButton';
+import { IntegerSettingField } from './IntegerSettingField';
 
 const LABEL_CLASS = 'mb-2 block text-xs font-semibold uppercase tracking-[0.18em] text-fg-muted';
 
@@ -24,8 +24,15 @@ export function SettingsMentorTab({ local, update, t, currentLang }: SettingsTab
   const mentorModelDisplay =
     (mentorProfile?.model || local.mentorModel || '').trim();
 
-  const promptFieldFor = (key: SubAgentKey): keyof Settings =>
-    key === 'explore' ? 'explorePrompt' : key === 'scout' ? 'scoutPrompt' : 'mentorPrompt';
+  const labels = { explore: t.subAgentExplore, scout: t.subAgentScout, mentor: t.subAgentMentor };
+  const promptKey = `${subAgent}Prompt` as const;
+  const resetPrompt = (
+    <SettingsConfirmButton key={subAgent} t={t} title={t.settingsResetPromptTitle}
+      warning={local[promptKey] ? t.settingsResetPrompt.replace('{name}', () => labels[subAgent]) : ''}
+      onApply={() => update({ [promptKey]: '' })}
+      className="rounded-lg border border-line px-3 py-1.5 text-[10px] text-fg-muted transition-colors hover:border-danger-bg hover:text-danger"
+    />
+  );
 
   const isSub = (key: SubAgentKey): key is 'explore' | 'scout' =>
     key === 'explore' || key === 'scout';
@@ -39,7 +46,6 @@ export function SettingsMentorTab({ local, update, t, currentLang }: SettingsTab
         </label>
         <div className="grid grid-cols-3 gap-2">
           {(['explore', 'scout', 'mentor'] as const).map((key) => {
-            const labels: Record<string, string> = { explore: t.subAgentExplore, scout: t.subAgentScout, mentor: t.subAgentMentor };
             return (
               <button
                 key={key}
@@ -95,16 +101,10 @@ export function SettingsMentorTab({ local, update, t, currentLang }: SettingsTab
                 update({ [field]: e.target.value } as Partial<Settings>);
               }}
               rows={6}
-              className="w-full resize-y rounded-xl border border-line bg-base px-4 py-3 text-sm text-fg placeholder-slate-700 focus:border-accent-soft focus:outline-none"
+              className="w-full resize-y rounded-xl border border-line bg-base px-4 py-3 text-sm text-fg placeholder:text-fg-muted focus:border-accent-soft focus:outline-none"
             />
             <div className="flex items-center justify-end mt-1">
-              <button
-                type="button"
-                onClick={() => update({ [promptFieldFor(subAgent)]: '' } as Partial<Settings>)}
-                className="rounded-lg border border-line px-3 py-1.5 text-[10px] text-fg-muted transition-colors hover:border-danger-bg hover:text-danger"
-              >
-                {currentLang === 'en' ? 'Reset to default' : currentLang === 'zh-TW' ? '重設為預設' : '重置为默认'}
-              </button>
+              {resetPrompt}
             </div>
           </div>
 
@@ -128,42 +128,14 @@ export function SettingsMentorTab({ local, update, t, currentLang }: SettingsTab
                   className="mt-3 w-full cursor-pointer accent-accent"
                 />
               </div>
-              <div>
-                <label className={LABEL_CLASS}>
-                  {t.maxToolRounds}
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  max="500"
-                  step="10"
-                  value={local[`${subAgent}MaxToolRounds`]}
-                  onChange={(e) => {
-                    const p = parseInt(e.target.value, 10);
-                    update({ [`${subAgent}MaxToolRounds`]: Number.isFinite(p) ? p : local[`${subAgent}MaxToolRounds`] } as Partial<Settings>);
-                  }}
-                  title={t.maxToolRounds}
-                  className={FIELD_CLASS}
-                />
-              </div>
-              <div>
-                <label className={LABEL_CLASS}>
-                  {t.maxTokens}
-                </label>
-                <input
-                  type="number"
-                  min="100"
-                  max="393216"
-                  step="10000"
-                  value={local[`${subAgent}MaxTokens`]}
-                  onChange={(e) => {
-                    const p = parseInt(e.target.value, 10);
-                    update({ [`${subAgent}MaxTokens`]: Number.isFinite(p) ? p : local[`${subAgent}MaxTokens`] } as Partial<Settings>);
-                  }}
-                  title={t.maxTokens}
-                  className={FIELD_CLASS}
-                />
-              </div>
+              <IntegerSettingField key={subAgent + '-rounds'} label={t.maxToolRounds}
+                min={1} max={500} value={local[`${subAgent}MaxToolRounds`]}
+                change={value => update({ [`${subAgent}MaxToolRounds`]: value })}
+              />
+              <IntegerSettingField key={subAgent + '-tokens'} label={t.maxTokens}
+                min={100} max={393_216} value={local[`${subAgent}MaxTokens`]}
+                change={value => update({ [`${subAgent}MaxTokens`]: value })}
+              />
             </div>
             <div className="grid gap-5 md:grid-cols-3 mt-4">
               <div>
@@ -210,7 +182,7 @@ export function SettingsMentorTab({ local, update, t, currentLang }: SettingsTab
                   <>
                     {' · '}
                     <span className="font-mono text-accent-text">
-                      {mentorProfile?.name ? `${mentorProfile.name} / ${mentorModelDisplay}` : mentorModelDisplay}
+                      {mentorProfile?.name ? `${profileDisplayName(mentorProfile, currentLang)} / ${mentorModelDisplay}` : mentorModelDisplay}
                     </span>
                   </>
                 ) : null}
@@ -229,38 +201,18 @@ export function SettingsMentorTab({ local, update, t, currentLang }: SettingsTab
                 value={local.mentorPrompt || defaultPrompts.mentor}
                 onChange={(e) => update({ mentorPrompt: e.target.value } as Partial<Settings>)}
                 rows={6}
-                className="w-full resize-y rounded-xl border border-line bg-base px-4 py-3 text-sm text-fg placeholder-slate-700 focus:border-accent-soft focus:outline-none"
+                className="w-full resize-y rounded-xl border border-line bg-base px-4 py-3 text-sm text-fg placeholder:text-fg-muted focus:border-accent-soft focus:outline-none"
               />
               <div className="flex items-center justify-end mt-1">
-                <button
-                  type="button"
-                  onClick={() => update({ mentorPrompt: '' } as Partial<Settings>)}
-                  className="rounded-lg border border-line px-3 py-1.5 text-[10px] text-fg-muted transition-colors hover:border-danger-bg hover:text-danger"
-                >
-                  {currentLang === 'en' ? 'Reset to default' : currentLang === 'zh-TW' ? '重設為預設' : '重置为默认'}
-                </button>
+                {resetPrompt}
               </div>
             </div>
 
-            <div>
-              <label className={LABEL_CLASS}>
-                {t.maxMentorConsultationsLabel}
-              </label>
-              <input
-                type="number"
-                min={0}
-                max={10}
-                value={local.maxMentorConsultations}
-                onChange={(e) => {
-                  const parsed = Number(e.target.value);
-                  update({
-                    maxMentorConsultations: Number.isFinite(parsed) ? parsed : local.maxMentorConsultations,
-                  });
-                }}
-                title={t.maxMentorConsultationsHint}
-                className={FIELD_CLASS}
-              />
-            </div>
+            <IntegerSettingField
+              label={t.maxMentorConsultationsLabel} title={t.maxMentorConsultationsHint}
+              min={0} max={10} value={local.maxMentorConsultations}
+              change={maxMentorConsultations => update({ maxMentorConsultations })}
+            />
           </div>
         </div>
       )}

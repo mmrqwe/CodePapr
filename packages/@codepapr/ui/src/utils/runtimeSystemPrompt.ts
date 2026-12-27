@@ -16,7 +16,7 @@ import {
   type AgentDefinition,
 } from '@codepapr/core';
 import { mcpSearchHidesNativeWeb } from './mcpTypes';
-import { shouldExposeReadImage } from './visionRouting';
+import { shouldExposeReadImage, type VisionSlot } from './visionRouting';
 import type { WorkMode } from './agentPrompts';
 import type { Settings } from '../store/internals/types';
 
@@ -25,10 +25,10 @@ export function buildAgentRuntimeSystemPrompt(
   mode: WorkMode,
   workspacePath: string,
   rulesSection?: string,
-  runtime?: { agentDefinitions?: AgentDefinition[]; model?: string; toolNames?: readonly string[]; memoryEnabled?: boolean }
+  runtime?: { agentDefinitions?: AgentDefinition[]; model?: string; tier?: VisionSlot; toolNames?: readonly string[]; memoryEnabled?: boolean }
 ): string {
   const effectiveModel = (runtime?.model ?? settings.model).trim();
-  const multimodalEnabled = shouldExposeReadImage(settings, effectiveModel);
+  const multimodalEnabled = shouldExposeReadImage(settings, effectiveModel, runtime?.tier);
   // 极简档不加载 MCP，原生 web 不被替代（mcpSearchHidesNativeWeb 内部门控，N1）。
   const mcpSearchEnabled = mcpSearchHidesNativeWeb(settings.mcp, settings.agentToolProfile);
   // 与工具注册层（registerWorkspaceTools / FilteringToolRegistry）的可见性条件保持对齐，

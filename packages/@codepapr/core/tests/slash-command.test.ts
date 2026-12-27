@@ -12,6 +12,7 @@ import {
   isLocalSlashCommand,
   isKnownSlashCommandName,
   resolveCommandDescription,
+  resolveCommandUsage,
   wrapAskModeCommandTemplate,
   wrapCommandForSubagent,
   wrapCommandForSubagents,
@@ -77,6 +78,26 @@ describe('slashCommand - parseSlashInput', () => {
       args: ['src/auth service'],
       prefix: '/',
     });
+  });
+
+  it('preserves Windows paths in slash arguments and file directives', async () => {
+    const args = parseSlashInput('/demo docs\\guide.md C:\\src\\index.ts "\\\\server\\my share\\file" \\\\server\\docs')!.args;
+    expect(args).toEqual(['docs\\guide.md', 'C:\\src\\index.ts', '\\\\server\\my share\\file', '\\\\server\\docs']);
+    const paths: string[] = [];
+    await expandCommandTemplate('@$1', args, { readFile: async (path) => { paths.push(path); return ''; } });
+    expect(paths).toEqual(['docs\\guide.md']);
+  });
+
+  it('keeps empty positional arguments, escaped whitespace and literal quotes', async () => {
+    const args = parseSlashInput('/demo "" two \'\' a\\ b \\"file\\" x\\\\y')!.args;
+    expect(args).toEqual(['', 'two', '', 'a b', '"file"', 'x\\y']);
+    expect(await expandCommandTemplate('$1|$2|$3|$4', args)).toBe('|two||a b');
+  });
+
+  it('keeps goal expressions intact and leaves the inline command tokenizer independent', () => {
+    const expression = 'check "docs\\guide.md" /\\d+/';
+    expect(parseSlashInput('/goal ' + expression)?.args).toEqual([expression]);
+    expect(parseInlineCommandLine('check one\\ two \\$x')).toEqual({ command: 'check', args: ['one two', '$x'] });
   });
 });
 
@@ -196,6 +217,32 @@ describe('slashCommand - expandCommandTemplate', () => {
       },
     });
     expect(result).toContain('命令执行失败: boom');
+  });
+
+  it('expands inline sources in template order and leaves returned text intact', async () => {
+    const seen: string[] = [];
+    const result = await expandCommandTemplate('!`first` @one.txt !`second`', [], {
+      runShell: async command => { seen.push(command); return '@literal'; },
+      readFile: async path => { seen.push(path); return '$1'; },
+    });
+    expect(seen).toEqual(['first', 'one.txt', 'second']);
+    expect(result.match(/@literal/g)).toHaveLength(2);
+    expect(result).toContain('$1');
+  });
+
+  it('keeps arguments literal and supports a file path with spaces in a declared file reference', async () => {
+    const paths: string[] = [];
+    const result = await expandCommandTemplate('参考 @$1 内容 $2', ['docs/My File.md', '@contact'], {
+      readFile: async path => { paths.push(path); return 'document'; },
+    });
+    expect(paths).toEqual(['docs/My File.md']);
+    expect(result).toContain('@contact');
+  });
+
+  it('preserves file indentation and fences an embedded Markdown example', async () => {
+    const content = '    withIndent()\n```md\n# Title\n```\n';
+    const result = await expandCommandTemplate('@example.md', [], { readFile: async () => content });
+    expect(result).toBe('````\n' + content + '````');
   });
 
   it('多个内联命令按位置精确替换', async () => {
@@ -328,5 +375,16 @@ describe('slashCommand - mergeSlashCommandList', () => {
       'project:ship',
     ]);
     expect(merged.find((item) => item.name === 'review')?.template).toBe('p');
+    expect(resolveCommandDescription(merged[1], 'en')).toBe('project review');
+    expect(resolveCommandUsage(merged[1], 'zh-TW')).toBeUndefined();
+  });
+
+  it('keeps localized project usage on an override and accepts command names from Object.prototype', () => {
+    const override = parseCommandMarkdown('review', '---\nusage: /review custom\n---\nOnly custom work');
+    const constructor = parseCommandMarkdown('constructor', '---\ndescription: user command\n---\nTest');
+    const [review, unusual] = mergeSlashCommandList([], [], [override, constructor]);
+    expect(resolveCommandDescription(review, 'en')).toBeUndefined();
+    expect(resolveCommandUsage(review, 'zh-CN')).toBe('/review custom');
+    expect(resolveCommandDescription(unusual, 'zh-TW')).toBe('user command');
   });
 });

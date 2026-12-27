@@ -21,7 +21,7 @@ import type {
 } from '@codepapr/core';
 import { truncateFactSummary } from '@codepapr/core';
 import type { ContextMessageLike } from './contextCompaction';
-import { isSessionBootstrapMessage } from './contextSurface';
+import { isModelVisibleUiMessage } from './contextSurface';
 
 /** 超过该字符数的大工具输出 → externalized（否则原样可摘要）。 */
 export const LARGE_TOOL_OUTPUT_CHARS = 4_000;
@@ -167,10 +167,7 @@ export function classifyContextMessages(input: ContextClassificationInput): Cont
   };
 
   const visible = input.messages.filter(
-    (message) =>
-      !isSessionBootstrapMessage(message) &&
-      (message.role === 'user' || message.role === 'assistant') &&
-      (!message.synthetic || (message.role === 'assistant' && message.carryForwardInContext === true))
+    (message) => message.role !== 'tool' && isModelVisibleUiMessage(message)
   );
 
   // 最新用户目标：最后一条用户消息 → pinned

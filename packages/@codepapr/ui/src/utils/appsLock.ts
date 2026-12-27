@@ -8,6 +8,7 @@
  */
 
 import { readInstalledAppVersion } from './marketAppVersion';
+import { readProjectFile } from './projectConfigFiles';
 
 export const APPS_LOCK_PATH = '.CodePapr/apps-lock.json';
 
@@ -65,18 +66,22 @@ function parseEntry(value: unknown): AppLockEntry | null {
   };
 }
 
-export function parseAppsLock(raw: string | null | undefined): AppsLockFile {
+export function parseAppsLock(raw: string | null | undefined, forUpdate = false): AppsLockFile {
   if (!raw?.trim()) return emptyAppsLock();
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed) || !isRecord(parsed.apps)) return emptyAppsLock();
+    if (!isRecord(parsed) || !isRecord(parsed.apps) || (forUpdate && parsed.version !== 1)) {
+      throw new Error('Invalid apps-lock.json');
+    }
     const apps: Record<string, AppLockEntry> = {};
     for (const [key, value] of Object.entries(parsed.apps)) {
       const entry = parseEntry(value);
       if (entry) apps[key] = entry;
+      else if (forUpdate) throw new Error('Invalid app lock entry');
     }
     return { version: 1, apps };
-  } catch {
+  } catch (error) {
+    if (forUpdate) throw error;
     return emptyAppsLock();
   }
 }
@@ -113,26 +118,40 @@ export async function loadAppsLock(
 ): Promise<AppsLockFile> {
   if (!workspacePath) return emptyAppsLock();
   try {
-    const result = await invoke<{ content: string }>('read_text_file', {
-      workspacePath,
-      relativePath: APPS_LOCK_PATH,
-      maxBytes: 1_000_000,
-    });
-    return parseAppsLock(result.content);
+    return parseAppsLock(await readProjectFile(invoke, workspacePath, APPS_LOCK_PATH, 1_000_000));
   } catch {
+    // 只读界面可以回退到清单版本。
     return emptyAppsLock();
   }
 }
 
-export async function saveAppsLock(
+/** 安装目录已经发布。只允许在其他窗口修改了不同应用时合并重试一次。 */
+export async function updateAppLockEntry(
   invoke: AppLockInvoke,
   workspacePath: string,
-  lock: AppsLockFile,
+  id: string,
+  change: (entry: AppLockEntry | undefined) => AppLockEntry | undefined,
 ): Promise<void> {
   if (!workspacePath) return;
-  await invoke('write_text_file', {
+  const read = () => readProjectFile(invoke, workspacePath, APPS_LOCK_PATH, 20_000_000);
+  const original = await read();
+  const lock = parseAppsLock(original, true);
+  const previous = lock.apps[id];
+  const next = change(previous);
+  if (previous === next) return;
+  const save = (current: AppsLockFile, text: string | null) => invoke('write_text_file', {
     workspacePath,
     relativePath: APPS_LOCK_PATH,
-    content: serializeAppsLock(lock),
+    content: serializeAppsLock(next ? upsertAppLockEntry(current, next) : removeAppFromLock(current, id)),
+    expectedOriginal: { content: text },
   });
+  try {
+    await save(lock, original);
+  } catch (error) {
+    if (!String(error).includes('FILE_WRITE_CONFLICT')) throw error;
+    const latest = await read();
+    const current = parseAppsLock(latest, true);
+    if (JSON.stringify(current.apps[id]) !== JSON.stringify(previous)) throw error;
+    await save(current, latest);
+  }
 }

@@ -1,4 +1,4 @@
-import { ProviderRequestError, StreamIdleTimeoutError } from '@codepapr/api';
+import { OpenAIProvider, ProviderRequestError, StreamIdleTimeoutError } from '@codepapr/api';
 import { describe, expect, it } from 'vitest';
 import { AgentIdleTimeoutError } from '../../agent/chatIdleWatchdog';
 import { formatAgentError } from './errorFormatting';
@@ -7,6 +7,49 @@ const OPENCODE_CREDITS_BODY =
   '{"type":"error","error":{"type":"CreditsError","message":"Insufficient balance. Manage your billing here: https://opencode.ai/workspace/wrk_x/billing"}}';
 
 describe('formatAgentError', () => {
+  it.each([
+    { cause: new Error('bad port'), expected: ['port 2049', '端口 2049', '連接埠 2049'] },
+    { cause: new Error('unknown scheme'), expected: ['HTTP or HTTPS', 'HTTP 或 HTTPS', 'HTTP 或 HTTPS'] },
+    { cause: Object.assign(new Error('private.invalid'), { code: 'ERR_INVALID_URL' }),
+      expected: ['hostname', '主机名', '主機名稱'] },
+  ])('localizes deterministic address failures from the provider without the address', async ({ cause, expected }) => {
+    const provider = new OpenAIProvider({
+      apiKey: 'test', baseURL: 'https://private.invalid:2049/v1?key=hidden',
+      fetchFn: async () => { throw new TypeError('private.invalid', { cause }); },
+    });
+    const error = await provider.streamChat({ model: 'mock', messages: [] }, () => {}).catch(err => err);
+    expect(error).toMatchObject({ name: 'ProviderRequestError', attempts: 1, retriable: false });
+    for (const [i, lang] of (['en', 'zh-CN', 'zh-TW'] as const).entries()) {
+      const detail = formatAgentError(error, lang);
+      expect(detail).toContain(expected[i]);
+      expect(detail).not.toMatch(/private|hidden/);
+    }
+  });
+
+  it('does not echo unclassified errors from an older worker with an attempt count', () => {
+    const error = Object.assign(new Error('Invalid API address. https://private.invalid/?key=hidden'), {
+      name: 'ProviderRequestError', provider: 'mock', attempts: 1, retriable: false,
+    });
+    expect(formatAgentError(error, 'en')).not.toMatch(/private|hidden/);
+  });
+
+  it('does not claim a gateway overflow proved the local configuration was too low', () => {
+    const error = new Error('upstream context limit');
+    error.name = 'ContextBudgetRejectedError';
+    expect(formatAgentError(error, 'en')).toContain('available context window');
+    expect(formatAgentError(error, 'zh-CN')).toContain('可用的上下文窗口');
+    expect(formatAgentError(error, 'zh-TW')).toContain('可用的上下文視窗');
+  });
+
+  it('reports HTTP attempt counts separately from stream reconnects', () => {
+    const error = new ProviderRequestError({ provider: 'openai', message: 'offline', attempts: 2, retriable: true });
+    expect(formatAgentError(error, 'en')).toContain('2 attempts');
+    expect(formatAgentError(error, 'zh-CN')).toContain('尝试 2 次');
+    expect(formatAgentError(error, 'zh-TW')).toContain('嘗試 2 次');
+    const unknown = new ProviderRequestError({ provider: 'openai', message: 'offline', retriable: true });
+    expect(formatAgentError(unknown, 'en')).not.toContain('6 retries');
+  });
+
   it('localizes AgentIdleTimeoutError instead of dumping the internal message', () => {
     const error = new AgentIdleTimeoutError(300_000);
     expect(formatAgentError(error, 'zh-CN')).toBe(
@@ -87,6 +130,7 @@ describe('formatAgentError envelope unwrapping', () => {
     });
     const text = formatAgentError(error, 'zh-CN');
     expect(text).toContain('HTML 错误页');
+    expect(text).not.toContain('控制台');
     expect(text).not.toContain('<html>');
   });
 
@@ -110,5 +154,6 @@ describe('formatAgentError envelope unwrapping', () => {
       responseBody: OPENCODE_CREDITS_BODY,
     });
     expect(formatAgentError(error, 'zh-CN')).toContain('速率限制');
+    expect(formatAgentError(error, 'zh-CN')).not.toContain('控制台');
   });
 });

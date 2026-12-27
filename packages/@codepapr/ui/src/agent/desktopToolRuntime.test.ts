@@ -77,7 +77,7 @@ it('routes desktop screenshots to the primary model and blocks a subagent that l
   expect(fetch).toHaveBeenCalledTimes(5);
   expect(requestBody(0)).toContain(DESKTOP_CONTROL_TOOL_NAME);
   expect(requestBody(1)).not.toContain(DESKTOP_CONTROL_TOOL_NAME);
-  expect(requestBody(2)).toContain(`No handler for tool: ${DESKTOP_CONTROL_TOOL_NAME}`);
+  expect(requestBody(2)).toContain(`当前会话未开放工具 ${DESKTOP_CONTROL_TOOL_NAME}`);
   expect(requestBody(4)).toContain('fixture-window-observation');
   expect(requestBody(4)).toContain('data:image/png;base64,AAAA');
 });

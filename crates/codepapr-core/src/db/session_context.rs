@@ -35,15 +35,20 @@ fn checkpoint(message: &Value) -> Option<&Value> {
 }
 
 fn is_model_message(message: &Value) -> bool {
-    message_id(message).is_some()
+    // The desktop hides execution summaries in the transcript and explicitly
+    // carries them into model history. A synthetic user/tool row never qualifies.
+    let visible = if message["synthetic"] == true {
+        message["role"] == "assistant" && message["carryForwardInContext"] == true
+    } else {
+        message["hidden"] != true
+    };
+    visible
+        && message_id(message).is_some()
         && matches!(
             message["role"].as_str(),
             Some("user" | "assistant" | "tool")
         )
         && (message["role"] != "tool" || message["toolResult"].is_object())
-        && message["hidden"].as_bool() != Some(true)
-        && (message["synthetic"].as_bool() != Some(true)
-            || (message["role"] == "assistant" && message["carryForwardInContext"] == true))
         && checkpoint(message).is_none()
         && message["metadata"]["contextCheckpoint"] != true
 }
@@ -392,4 +397,81 @@ fn commit_cli_checkpoint(
         },
     )?;
     Ok(())
+}
+
+#[test]
+fn cli_session_context_preserves_desktop_execution_evidence_only() {
+    use super::{
+        load_session_snapshot, save_cli_session_snapshot, save_context_surface,
+        save_desktop_session,
+    };
+    use crate::test_helpers::TestWorkspace;
+    use serde_json::json;
+
+    let workspace = TestWorkspace::new("cli-carry-forward");
+    let ws = workspace.workspace_arg();
+    let id = "history".to_owned();
+    let metadata = json!({"id": id}).to_string();
+    let archive = json!([
+        {"id":"user","role":"user","content":"Run tests","timestamp":1},
+        {"id":"evidence","role":"assistant","content":"npm test passed","timestamp":2,
+         "hidden":true,"synthetic":true,"carryForwardInContext":true},
+        {"id":"notice","role":"assistant","content":"Not sent","timestamp":3,
+         "hidden":true,"synthetic":true,"carryForwardInContext":false},
+        {"id":"hidden","role":"user","content":"Hidden","timestamp":4,"hidden":true},
+        {"id":"synthetic-user","role":"user","content":"Internal","timestamp":5,
+         "synthetic":true,"carryForwardInContext":true},
+        {"id":"orphan","role":"assistant","content":"Old checkpoint","timestamp":6,
+         "hidden":true,"synthetic":true,"carryForwardInContext":true,
+         "contextCheckpoint":{"renderedContent":"Old checkpoint"}},
+    ]);
+    let revision = save_desktop_session(
+        ws.clone(),
+        id.clone(),
+        metadata.clone(),
+        archive.to_string(),
+        None,
+    )
+    .unwrap();
+    let nodes = json!([
+        {"position":0,"nodeKind":"conversation","messageId":"user"},
+        {"position":1,"nodeKind":"conversation","messageId":"evidence"}
+    ]);
+    save_context_surface(
+        ws.clone(),
+        id.clone(),
+        0,
+        None,
+        None,
+        "{}".into(),
+        nodes.to_string(),
+        Some(revision),
+    )
+    .unwrap();
+    let restored = load_session_snapshot(ws.clone(), id.clone()).unwrap();
+    let mut ids = vec!["user".to_owned(), "evidence".to_owned()];
+    assert_eq!(restored.context_message_ids.as_ref(), Some(&ids));
+    let mut archive = archive;
+    archive.as_array_mut().unwrap().extend([
+        json!({"id":"img","role":"user","content":"[Image from tool read_image]","timestamp":7,
+            "metadata":{"toolImage":true},"images":[{"mediaType":"image/png","data":"YWJj"}]}),
+        json!({"id":"answer","role":"assistant","content":"Image read","timestamp":8}),
+    ]);
+    ids.extend(["img".to_owned(), "answer".to_owned()]);
+    save_cli_session_snapshot(
+        ws.clone(),
+        id.clone(),
+        metadata,
+        archive.to_string(),
+        restored.revision,
+        restored.context_revision,
+        Some(ids.clone()),
+    )
+    .unwrap();
+    let reopened = load_session_snapshot(ws, id).unwrap();
+    assert_eq!(reopened.context_message_ids, Some(ids));
+    assert_eq!(
+        serde_json::from_str::<Value>(&reopened.messages_json).unwrap(),
+        archive
+    );
 }

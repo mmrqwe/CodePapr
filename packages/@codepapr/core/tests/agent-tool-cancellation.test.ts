@@ -5,6 +5,7 @@ import {
   ImmutablePrefix,
   Session,
   ToolRegistry,
+  createTaskSlot,
   runSubagentSession,
   resolveSubagentExecution,
   SUBAGENT_WALL_CLOCK_TIMEOUT_MS,
@@ -71,6 +72,38 @@ function createAgent(opts: {
 }
 
 describe('Agent 工具取消通道', () => {
+  it('does not send a new child request when a timed-out sibling releases its slot first', async () => {
+    vi.useFakeTimers();
+    try {
+      const registry = new ToolRegistry();
+      const slot = createTaskSlot(4);
+      const started: string[] = [];
+      registry.register({ name: 'task', description: 'delegate', parameters: { type: 'object', properties: {} } },
+        (_, ctx) => slot.withTaskSlot(async () => {
+          started.push(ctx!.toolCallId!);
+          await new Promise<void>(resolve => ctx!.signal!.addEventListener('abort', () => resolve(), { once: true }));
+        }, ctx?.signal, ctx?.timeoutMs));
+      const toolCalls = Array.from({ length: 8 }, (_, i) => ({ id: 'call-' + i, name: 'task', arguments: {} }));
+      const provider: ILLMProvider = {
+        name: 'openai', models: ['test-model'], validate: () => true,
+        chat: vi.fn().mockResolvedValueOnce(createResponse('', { toolCalls })).mockResolvedValueOnce(createResponse('done')),
+      };
+      const agent = createAgent({ registry, provider, toolTimeouts: { task: 320 } });
+      const results: [string, boolean][] = [];
+      const pending = agent.chat('delegate', event => {
+        if (event.type === 'tool-call-end') results.push([event.toolCallId, event.success]);
+      });
+      await vi.advanceTimersByTimeAsync(320);
+      await expect(pending).resolves.toMatchObject({ content: 'done' });
+      expect(started).toEqual(toolCalls.slice(0, 4).map(call => call.id));
+      expect(results).toEqual(toolCalls.map(call => [call.id, false]));
+      expect(slot.activeCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('工具超时时 withTimeout 必须 abort 工具收到的 signal（工具停止后台执行）', async () => {
     const registry = new ToolRegistry();
     let capturedSignal: AbortSignal | undefined;
@@ -270,6 +303,77 @@ describe('runSubagentSession 父级取消', () => {
     await expect(
       runSubagentSession(makeDeps({ abortSignal: controller.signal }))
     ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('publishes one delta per confirmed child request, including output continuations', async () => {
+    const onRequestUsage = vi.fn();
+    const deps = makeDeps({ onRequestUsage });
+    const partial = createResponse('part');
+    partial.choices[0].finishReason = 'length';
+    deps.provider.chat = vi.fn().mockResolvedValueOnce(partial).mockResolvedValueOnce(createResponse('done'));
+    const result = await runSubagentSession(deps);
+    expect(result.cacheStats).toMatchObject({ calls: 2, newInputTokens: 2, outputTokens: 2 });
+    expect(onRequestUsage).toHaveBeenCalledTimes(2);
+    for (const [tier, delta] of onRequestUsage.mock.calls) {
+      expect(tier).toBe(result.tier);
+      expect(delta).toMatchObject({ calls: 1, newInputTokens: 1, outputTokens: 1 });
+    }
+  });
+
+  it.each(['abort', 'deadline'])('ignores a late child response after %s', async reason => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const onRequestUsage = vi.fn();
+      const deps = makeDeps({ onRequestUsage, abortSignal: controller.signal, maxWallClockMs: 1_000 });
+      let resolve!: (reply: IChatResponse) => void;
+      const pending = new Promise<IChatResponse>(done => { resolve = done; });
+      deps.provider.chat = vi.fn().mockResolvedValueOnce(createResponse('', {
+        toolCalls: [{ id: 'r', name: 'read', arguments: {} }],
+      })).mockReturnValueOnce(pending);
+      const running = runSubagentSession(deps);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(deps.provider.chat).toHaveBeenCalledTimes(2);
+      expect(onRequestUsage).toHaveBeenCalledOnce();
+      const rejected = expect(running).rejects.toMatchObject({
+        name: reason === 'abort' ? 'AbortError' : 'Error',
+      });
+      if (reason === 'abort') controller.abort();
+      else await vi.advanceTimersByTimeAsync(1_000);
+      await rejected;
+      resolve(createResponse('late'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onRequestUsage).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([true, false])('只调用子代理工具白名单内的处理器（显式工具集=%s）', async (explicit) => {
+    const registry = new ToolRegistry();
+    const read = vi.fn(() => 'ok');
+    const write = vi.fn();
+    for (const [name, handler] of [['read', read], ['write', write]] as const) {
+      registry.register({ name, description: name, parameters: { type: 'object', properties: {} } }, handler);
+    }
+    const deps = makeDeps({
+      registry,
+      definition: { name: 'explore', prompt: '探索', tools: explicit ? undefined : { read: true } },
+      tools: explicit ? [registry.get('read')!] : undefined,
+    });
+    deps.provider.chat = vi.fn()
+      .mockResolvedValueOnce(createResponse('', { toolCalls: [
+        { id: 'r', name: 'read', arguments: {} },
+        { id: 'w', name: 'write', arguments: {} },
+      ] }))
+      .mockResolvedValueOnce(createResponse('done'));
+    const result = await runSubagentSession(deps);
+    expect(read).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
+    expect(result.toolInvocations.map((call) => [call.id, call.status])).toEqual([
+      ['r', 'success'], ['w', 'error'],
+    ]);
   });
 });
 

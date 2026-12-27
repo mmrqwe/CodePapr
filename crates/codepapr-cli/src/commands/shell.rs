@@ -1,5 +1,14 @@
 use crate::rpc_client::RpcClient;
-use serde_json::json;
+use serde_json::{json, Value};
+use std::process::ExitCode;
+
+fn exit_status(response: &Value) -> u8 {
+    if response["timedOut"] == true {
+        return 124;
+    }
+    // A killed child has no exit code. Never truncate an OS error into success.
+    response["status"].as_i64().and_then(|code| u8::try_from(code).ok()).unwrap_or(1)
+}
 
 pub async fn run(
     client: &RpcClient,
@@ -7,7 +16,7 @@ pub async fn run(
     command: String,
     args: Vec<String>,
     json_mode: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let res = client.call("shell/execute", json!({
         "workspacePath": workspace,
         "command": command,
@@ -35,11 +44,19 @@ pub async fn run(
         }
     }
 
-    if let Some(status) = res.get("status").and_then(|v| v.as_i64()) {
-        if status != 0 {
-            std::process::exit(status as i32);
-        }
-    }
+    Ok(ExitCode::from(exit_status(&res)))
+}
 
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_child_status_timeout_or_termination() {
+        assert_eq!(exit_status(&json!({"status": 0})), 0);
+        assert_eq!(exit_status(&json!({"status": 7})), 7);
+        assert_eq!(exit_status(&json!({"status": 0, "timedOut": true})), 124);
+        assert_eq!(exit_status(&json!({"status": null})), 1);
+        assert_eq!(exit_status(&json!({"status": -256})), 1);
+    }
 }

@@ -1,6 +1,6 @@
 import { memo } from 'react';
 import type { UIMessage } from '../../store/agentStore';
-import { chatImageDisplaySrc } from '../../utils/chatImageStore';
+import { ChatHistoryImages } from './ChatHistoryImages';
 import { getTranslation } from '../../utils/i18n';
 import { parseDecisionOptionCards, type PlanFollowUpAction } from '../../utils/planMode';
 import { ReasoningPanel, RunningStatusIndicator } from './ReasoningPanel';
@@ -8,7 +8,7 @@ import { ToolInvocationsPanel } from './ToolInvocationsPanel';
 import { AgentMediaResults } from './AgentMediaResults';
 import { RelatedFileLinks } from './RelatedFileLinks';
 import { MessageContent } from './MessageContent';
-import { QuestionCard } from './QuestionCard';
+import { QuestionForm } from './QuestionForm';
 import type { Lang } from './utils';
 
 export interface MessageBubbleProps {
@@ -68,6 +68,9 @@ export const MessageBubble = memo(function MessageBubble({
   const parsedDecisionCards = showPlanActions && !msg.isStreaming
     ? parseDecisionOptionCards(msg.content)
     : null;
+  const parsedQuestions = parsedDecisionCards?.questions ?? [];
+  const questions = msg.question && !parsedQuestions.some((item) => item.question === msg.question?.question)
+    ? [...parsedQuestions, msg.question] : parsedQuestions;
   const modelUsageLabel =
     !isUser && !isError && msg.modelTier === 'fast'
       ? t.fastModelTag
@@ -82,7 +85,7 @@ export const MessageBubble = memo(function MessageBubble({
     (!msg.toolInvocations || msg.toolInvocations.length === 0);
 
   const frameClassName = isUser
-    ? 'max-w-[80%] rounded-2xl bg-accent px-4 py-2.5 text-sm leading-relaxed text-white'
+    ? 'max-w-[80%] rounded-2xl rounded-br-sm bg-accent-soft px-4 py-2.5 text-sm leading-relaxed text-fg'
     : isError
       ? 'max-w-[80%] rounded-2xl rounded-bl-sm border border-line bg-hover px-4 py-3 text-sm leading-relaxed text-fg-muted'
       : isSyntheticSummary
@@ -137,7 +140,7 @@ export const MessageBubble = memo(function MessageBubble({
             {msg.attachedFiles.map((file, index) => (
               <div
                 key={`${file.name}-${index}`}
-                className="flex items-center gap-1 rounded-md border border-white/20 bg-white/10 px-2 py-1"
+                className="flex items-center gap-1 rounded-md border border-line-strong bg-base px-2 py-1"
               >
                 <svg className="w-3.5 h-3.5 flex-shrink-0 opacity-80" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z" />
@@ -149,21 +152,7 @@ export const MessageBubble = memo(function MessageBubble({
           </div>
         )}
         {isUser && msg.images && msg.images.length > 0 && (
-          <div className="mb-2 flex flex-wrap gap-2">
-            {msg.images.map((image, index) => {
-              const src = chatImageDisplaySrc(workspacePath, image);
-              if (!src) return null;
-              return (
-                <img
-                  key={image.path ?? index}
-                  src={src}
-                  alt="attachment"
-                  className="h-20 w-20 rounded-lg border border-white/20 object-cover cursor-pointer hover:opacity-80 transition-opacity"
-                  onClick={() => onPreviewImage?.(src)}
-                />
-              );
-            })}
-          </div>
+          <ChatHistoryImages images={msg.images} workspacePath={workspacePath} lang={lang} onPreview={onPreviewImage} />
         )}
         {!showRunningStatusIndicator && msg.statusText && (
           <p className="mb-2 text-xs font-medium text-fg-muted select-none">{msg.statusText}</p>
@@ -194,7 +183,7 @@ export const MessageBubble = memo(function MessageBubble({
         <div className="select-text">
           <MessageContent
             content={
-              !msg.isStreaming && showPlanActions && parsedDecisionCards && parsedDecisionCards.questions.length > 0
+              parsedDecisionCards && parsedDecisionCards.questions.length > 0
                 ? parsedDecisionCards.remainderContent
                 : msg.content
             }
@@ -203,28 +192,10 @@ export const MessageBubble = memo(function MessageBubble({
             isStreaming={msg.isStreaming}
           />
         </div>
-        {showPlanActions &&
-          onPlanAction &&
-          parsedDecisionCards &&
-          parsedDecisionCards.questions.length > 0 && (
-          <div className="space-y-3">
-            {parsedDecisionCards.questions.map((question, index) => (
-              <QuestionCard
-                key={`decision-card-${index}`}
-                question={question}
-                lang={lang}
-                disabled={Boolean(planActionsDisabled)}
-                answered={msg.questionAnswered === true}
-                onAnswer={onPlanAction}
-                onOpenWorkspacePath={onOpenWorkspacePath}
-                sourceMessageId={msg.id}
-              />
-            ))}
-          </div>
-        )}
-        {showPlanActions && onPlanAction && msg.question && (
-          <QuestionCard
-            question={msg.question}
+        {showPlanActions && onPlanAction && questions.length > 0 && (
+          <QuestionForm
+            key={msg.id}
+            questions={questions}
             lang={lang}
             disabled={Boolean(planActionsDisabled)}
             answered={msg.questionAnswered === true}
@@ -233,8 +204,11 @@ export const MessageBubble = memo(function MessageBubble({
             sourceMessageId={msg.id}
           />
         )}
+        {!showPlanActions && msg.question && !msg.isStreaming && !msg.content.includes(msg.question.question) && (
+          <p className="text-sm text-fg [overflow-wrap:anywhere]">{msg.question.question}</p>
+        )}
         {typeof msg.agentStep !== 'number' && (
-          <p className={`text-[10px] mt-1.5 select-none ${isUser ? 'text-accent-text' : 'text-fg-muted'}`}>
+          <p className="mt-1.5 select-none text-[11px] tabular-nums text-fg-muted">
             {new Date(msg.timestamp).toLocaleTimeString(lang === 'en' ? 'en-US' : lang)}
           </p>
         )}

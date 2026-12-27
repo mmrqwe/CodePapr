@@ -77,7 +77,7 @@ export function isPluginApp(app: { manifestJson?: string } | null | undefined): 
 }
 
 export function resolvePaprEntryFile(manifest: PaprManifest | null | undefined): string {
-  const raw = manifest?.entry?.trim();
+  const raw = typeof manifest?.entry === 'string' ? manifest.entry.trim() : '';
   if (!raw || raw.includes('..') || raw.includes('\\')) {
     return 'index.html';
   }

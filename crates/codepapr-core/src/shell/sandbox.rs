@@ -606,6 +606,7 @@ pub fn sandboxed_command(
     }
 }
 
+#[cfg(not(windows))]
 pub(crate) fn sandboxed_shell_command(
     shell: &str,
     command_line: &str,
@@ -613,12 +614,8 @@ pub(crate) fn sandboxed_shell_command(
     access: Option<SandboxAccess>,
     cwd: &Path,
 ) -> Result<Command, String> {
-    #[cfg(windows)]
-    let shell_args = ["/C".to_string(), command_line.to_string()];
-    #[cfg(not(windows))]
     let shell_args = ["-c".to_string(), command_line.to_string()];
     let mut command = sandboxed_command(shell, &shell_args, workspace, access, cwd)?;
-    #[cfg(not(target_os = "windows"))]
     command.env("PATH", crate::shared::expanded_path());
     Ok(command)
 }
@@ -779,6 +776,7 @@ fn sandbox_blocked_process_tool(name: &str) -> Option<String> {
 }
 
 /// 取命令段的首个真实命令词（跳过 sudo/doas 前缀）。
+#[cfg(target_os = "macos")]
 fn segment_head(segment: &str) -> Option<&str> {
     segment.split_whitespace().find(|token| {
         let cleaned = token.trim_matches(|c| c == '"' || c == '\'');

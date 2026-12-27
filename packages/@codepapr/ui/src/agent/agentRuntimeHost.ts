@@ -14,12 +14,15 @@ export interface AgentRuntimeTransport {
   /** Sidecar is isolated from WKWebView freeze; Worker is not. */
   readonly kind?: 'worker' | 'sidecar';
   post(message: MainToAgentWorkerMessage, transfer?: Transferable[]): void;
+  /** Shared sidecars also receive out-of-band workspace notifications. */
+  setRequestOwner?(ownsRequest: (requestId: string) => boolean): void;
   addMessageListener(listener: (message: AgentWorkerToMainMessage) => void): void;
   addErrorListener(listener: (error: { message: string; detail?: string }) => void): void;
   /**
    * Detach this transport. Sidecar: omit `kill` to keep the app-level Node
    * process (session switch sends `init` on a new agent). Pass `{ kill: true }`
-   * after a crash so recovery starts a fresh process.
+   * after a crash. Set unresponsive only for missed process heartbeats,
+   * since other owners may still be using the same sidecar.
    */
-  terminate(options?: { kill?: boolean }): void;
+  terminate(options?: { kill?: boolean; unresponsive?: boolean }): void;
 }

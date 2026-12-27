@@ -1,9 +1,10 @@
 import { createEmptyProjectState, type ProjectSessionMeta, type ProjectStateSnapshot } from '../../utils/projectStorage';
 import { buildTaskTitle } from '../../utils/taskTitle';
+import { UNFINISHED_TOOL_ERROR } from '../../utils/contextCompaction';
 import { redactImagePayloadsForTranscript, redactTranscriptOutputString } from '@codepapr/core';
 import { createEmptyStats, createEmptyConversationStats } from './defaults';
 import { cloneStats, cloneConversationStats, migrateCumulativeToConversationStats } from './stats';
-import type { ProviderName, SessionMeta, UIMessage } from './types';
+import type { ProviderName, SessionMeta, UIMessage, UIToolInvocation } from './types';
 
 /**
  * 存量转录防御：修复前的会话把工具图片的 `__images` base64 全量嵌在
@@ -12,7 +13,7 @@ import type { ProviderName, SessionMeta, UIMessage } from './types';
  * 或不含图片的结果原样返回。与 core Agent 事件侧的同名投影配合，覆盖
  * 新旧数据两条链路。
  */
-export function redactToolInvocationOutput<
+function redactToolInvocationOutput<
   T extends { output?: unknown }
 >(invocation: T): T {
   const output = invocation.output;
@@ -28,7 +29,7 @@ export function redactToolInvocationOutput<
 
 /** 图片的持久化投影：只保留落盘引用（path + mediaType），base64 payload
  *  不进存储（体积大）。无 path 的图片（写盘失败/旧数据）被丢弃。 */
-export function projectImagesForPersistence<T extends { mediaType: string; data: string; path?: string }>(
+function projectImagesForPersistence<T extends { mediaType: string; data: string; path?: string }>(
   images: readonly T[] | undefined
 ): Array<{ mediaType: string; data: string; path?: string }> | undefined {
   const withPath = (images ?? []).filter((img) => img.path);
@@ -36,21 +37,10 @@ export function projectImagesForPersistence<T extends { mediaType: string; data:
   return withPath.map((img) => ({ mediaType: img.mediaType, data: '', path: img.path }));
 }
 
-/** 消息列表的持久化投影：图片字段收敛为落盘引用（撤销栈持久化用，
- *  避免大体积 base64 进入 project_meta）。 */
-export function projectMessageImagesForPersistence<T extends { images?: Array<{ mediaType: string; data: string; path?: string }> }>(
-  messages: T[]
-): T[] {
-  return messages.map((message) => {
-    if (!message.images?.length) return message;
-    return { ...message, images: projectImagesForPersistence(message.images) };
-  });
-}
-
 /** DB 以 string 存 provider；归一化到合法 ProviderName，非法值回退应用默认
  *  deepseek（历史/损坏数据兜底）。合法值原样通过，运行期恒等。 */
 export function normalizeSessionProvider(value: string): ProviderName {
-  return value === 'openai' || value === 'claude' ? value : 'deepseek';
+  return value === 'openai' || value === 'claude' || value === 'response' ? value : 'deepseek';
 }
 
 export function maybeApplySessionTitle(
@@ -100,6 +90,28 @@ export function normalizeSessionMetaList(sessions: ProjectSessionMeta[]): Sessio
     .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
 }
 
+function persistedTool(tool: UIToolInvocation): UIToolInvocation {
+  const clean = redactToolInvocationOutput({
+    ...tool,
+    statusText: undefined,
+    status: tool.status === 'running' ? 'error' as const : tool.status,
+    error: tool.status === 'running' ? UNFINISHED_TOOL_ERROR : tool.error,
+    // Interrupted calls must still produce a valid tool message on replay.
+    output: tool.output ?? '',
+  });
+  if (typeof tool.contextContent === 'string') {
+    clean.contextContent = tool.contextContent === tool.output
+      ? clean.output : redactTranscriptOutputString(tool.contextContent);
+  }
+  if (typeof tool.contextSummary === 'string') {
+    clean.contextSummary = redactTranscriptOutputString(tool.contextSummary);
+  }
+  if (Array.isArray(tool.subagentToolInvocations)) {
+    clean.subagentToolInvocations = tool.subagentToolInvocations.map(redactToolInvocationOutput);
+  }
+  return clean;
+}
+
 export function sanitizeMessageForPersistence(message: UIMessage): UIMessage {
   const promptContent =
     message.role === 'user'
@@ -117,20 +129,8 @@ export function sanitizeMessageForPersistence(message: UIMessage): UIMessage {
     // （体积大，全量替换语义下反复读写会拖慢持久化）。无 path 的图片
     // （写盘失败/旧数据）不保留。加载后由 chatImageStore 按路径回填数据。
     // 文本附件只存 name/size（attachedFiles），随 extras 保留。
-    images: message.images?.some((img) => img.path)
-      ? message.images
-          .filter((img) => img.path)
-          .map((img) => ({ mediaType: img.mediaType, data: '', path: img.path }))
-      : undefined,
-    toolInvocations: message.toolInvocations?.map((ti) => redactToolInvocationOutput({
-      ...ti,
-      statusText: undefined,
-      status: ti.status === 'running' ? 'error' : ti.status,
-      error: ti.status === 'running' ? '未完成的工具调用' : ti.error,
-      // output 缺失（中断的调用）会让 toCoreTailMessages 重建出 content 为
-      // undefined 的 tool 消息，导致 AppendOnlyLog.loadFromSnapshot 校验失败。
-      output: ti.output ?? '',
-    })),
+    images: projectImagesForPersistence(message.images),
+    toolInvocations: message.toolInvocations?.map(persistedTool),
   };
 }
 

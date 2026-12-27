@@ -1,202 +1,35 @@
-use std::collections::HashSet;
+mod backup;
+mod checkout;
+mod history;
+pub(super) mod paths;
+mod plan;
+pub(crate) mod worktree;
+
+use backup::{verified_empty_backup, BackupSnapshot};
+use git2::{Oid, Repository, ResetType};
+use history::{program_backup, SavedState};
+use paths::keep_on_undo;
 use std::path::{Path, PathBuf};
-use git2::{DiffOptions, Index, Oid, Repository, ResetType, Tree};
-use super::types::{RestorePlan, RestoreResult, FileChange};
-use super::ignore_resolver::{git_relative_path, IgnoreResolver};
+
+use super::types::RestoreResult;
 use crate::git_operations::validate_git_ref;
 
-/// 列出工作区中"不在目标树"且未被 gitignore 忽略的文件（相对路径）。
-/// plan（预览将被删除的未跟踪文件）与 execute（实际删除）共用同一份
-/// 收集逻辑，保证预览与执行的影响范围严格一致。
-fn list_files_not_in_tree(workspace: &Path, target_tree: &Tree) -> Vec<PathBuf> {
-    let resolver = IgnoreResolver::new(workspace);
-    let files = resolver.collect_files();
-    files
-        .into_iter()
-        .filter(|relative| {
-            if relative.components().any(|c| {
-                matches!(c.as_os_str().to_str(), Some(".git" | ".CodePapr" | ".codepapr_git_backup"))
-            }) {
-                return false;
-            }
-            // Windows 上 relative 含 '\'，get_path 只按 '/' 解析：不转换会把
-            // 树中实际存在的文件误判为"不在目标树"，hard reset 后将其删除。
-            target_tree.get_path(&git_relative_path(relative)).is_err()
-        })
-        .collect()
-}
-
-/// 在 hard reset 之后清理"目标树中不存在但当前工作区存在"的未跟踪文件。
-/// 这一步是必须的：libgit2 的 reset --hard 只恢复被跟踪的文件，
-/// 不会删除自目标快照之后新增的未跟踪文件，导致恢复不彻底。
-fn remove_untracked_not_in_tree(
-    _repo: &Repository,
-    workspace: &Path,
-    target_tree: &Tree,
-) -> usize {
-    let files = list_files_not_in_tree(workspace, target_tree);
-    let mut removed = 0usize;
-
-    for relative in &files {
-        let abs = workspace.join(relative);
-        if abs.is_file() || abs.is_symlink() {
-            if std::fs::remove_file(&abs).is_ok() {
-                removed += 1;
-            }
-        }
-    }
-
-    if removed > 0 {
-        // 尝试清理空目录（自底向上），失败静默忽略
-        let mut dirs: Vec<PathBuf> = files.iter()
-            .filter_map(|f| f.parent().map(|p| p.to_path_buf()))
-            .collect();
-        dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
-        dirs.dedup();
-        for dir in dirs {
-            let abs_dir = workspace.join(&dir);
-            if abs_dir.is_dir() {
-                // 如果目录为空则删除
-                if let Ok(mut entries) = std::fs::read_dir(&abs_dir) {
-                    if entries.next().is_none() {
-                        let _ = std::fs::remove_dir(&abs_dir);
-                    }
-                }
-            }
-        }
-    }
-
-    removed
-}
-
 const BACKUP_REF: &str = "refs/codepapr-backup-before-reset";
-const BACKUP_COMMIT_MESSAGE: &str = "codepapr:backup-before-reset";
 
-struct BackupSnapshot {
-    oid: Oid,
-    empty_worktree: bool,
-}
-
-/// 把任意 git 引用解析为提交（短 SHA / 完整 SHA / 分支名 / HEAD 等）。
-/// 旧实现只认完整 40 位十六进制（Oid::from_str），工具定义却宣称接受
-/// 「回退目标引用」——LLM 拿 shortHash/分支名必然失败（#23）。
-fn resolve_target_commit<'repo>(repo: &'repo Repository, target_sha: &str) -> Result<git2::Commit<'repo>, String> {
-    let object = repo
-        .revparse_single(target_sha)
-        .map_err(|e| format!("无法解析引用 '{target_sha}': {}", e.message()))?;
-    let commit = object
+fn resolve_target_commit<'repo>(
+    repo: &'repo Repository,
+    target_sha: &str,
+) -> Result<git2::Commit<'repo>, String> {
+    validate_git_ref(target_sha, "targetSha")?;
+    repo.revparse_single(target_sha)
+        .map_err(|e| format!("无法解析引用 '{target_sha}': {}", e.message()))?
         .peel_to_commit()
-        .map_err(|e| format!("'{target_sha}' 不是提交对象: {}", e.message()))?;
-    Ok(commit)
+        .map_err(|e| format!("'{target_sha}' 不是提交对象: {}", e.message()))
 }
 
+#[cfg(test)]
 fn code_papr_git_path(workspace: &Path) -> PathBuf {
     workspace.join(".CodePapr/git")
-}
-
-/// 为"当前工作区实际状态"创建备份快照提交，返回其 Oid。
-///
-/// 与 `SnapshotEngine::create` 的关键区别：不移动 HEAD（commit 传 None），
-/// 该提交只作为 restore/undo 的安全网存在，不进入快照时间线。
-///
-/// 旧实现的备份只是 `BACKUP_REF -> 当前 shadow HEAD`（最后一次快照），
-/// 最后一次快照之后的工作区改动会被 reset 摧毁且 undo 无法恢复；
-/// 现在备份内容 = 执行破坏性操作前的真实磁盘状态。
-///
-/// 工作区无可快照文件（空/全被忽略）时降级为备份当前 HEAD；
-/// HEAD 也不存在则返回错误（调用方应拒绝无安全网的破坏性操作）。
-fn create_backup_snapshot(repo: &Repository, workspace: &Path) -> Result<BackupSnapshot, String> {
-    let head_commit = repo
-        .head()
-        .ok()
-        .and_then(|h| h.target())
-        .and_then(|oid| repo.find_commit(oid).ok());
-
-    let files = IgnoreResolver::new(workspace).collect_files_for_backup()?;
-    if files.is_empty() {
-        return head_commit
-            .map(|c| BackupSnapshot { oid: c.id(), empty_worktree: true })
-            .ok_or_else(|| "没有可备份的内容（工作区为空且无 HEAD）".to_string());
-    }
-
-    if repo.path().join("index.lock").exists() {
-        return Err("index is locked".to_string());
-    }
-    let mut index = repo.index().map_err(|e| format!("index: {}", e.message()))?;
-    let mut options = DiffOptions::new();
-    options.include_typechange(true).include_unreadable(true);
-    let changed = repo.diff_index_to_workdir(Some(&index), Some(&mut options))
-        .ok()
-        .map(|diff| {
-            diff.deltas()
-                .flat_map(|delta| [delta.old_file().path(), delta.new_file().path()])
-                .flatten()
-                .map(git_relative_path)
-                .collect::<HashSet<_>>()
-        });
-
-    // Reuse the cached blobs for unchanged tracked files. The walker also finds
-    // new files hidden by the shadow Git repo's exclude rules.
-    let mut backup_index = Index::new().map_err(|e| format!("backup index: {}", e.message()))?;
-    let collect = (|| -> Result<(), String> {
-        for file in &files {
-            let path = git_relative_path(file);
-            if changed.as_ref().is_none_or(|changed| changed.contains(&path))
-                || index.get_path(&path, 0).is_none()
-            {
-                // add_path applies the same filters and modes as a normal snapshot.
-                index.add_path(&path)
-                    .map_err(|e| format!("备份快照不完整：{}：{}", file.display(), e.message()))?;
-            }
-            let entry = index.get_path(&path, 0)
-                .ok_or_else(|| format!("备份快照不完整：找不到 {}", file.display()))?;
-            backup_index.add(&entry)
-                .map_err(|e| format!("backup index entry {}: {}", file.display(), e.message()))?;
-        }
-        Ok(())
-    })();
-    // Discard backup-only paths from libgit2's cached index without writing them
-    // to disk. The next checkout must still see those paths as untracked.
-    let reload = index.read(true);
-    collect?;
-    reload.map_err(|e| format!("reload index: {}", e.message()))?;
-
-    let tree_oid = backup_index.write_tree_to(repo)
-        .map_err(|e| format!("write_tree: {}", e.message()))?;
-    if let Some(head) = &head_commit {
-        if tree_oid == head.tree_id() {
-            return Ok(BackupSnapshot { oid: head.id(), empty_worktree: false });
-        }
-    }
-
-    let tree = repo
-        .find_tree(tree_oid)
-        .map_err(|e| format!("find_tree: {}", e.message()))?;
-    let signature = crate::git_operations::ensure_signature(repo)?;
-    let parents: Vec<&git2::Commit> = head_commit.iter().collect();
-    let oid = repo
-        .commit(
-            None,
-            &signature,
-            &signature,
-            BACKUP_COMMIT_MESSAGE,
-            &tree,
-            &parents,
-        )
-        .map_err(|e| format!("backup commit: {}", e.message()))?;
-    Ok(BackupSnapshot { oid, empty_worktree: false })
-}
-
-fn delta_status_code(delta: &git2::DiffDelta) -> &'static str {
-    match delta.status() {
-        git2::Delta::Added => "A",
-        git2::Delta::Deleted => "D",
-        git2::Delta::Modified => "M",
-        git2::Delta::Renamed => "R",
-        git2::Delta::Copied => "C",
-        
-        _ => "U",
-    }
 }
 
 pub struct RestoreEngine {
@@ -205,269 +38,204 @@ pub struct RestoreEngine {
 
 impl RestoreEngine {
     pub fn new(workspace: &Path) -> Self {
-        Self { workspace: workspace.to_path_buf() }
+        Self {
+            // Resolve a linked project root once, like the workspace Git lock.
+            // Parents inside this root still require ordinary directories.
+            workspace: dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf()),
+        }
     }
 
-    pub fn plan(&self, target_sha: &str) -> Result<RestorePlan, String> {
-        validate_git_ref(target_sha, "targetSha")?;
+    fn begin(&self) -> Result<(Repository, std::fs::File), String> {
+        super::shadow::open_for_update(&self.workspace)
+    }
 
-        let git_path = code_papr_git_path(&self.workspace);
-        let repo = Repository::open(&git_path)
-            .map_err(|e| format!("open repo: {}", e.message()))?;
-        repo.set_workdir(&self.workspace, false)
-            .map_err(|e| format!("set workdir: {}", e.message()))?;
-
-        // 旧实现用 Oid::from_str 只认完整 40 位 SHA——工具定义说接受引用
-        // （分支名/短哈希），LLM 拿 shortHash 必失败。revparse 同时支持
-        // 短 SHA、分支名、HEAD 等任意引用。
-        let oid = resolve_target_commit(&repo, target_sha)?.id();
-        let target_commit = repo.find_commit(oid)
-            .map_err(|e| format!("find commit: {}", e.message()))?;
-        let target_tree = target_commit.tree()
-            .map_err(|e| format!("target tree: {}", e.message()))?;
-
-        if target_tree.is_empty() {
-            return Err("target checkpoint has an empty tree; refusing to plan reset".to_string());
-        }
-
-        let target_file_count = target_tree.len();
-        let target_label = target_commit.message()
-            .unwrap_or("")
-            .lines().next().unwrap_or("").to_string();
-
-        let head_tree = repo.head().ok()
-            .and_then(|h| h.target())
-            .and_then(|h_oid| repo.find_commit(h_oid).ok())
-            .and_then(|c| c.tree().ok());
-
-        let mut files_to_restore = Vec::new();
-        let mut files_to_delete = Vec::new();
-        let mut files_unchanged = 0usize;
-
-        if let Some(ref head_tree) = head_tree {
-            let mut diff = repo.diff_tree_to_tree(Some(head_tree), Some(&target_tree), None)
-                .map_err(|e| format!("diff: {}", e.message()))?;
-
-            let _ = diff.find_similar(None);
-
-            let deltas: Vec<_> = diff.deltas().collect();
-            for (i, delta) in deltas.iter().enumerate() {
-                let status = delta_status_code(delta).to_string();
-                let path = delta.new_file().path()
-                    .or_else(|| delta.old_file().path())
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let old_path = if delta.status() == git2::Delta::Renamed {
-                    delta.old_file().path().map(|p| p.to_string_lossy().to_string())
-                } else { None };
-
-                let (additions, deletions) = if let Ok(Some(patch)) = git2::Patch::from_diff(&diff, i) {
-                    let (_context, additions, deletions) = patch.line_stats().unwrap_or((0, 0, 0));
-                    (additions, deletions)
-                } else { (0, 0) };
-
-                if status == "D" {
-                    files_to_delete.push(path.clone());
-                }
-                files_to_restore.push(FileChange { path, old_path, status, additions, deletions });
-            }
-
-            let head_count = head_tree.len();
-            let changed = files_to_restore.len();
-            files_unchanged = head_count.saturating_sub(changed);
-        }
-
-        // execute 会删除"不在目标树"的未跟踪文件——plan 必须如实预览。
-        // 只报告 HEAD 树中也不存在的文件：存在于 HEAD 树的已计入
-        // files_to_delete（status D），不重复报告。
-        let untracked_to_delete: Vec<String> = list_files_not_in_tree(&self.workspace, &target_tree)
-            .into_iter()
-            .filter(|relative| match &head_tree {
-                Some(ht) => ht.get_path(&git_relative_path(relative)).is_err(),
-                None => true,
-            })
-            .map(|relative| git_relative_path(&relative).to_string_lossy().to_string())
-            .collect();
-
-        // 将被覆盖的未提交改动（index/worktree 相对 HEAD 的改动，不含未跟踪
-        // 新文件——它们由 untracked_to_delete 单独报告）。这些改动会进入
-        // 备份快照（undo 可找回），但确认框必须让用户知情。
-        let dirty_overwritten = repo
-            .statuses(None)
-            .map(|statuses| {
-                statuses
-                    .iter()
-                    .filter(|entry| {
-                        let st = entry.status();
-                        st.is_index_new()
-                            || st.is_index_modified()
-                            || st.is_index_deleted()
-                            || st.is_index_renamed()
-                            || st.is_index_typechange()
-                            || st.is_wt_modified()
-                            || st.is_wt_deleted()
-                            || st.is_wt_renamed()
-                            || st.is_wt_typechange()
-                            || st.is_conflicted()
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
-
-        Ok(RestorePlan {
-            target_sha: target_sha.to_string(),
-            target_label,
-            target_file_count,
-            files_to_restore,
-            files_to_delete,
-            files_unchanged,
-            untracked_to_delete,
-            dirty_overwritten,
-        })
+    #[cfg(test)]
+    fn open(&self) -> Result<Repository, String> {
+        // Tests also simulate a second client changing an already-open index.
+        super::shadow::open(&self.workspace)
     }
 
     pub fn execute(&self, target_sha: &str) -> Result<RestoreResult, String> {
-        validate_git_ref(target_sha, "targetSha")?;
+        self.execute_checked(target_sha, None)
+    }
 
-        let git_path = code_papr_git_path(&self.workspace);
-        let repo = Repository::open(&git_path)
-            .map_err(|e| format!("open repo: {}", e.message()))?;
-        repo.set_workdir(&self.workspace, false)
-            .map_err(|e| format!("set workdir: {}", e.message()))?;
+    pub fn execute_checked(
+        &self,
+        target_sha: &str,
+        expected_workspace_state: Option<&str>,
+    ) -> Result<RestoreResult, String> {
+        let (repo, _lease) = self.begin()?;
+        let target = resolve_target_commit(&repo, target_sha)?;
+        self.apply(&repo, &target, target_sha, expected_workspace_state, false)
+    }
 
-        let oid = resolve_target_commit(&repo, target_sha)?.id();
-        let target_commit = repo.find_commit(oid)
-            .map_err(|e| format!("find commit: {}", e.message()))?;
-        let target_tree = target_commit.tree()
+    fn apply<'repo>(
+        &self,
+        repo: &'repo Repository,
+        target: &git2::Commit<'repo>,
+        requested: &str,
+        expected_state: Option<&str>,
+        undo: bool,
+    ) -> Result<RestoreResult, String> {
+        let tree = target
+            .tree()
             .map_err(|e| format!("target tree: {}", e.message()))?;
-
-        if target_tree.is_empty() {
-            return Err("target checkpoint has an empty tree; refusing reset to prevent data loss".to_string());
-        }
-
-        // 备份 = reset 前工作区的真实状态（而非最后一次快照），
-        // 确保最后一次快照之后新增/修改的文件也能通过 undo 找回。
-        // backup_sha 一并返回：BACKUP_REF 是所有破坏性操作共用的单一引用，
-        // 撤销方必须能用它校验备份未被后续操作覆盖（见 undo）。
-        let backup = create_backup_snapshot(&repo, &self.workspace)
-            .map_err(|e| format!("failed to create backup snapshot: {e} (refusing reset without safety net)"))?;
-        let before = if backup.empty_worktree {
-            None
-        } else {
-            Some(repo.find_commit(backup.oid).and_then(|commit| commit.tree())
-                .map_err(|e| format!("backup tree: {}", e.message()))?)
-        };
-        let diff = repo.diff_tree_to_tree(before.as_ref(), Some(&target_tree), None)
-            .map_err(|e| format!("restore diff: {}", e.message()))?;
-        let files_changed = diff.deltas().len();
-        let files_deleted = diff.deltas()
-            .filter(|delta| delta.status() == git2::Delta::Deleted)
-            .count();
-        repo.reference(BACKUP_REF, backup.oid, true, "codepapr backup before reset")
-            .map_err(|e| format!("failed to create backup ref: {} (refusing reset without safety net)", e.message()))?;
-
-        let is_clean_target = !backup.empty_worktree && files_changed == 0
-            && repo.head().ok().and_then(|head| head.target()) == Some(oid)
-            && repo.diff_tree_to_index(Some(&target_tree), None, None)
-                .is_ok_and(|diff| diff.deltas().len() == 0);
-        let untracked_removed = if is_clean_target {
-            0
-        } else {
-            let mut checkout = git2::build::CheckoutBuilder::new();
-            checkout.force();
-            repo.reset(target_commit.as_object(), ResetType::Hard, Some(&mut checkout))
-                .map_err(|e| format!("reset: {}", e.message()))?;
-            remove_untracked_not_in_tree(&repo, &self.workspace, &target_tree)
-        };
-
-        eprintln!("[CodePapr] restore_execute: reset to {}, {} files changed ({} untracked removed)", target_sha, files_changed, untracked_removed);
-
-        Ok(RestoreResult {
-            ok: true,
-            files_restored: files_changed,
-            files_deleted,
-            backup_ref: Some(BACKUP_REF.to_string()),
-            backup_sha: Some(backup.oid.to_string()),
-            error: None,
-        })
-    }
-
-    /// 在其它破坏性操作（如 shadow repo 的 force checkout——其 workdir 就是
-    /// 用户工作区）之前创建当前工作区状态的备份并更新 BACKUP_REF，
-    /// 使数据始终可以通过 restore_undo 找回。
-    pub fn backup_current_state(&self) -> Result<String, String> {
-        let git_path = code_papr_git_path(&self.workspace);
-        let repo = Repository::open(&git_path)
-            .map_err(|e| format!("open repo: {}", e.message()))?;
-        repo.set_workdir(&self.workspace, false)
-            .map_err(|e| format!("set workdir: {}", e.message()))?;
-        let oid = create_backup_snapshot(&repo, &self.workspace)?.oid;
-        repo.reference(BACKUP_REF, oid, true, "codepapr backup before destructive op")
-            .map_err(|e| format!("failed to update backup ref: {}", e.message()))?;
-        Ok(oid.to_string())
-    }
-
-    /// expected_backup_sha：发起方（对话重置/面板回退）执行破坏性操作时拿到的
-    /// 备份 commit SHA。BACKUP_REF 被所有破坏性操作共用，若重置之后又发生了
-    /// 其它破坏性操作，BACKUP_REF 已指向别的状态——此时盲目 undo 会把工作区
-    /// 恢复到错误快照。传入期望 SHA 时先校验，不一致即拒绝（fail-closed）。
-    pub fn undo(&self, expected_backup_sha: Option<&str>) -> Result<(), String> {
-        let git_path = code_papr_git_path(&self.workspace);
-        let repo = Repository::open(&git_path)
-            .map_err(|e| format!("open repo: {}", e.message()))?;
-        repo.set_workdir(&self.workspace, false)
-            .map_err(|e| format!("set workdir: {}", e.message()))?;
-
-        let backup_ref = repo.find_reference(BACKUP_REF)
-            .map_err(|_| format!("backup ref {} not found", BACKUP_REF))?;
-        let target_oid = backup_ref.target()
-            .ok_or_else(|| "backup ref has no target".to_string())?;
-
-        if let Some(expected) = expected_backup_sha.map(str::trim).filter(|s| !s.is_empty()) {
-            let expected_oid = Oid::from_str(expected)
-                .map_err(|_| format!("非法的备份 SHA: {expected}"))?;
-            if target_oid != expected_oid {
-                return Err(
-                    "备份引用在重置之后已被其它操作覆盖，撤销已中止（避免恢复到错误状态）"
-                        .to_string(),
-                );
-            }
-        }
-
-        let target_commit = repo.find_commit(target_oid)
-            .map_err(|e| format!("find backup commit: {}", e.message()))?;
-        let target_tree = target_commit.tree()
-            .map_err(|e| format!("backup tree: {}", e.message()))?;
-
-        // 与 execute 对齐的空 tree 防护：备份目标若是空 baseline 提交，
-        // reset + 未跟踪清理会删除工作区所有文件。
-        if target_tree.is_empty() {
+        if tree.is_empty()
+            && ((!undo && expected_state.is_none())
+                || !verified_empty_backup(repo, target, requested))
+        {
             return Err(
-                "backup checkpoint has an empty tree; refusing undo to prevent data loss"
-                    .to_string(),
+                "target checkpoint has an empty tree; refusing reset to prevent data loss".into(),
             );
         }
 
-        // undo 前先备份当前工作区状态：restore 之后用户新写的文件不丢失，
-        // 且 undo 本身可再次 undo（在两个状态间可逆切换）。
-        let current_oid = create_backup_snapshot(&repo, &self.workspace)
-            .map_err(|e| format!("failed to backup current state before undo: {e}"))?
-            .oid;
-        repo.reference(BACKUP_REF, current_oid, true, "codepapr backup before undo")
-            .map_err(|e| format!("failed to update backup ref: {}", e.message()))?;
+        let saved = SavedState::read(repo, target)?;
+        let marked = program_backup(target);
+        let backup = BackupSnapshot::capture(repo, &self.workspace).map_err(|e| {
+            format!("failed to create backup snapshot: {e} (refusing reset without safety net)")
+        })?;
+        if undo && backup.previous != Some(target.id()) {
+            return Err("备份引用在撤销期间发生变化，操作已中止".into());
+        }
+        backup.check_state(repo, target.id(), expected_state)?;
+        if backup.matches(target) {
+            // A repeated reset must not displace the last useful undo.
+            return Ok(RestoreResult {
+                ok: true,
+                no_changes: true,
+                files_restored: 0,
+                files_deleted: 0,
+                backup_ref: None,
+                backup_sha: None,
+                error: None,
+            });
+        }
+        let diff = backup.changes_to(repo, &tree)?;
+        let index = repo.index().map_err(|e| e.message().to_owned())?;
+        let mut deleted = Vec::new();
+        let mut written = Vec::new();
+        for delta in diff.deltas() {
+            let path = delta.new_file().path().ok_or("missing changed path")?;
+            if delta.status() == git2::Delta::Deleted {
+                if !(marked || undo) || !keep_on_undo(&index, &tree, path) {
+                    deleted.push(path.to_owned());
+                }
+            } else {
+                written.push(path.to_owned());
+            }
+        }
 
-        let mut checkout = git2::build::CheckoutBuilder::new();
-        checkout.force();
-        repo.reset(target_commit.as_object(), ResetType::Hard, Some(&mut checkout))
-            .map_err(|e| format!("undo reset: {}", e.message()))?;
+        let after_head = match &saved {
+            Some(state) => state.head.id(),
+            None if marked => backup.head.id(),
+            None => target.id(),
+        };
+        let _publication = crate::workspace_fs::write::lock_file_publication(&self.workspace)?;
+        let backup_oid = backup.publish(repo, "codepapr backup before reset", after_head)?;
+        let result = (|| -> Result<(), String> {
+            worktree::apply(
+                repo,
+                &self.workspace,
+                &backup.tree,
+                &tree,
+                deleted.iter().map(PathBuf::as_path),
+                written.iter().map(PathBuf::as_path),
+            )?;
+            // Only now update the shadow index and HEAD. A hard reset here
+            // would rewrite files already restored or edited in the meantime.
+            if let Some(state) = saved {
+                state.restore(repo, &backup)
+            } else if marked {
+                // Older backups have no branch metadata. Leave HEAD alone.
+                let mut index = backup.checked_index(repo)?;
+                index.read_tree(&tree)
+                    .and_then(|_| index.write())
+                    .map_err(|e| format!("恢复暂存区失败：{e}"))
+            } else {
+                backup.checked_index(repo)?;
+                repo.reset(target.as_object(), ResetType::Mixed, None)
+                    .map_err(|e| format!("reset: {}", e.message()))
+            }
+        })();
 
-        let removed = remove_untracked_not_in_tree(&repo, &self.workspace, &target_tree);
+        Ok(RestoreResult {
+            ok: result.is_ok(),
+            no_changes: false,
+            files_restored: if result.is_ok() {
+                deleted.len() + written.len()
+            } else {
+                0
+            },
+            files_deleted: if result.is_ok() { deleted.len() } else { 0 },
+            backup_ref: Some(BACKUP_REF.to_string()),
+            backup_sha: Some(backup_oid.to_string()),
+            error: result
+                .err()
+                .map(|e| format!("SNAPSHOT_RESTORE_PARTIAL: {backup_oid}: {e}")),
+        })
+    }
 
-        eprintln!("[CodePapr] restore_undo: restored to {} ({} untracked removed)", target_oid, removed);
+    pub fn backup_current_state(&self) -> Result<String, String> {
+        let (repo, _lease) = self.begin()?;
+        let backup = BackupSnapshot::capture(&repo, &self.workspace)?;
+        let oid = backup.publish(
+            &repo,
+            "codepapr backup before destructive op",
+            backup.head.id(),
+        )?;
+        Ok(oid.to_string())
+    }
 
-        Ok(())
+    /// Only report an overwritten backup when a valid, explicit SHA no longer
+    /// matches the shared reference. Callers must not retry other errors.
+    pub fn undo(&self, expected_backup_sha: Option<&str>) -> Result<(), String> {
+        self.undo_checked(expected_backup_sha, None)
+    }
+
+    pub fn undo_checked(
+        &self,
+        expected_backup_sha: Option<&str>,
+        expected_workspace_state: Option<&str>,
+    ) -> Result<(), String> {
+        let (repo, _lease) = self.begin()?;
+        let target_oid = repo
+            .find_reference(BACKUP_REF)
+            .map_err(|e| format!("backup ref {BACKUP_REF}: {}", e.message()))?
+            .target()
+            .ok_or("backup ref has no target")?;
+        if let Some(expected) = expected_backup_sha {
+            let expected = expected.trim();
+            if expected.len() != target_oid.to_string().len() {
+                return Err("非法的备份 SHA".into());
+            }
+            let expected_oid = Oid::from_str(expected).map_err(|_| "非法的备份 SHA")?;
+            if target_oid != expected_oid {
+                return Err("SNAPSHOT_BACKUP_CHANGED: 备份引用在重置之后已被其它操作覆盖，撤销已中止（避免恢复到错误状态）".into());
+            }
+        }
+
+        let target = repo
+            .find_commit(target_oid)
+            .map_err(|e| format!("find backup commit: {}", e.message()))?;
+        let result = self.apply(
+            &repo,
+            &target,
+            expected_backup_sha.unwrap_or_default(),
+            expected_workspace_state,
+            true,
+        )?;
+        result.error.map_or(Ok(()), Err)
     }
 }
+
+#[cfg(test)]
+mod preview_tests;
+
+#[cfg(test)]
+mod publication_tests;
+
+#[cfg(test)]
+mod history_tests;
 
 #[cfg(test)]
 mod tests {
@@ -490,7 +258,117 @@ mod tests {
     }
 
     #[test]
-    fn reset_to_clean_head_reuses_the_checkpoint_as_backup() {
+    fn restore_keeps_ignored_files_when_target_changes_ignore_rules() {
+        let ws = crate::test_helpers::TestWorkspace::new("restore-ignore-change");
+        let engine = SnapshotEngine::new(&ws.path);
+        assert!(engine.ensure().ready);
+        fs::write(ws.file_path(".gitignore"), "other/\n").unwrap();
+        let checkpoint = engine.create("checkpoint").unwrap();
+        fs::write(ws.file_path(".gitignore"), "local/\n").unwrap();
+        fs::create_dir(ws.file_path("local")).unwrap();
+        let ignored = ws.file_path("local/notes.txt");
+        fs::write(&ignored, "private notes").unwrap();
+
+        let restore = RestoreEngine::new(&ws.path);
+        assert!(restore.plan(&checkpoint.sha).unwrap().untracked_to_delete.is_empty());
+        let result = restore.execute(&checkpoint.sha).unwrap();
+        assert_eq!(fs::read_to_string(&ignored).unwrap(), "private notes");
+        restore.undo(result.backup_sha.as_deref()).unwrap();
+        assert_eq!(fs::read_to_string(&ignored).unwrap(), "private notes");
+    }
+
+    #[test]
+    fn undo_keeps_files_ignored_at_the_time_of_undo() {
+        let ws = crate::test_helpers::TestWorkspace::new("undo-ignore-change");
+        let engine = SnapshotEngine::new(&ws.path);
+        assert!(engine.ensure().ready);
+        fs::write(ws.file_path(".gitignore"), "local.log\n").unwrap();
+        let checkpoint = engine.create("checkpoint").unwrap();
+        fs::write(ws.file_path(".gitignore"), "other.log\n").unwrap();
+
+        let restore = RestoreEngine::new(&ws.path);
+        let result = restore.execute(&checkpoint.sha).unwrap();
+        let ignored = ws.file_path("local.log");
+        fs::write(&ignored, "new log").unwrap();
+        restore.undo(result.backup_sha.as_deref()).unwrap();
+        assert_eq!(fs::read_to_string(&ignored).unwrap(), "new log");
+    }
+
+    #[test]
+    fn restore_deletes_exactly_the_backed_up_paths_even_if_newly_ignored() {
+        let ws = crate::test_helpers::TestWorkspace::new("restore-newly-ignored");
+        let engine = SnapshotEngine::new(&ws.path);
+        assert!(engine.ensure().ready);
+        fs::write(ws.file_path(".gitignore"), "local.restore-fixture\n").unwrap();
+        let checkpoint = engine.create("checkpoint").unwrap();
+        fs::write(ws.file_path(".gitignore"), "other.restore-fixture\n").unwrap();
+        fs::write(ws.file_path("local.restore-fixture"), "back me up").unwrap();
+        let restore = RestoreEngine::new(&ws.path);
+        assert_eq!(restore.plan(&checkpoint.sha).unwrap().untracked_to_delete, ["local.restore-fixture"]);
+        let result = restore.execute(&checkpoint.sha).unwrap();
+        assert!(!ws.file_path("local.restore-fixture").exists());
+        restore.undo(result.backup_sha.as_deref()).unwrap();
+        assert_eq!(fs::read(ws.file_path("local.restore-fixture")).unwrap(), b"back me up");
+    }
+
+    #[test]
+    fn reset_never_deletes_a_tracked_file_excluded_from_the_backup() {
+        let ws = crate::test_helpers::TestWorkspace::new("restore-tracked-ignored");
+        let engine = SnapshotEngine::new(&ws.path);
+        assert!(engine.ensure().ready);
+        fs::write(ws.file_path("keep.txt"), "keep").unwrap();
+        let target = engine.create("target").unwrap();
+        fs::write(ws.file_path("local.txt"), "tracked").unwrap();
+        engine.create("track local").unwrap();
+        fs::write(ws.file_path(".gitignore"), "local.txt\n").unwrap();
+        fs::write(ws.file_path("local.txt"), "only copy").unwrap();
+        let restore = RestoreEngine::new(&ws.path);
+        let result = restore.execute(&target.sha);
+        assert!(result.is_err());
+        assert_eq!(fs::read(ws.file_path("local.txt")).unwrap(), b"only copy");
+    }
+
+    #[test]
+    fn nested_file_counts_agree_on_create_reuse_list_and_restore_preview() {
+        let ws = crate::test_helpers::TestWorkspace::new("snapshot-nested-counts");
+        let engine = SnapshotEngine::new(&ws.path);
+        assert!(engine.ensure().ready);
+        fs::create_dir_all(ws.file_path("src/nested")).unwrap();
+        for file in ["src/a.txt", "src/nested/b.txt", "src/nested/c.txt"] {
+            fs::write(ws.file_path(file), file).unwrap();
+        }
+        let first = engine.create("first").unwrap();
+        let reused = engine.create("unchanged").unwrap();
+        assert_eq!(first.file_count, 3);
+        assert_eq!(reused.file_count, 3);
+        fs::remove_file(ws.file_path("src/nested/b.txt")).unwrap();
+        engine.create("delete").unwrap();
+        let snapshots = engine.list(2);
+        assert_eq!(snapshots[0].file_count, 2);
+        assert_eq!(snapshots[1].file_count, 3);
+        let plan = RestoreEngine::new(&ws.path).plan(&first.sha).unwrap();
+        assert_eq!(plan.target_file_count, 3);
+        assert_eq!(plan.files_unchanged, 2);
+    }
+
+    #[test]
+    fn restore_refuses_to_overwrite_an_unbacked_ignored_file() {
+        let ws = crate::test_helpers::TestWorkspace::new("restore-ignored-collision");
+        let engine = SnapshotEngine::new(&ws.path);
+        assert!(engine.ensure().ready);
+        fs::write(ws.file_path("local.txt"), "template").unwrap();
+        let checkpoint = engine.create("checkpoint").unwrap();
+        fs::remove_file(ws.file_path("local.txt")).unwrap();
+        fs::write(ws.file_path(".gitignore"), "local.txt\n").unwrap();
+        engine.create("ignore local").unwrap();
+        fs::write(ws.file_path("local.txt"), "only copy").unwrap();
+        let restore = RestoreEngine::new(&ws.path);
+        assert!(restore.execute(&checkpoint.sha).is_err());
+        assert_eq!(fs::read(ws.file_path("local.txt")).unwrap(), b"only copy");
+    }
+
+    #[test]
+    fn reset_to_clean_head_leaves_the_backup_alone() {
         let workspace = temp_workspace("clean-head");
         let engine = SnapshotEngine::new(&workspace);
         engine.ensure();
@@ -500,7 +378,9 @@ mod tests {
 
         let result = restore.execute(&checkpoint.sha).unwrap();
         assert_eq!(result.files_restored, 0);
-        assert_eq!(result.backup_sha.as_deref(), Some(checkpoint.sha.as_str()));
+        assert!(result.no_changes);
+        assert!(result.backup_ref.is_none() && result.backup_sha.is_none());
+        assert!(restore.open().unwrap().find_reference(BACKUP_REF).is_err());
         assert_eq!(fs::read_to_string(workspace.join("tracked.txt")).unwrap(), "initial\n");
 
         // The same target still requires a full backup when there are newer files.

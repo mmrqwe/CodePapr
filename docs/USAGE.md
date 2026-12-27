@@ -2,31 +2,22 @@
 
 ## 快速上手
 
-### 前提条件
+准备好本地项目和可用的模型服务。从源码启动时先安装依赖并按 [README](../README.md) 配置 Rust 和桌面开发环境，在仓库根目录运行 `npm run debug`。
 
-- 已完成依赖安装与构建（`npm install && npm run build`）
-- 至少一种可用的模型提供商
-- 对应的 API key
-- 一个你准备分析或修改的本地项目目录
-
-### 三步启动
-
-1. 设置里填 API key、provider、模型
-2. 打开项目文件夹
-3. 选 Ask / Plan / Agent / App
+1. 首次启动时填写 DeepSeek API Key，选择模型并点击「保存并开始」。也可选「配置 OpenAI、Claude 或本地模型」进入 **设置 → LLM**，或跳过后再配置。
+2. 打开项目文件夹。已保存的会话和项目配置会随工作区载入。
+3. 选择 Ask、Plan、Agent 或 App，输入任务并发送。
 
 ## 四种工作模式
 
 | 模式 | 适合 | 行为 |
 |------|------|------|
-| **Ask** | 解释、分析、建议 | 只读，不改文件不跑命令 |
-| **Plan** | 复杂任务拆解 | 先出方案和可选项，确认后执行 |
+| **Ask** | 解释、分析、建议 | 只读，可查看文件和 Git 状态、差异、历史 |
+| **Plan** | 复杂任务拆解 | 可用 `question` 澄清需求，也可修改文件和执行命令 |
 | **Agent** | Bug 修复、功能实现 | 自主执行：搜索→修改→验证 |
 | **App** | 数据可视化、交互应用 | 即时生成交互式应用；支持 Papr SDK（`window.papr`）调用 Agent/存储/HTTP/文件系统 |
 
-Plan 模式下，当需求模糊时 Agent 会调用 `question` 工具向你提问，而不是猜测。
-
-Ask 是只读模式：变更类工具（write/edit/patch/bash/git/app_* 等）会在**工具注册层被直接屏蔽**——既不下发给模型，也无法执行，从机制上杜绝误改文件，而非仅靠提示词约束。Plan 模式下开放 `question` 交互决策工具，先规划再执行。
+仅需方案或审查时，选 **Ask**。该模式禁用 `write`、`edit`、`patch`、`bash` 等变更工具，`git` 只允许 `status`、`diff` 和 `log`。**Plan** 保留写入权限，执行前不一定会请求确认。
 
 ## Papr App 开发
 
@@ -34,7 +25,7 @@ Papr 是 CodePapr 的应用运行时。AI 生成的 App 可以直接在桌面端
 
 ### .papr 格式
 
-App 是 `.CodePapr/apps/<appId>/` 下的一组源码（使用 papr.db 后还会生成 `db.sqlite`）：
+项目应用的源码位于 `.CodePapr/apps/<appId>/`。使用 `papr.db` 后，安装目录内会生成 `db.sqlite`。
 
 ```
 .CodePapr/apps/my-app/
@@ -70,15 +61,16 @@ manifest.json 示例：
 HTML 中自动注入 `window.papr`，无需手动引入：
 
 ```javascript
-// 键值存储（按 app 隔离，数据存于 .CodePapr/apps/<appId>/db.sqlite）
+// 键值按安装副本保存。全局副本的数据库跨工作区共享。
 await papr.db.set('theme', 'dark');
 const theme = await papr.db.get('theme');
 
 // AI Agent 调用（带进度回调）
-const result = await papr.agent.run(
+const run = papr.agent.run(
   { agent: 'assistant', task: '分析数据' },
   (event) => { console.log(event.type); }
 );
+const result = await run;
 // → { content: "...", steps: [{name:'read', status:'success'}, ...] }
 
 // HTTP 请求
@@ -105,11 +97,13 @@ const off = papr.events.on('cards', (evt) => {
 const history = await papr.db.get('inbox:cards');
 ```
 
-**`papr.agent.run` 的轮数与超时限制：**
+**`papr.agent.run` 的运行规则**
 
-- **工具轮数**：受 manifest `agents[].maxToolRounds` 限制（未声明时默认 50，声明值也封顶 50），websearch/webfetch 等搜索调用计入总轮数，没有单独的搜索轮数限制
-- **超时**：采用 **300 秒空闲超时**（iframe SDK、主线程、Worker 三层一致）——只要 Agent 持续产出进度事件（流式输出、工具调用）就会一直运行下去，不会被掐断；仅当连续 300 秒没有任何事件才判定超时。因此多轮搜索/长分析任务无需担心固定 5 分钟上限
-- **工作区**：App Agent 每次运行读取所属工作区的最新项目记忆。启动期间切换工作区会结束该请求，可在当前工作区重试。
+- 调用时传入的 `model` 优先于清单中的 `agents[].model`。省略两者时沿用 App 子代理设置。可指定 `primary`、`fast` 或 `mentor`，后两项未启用或未填模型名时回退到主模型。具体模型 ID 必须唯一匹配一个已启用的配置，未匹配或重名时返回 `MODEL_ERROR`。
+- 工具轮数取清单 `agents[].maxToolRounds`、App 子代理上限（默认 50）和全局上限三者中的最小值。未声明时只看后两项。搜索与其他工具共用轮数。
+- **空闲超时**取 300 秒与当前工具 IPC 超时加 30 秒中的较大值。进度事件重置计时，等待授权期间暂停。请求执行 600 秒的 `bash` 命令时，按默认设置允许 645 秒空闲，命令结束后恢复常规时限。
+- 如需取消，在停止按钮的处理函数中调用 `await papr.agent.cancel(run.reqId)`。取消成功后，原来的 `await run` 会抛出 `code` 为 `CANCELLED` 的错误。请求已结束时，取消调用会返回 `NOT_FOUND` 错误。
+- 只有声明 `inheritContext.projectMemory: true` 且当前设置允许时，才会读取所属工作区的最新项目记忆。切换工作区会结束该请求，可在当前工作区重试。
 
 ### 创建 App
 
@@ -136,7 +130,7 @@ const history = await papr.db.get('inbox:cards');
 ```
 
 2. **App 订阅事件**——页面里 `papr.events.on('cards', cb)` 实时接收；启动时用 `papr.db.get('inbox:cards')` 回放历史（数组 `{seq, ts, payload}`，保留最近 200 条）。
-3. **Agent 推送**——任意可写模式（Agent/Plan/App）调用 `app_publish({ appId, channel, payload })`。编程 Agent **不会**先 `app_list`：会话上下文「已启用插件」只列出**已启用且声明了 inbox** 的目标（含声明了 inbox 的全屏 App）。按其中的 `appId` / 频道 / example 推送。没有 inbox 的自刷新小组件不会进入上下文，也不要推。
+3. **Agent 推送**。在 Agent、Plan 或 App 模式调用 `app_publish({ appId, channel, payload })`。优先按上下文中已启用插件的频道及示例推送。找不到目标时，用 `app_list` 查询应用、启用状态和 `inbox` 频道。
 
 特性：
 
@@ -155,59 +149,48 @@ App 的访问权限由**两个正交轴**组成，在 `manifest.json` 中声明�
 | `local` | `none` | 纯计算，仅 `papr.db` / `papr.fs`（app 自有沙箱，永远可用） |
 | `local` | `read` | + 读取项目文件（Agent 只读工具 read/grep/list/lsp/diagnostics 等） |
 | `local` | `write` | + 修改项目文件并执行命令（Agent write/edit/patch/bash，直接写项目文件） |
-| `network` | `true` | + 访问公网（papr.http + Agent websearch/webfetch + 远程 MCP server；**stdio/本机 MCP server 属本地能力，要求 `local ≥ read`**） |
-| `network` | `false` | 完全断网（iframe CSP + 后端沙箱强制，JS 无法绕过；**bash/后端进程级隔离仅 macOS 生效**，见下） |
+| `network` | `true` | 允许 `papr.http`、网页搜索和 MCP 工具。stdio MCP 服务还要求 `local` 至少为 `read` |
+| `network` | `false` | 禁用上述网络能力，限制 iframe 加载外部资源 |
 
-> **平台限制（C-5）**：`sandbox-exec` 进程级沙箱目前仅在 macOS 上强制。Windows / Linux 上，`network: false` / `local ≤ read` 的 app 其 **bash 工具与后端进程**实际不受这两轴限制（iframe 内的 CSP/storage 隔离仍然生效）；应用启动或 Agent 运行时会向调试日志推一条告警。跨平台进程沙箱为独立立项。
+后端服务需要 `command`、`port` 和至少 `read` 的本地权限。插件不能声明后端服务或 `local: "write"`。进程级沙箱仅在 macOS 生效，Windows 和 Linux 上请只运行可信后端和命令。
 
-- `papr.db` / `papr.fs` 是 app 自有沙箱，**永远可用，无需任何权限**
-- 后端服务（`command`）要求 `local` 至少为 `read`
-- 推荐组合：计算器 `{none, 关}`、Todo/笔记 `{none, 关}`、数据分析看板 `{read, 开}`、重构工具 `{write, 关}`
 - 旧 `level` 字段（0-3）仍兼容：0→`{none,关}`、1→`{read,关}`、2→`{read,开}`、3→`{write,开}`
 
-Agent 工具白名单（在 `agents[].tools` 声明，必须落在访问档内）：`read`、`grep`、`list`、`lsp`、`diagnostics`、`read_image`、`skill_load`、`todo`、`local_time_now`（local≥read 或内置）、`websearch`、`webfetch`（需 network）、`write`、`edit`、`patch`、`bash`（需 local=write）。注：`todo` 为历史兼容声明——校验接受但运行时不再挂载给 app agent（宿主会话对用户不可见，见审计 D-12）；stdio 类 MCP server 计入本地轴（`local: none` 不可调用，见 D-11）。
+在 `agents[].tools` 中声明所需工具。内置 `local_time_now` 无需文件权限，`read` 档可用 `read`、`grep`、`list`、`lsp`、`diagnostics`、`read_image`、`skill_load`，`write` 档另可用 `write`、`edit`、`patch`、`bash`。启用网络后可用 `websearch`、`webfetch`。旧版 `todo` 声明仍可读取，App Agent 不执行该工具。
 
-设置 → **App Tab** 可设置「未声明时的默认」访问档（本地 × 网络），并逐 app 覆盖（覆盖只能收窄，不能放大声明）。已在 manifest 声明 local/network 的 app **不受**这组默认值约束。
+**设置 → App** 中的默认权限适用于未声明访问档的应用。单个应用可进一步收窄权限。保存后，有效权限改变的托管后端会停止并按新权限尝试重启。本地权限降至 `none` 时保持停止。
 
 ### 应用管理面板
 
-右侧面板的 **应用 Tab** 显示所有已注册的 .papr App：
+在右侧 **App** 面板单击选中，双击或点击「打开」。普通应用会按需启动后端，插件可「钉住」或「收起」。面板也支持手动启动、停止、删除和导出。
 
-- **绿点** = 后端运行中，**红点** = 后端已停止，**灰点** = 纯前端（无后端，始终可打开）
-- 单击行选中，双击打开
-- 底部按钮栏：▶ 启动 / 打开 / ■ 停止 / 🗑 删除
-- 后端 app 必须先"启动"才能"打开"
+项目和全局安装的 `appId` 相同时，当前项目的应用优先。删除会同时移除当前副本的应用数据，删除全局副本会影响使用它的其他项目。如需保留数据，请在应用市场卸载时勾选「保留本地数据（papr.db）」。导出的 ZIP 不含 `db.sqlite` 或 `data/`。
 
-### App Agent 管理工具
+### App 工具
 
-LLM 可通过 4 个工具管理 app（仅 App 模式）：
-
-- `app_list` — 列出所有 app（创建前查重；不是 Agent 发现 publish 契约的方式）
-- `app_start <appId>` — 启动后端
-- `app_stop <appId>` — 停止后端
-- `app_delete <appId>` — 彻底删除
+默认工具面下，各模式都能用 `app_list` 查询应用，除 Ask 外都能用 `app_publish` 推送。仅 App 模式提供 `app_render`、`app_start`、`app_stop`、`app_delete`，分别用于挂载、启动、停止和删除应用。
 
 ## 配置
 
-### 配置存放位置
+在 **设置** 中切换以下九个标签页。
 
-| 层级 | 路径 | 作用 |
-| --- | --- | --- |
-| 应用级 | `~/.codepapr/codepapr.sqlite` | provider、model、API key、采样参数、语言 |
-| 项目级 | `<workspace>/.CodePapr` | 项目状态、会话消息、缓存统计、规则、Agents、Skills、命令 |
+- **通用**、**外观** — 语言、工具面、已归档会话、主题和强调色。
+- **LLM** — 添加或编辑模型配置，测试连接，分别指定主模型、快速模型和导师模型。编辑完成后还要在设置窗口点击「保存」。
+- **搜索**、**MCP** — 配置 SearXNG、MCP 服务和允许 Agent 使用的工具。
+- **子Agent**、**LSP** — 配置 Explore、Scout、Mentor，按语言开关语言服务器。
+- **高级**、**App** — 调整压缩、Goal、项目图、插件显示和应用权限。
 
-### 设置面板
+使用 OpenAI 官方接口时，在 **LLM → 编辑配置 → 快速模板预设** 选择 [GPT‑6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) 或 [GPT‑6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) 的 Responses 配置。Astra 始终推理，关闭自定义强度时默认使用 `medium`。旧配置的 `none` 和 `minimal` 按 `low` 发送，Chat Completions 的 `max` 按 `xhigh` 发送，详见 [OpenAI 推理参数](https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort)。Luna 在 Chat Completions 携带工具时使用 `none`。要同时开启推理和工具，请用 Responses。选择新模板不会自动切换当前角色或提高默认上下文预算。
 
-- **通用**：语言、Agent 工具面（默认/极简）、实验性功能、许可证
-- **LLM**：模型、采样、思考模式
-- **搜索**：SearXNG；失败则回落到内置聚合
-- **子Agent**：Explore / Scout / Mentor
-- **高级**：压缩、Goal、ProjectGraph（工具结果外置护栏与压缩参数已内置化，不再暴露）
-- **App**：未声明 app 的默认权限
+升级后，如果旧配置选了 DeepSeek，却只保存了一个非官方地址，CodePapr 会把该地址和对应凭据放进「旧版地址（请核对）」自定义配置。确认服务地址、模型和密钥匹配后，再把需要的角色指向它。删除主模型配置前请先更换主模型。确认删除正在使用的快速模型或导师模型配置后，相应角色会停用，请重新选择配置并启用。
 
-**Agent 工具面**（设置 → 通用）：「默认」= 现有桌面全量工具（仍按 Ask/Plan/Agent/App 模式过滤）；「极简」= 仅暴露 7 个工具 `read / edit / write / grep / bash / websearch / webfetch`——更少工具、更接近极简 coding harness（注意：bash 仍可执行任意命令，极简≠沙箱）。组合按 mode ∩ profile 取交集（极简+Ask 会再砍掉写/bash；极简下 App 专属工具不可用，App 模式需默认工具面）。网络能力规则：**默认档**开启 MCP 搜索时 `websearch`/`webfetch` 由 MCP 搜索工具替代；**极简档不加载任何 MCP**，原生 `websearch`/`webfetch` 始终保留（不会出现搜索全无）。保存后于下一条消息生效，不打断当前流式回合。CLI 侧对应 `codepapr run --tools-preset minimal`，与 UI 极简共用同一 allowlist（`MINIMAL_AGENT_TOOLS`）。
+在 **App** 中重置权限只影响当前项目，其他项目和全局默认值保持不变。重置可能放宽已有的限制，确认前请核对。
 
-语音在角色面板。完整参数见 `packages/@codepapr/core/docs/CONFIGURATION.md`。
+连接失败、临时限流或服务暂不可用时，默认最多尝试 6 次，含首次请求。重试前依次等待 1、2、4、8、16 秒。收到 429 或 503 时，如服务端用 `Retry-After` 指定更长的等待时间，会按其要求等待。超过 30 秒时停止自动重试并显示错误。已开始接收的流中断时，另按流式重连策略处理。
+
+保存失败时，窗口保留本次编辑并显示原因。如果应用权限已保存而其他设置失败，按提示重试剩余部分。读取已有设置失败时会暂停保存，请先重试加载。语音在角色面板配置。
+
+**通用 → Agent 工具面** 中，「默认」按工作模式提供工具。「极简」仅保留 `read`、`edit`、`write`、`grep`、`bash`、`websearch`、`webfetch`，仍受模式限制，且不加载 MCP 和 App 专用工具。极简模式下的 `bash` 仍能执行命令。保存后下一条消息生效。CLI 对应 `codepapr-cli run --tools-preset minimal`。
 
 ## 内置子代理
 
@@ -226,7 +209,7 @@ LLM 可通过 4 个工具管理 app（仅 App 模式）：
 
 > 上下文压缩（Compactor）同样是内置内部代理（`internal: true`），零工具纯推理。v4 骨架引擎下它**只在二级摘要时被调用**：确定性骨架装不进预算后，对骨架文本做一次合并摘要（输入预瘦身，失败/未启用快速模型时降级为按行截断，绝不递归）。模型档位与参数复用压缩配置（`compactionModel` / `compactionTemperature` / `compactionMaxTokens`）。墙钟预算沿用子代理默认 20 分钟。
 
-子代理有 **5 分钟整体 wall-clock 超时**（超时自动取消），单次工具调用有 **90 秒超时保护**，Worker IPC 通信有 **120 秒超时保护**。超时返回错误给 LLM 自主决策，而非永久等待。
+通过 `task` 启动的子代理默认最多运行 **20 分钟**。单次工具调用默认限时 270 秒，Worker 工具 IPC 默认限时 120 秒，先到的时限生效。需要授权的工具会暂停 IPC 计时，命令执行和图谱构建按各自的超时设置调整。
 
 ## Goal 自主循环
 
@@ -266,24 +249,31 @@ LLM 可通过 4 个工具管理 app（仅 App 模式）：
 
 运行期间顶部显示 **GoalBanner** 状态条（轮次、Verifier 判定、耗时、停止按钮），随时可中断。状态持久化到 `.CodePapr/goal-state.md` 防上下文腐烂。
 
-## TodoList 任务清单
+## 会话与任务清单
 
-Agent 模式下，复杂任务会自动创建 TodoList：
-
-- Agent 调用 `todo` 工具初始化任务列表（2-8 个原子任务）
-- 逐项标记 running → completed/failed
-- 失败任务自动重试（次数可配置，默认 3 次）
-- 计划有误时可直接重写整个列表（re-plan）
-- 全部完成后自动折叠为一行摘要，新任务到达自动展开
-
-**与 task 工具的协作**：`todo` 维护计划，`task` 把单条任务委派给子代理。主 Agent 的提示词会主动判断哪些任务该委派。
+- 当前回合还在执行时，可以继续输入、添加附件并发送。每个会话最多排队 20 条，按提交顺序逐条发送。同一项目的队列合计最多 256 MiB，按文本的 UTF-16 长度和图片的 Base64 长度估算。超过上限时，文字和附件仍留在输入框中。
+- 草稿、未发送的附件和待发队列只保存在内存中。切换会话时，原队列会等你回来。切换项目前请处理未发送的内容。
+- 关闭主窗口或退出时，应用会先暂停待发队列。若还有未发送的消息或未保存的设置、项目规则、记忆文件及角色改动，可以选择**继续编辑**返回应用，在相应会话点**继续**恢复发送。选择**放弃并退出**会丢弃这些草稿。
+- 批量清空时会先暂停队列并请你确认。如果此时当前回合已经结束，取消清空后需要手动点**继续**。
+- 文本附件支持 UTF-8、带字节序标记的 UTF-16，以及常见的 GBK 和 GB18030 中文文本。无标记的 UTF-16 根据字节分布识别。有歧义时优先采用 UTF-8。每条消息最多附 20 个文本文件（每个 1,000,000 字节）和 8 张图片（每张 8 MiB）。
+- 图片未保存时，消息会标出受影响的图片。它们在当前会话中仍可预览，重新打开后可能丢失。要保留原图，请先另存并在磁盘可写后重新添加。
+- **暂停**保留当前回合，暂缓发送后续消息。停止当前回合、发送失败、代理提问或 `/goal` 未达成时，队列会自动暂停。回答问题或处理错误后，点**继续**恢复发送。可以逐条移除、清空队列，或点铅笔把带附件的消息取回编辑。此时输入框里原有的内容可点**恢复草稿**找回。
+- 计划模式中，同一条消息的多道问题一起提交。只有明确的单选批准会显示**批准并开始执行**。多选、补充条件或多道问题的回复都只用于完善计划。
+- 文件还在读取时，发送和重置暂不可用。点击**取消**可停止未完成的读取，已添加的附件仍保留。单次选择读取超过 30 秒会自动停止。执行 `/help`、`/compact` 等本地命令时，附件会留给下一条消息。
+- 有内容的会话可归档，在同一项目的 **设置 → 通用 → 已归档会话** 中恢复。空会话可直接删除。
+- Agent 可用 `todo` 创建本会话的任务清单。每次用户发言后最多创建一次，随后更新各项进度。`task` 用于把工作委派给子代理。
 
 ## 对话重置
 
-Hover 任意用户消息 → 下方出现"重置到此点"和"复制"按钮：
+先停止正在执行的回合。悬停在用户消息上，选择「重置到此点」并确认。对话回到发送这条消息**之前**，原文回到输入框。
 
-- **重置到此点**：将该消息之后的所有对话和代码变更全部回退。每次用户发消息自动创建快照（排除 `node_modules/`、`dist/` 等），重置时显示恢复计划预览（恢复/删除/不变文件数），确认后执行（自动创建备份引用，支持撤销）。
-- **复制**：一键复制消息原文到剪贴板。
+重新打开项目时，请等待文件历史加载完成。如果提示代码重置不可用，可以选择「重新加载文件历史」再次读取已保存的检查点。
+
+有检查点时可以选择**仅处理对话**，也可以预览并恢复快照覆盖的文件。忽略的文件保持不变。没有代码快照时只重置对话。输入 `/undo` 或选择**撤销重置**，先核对预览再确认。重置到计划回复时，上一个问题会重新打开，需要重新选择。
+
+如果其他程序修改或锁住了文件，恢复可能在处理一部分文件后中断。此时对话保持原样。选择**查看备份**可检查操作前的项目状态。关闭占用文件的程序，另存中断后新增的改动，再选择**恢复备份**。也可以勾选保留当前文件并确认，移除这条恢复记录。恢复记录保存在当前项目中，可在重新打开后继续处理。
+
+移动或复制项目时，请一并保留隐藏目录 `.CodePapr`。新建的撤销记录跟随项目，原项目和副本可以分别撤销。旧记录只有在能核对归属时才可使用。项目另存最近 20 条无法确认归属的旧记录，不占用当前项目的撤销名额。清空或永久删除会话也会移除该会话的撤销记录。
 
 ## 对话轮次导航
 
@@ -297,18 +287,37 @@ Hover 任意用户消息 → 下方出现"重置到此点"和"复制"按钮：
 
 适合长对话中快速定位之前的问题和上下文。
 
-## 代码审查面板
+## 代码对比
 
-桌面端顶部工具栏点击 **审查** 可打开可视化 Code Review 面板：
+在左侧展开 **Git 增量**，使用方向键切换「改动」「历史」「分支」，也可以按 Home 或 End 跳到首尾页签。各页签保留自己的滚动位置。
 
-- 默认对比 `HEAD~1..HEAD` 的 diff（当前版本固定范围）
-- 左侧文件列表显示新增/修改/删除/重命名状态
-- 中间 Monaco diff 编辑器展示 original / modified 两侧内容
-- 点击行号边栏可在 original 或 modified 侧添加行级评论
-- 评论支持“未解决 / 已解决”状态
-- 可标记整体审批状态：待审查 / 已批准 / 需修改 / 已评论
+「改动」每次显示 24 个文件，初始勾选可见文件。开始填写提交说明或手动勾选后，刷新和加载更多不会自动选入额外的文件。请核对列表再点「提交所选」。提交只保存在本地，重命名文件会同时提交新旧路径。
 
-> 代码审查状态保存在内存中的 `reviewStore`，按 `baseRef..headRef` 分组，不持久化到磁盘。
+展开「历史」中的提交能查看文件清单。清单每次显示 60 项，点击「加载更多」继续查看。历史读取失败时仍能查看本地改动，点击「重试」重新读取历史。
+
+点击「与当前对比」查看该提交与当前工作区的差异，或点击「与上一次对比」查看该提交相对父提交的变化。初始提交没有父提交。左侧选择文件，右侧只读查看差异。对比使用 CodePapr 独立的版本记录。
+
+### 在仓库的子目录工作
+
+如果项目还没有 CodePapr 独立版本记录，Git 工具可读取上层仓库。状态、文件差异和暂存路径均以当前工作区为准。只提交暂存内容或选择全部提交时，上层仓库中其他目录的暂存内容会保留。分支切换、丢弃文件和回退需要项目自己的 CodePapr 版本记录。
+
+### 检查点与暂存
+
+自动检查点记录工作区磁盘上的版本。假如暂存后又编辑或删除了文件，Git 面板仍会保留先前暂存的版本，可继续选择只提交暂存内容。如果暂存版本和磁盘一致，该改动已进入检查点，面板就不会再显示差异。遇到文件被占用等读取错误时，检查点创建会中止。解除占用后请重试。
+
+其他窗口正在创建或恢复检查点时，Git 面板会暂时保留上次的状态和提交草稿。等占用解除后刷新状态，再重试未完成的操作。提交等写操作不会自动重放。
+
+CodePapr 的独立版本库会保留文件原始字节，包括混合换行。项目自己的 Git 仍按原有 `.gitattributes` 处理文件。旧版检查点若已转换过换行或其他内容，恢复时只能取回当时实际保存的字节。升级后可从当前磁盘文件重新创建检查点。
+
+### 切换分支
+
+Git 面板中的分支使用 CodePapr 独立的版本记录。从当前提交新建分支会保留暂存区和工作文件。切换到其他提交时，不冲突的本地改动会跟随到目标分支。如果切换会覆盖暂存、未提交、未跟踪或已忽略的文件，CodePapr 会中止操作。请先提交或移走有冲突的文件，再重试。
+
+如果切换途中有文件被编辑或占用，CodePapr 会中止切换并尝试撤回已写入的文件。再次编辑过的内容会保留。若有文件无法自动还原，请先保存新改动，再根据提示里的路径和原提交编号逐个核对文件。切换分支不会替换上一次回退的备份。
+
+### 丢弃改动
+
+在 Git 面板选择「擦除本地改动」会将已跟踪文件恢复到最近提交，未跟踪文件保留。要删除某个未跟踪文件，展开它的差异并选择单文件丢弃。预览会分开列出将恢复和将删除的路径。若工作区在确认前变化，请重新加载并核对清单。操作前自动备份，随后可在面板中预览并撤销回退。
 
 ## 全局搜索
 
@@ -383,7 +392,13 @@ Hover 任意用户消息 → 下方出现"重置到此点"和"复制"按钮：
 
 LLM 侧的代码智能由 `lsp` 工具与 `list`（目录树 + 逐文件轻量符号）承担。
 
-**lsp 导航（9 个 action，LSP 优先、AST 项目图兜底，结果带 source/confidence）**：`goToDefinition`（跳转定义）、`findReferences`（查找引用）、`hover`（类型/文档信息）、`documentSymbol`（文件符号大纲）、`workspaceSymbol`（工作区符号检索）、`goToImplementation`（跳转实现）、`prepareCallHierarchy`（调用层级项）、`incomingCalls`（入调用）、`outgoingCalls`（出调用）。LSP 不可用或无结果时自动降级到 AST 项目图，结果以 `source`（lsp/ast）与 `confidence`（high/medium/low）标注精度。
+**代码导航**支持 `goToDefinition`（定义）、`findReferences`（引用）、`hover`（悬停）、`documentSymbol`（文件大纲）、`workspaceSymbol`（工作区符号）、`goToImplementation`（实现）、`prepareCallHierarchy`（调用层级）、`incomingCalls`（入调用）和 `outgoingCalls`（出调用）。桌面端优先使用语言服务的结果，包括空结果。服务不可用时，部分操作可通过 AST 项目图查询，结果中的 `source` 和 `confidence` 标明来源和置信度。
+
+导航参数的行、列均从 1 开始，列按 UTF-16 代码单元计算。离线项目图只返回一层直接调用。引用查询按直接引用者列出首个调用点，缺少精确位置时使用引用者的声明位置。默认包含目标声明，可传 `includeDeclaration: false` 隐藏。遇到同名符号时建议给出完整项目相对路径和列号。
+
+`diagnostics` 默认只汇总当前工作区中已打开文件的诊断。指定 `relativePath` 可检查单个文件。如果提示诊断未就绪或已跳过，请稍后重试。写入完成后取消诊断，文件改动仍会保留。
+
+使用 `lsp_edit` 重命名符号或应用代码动作时，如果任一目标文件与语言服务中的版本不一致，整批编辑会停止。请先核对编辑器与磁盘的内容，保存需要保留的改动，重新读取受影响文件后再试。
 
 **项目结构**：`list` 浏览目录树并自动附带逐文件轻量符号（每个代码文件的顶层符号，AST 实现，无需 LSP）。
 
@@ -416,7 +431,7 @@ tools:
 
 未声明 `tools` 时继承子代理可用的全部工具；空的 `tools:` 块表示禁用全部工具（纯推理）。也支持一行写法：`tools: read, grep`。
 
-`model` 可填 `fast` / `mentor` 或具体模型名；`mentor` 未单独配置 API Key 时自动回退到主 API Key。
+`model` 可填 `fast`、`mentor` 或具体模型名。若 `mentor` 未单独配置 API Key，只有在 API 模式、接口格式和实际请求地址（Base URL）都与主模型相同时，才会沿用主模型的 API Key。使用其他网关时，请为 `mentor` 单独配置密钥。
 
 ### Skills
 
@@ -437,7 +452,7 @@ Skill 是主 Agent 的可复用操作手册，放在 `.CodePapr/skills/` 下，�
 
 **快速模型内置命令：** `/search` `/lint` `/clean` `/commit` `/summary`
 
-**本地命令（零 Token 消耗）：** `/help` `/commands` `/compact` `/undo`
+**本地命令** 包括 `/help`、`/commands`、`/compact` 和 `/undo`。其中 `/compact` 生成摘要时可能调用模型并消耗 Token。
 
 ### 自定义聊天命令
 
@@ -450,15 +465,19 @@ Skill 是主 Agent 的可复用操作手册，放在 `.CodePapr/skills/` 下，�
 description: 命令简短描述（显示在 / 自动补全下拉框与 /help 中）
 usage: 用法说明（如 /mycmd <参数>）
 example: 示例（如 /mycmd 修复动画延迟）
-model: fast | primary | mentor | <自定义模型ID>  # 可选：fast走快速模型，primary走主模型
-agent: <子代理名称>  # 可选：自动将任务委派给指定子代理（如 Explore / Scout / 外部自定义Agent）
+model: fast
 ---
 这里是 Prompt 模板正文，支持以下动态占位符：
 - $ARGUMENTS  : 替换为用户在命令后输入的全部参数
 - $1, $2 ...  : 替换为第 1、2 个位置参数
-- @path       : 自动只读读取工作区相对路径文件内容并以内联代码块嵌入
-- !`cmd`      : 执行简单命令行并将输出嵌入 Prompt（仅支持简单命令，不支持复合管道）
+- @path       : 读取工作区内的文件，用代码块嵌入内容
+- @$1         : 从第一个参数读取路径，含空格的路径在调用时加引号
+- !`cmd`      : 运行简单命令并嵌入输出，不支持复合命令或管道
 ```
+
+`model` 可省略，也可填 `fast`、`primary`、`mentor` 或具体模型 ID。如需委派，在头部另起一行写 `agent: Scout`，将 Scout 换成项目里已启用的子代理名。字段值后面请勿加行内注释。
+
+模板中的指令从左到右展开一次。参数、文件内容和命令输出里的指令标记会保留为原文。Ask 模式可读取文件，遇到内联命令会跳过并提示。Plan 模式先针对修改类请求给出方案，仍保留该模式的工具权限。
 
 #### 2. 实用场景示例
 
@@ -526,13 +545,9 @@ model: fast
 
 ## 外部路径权限
 
-桌面端对项目外的绝对路径读取/列出操作会触发显式授权：
+桌面端会检查读写、列目录及命令所涉及的项目外绝对路径。已授权的路径可复用，受保护的目录会直接拒绝。遇到权限请求时，可拒绝、允许单个已有文件，或允许目录和其子项。具体选项随操作和路径是否存在而变。
 
-- 当 Agent 调用 `read` / `list` 且路径为工作区外的绝对路径时，弹出 **PermissionDialog**
-- 用户可选择：**拒绝**、**允许此文件**、**允许此文件夹**
-- 授权结果加入白名单，同目录/文件后续不再询问
-- 根目录直属文件（如 `/secret.txt`）选择「允许此文件夹」时自动降级为仅授权该文件本身，避免一次点击授予整个文件系统根
-- 写入、编辑、命令执行等操作仍限制在工作区内，不经过此弹窗
+路径授权保存在本机的应用级允许列表中，可能影响其他项目后续的访问。只需访问单个文件时，优先选「允许此文件」。高风险命令的单次确认与路径授权独立，部分命令会被直接拦截。
 
 ## macOS 命令沙箱
 
@@ -636,79 +651,81 @@ macOS 上 `bash` 工具、Shell 会话与 app 后端进程都通过 `sandbox-exe
 切换 App 模式，让 Agent 探索数据并生成交互式应用——适合数据库分析、关系图、仪表盘等场景。
 
 ### 4. 对话重置回退
-如果 Agent 走偏了方向，hover 之前正确的用户消息，点击"重置到此点"回到该状态继续。
+需要重做某轮时，在该轮的用户消息上点击「重置到此点」，核对是否有代码快照，再确认并修改输入。
 
 ## 数据位置
 
 | 路径 | 作用 |
 | --- | --- |
-| `~/.codepapr/codepapr.sqlite` | 应用级设置 |
-| `<workspace>/.CodePapr/project.sqlite` | 项目级状态、聊天记录、缓存统计 |
-| `<workspace>/.CodePapr/MEMORY.md` | 跨会话项目记忆（记忆管家维护；面板可编辑；每回合注入 Session Bootstrap） |
-| `<workspace>/.CodePapr/store` | 项目级文本记录 |
-| `<workspace>/.CodePapr/skills` | 项目级技能文件 |
-| `<workspace>/.CodePapr/agents` | 项目级自定义子代理 |
-| `<workspace>/.CodePapr/commands` | 项目级自定义命令 |
-| `<workspace>/.CodePapr/apps` | Papr App 目录（每个子目录 = 一个 app；`db.sqlite` 为该 app 的 papr.db 数据） |
+| `~/.codepapr/codepapr.sqlite` | 全局设置、模型配置、外部路径授权 |
+| `<workspace>/.CodePapr/project.sqlite` | 项目状态、会话消息和缓存 |
+| `<workspace>/.CodePapr/chat-images/` | 会话引用的图片 |
+| `<workspace>/.CodePapr/git/` | CodePapr 独立的版本记录和检查点 |
+| `<workspace>/.CodePapr/MEMORY.md` | 跨会话项目记忆 |
+| `<workspace>/.CodePapr/skills/`、`agents/`、`commands/` | 项目技能、子代理和命令 |
+| `<workspace>/.CodePapr/apps/<appId>/` | 项目应用和该项目的应用私有文件 |
+| `~/.codepapr/apps/<appId>/` | 全局安装的应用 |
 | `~/.codepapr/voices` | 角色参考音频文件 |
 | `~/.codepapr/gpt-sovits` | GPT-SoVITS 安装与模型 |
 
-## 外部 Harness（`codepapr run`）
+**模型凭据**。桌面和独立宿主共用 Stronghold 密钥库。模型 API Key 存在本机应用数据目录的 `com.codepapr.desktop/` 下。Windows 默认在 `%LOCALAPPDATA%`，macOS 在 `~/Library/Application Support/`，Linux 在 `$XDG_DATA_HOME` 或 `~/.local/share/`。设置 `CODEPAPR_SETTINGS_VAULT_DIR` 可指定密钥库目录。请保护好 `vault.hold`、`vault.key`、`salt.txt` 及设置数据库。自定义请求头等设置也可能包含敏感信息。
 
-外部评测脚本 / CI harness 用 `codepapr run` 以与桌面**同一套 Agent 运行时**跑任务：
-同一个 Node sidecar（`@codepapr/ui/dist-sidecar/agent-runtime.mjs`，`npm run build:sidecar`
-产出）、同一 Agent 循环与上下文管线、同一 Rust 工具宿主（fs/shell/git/lsp/web）。
-CLI 本身只做参数解析、事件落盘与进程生命周期，不维护第二套工具表或提示词。
+**应用数据**。`papr.db` 和收件箱使用当前安装目录中的 `db.sqlite`，多个项目使用同一个全局副本时共享该库。`papr.fs` 在打开项目时使用 `<workspace>/.CodePapr/apps/<appId>/data/`，即使应用全局安装也是如此。未打开项目时使用全局副本的 `data/`。只有数据而没有 `manifest.json` 的项目目录不会遮住全局应用。
+
+## CLI 与独立宿主
+
+`codepapr-cli run` 按普通文本发送提示，不会展开桌面聊天框的斜杠命令或项目模板。
+
+`codepapr-cli chat` 支持单次提问和交互式对话，使用固定工具和 Agent 模式，`chat --json` 仅输出 `response` 和 `user` 两个字段。自动化任务请使用 `codepapr-cli run`，它与桌面共用 Node Agent 运行时和 Rust 工具宿主，支持工作模式、权限策略、事件记录和结果文件。
+
+管道输入请使用 UTF-8。没有提示词且管道为空时，`chat` 以退出码 1 结束。读取失败时也会停止，防止只发送了指令却漏掉正文。`run` 优先使用显式提示词，未给出时才读管道。`chat --raw` 输出逐帧 JSON，与 `--json` 同时使用会返回参数错误 2。
+
+`fs read` 重定向到文件时保留读取结果原来的末尾换行。仍须注意字节上限和按行读取的截断提示。`status` 与 `git status` 遇到工作区快照忙时返回 1，`--json` 仍提供结构化结果。等其他窗口完成后重试。
 
 ### 前置构建
 
 ```bash
-cargo build -p codepapr-cli -p codepapr-server   # CLI 与宿主
-npm run build:sidecar -w @codepapr/ui            # 共享 Agent 运行时（sidecar）
+cargo build --locked -p codepapr-cli -p codepapr-server
+npm run build:sidecar -w @codepapr/ui
 ```
 
-CLI 未指定 `--server` 时会自动拉起 stdio 模式的 `codepapr-server`（找二进制顺序：
-`CODEPAPR_SERVER_BIN` → CLI 同目录 → `target/{debug,release}` → PATH）。
+### 连接宿主
 
-### 用法
+- 默认情况下，CLI 启动子进程并使用标准输入输出。桌面端则在 `127.0.0.1` 自动分配端口，通过管道传递临时令牌。系统临时目录中的 `codepapr-server-<桌面进程 ID>.port` 只记录端口，启动后即清理。
+- 如需独立宿主，在仓库根目录运行 `./target/debug/codepapr-server --port 0`。标准错误输出实际监听地址和令牌文件路径。默认令牌文件为系统临时目录下的 `codepapr-server-<宿主进程 ID>.auth`。用 `--port-file <路径>` 时，端口写入指定文件，自动生成的令牌写入同名文件加 `.auth` 后缀。也可用 `--auth-token-file` 指定已有令牌文件。
+- 在客户端终端设置 `CODEPAPR_SERVER_URL=127.0.0.1:<实际端口>`（不含协议前缀），**同时将 `CODEPAPR_AUTH_TOKEN` 设为令牌文件的内容**。CLI 可用 `--server` 和 `--auth-token` 覆盖这两个变量。只支持本机回环连接。具体命令见[安装指南](SETUP.md)。
+- 每个 TCP 连接有独立的 Agent 运行时，MCP 确认只交给发起请求的连接。多个客户端可连接同一宿主，并行任务请使用不同会话 ID，避免同时修改相同文件。
+
+### 运行示例
+
+在仓库根目录运行，替换项目路径。示例使用已保存的模型配置。
 
 ```bash
-codepapr-cli -C /path/to/workspace run \
-  --mode agent \
-  -m deepseek-flash -p deepseek --api-key "$DEEPSEEK_API_KEY" \
-  --yolo --timeout-ms 300000 \
+./target/debug/codepapr-cli -C /path/to/workspace run \
+  --mode agent --timeout-ms 300000 \
   --events-jsonl ./run.jsonl --result-json ./out.json \
   "为 src/util.ts 补单元测试"
 ```
 
-`chat` 是旧的 REPL 路径（保留但不作为 harness 接口；`chat --json` 已弃用，仅输出
-`{response, user}` 子集）。harness 路径一律走 `run`。
+`-p`、`-m`、`--base-url` 分别指定提供商、模型和接口地址。只有提供商和接口地址匹配时，才复用已保存的密钥。官方地址还可使用 `DEEPSEEK_API_KEY`、`OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`。自定义网关请保存独立配置。
 
 ### 退出码
 
 | 码 | 含义 |
 |---|---|
 | 0 | 正常结束（exitReason=completed） |
-| 1 | Agent/runtime 错误（含 sidecar 过旧、缺 harness 能力的硬失败） |
-| 2 | `--timeout-ms` 超时（已发出的工具会补 end/cancel 事件） |
-| 3 | 权限未批准（非 yolo 且 allowlist 未命中；文件已回滚不落地） |
-| 130 | Ctrl-C 信号中断 |
+| 1 | 配置、运行时、会话恢复或写入、输出文件等错误 |
+| 2 | 达到 `--timeout-ms` 指定的运行时限 |
+| 3 | 权限请求未获批准。之前已完成的操作不会自动回滚 |
+| 130 | 按 Ctrl+C 中断 |
 
 ### 主要 flag
 
-- `--mode ask|plan|agent`：与桌面同源的 mode 过滤（core `isPromptToolVisible` /
-  `MUTATING / PLAN_ONLY / APP_ONLY` 同一事实源）。`ask` 下 `write/edit/patch/bash` 等
-  根本不会出现在工具定义里，`git` 保留但执行期只放行 `GIT_READ_ONLY_ACTIONS`（与桌面
-  `FilteringToolRegistry` 语义一致）。
-- `--yolo` / `--permission allowlist.json`：无人值守权限策略。allowlist 为规则数组，
-  字段 `tool` / `operation` / `pathGlob` / `pathContains`，任一规则全字段命中才放行；
-  无 `--yolo` 且未命中 → 拒绝并 exit 3（安全默认，外部路径请求才会触发权限事件，
-  与宿主路径策略一致）。
-- `--question-auto` / `--question-answers answers.json`：plan 模式 question 策略。
-  缺省为 `skip`：question 工具立即返回错误并在事件流记 `question.skipped`，
-  **不会**静默伪造回答。
-- `--session-id <id>` 保存完整会话到项目库（`<workspace>/.CodePapr`）。用同一 ID 运行可跨进程续聊，压缩后从摘要和保留的消息继续。省略此参数会开始临时会话。
-- `--events-jsonl` / `--result-json`：机读产物，见下。
+- `--mode ask|plan|agent` 默认为 `agent`。桌面专用的 App 模式不可用。`--tools-preset default|minimal` 覆盖已保存的工具面设置。
+- `--permission allowlist.json` 只批准符合规则的权限请求，包括外部路径和需确认的命令。文件为 JSON 数组，每条规则至少包含 `tool`、`operation`、`pathGlob`、`pathContains` 中的一项，同一规则内各字段须全部匹配。未命中时默认拒绝。`--yolo` 自动同意请求。宿主已允许的路径可能不再触发请求。
+- Plan 下，默认跳过 `question` 并记录 `question.skipped`。`--question-auto` 自动选择首个选项，`--question-answers answers.json` 优先使用问题文本到答案的 JSON 映射，并开启自动回答。
+- `--session-id <id>` 在同一项目中续聊，成功完成后保存历史。若另一进程抢先保存，当前任务以退出码 1 报告冲突并保留先前写入的记录。省略此参数时使用临时会话。
+- `--events-jsonl` 追加事件，`--result-json` 写入结果。日志可能包含命令、参数、模型输出和项目内容，请妥善保管。 如果旧日志末行没有换行，追加前会校验该行。内容损坏或末行超过 32 MiB 时保留原文件，请换新路径。
 
 ### 事件行协议（`--events-jsonl`，v1）
 
@@ -716,13 +733,15 @@ codepapr-cli -C /path/to/workspace run \
 
 | type | 附加字段 |
 |---|---|
-| `run.start` | `mode,model,provider,workspace` |
+| `run.start` | `mode,model,provider,workspace,tools` |
+| `message.restart` | `attempt,maxRetries` |
 | `tool.start` | `toolCallId,toolName,arguments` |
 | `tool.end` | `toolCallId,toolName,success,errorPreview?,outputPreview?`（截断 2048 字符） |
-| `message.delta` | `channel:"content"|"reasoning",delta` |
+| `message.delta` | `channel,delta`，频道为 `content` 或 `reasoning` |
 | `message.end` | `round,hasToolCalls,contentChars` |
-| `permission` | `operation,toolName?,path,approved` |
-| `harness` | `name:"question.answered"|"question.skipped"|"tool.unsupported"|"tool.blocked"|"todo.updated",payload` |
+| `permission` | `kind,operation,toolName,path,command,reason,approved` |
+| `harness` | `name,payload`，例如 `question.answered`、`tool.unsupported`、`todo.updated` |
+| `session.persistence` | `status`，仅限指定会话 ID 的运行 |
 | `error` | `error` |
 | `run.end` | `exitReason,exitCode` |
 
@@ -734,29 +753,26 @@ codepapr-cli -C /path/to/workspace run \
   "workspace": "...", "finalText": "...",
   "toolCalls": [{ "name": "read", "ok": true, "ms": 8 }],
   "usage": { "newInputTokens": 0, "cacheReadTokens": 0, "outputTokens": 0 },
-  "exitReason": "completed|error|timeout|denied|cancelled"
+  "exitReason": "completed"
 }
 ```
 
-### Headless 边界（P0）
+使用 `--session-id` 时可查看 `sessionPersistence.status`，值包括 `saved`、`conflict`、`restore-failed`、`write-failed` 和 `not-attempted`。
 
-以下 UI-bound 能力在 harness 中**显式不可用**（立即失败 + `tool.unsupported` 事件，
-绝不挂到 IPC 超时；且不进入工具定义面，模型侧不可见）：memory 准入面板、
-app 生命周期/overlay（`app_render/app_publish/...`）、project graph、WebView browser。
-`todo`（内存）与 `question`（按策略）是仅有的两个本地应答交互工具。
-评测并发注意：`agent/start` 复用服务端唯一存活 runtime——一个 server 同一时刻
-只支持一个活跃 run（多任务并发在 eval/多 runtime 方案落地前，请每任务独立 server）。
+### 无界面运行的限制
+
+`run` 不提供桌面浏览器、电脑操作、App 管理与推送、`graph` 或 `task` 委派。可通过 `diagnostics` 检查单个文件或已打开的文件，项目级 `project: true` 不可用。`todo` 清单保存在本次运行的内存中。
 
 ### 冒烟验证
 
 ```bash
-node scripts/harness-smoke.mjs   # 用 mock provider 跑完 completed/ask拒写/权限拒绝/超时 四类验收
+npm run harness:smoke   # 使用模拟模型验证运行、权限、超时和会话行为
 ```
 
 ## 常见问题
 
 ### 启动后提示没有 API key
-检查桌面端设置是否已保存、环境变量是否设置。
+在 **设置 → LLM** 检查主模型的提供商、接口地址和密钥，测试连接并保存。CLI 连接自定义网关时，请确认配置匹配该地址。`CODEPAPR_AUTH_TOKEN` 只用于本机宿主认证。
 
 ### 改完代码后测试还是旧结果
 重新 build 受影响包再跑验证。不少包通过 dist 入口参与测试。

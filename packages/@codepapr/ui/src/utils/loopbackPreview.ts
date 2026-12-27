@@ -2,6 +2,28 @@
 export interface PreviewUrlFields {
   previewUrl?: string | null;
   preview_url?: string | null;
+  /** 新版宿主显式用 null 表示普通命令。旧版没有该字段。 */
+  appDir?: string | null;
+}
+
+export interface PreviewProcess extends PreviewUrlFields { pid: number; startedAt?: number }
+
+interface AppBackend {
+  pid?: number;
+  appDir?: string;
+  port?: number;
+}
+
+export function findPreviewOwner<T extends AppBackend>(
+  apps: readonly T[],
+  process: PreviewUrlFields & { pid: number | null },
+): T | undefined {
+  if (process.pid === null || process.appDir === null) return;
+  if (process.appDir) {
+    return apps.find((app) => app.appDir ? app.appDir === process.appDir : app.pid === process.pid);
+  }
+  return apps.find((app) => app.pid === process.pid)
+    ?? apps.find((app) => previewUrlMatchesPort(processPreviewUrl(process), app.port));
 }
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
@@ -19,33 +41,41 @@ export function previewUrlMatchesPort(
   url: string | null | undefined,
   port: number | null | undefined,
 ): boolean {
-  if (!url || port == null || !Number.isFinite(port) || port <= 0) {
-    return false;
-  }
+  return port != null && port > 0 && loopbackPort(url) === port;
+}
+
+export function loopbackPort(url: string | null | undefined): number | undefined {
+  if (!url) return;
   try {
     const parsed = new URL(url);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return false;
+      return;
     }
     let host = parsed.hostname.toLowerCase();
     if (host.startsWith('[') && host.endsWith(']')) {
       host = host.slice(1, -1);
     }
     if (!LOOPBACK_HOSTS.has(host)) {
-      return false;
+      return;
     }
     const fallback = parsed.protocol === 'https:' ? 443 : 80;
-    const urlPort = parsed.port ? Number(parsed.port) : fallback;
-    return urlPort === port;
+    return parsed.port ? Number(parsed.port) : fallback;
   } catch {
-    return false;
+    return;
   }
 }
 
 export function findPreviewProcessForPort<T extends PreviewUrlFields>(
   processes: T[],
   port: number | null | undefined,
+  appDir?: string | null,
 ): T | undefined {
-  if (port == null) return undefined;
+  if (!port || !Array.isArray(processes)) return undefined;
+  // 启动时可能分配备用端口。新宿主以规范目录为准，绝不能仅凭端口认领普通进程。
+  if (processes.some((proc) => proc.appDir !== undefined)) {
+    if (!appDir) return;
+    const owned = processes.filter((proc) => proc.appDir === appDir && loopbackPort(processPreviewUrl(proc)));
+    return owned.length === 1 ? owned[0] : owned.find((proc) => previewUrlMatchesPort(processPreviewUrl(proc), port));
+  }
   return processes.find((proc) => previewUrlMatchesPort(processPreviewUrl(proc), port));
 }

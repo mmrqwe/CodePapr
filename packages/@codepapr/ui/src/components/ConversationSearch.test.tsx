@@ -36,6 +36,7 @@ describe('ConversationSearch', () => {
         { id: 's-2', name: 'B', provider: 'deepseek', model: 'deepseek-v4-pro', createdAt: 1, updatedAt: 1 },
       ],
       activeSessionId: 's-1',
+      _pendingChatJump: null,
       messages: [msg('m-a1', '苹果 相关讨论')],
       sessionMessages: {
         's-1': [msg('m-a1', '苹果 相关讨论')],
@@ -84,6 +85,139 @@ describe('ConversationSearch', () => {
   function searchFileMatch(path: string) {
     return { query: 'marker', matches: [{ path, line: 3, preview: 'marker', column: 2 }], truncated: false };
   }
+
+  it('opens the workspace filename search directly from the paged tree', async () => {
+    act(() => root.render(<ConversationSearch onNavigateToFile={vi.fn()} />));
+    act(() => { window.dispatchEvent(new Event('codepapr:find-project-file')); });
+    const input = container.querySelector('input')!;
+    expect(document.activeElement).toBe(input);
+    expect(input.placeholder).toBe('查找项目文件');
+    expect(invokeMock).not.toHaveBeenCalled();
+    invokeMock.mockResolvedValueOnce({ entries: [], truncated: false });
+    await typeQuery('last.ts');
+    await act(async () => vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith(
+      'search_workspace_paths', expect.objectContaining({ workspacePath: '/ws', filesOnly: true }),
+    )));
+  });
+
+  it('finds the visible user text instead of replacing it with the expanded model prompt', async () => {
+    act(() => {
+      useAgentStore.setState({ messages: [{ ...msg('visible', '/review file'), promptContent: 'runtime-only expanded instructions' }] });
+      root.render(<ConversationSearch onNavigateToFile={vi.fn()} />);
+    });
+    await typeQuery('  /review  ');
+    expect(document.querySelector('.search-panel-item')?.textContent).toContain('/review file');
+    expect(document.querySelector('.search-panel-item .text-warn')?.textContent).toBe('/review');
+    await typeQuery('runtime-only');
+    expect(document.querySelector('.search-panel-item')).toBeNull();
+  });
+
+  it('highlights the original text after Unicode case expansion and keeps snippets well-formed', async () => {
+    const marker = 'foo[0].*';
+    const prefix = 'İ🚀' + 'x'.repeat(24);
+    const content = prefix + marker.toUpperCase() + 'a'.repeat(24) + '🚀end';
+    act(() => {
+      useAgentStore.setState({ messages: [msg('found', content), msg('not-found', 'foo0xyz')] });
+      root.render(<ConversationSearch onNavigateToFile={vi.fn()} />);
+    });
+    await typeQuery(marker);
+    const check = () => {
+      expect(document.querySelectorAll('.search-panel-item')).toHaveLength(1);
+      expect(document.querySelector('.search-panel-item .text-warn')?.textContent).toBe('FOO[0].*');
+      const snippet = document.querySelector('.search-panel-item p')!.textContent!;
+      expect(new TextDecoder().decode(new TextEncoder().encode(snippet))).toBe(snippet);
+    };
+    check();
+    invokeMock.mockResolvedValueOnce({ matches: [{ path: 'data.txt', line: 1, preview: content, column: 27 }] });
+    openFiles();
+    await act(async () => vi.waitFor(() => expect(invokeMock).toHaveBeenCalledOnce()));
+    check();
+  });
+
+  it('accepts a very long pasted literal without compiling a giant regex or rendering all of it', async () => {
+    const query = 'x'.repeat(40_000) + '.*';
+    act(() => {
+      useAgentStore.setState({ messages: [msg('long', 'İ' + query.toUpperCase() + 'suffix')] });
+      root.render(<ConversationSearch onNavigateToFile={vi.fn()} />);
+    });
+    await typeQuery(query);
+    const text = document.querySelector('.search-panel-item p')!.textContent!;
+    expect(text).toMatch(/^İX+…suffix$/);
+    expect(text.length).toBeLessThan(200);
+  });
+
+  it('does not jump during IME composition and restarts selection when an equally long result list changes', async () => {
+    act(() => {
+      useAgentStore.setState({ messages: [msg('a', 'old'), msg('b', 'old'), msg('c', 'new'), msg('d', 'new')] });
+      root.render(<ConversationSearch onNavigateToFile={vi.fn()} />);
+    });
+    await typeQuery('old');
+    const input = container.querySelector('input')!;
+    const key = (key: string, isComposing = false) => act(() => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key, isComposing, bubbles: true }));
+    });
+    key('Enter', true);
+    expect(useAgentStore.getState()._pendingChatJump).toBeNull();
+    key('ArrowDown');
+    await typeQuery('new');
+    key('Enter');
+    expect(useAgentStore.getState()._pendingChatJump?.messageId).toBe('c');
+    act(() => input.click());
+    expect(document.querySelectorAll('.search-panel-item')).toHaveLength(2);
+  });
+
+  it('reports file errors separately and retries with the same query', async () => {
+    invokeMock.mockRejectedValueOnce(new Error('workspace offline')).mockResolvedValueOnce(searchFileMatch('found.ts'));
+    act(() => root.render(<ConversationSearch onNavigateToFile={vi.fn()} />));
+    await typeQuery('marker');
+    openFiles();
+    await act(async () => vi.waitFor(() => expect(invokeMock).toHaveBeenCalledOnce()));
+    expect(document.body.textContent).not.toContain('无匹配结果');
+    expect(document.querySelector('[role=alert]')?.textContent).toContain('workspace offline');
+    const retry = [...document.querySelectorAll('button')].find(b => b.textContent === '重试')!;
+    act(() => retry.click());
+    await act(async () => vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2)));
+    const [command, args] = invokeMock.mock.calls[0];
+    const { cancelToken } = args as { cancelToken: string };
+    expect(cancelToken).toBeTruthy();
+    expect(invokeMock.mock.calls[1]).toEqual([command, { ...args as object, cancelToken: expect.any(String) }]);
+    expect(invokeMock.mock.calls[1][1]).not.toMatchObject({ cancelToken });
+    expect(document.body.textContent).toContain('found.ts');
+  });
+
+  it('does not invent a total for truncated files, and reruns on workspace edits', async () => {
+    invokeMock.mockResolvedValueOnce({ ...searchFileMatch('old.ts'), truncated: true, skippedFiles: 4 })
+      .mockResolvedValueOnce({ matches: [], truncated: false, skippedFiles: 2 });
+    act(() => root.render(<ConversationSearch onNavigateToFile={vi.fn()} />));
+    await typeQuery('marker');
+    openFiles();
+    await act(async () => vi.waitFor(() => expect(invokeMock).toHaveBeenCalledOnce()));
+    expect(document.body.textContent).not.toContain('前 50 条');
+    expect(document.body.textContent).toContain('截断');
+    expect(document.body.textContent).toContain('跳过 4');
+    act(() => useAgentStore.setState(state => ({ workspaceMutationVersion: state.workspaceMutationVersion + 1 })));
+    expect(document.body.textContent).not.toContain('old.ts');
+    await act(async () => vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2)));
+    expect(document.body.textContent).toContain('跳过 2');
+  });
+
+  it('excludes directories from filename navigation and uses the first file on Enter', async () => {
+    invokeMock.mockResolvedValueOnce({ matches: [
+      { path: 'docs', name: 'docs', isDir: true }, { path: 'docs/readme.md', name: 'readme.md', isDir: false },
+    ], truncated: false });
+    const navigate = vi.fn();
+    act(() => root.render(<ConversationSearch onNavigateToFile={navigate} />));
+    await typeQuery('docs');
+    openFiles();
+    const name = [...document.querySelectorAll('button')].find(item => item.textContent === '文件名')!;
+    act(() => { name.focus(); name.click(); });
+    await act(async () => vi.waitFor(() => expect(invokeMock).toHaveBeenCalledOnce()));
+    expect(invokeMock).toHaveBeenCalledWith('search_workspace_paths', expect.objectContaining({ filesOnly: true }));
+    expect(document.querySelectorAll('.search-panel-item')).toHaveLength(1);
+    expect(document.activeElement).toBe(container.querySelector('input'));
+    act(() => document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    expect(navigate).toHaveBeenCalledExactlyOnceWith({ path: 'docs/readme.md', line: 1, column: 1 });
+  });
 
   it('N14：切换会话后对话搜索结果失效重算（旧会话结果不残留）', async () => {
     act(() => {
@@ -177,7 +311,52 @@ describe('ConversationSearch', () => {
     expect(document.body.textContent).not.toContain('old.ts');
     await act(async () => vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2)));
     act(() => document.querySelector<HTMLButtonElement>('.search-panel-item')?.click());
-    expect(navigate).toHaveBeenCalledExactlyOnceWith({ path: 'new.ts', line: 3, column: 2 });
+    expect(navigate).toHaveBeenCalledExactlyOnceWith({ path: 'new.ts', line: 3, column: 2, columnEncoding: 'codepoint' });
+  });
+
+  it('does not run a hidden search in a newly selected workspace', async () => {
+    act(() => root.render(<ConversationSearch onNavigateToFile={() => undefined} />));
+    await typeQuery('marker');
+    openFiles();
+    act(() => container.querySelector('input')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    act(() => useAgentStore.setState({ workspacePath: '/other-ws' }));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 350)); });
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it('cancels just the replaced content and filename requests and waits for IME commit', async () => {
+    const pending: Array<(value: unknown) => void> = [];
+    invokeMock.mockImplementation(async command => command === 'cancel_running_command'
+      ? true : new Promise(resolve => pending.push(resolve)));
+    act(() => root.render(<ConversationSearch onNavigateToFile={vi.fn()} />));
+    await typeQuery('中');
+    const input = container.querySelector('input')!;
+    const elapse = () => act(async () => { await vi.advanceTimersByTimeAsync(350); });
+    vi.useFakeTimers();
+    try {
+      openFiles();
+      await elapse();
+      const first = invokeMock.mock.calls[0][1] as { cancelToken: string };
+      expect(first.cancelToken).toBeTruthy();
+      act(() => input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })));
+      expect(invokeMock.mock.calls[1]).toEqual(['cancel_running_command', { token: first.cancelToken }]);
+      act(() => [...container.querySelectorAll('button')].find(button => button.textContent === '文件名')!.click());
+      await elapse();
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+      act(() => input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })));
+      await elapse();
+      const [command, args] = invokeMock.mock.calls[2];
+      expect(command).toBe('search_workspace_paths');
+      const { cancelToken } = args as { cancelToken: string };
+      expect(cancelToken).toBeTruthy();
+      expect(cancelToken).not.toBe(first.cancelToken);
+      act(() => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+      expect(invokeMock.mock.calls[3]).toEqual(['cancel_running_command', { token: cancelToken }]);
+      await act(async () => pending.forEach(resolve => resolve(searchFileMatch('stale.ts'))));
+      expect(container.textContent).not.toContain('stale.ts');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('discards a file response completed after the workspace closes', async () => {

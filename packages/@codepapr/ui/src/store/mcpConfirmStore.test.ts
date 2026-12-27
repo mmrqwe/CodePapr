@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useMcpConfirmStore, cancelPendingMcpConfirms } from './mcpConfirmStore';
 import type { McpConfirmRequest } from '../tools/mcpTools';
 
@@ -63,6 +63,27 @@ describe('useMcpConfirmStore', () => {
   it('ignores responses when no request is pending', () => {
     expect(() => useMcpConfirmStore.getState().respondToConfirm(true)).not.toThrow();
     expect(useMcpConfirmStore.getState().pendingConfirm).toBeNull();
+  });
+
+  it('expires each request with the backend timeout, ignoring clicks from a previous dialog', async () => {
+    vi.useFakeTimers();
+    try {
+      const { requestConfirm, respondToConfirm } = useMcpConfirmStore.getState();
+      const first = requestConfirm(makeRequest('r1'));
+      await vi.advanceTimersByTimeAsync(1000);
+      const second = requestConfirm(makeRequest('r2'));
+      await vi.advanceTimersByTimeAsync(119_000);
+      expect(useMcpConfirmStore.getState().pendingConfirm?.requestId).toBe('r2');
+      respondToConfirm(true, 'r1');
+      expect(useMcpConfirmStore.getState().pendingConfirm?.requestId).toBe('r2');
+      respondToConfirm(true, 'r2');
+      await expect(first).resolves.toBe(false);
+      await expect(second).resolves.toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      cancelPendingMcpConfirms();
+      vi.useRealTimers();
+    }
   });
 
   it('cancelPendingMcpConfirms rejects the queue and clears the dialog', async () => {

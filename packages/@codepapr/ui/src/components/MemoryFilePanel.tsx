@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { getTranslation, type Lang } from '../utils/i18n';
 import {
   MEMORY_MD_MAX_LINES,
@@ -11,10 +11,12 @@ import {
   type MemoryMdSnapshot,
 } from '../utils/memoryFile';
 import { getLastCuratorOutcome } from '../store/internals/memoryTurnPipeline';
+import { useUnsavedDraft } from '../hooks/useUnsavedDraft';
 
 interface MemoryFilePanelProps {
   workspacePath: string;
   lang?: Lang;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 function describeReason(
@@ -46,10 +48,10 @@ export function MemoryFilePanel(props: MemoryFilePanelProps) {
   return <WorkspaceMemoryFilePanel key={props.workspacePath} {...props} />;
 }
 
-function WorkspaceMemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps) {
+function WorkspaceMemoryFilePanel({ workspacePath, lang, onDirtyChange }: MemoryFilePanelProps) {
   const t = getTranslation(lang);
   const mdLang = toMemoryMdLang(lang);
-  const [saved, setSaved] = useState<MemoryMdSnapshot>();
+  const [saved, setSaved] = useState<MemoryMdSnapshot & { initialDraft: string }>();
   const [draft, setDraft] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -57,25 +59,37 @@ function WorkspaceMemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps)
   const [notice, setNotice] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
   const [curatorTick, setCuratorTick] = useState(0);
+  const readSequence = useRef(0);
+  const edited = saved !== undefined && draft !== saved.initialDraft;
+  useUnsavedDraft(edited);
+  useEffect(() => { onDirtyChange?.(edited); }, [edited, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
   const load = async () => {
+    const revision = ++readSequence.current;
     setLoading(true);
     setError(null);
     setNotice(null);
     setConflict(false);
     try {
       const snapshot = await readMemoryMdSnapshot(workspacePath, true);
-      setSaved(snapshot);
-      setDraft(snapshot.content ?? buildMemoryMdTemplate(mdLang));
+      if (revision !== readSequence.current) return;
+      const initialDraft = snapshot.content ?? buildMemoryMdTemplate(mdLang);
+      setSaved({ ...snapshot, initialDraft });
+      setDraft(initialDraft);
     } catch (err) {
+      if (revision !== readSequence.current) return;
       setError(`${t.memoryFileLoadError} · ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setLoading(false);
-      setCuratorTick((tick) => tick + 1);
+      if (revision === readSequence.current) {
+        setLoading(false);
+        setCuratorTick((tick) => tick + 1);
+      }
     }
   };
 
   useEffect(() => {
+    // 工作区变化会重建组件。同一实例被 StrictMode 重复加载时只采用最后的结果。
     void load();
   // eslint-disable-next-line react-hooks/exhaustive-deps -- 面板按工作区重载
   }, [workspacePath]);
@@ -102,10 +116,10 @@ function WorkspaceMemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps)
       }
       const { writtenContent, writtenRevision } = result;
       if (writtenContent !== undefined && writtenRevision !== undefined) {
-        setSaved({ content: writtenContent, revision: writtenRevision });
+        setSaved({ content: writtenContent, revision: writtenRevision, initialDraft: writtenContent });
         setDraft((current) => (current === draft ? writtenContent : current));
+        setNotice(t.memoryFileSaved);
       }
-      setNotice(t.memoryFileSaved);
     } catch (err) {
       setError(`${t.memoryFileSaveRejected} · ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -156,7 +170,7 @@ function WorkspaceMemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps)
           {error}
         </p>
       ) : null}
-      {notice ? (
+      {notice && !edited ? (
         <p className="rounded-lg border border-accent-soft bg-accent-soft/10 px-3 py-2 text-xs text-accent-text">
           {notice}
         </p>
@@ -191,7 +205,7 @@ function WorkspaceMemoryFilePanel({ workspacePath, lang }: MemoryFilePanelProps)
               <button
                 type="button"
                 disabled={saving}
-                onClick={() => void load()}
+                onClick={() => { if (!edited || window.confirm(t.memoryFileDiscard)) void load(); }}
                 className="rounded-md border border-line px-2 py-0.5 text-[10px] font-medium text-fg-dim transition-colors hover:border-slate-500 hover:text-fg-soft disabled:opacity-40"
               >
                 {t.memoryFileReload}

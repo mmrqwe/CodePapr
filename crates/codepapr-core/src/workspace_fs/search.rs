@@ -1,4 +1,6 @@
+use std::collections::VecDeque;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,11 +9,16 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use regex::{Regex, RegexBuilder};
 
-use crate::shared::{canonical_workspace, lock, relative_string, run_blocking_workspace_task};
+mod path_matches;
+mod request;
+#[cfg(test)]
+mod tests;
+pub use request::{search_workspace_paths, search_workspace_text, SearchRequest};
+
+use crate::shared::{canonical_workspace, lock, relative_string};
 
 use super::read::{
-    decode_text_bytes_with_encoding, detect_text_encoding, split_text_lines_for_read,
-    TextEncoding,
+    decode_text_bytes_with_encoding, detect_text_encoding, text_lines, TextEncoding,
 };
 use super::types::{
     PathSearchMatch, PathSearchResult, PreparedPathSearch, PreparedTextSearch, SearchMatch,
@@ -61,65 +68,11 @@ impl SearchSkipStats {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn search_workspace_text(
-    workspace_path: String,
-    query: String,
-    case_sensitive: Option<bool>,
-    is_regexp: Option<bool>,
-    context_lines: Option<usize>,
-    max_results: Option<usize>,
-    max_matches_per_file: Option<usize>,
-    max_bytes_per_file: Option<usize>,
-    include_codepapr_apps: Option<bool>,
-    include_ignored_dirs: Option<bool>,
-    include_globs: Option<Vec<String>>,
-    exclude_globs: Option<Vec<String>>,
-) -> Result<SearchResult, String> {
-    run_blocking_workspace_task(move || {
-        search_workspace_text_impl_full(
-            workspace_path,
-            query,
-            case_sensitive,
-            is_regexp,
-            context_lines,
-            max_results,
-            max_matches_per_file,
-            max_bytes_per_file,
-            include_codepapr_apps,
-            include_ignored_dirs,
-            include_globs,
-            exclude_globs,
-        )
-    })
-    .await
-}
-
-pub async fn search_workspace_paths(
-    workspace_path: String,
-    query: String,
-    case_sensitive: Option<bool>,
-    is_regexp: Option<bool>,
-    max_results: Option<usize>,
-    include_codepapr_apps: Option<bool>,
-    include_ignored_dirs: Option<bool>,
-    include_globs: Option<Vec<String>>,
-    exclude_globs: Option<Vec<String>>,
-) -> Result<PathSearchResult, String> {
-    run_blocking_workspace_task(move || {
-        search_workspace_paths_impl_full(
-            workspace_path,
-            query,
-            case_sensitive,
-            is_regexp,
-            max_results,
-            include_codepapr_apps,
-            include_ignored_dirs,
-            include_globs,
-            exclude_globs,
-        )
-    })
-    .await
+fn ensure_search_active(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("SEARCH_CANCELLED".into());
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -148,6 +101,7 @@ pub(crate) fn search_workspace_text_impl(
         None,
         None,
         None,
+        &AtomicBool::new(false),
     )
 }
 
@@ -165,7 +119,9 @@ pub(crate) fn search_workspace_text_impl_full(
     include_ignored_dirs: Option<bool>,
     include_globs: Option<Vec<String>>,
     exclude_globs: Option<Vec<String>>,
+    cancelled: &AtomicBool,
 ) -> Result<SearchResult, String> {
+    ensure_search_active(cancelled)?;
     let workspace = canonical_workspace(&workspace_path)?;
     let prepared = prepare_text_search(
         query,
@@ -180,8 +136,9 @@ pub(crate) fn search_workspace_text_impl_full(
     )?;
     let include_apps = include_codepapr_apps.unwrap_or(false);
     let include_ignored = include_ignored_dirs.unwrap_or(false);
-    let (matches, truncated, skipped) =
-        collect_search_matches(&workspace, &prepared, include_apps, include_ignored)?;
+    let (matches, truncated, per_file_truncated, skipped) =
+        collect_search_matches(&workspace, &prepared, include_apps, include_ignored, cancelled)?;
+    ensure_search_active(cancelled)?;
 
     // 顶栏摘要（R2）：把 truncated / skippedFiles 的原因直接写进 note，
     // 不再指望调用方自己从布尔值和计数里推断「0 结果意味着什么」。
@@ -193,6 +150,12 @@ pub(crate) fn search_workspace_text_impl_full(
         note_parts.push(format!(
             "匹配已达 maxResults 上限（{}），结果被截断",
             prepared.max_results
+        ));
+    }
+    if per_file_truncated {
+        note_parts.push(format!(
+            "部分文件匹配超过 maxMatchesPerFile 上限（{}），结果被截断",
+            prepared.max_matches_per_file
         ));
     }
     if let Some(explain) = skipped.explain() {
@@ -207,7 +170,7 @@ pub(crate) fn search_workspace_text_impl_full(
     Ok(SearchResult {
         query: prepared.raw_query.clone(),
         matches,
-        truncated,
+        truncated: truncated || per_file_truncated,
         regex_degraded: prepared.regex_degraded,
         skipped_files: skipped.total(),
         note,
@@ -234,6 +197,8 @@ pub(crate) fn search_workspace_paths_impl(
         None,
         None,
         None,
+        false,
+        &AtomicBool::new(false),
     )
 }
 
@@ -248,7 +213,10 @@ pub(crate) fn search_workspace_paths_impl_full(
     include_ignored_dirs: Option<bool>,
     include_globs: Option<Vec<String>>,
     exclude_globs: Option<Vec<String>>,
+    files_only: bool,
+    cancelled: &AtomicBool,
 ) -> Result<PathSearchResult, String> {
+    ensure_search_active(cancelled)?;
     let workspace = canonical_workspace(&workspace_path)?;
     let prepared = prepare_path_search(
         query,
@@ -260,8 +228,10 @@ pub(crate) fn search_workspace_paths_impl_full(
     )?;
     let include_apps = include_codepapr_apps.unwrap_or(false);
     let include_ignored = include_ignored_dirs.unwrap_or(false);
-    let (matches, truncated) =
-        collect_path_matches(&workspace, &prepared, include_apps, include_ignored)?;
+    let (matches, truncated) = path_matches::collect_path_matches(
+        &workspace, &prepared, include_apps, include_ignored, files_only, cancelled,
+    );
+    ensure_search_active(cancelled)?;
 
     Ok(PathSearchResult {
         query: prepared.raw_query.clone(),
@@ -343,11 +313,7 @@ fn build_glob_set(patterns: &[String]) -> Result<Option<GlobSet>, String> {
         }
         let normalized = trimmed.replace('\\', "/");
         let normalized = normalized.strip_prefix("./").unwrap_or(&normalized);
-        if normalized == "**" || normalized == "**/*" {
-            // 匹配一切的 include 等价于不加过滤
-            continue;
-        }
-        let pattern = if normalized.contains('/') {
+        let pattern = if normalized.contains('/') || normalized == "**" {
             normalized.to_string()
         } else {
             format!("**/{normalized}")
@@ -371,10 +337,8 @@ fn build_glob_set(patterns: &[String]) -> Result<Option<GlobSet>, String> {
 
 /// 对纯 ASCII 字面量 query 构建字节级预过滤正则（R3 快路径）。
 ///
-/// 原理：UTF-8 与 GB18030 对 ASCII 子串字节透明（真命中必然在原始字节流中
-/// 出现同字节序列；多字节尾字节只会造成假阳性，随后由完整解码路径复核）。
-/// 因此预过滤「无命中」可以安全跳过整个文件的解码与逐行匹配，结果与慢路径
-/// 完全一致；UTF-16/BOM/二进制字节流不适用（由调用侧按编码门控）。
+/// 仅用于 UTF-8 文件。大小写折叠时，ASCII 的 k 也可匹配 K；
+/// 字节正则按 UTF-8 处理该字符，不能直接用于 GB18030 的原始字节。
 fn build_literal_prefilter(
     raw_query: &str,
     is_regexp: bool,
@@ -393,7 +357,7 @@ fn build_literal_prefilter(
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_text_search(
-    query: String,
+    raw_query: String,
     case_sensitive: Option<bool>,
     is_regexp: Option<bool>,
     context_lines: Option<usize>,
@@ -403,8 +367,7 @@ fn prepare_text_search(
     include_globs: Option<Vec<String>>,
     exclude_globs: Option<Vec<String>>,
 ) -> Result<PreparedTextSearch, String> {
-    let raw_query = query.trim().to_string();
-    if raw_query.is_empty() {
+    if raw_query.trim().is_empty() {
         return Err("搜索关键词不能为空".to_string());
     }
     if raw_query.chars().count() < 2 && !is_regexp.unwrap_or(false) {
@@ -425,7 +388,7 @@ fn prepare_text_search(
         .transpose()?
         .flatten();
     Ok(PreparedTextSearch {
-        raw_query: raw_query.clone(),
+        raw_query,
         matcher,
         regex_degraded,
         context_lines: context_lines
@@ -447,15 +410,14 @@ fn prepare_text_search(
 }
 
 fn prepare_path_search(
-    query: String,
+    raw_query: String,
     case_sensitive: Option<bool>,
     is_regexp: Option<bool>,
     max_results: Option<usize>,
     include_globs: Option<Vec<String>>,
     exclude_globs: Option<Vec<String>>,
 ) -> Result<PreparedPathSearch, String> {
-    let raw_query = query.trim().to_string();
-    if raw_query.is_empty() {
+    if raw_query.trim().is_empty() {
         return Err("文件搜索关键词不能为空".to_string());
     }
 
@@ -472,7 +434,7 @@ fn prepare_path_search(
         .transpose()?
         .flatten();
     Ok(PreparedPathSearch {
-        raw_query: raw_query.clone(),
+        raw_query,
         matcher,
         regex_degraded,
         max_results: max_results
@@ -498,6 +460,7 @@ fn build_search_walker_builder(workspace: &Path, include_ignored_dirs: bool) -> 
             .parents(false)
             .git_ignore(false)
             .git_exclude(false)
+            .git_global(false)
             .ignore(false)
             .filter_entry(|entry| {
                 if entry.depth() == 0 {
@@ -547,6 +510,7 @@ fn build_apps_walker(workspace: &Path) -> Option<ignore::Walk> {
         .parents(false)
         .git_ignore(false)
         .git_exclude(false)
+        .git_global(false)
         .ignore(false)
         .filter_entry(|entry| {
             entry
@@ -558,29 +522,17 @@ fn build_apps_walker(workspace: &Path) -> Option<ignore::Walk> {
     Some(builder.build())
 }
 
-fn build_search_walker(
-    workspace: &Path,
-    max_filesize: Option<usize>,
-    include_ignored_dirs: bool,
-) -> ignore::Walk {
-    let mut builder = build_search_walker_builder(workspace, include_ignored_dirs);
-
-    if let Some(limit) = max_filesize {
-        builder.max_filesize(Some(limit as u64));
-    }
-
-    builder.build()
-}
-
 /// 共享可变状态：主遍历与 apps 二次遍历共用。
 struct TextSearchShared<'a> {
     workspace: &'a Path,
+    cancelled: &'a AtomicBool,
     options: &'a PreparedTextSearch,
     max_filesize: usize,
     max_results: usize,
     max_per_file: usize,
     results: Mutex<Vec<SearchMatch>>,
     truncated: AtomicBool,
+    per_file_truncated: AtomicBool,
     oversize: AtomicUsize,
     undecodable: AtomicUsize,
     unreadable: AtomicUsize,
@@ -602,6 +554,28 @@ fn glob_allows(options: &PreparedTextSearch, relative: &str) -> bool {
     true
 }
 
+fn excerpt(text: &str, limit: usize) -> String {
+    let mut chars = text.char_indices();
+    if let Some((end, _)) = chars.nth(limit - 1) {
+        if chars.next().is_some() {
+            return format!("{}…", &text[..end]);
+        }
+    }
+    text.to_owned()
+}
+
+fn match_preview(line: &str, start: usize) -> String {
+    let before_len = line[..start].trim_start().len();
+    let text = line[start - before_len..].trim_end();
+    let before = &text[..before_len.min(text.len())];
+    if let Some((offset, _)) = before.char_indices().rev().nth(79) {
+        if offset > 0 && text.chars().nth(240).is_some() {
+            return format!("…{}", excerpt(&text[offset..], 239));
+        }
+    }
+    excerpt(text, 240)
+}
+
 /// 处理单个遍历条目：读取、解码、按行匹配并写入共享结果。
 /// 主遍历与 .CodePapr/apps 二次遍历共用。
 fn handle_search_entry(
@@ -618,7 +592,7 @@ fn handle_search_entry(
     let Some(file_type) = entry.file_type() else {
         return ignore::WalkState::Continue;
     };
-    if !file_type.is_file() {
+    if !file_type.is_file() || crate::shared::atomic_write::is_staging(entry.path()) {
         return ignore::WalkState::Continue;
     }
     if shared.options.include_globs.is_some() || shared.options.exclude_globs.is_some() {
@@ -638,21 +612,25 @@ fn handle_search_entry(
     }
 
     let path = entry.into_path();
-    let Ok(buffer) = fs::read(&path) else {
+    // The file may grow or be replaced between metadata() and open().
+    let mut buffer = Vec::new();
+    if fs::File::open(&path)
+        .and_then(|file| file.take(shared.max_filesize as u64 + 1).read_to_end(&mut buffer))
+        .is_err()
+    {
         shared.unreadable.fetch_add(1, Ordering::Relaxed);
         return ignore::WalkState::Continue;
-    };
+    }
+    if buffer.len() > shared.max_filesize {
+        shared.oversize.fetch_add(1, Ordering::Relaxed);
+        return ignore::WalkState::Continue;
+    }
     let Some(encoding) = detect_text_encoding(&buffer) else {
         // 二进制：计入 skipped，让调用方知道 0 结果不等于全库无匹配
         shared.undecodable.fetch_add(1, Ordering::Relaxed);
         return ignore::WalkState::Continue;
     };
-    // 字节级预过滤（R3）：只对 ASCII 兼容编码（UTF-8/GB18030）生效；
-    // 无命中即跳过解码与逐行匹配，行为与慢路径逐字节等价。
-    if matches!(
-        encoding,
-        TextEncoding::Utf8 | TextEncoding::Utf8Bom | TextEncoding::Gb18030
-    ) {
+    if matches!(encoding, TextEncoding::Utf8 | TextEncoding::Utf8Bom) {
         if let Some(prefilter) = &shared.options.prefilter {
             if prefilter.find(&buffer).is_none() {
                 return ignore::WalkState::Continue;
@@ -663,38 +641,43 @@ fn handle_search_entry(
         shared.undecodable.fetch_add(1, Ordering::Relaxed);
         return ignore::WalkState::Continue;
     };
-    let (lines, _) = split_text_lines_for_read(&content);
-
+    let mut lines = text_lines(&content).enumerate();
     let context_lines = shared.options.context_lines;
+    let mut before: VecDeque<&str> = VecDeque::with_capacity(context_lines);
     let mut local_matches: Vec<SearchMatch> = Vec::new();
-    let mut matched_in_file = 0usize;
-
-    for (index, line) in lines.iter().enumerate() {
-        if matched_in_file >= shared.max_per_file {
-            break;
+    while let Some((index, line)) = lines.next() {
+        if index % 1024 == 0 && shared.cancelled.load(Ordering::Relaxed) {
+            return ignore::WalkState::Quit;
         }
         if let Some(found) = shared.options.matcher.find(line) {
-            matched_in_file += 1;
+            if local_matches.len() >= shared.max_per_file {
+                shared.per_file_truncated.store(true, Ordering::Relaxed);
+                break;
+            }
             local_matches.push(SearchMatch {
                 path: relative_string(shared.workspace, &path),
                 line: index + 1,
-                preview: line.trim().chars().take(240).collect(),
+                preview: match_preview(line, found.start()),
                 // found.start() 是字节偏移：非 ASCII 行上直接当列号会
                 // 让光标定位错位，换算成字符偏移。
                 column: Some(line[..found.start()].chars().count() + 1),
-                context_before: if context_lines > 0 {
-                    Some(lines[index.saturating_sub(context_lines)..index].to_vec())
-                } else {
-                    None
-                },
-                context_after: if context_lines > 0 {
-                    Some(
-                        lines[index + 1..(index + 1 + context_lines).min(lines.len())].to_vec(),
-                    )
-                } else {
-                    None
-                },
+                // A single minified line may be repeated in many matches.
+                context_before: (context_lines > 0)
+                    .then(|| before.iter().map(|line| excerpt(line, 512)).collect()),
+                context_after: (context_lines > 0).then(|| {
+                    lines
+                        .clone()
+                        .take(context_lines)
+                        .map(|(_, s)| excerpt(s, 512))
+                        .collect()
+                }),
             });
+        }
+        if context_lines > 0 {
+            if before.len() == context_lines {
+                before.pop_front();
+            }
+            before.push_back(line);
         }
     }
 
@@ -717,7 +700,8 @@ pub(crate) fn collect_search_matches(
     options: &PreparedTextSearch,
     include_codepapr_apps: bool,
     include_ignored_dirs: bool,
-) -> Result<(Vec<SearchMatch>, bool, SearchSkipStats), String> {
+    cancelled: &AtomicBool,
+) -> Result<(Vec<SearchMatch>, bool, bool, SearchSkipStats), String> {
     let workspace_owned = workspace.to_path_buf();
     let max_filesize = options.max_bytes_per_file;
 
@@ -730,12 +714,14 @@ pub(crate) fn collect_search_matches(
     let workspace_ref = &workspace_owned;
     let shared = Arc::new(TextSearchShared {
         workspace: workspace_ref,
+        cancelled,
         options,
         max_filesize,
         max_results: options.max_results,
         max_per_file: options.max_matches_per_file,
         results: Mutex::new(Vec::<SearchMatch>::new()),
         truncated: AtomicBool::new(false),
+        per_file_truncated: AtomicBool::new(false),
         oversize: AtomicUsize::new(0),
         undecodable: AtomicUsize::new(0),
         unreadable: AtomicUsize::new(0),
@@ -744,7 +730,7 @@ pub(crate) fn collect_search_matches(
     walker.run(|| {
         let shared = Arc::clone(&shared);
         Box::new(move |entry_result| {
-            if shared.truncated.load(Ordering::Relaxed) {
+            if shared.truncated.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
                 return ignore::WalkState::Quit;
             }
             handle_search_entry(entry_result, &shared)
@@ -756,7 +742,7 @@ pub(crate) fn collect_search_matches(
     if include_codepapr_apps {
         if let Some(apps_walker) = build_apps_walker(&workspace_owned) {
             for entry_result in apps_walker {
-                if shared.truncated.load(Ordering::Relaxed) {
+                if shared.truncated.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
                     break;
                 }
                 handle_search_entry(entry_result, &shared);
@@ -769,93 +755,11 @@ pub(crate) fn collect_search_matches(
     Ok((
         matches,
         shared.truncated.into_inner(),
+        shared.per_file_truncated.into_inner(),
         SearchSkipStats {
             oversize: shared.oversize.into_inner(),
             undecodable: shared.undecodable.into_inner(),
             unreadable: shared.unreadable.into_inner(),
         },
     ))
-}
-
-pub(crate) fn collect_path_matches(
-    workspace: &Path,
-    options: &PreparedPathSearch,
-    include_codepapr_apps: bool,
-    include_ignored_dirs: bool,
-) -> Result<(Vec<PathSearchMatch>, bool), String> {
-    let mut matches = Vec::new();
-    let mut truncated = false;
-
-    for entry in build_search_walker(workspace, None, include_ignored_dirs) {
-        if match_path_entry(entry, workspace, options, &mut matches) {
-            truncated = true;
-            return Ok((matches, truncated));
-        }
-    }
-
-    // app 模式：二次遍历 .CodePapr/apps（主遍历受 .gitignore 与名称过滤屏蔽）
-    if include_codepapr_apps {
-        if let Some(apps_walker) = build_apps_walker(workspace) {
-            for entry in apps_walker {
-                if match_path_entry(entry, workspace, options, &mut matches) {
-                    truncated = true;
-                    return Ok((matches, truncated));
-                }
-            }
-        }
-    }
-
-    Ok((matches, truncated))
-}
-
-/// 处理单个路径条目；返回 true 表示已达 max_results 上限（截断）。
-fn match_path_entry(
-    entry_result: Result<ignore::DirEntry, ignore::Error>,
-    workspace: &Path,
-    options: &PreparedPathSearch,
-    matches: &mut Vec<PathSearchMatch>,
-) -> bool {
-    let Ok(entry) = entry_result else {
-        return false;
-    };
-    if entry.depth() == 0 {
-        return false;
-    }
-
-    let path = entry.into_path();
-    let Ok(metadata) = fs::metadata(&path) else {
-        return false;
-    };
-    let name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .map(|value| value.to_string())
-        .unwrap_or_default();
-    let relative = relative_string(workspace, &path);
-
-    if options
-        .exclude_globs
-        .as_ref()
-        .is_some_and(|set| set.is_match(&relative))
-    {
-        return false;
-    }
-    if options
-        .include_globs
-        .as_ref()
-        .is_some_and(|set| !set.is_match(&relative))
-    {
-        return false;
-    }
-
-    if options.matcher.is_match(&relative) || options.matcher.is_match(&name) {
-        matches.push(PathSearchMatch {
-            path: relative,
-            name,
-            is_dir: metadata.is_dir(),
-            bytes: if metadata.is_dir() { 0 } else { metadata.len() },
-        });
-        return matches.len() >= options.max_results;
-    }
-    false
 }

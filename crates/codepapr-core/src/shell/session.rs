@@ -1,3 +1,4 @@
+use super::output::{snapshot_tail as snapshot_shell_output, spawn_log_reader};
 use crate::shared::{
     canonical_workspace, child_reap_timeout, normalize_workspace_filter, unix_millis,
 };
@@ -6,7 +7,7 @@ use crate::shell::guard::{
     build_shell_command_line, create_shell_session_id, detect_default_shell,
     find_unquoted_shell_version_constraint, write_shell_payload,
 };
-use crate::shell::process_tree::{kill_process_tree, prepare_new_process_group, wait_for_child_exit};
+use crate::shell::process_tree::{prepare_new_process_group, wait_for_child_exit, ProcessTree};
 use crate::shell::sandbox::sandboxed_command;
 use crate::shell::sandbox::{validate_restricted_command, validate_restricted_shell_command};
 use crate::shell::types::{
@@ -15,15 +16,15 @@ use crate::shell::types::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    io::{BufRead, BufReader, Read},
     path::Path,
     process::Stdio,
     sync::{atomic::AtomicU64, Arc, Mutex, OnceLock},
-    thread,
 };
 
-
 const MAX_TERMINAL_OUTPUT_LINES: usize = 200;
+
+#[cfg(test)]
+mod tests;
 
 pub(crate) static SHELL_SESSIONS: OnceLock<Mutex<HashMap<String, ManagedShellSession>>> =
     OnceLock::new();
@@ -36,11 +37,13 @@ pub(crate) fn shell_sessions() -> &'static Mutex<HashMap<String, ManagedShellSes
 pub(crate) fn cleanup_finished_shell_sessions(sessions: &mut HashMap<String, ManagedShellSession>) {
     let finished_ids: Vec<String> = sessions
         .iter_mut()
-        .filter_map(|(session_id, session)| match session.child.try_wait() {
-            Ok(Some(_)) => Some(session_id.clone()),
-            Ok(None) => None,
-            Err(_) => Some(session_id.clone()),
-        })
+        .filter_map(
+            |(session_id, session)| match session.process.child.try_wait() {
+                Ok(Some(_)) => Some(session_id.clone()),
+                Ok(None) => None,
+                Err(_) => Some(session_id.clone()),
+            },
+        )
         .collect();
 
     for session_id in finished_ids {
@@ -58,55 +61,6 @@ pub(crate) fn with_shell_sessions<T>(
     handler(&mut sessions)
 }
 
-fn append_output_line(tail: &Arc<Mutex<VecDeque<String>>>, line: String, max_lines: usize) {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-
-    let truncated: String = trimmed.chars().take(400).collect();
-    let Ok(mut lines) = tail.lock() else {
-        return;
-    };
-
-    lines.push_back(truncated);
-    while lines.len() > max_lines {
-        lines.pop_front();
-    }
-}
-
-fn append_shell_output_line(output_tail: &Arc<Mutex<VecDeque<String>>>, line: String) {
-    append_output_line(output_tail, line, MAX_TERMINAL_OUTPUT_LINES);
-}
-
-fn spawn_shell_output_reader<R>(
-    reader: R,
-    output_tail: Arc<Mutex<VecDeque<String>>>,
-    stream_label: &'static str,
-) where
-    R: Read + Send + 'static,
-{
-    thread::spawn(move || {
-        let buffered = BufReader::new(reader);
-        for line in buffered.lines() {
-            match line {
-                Ok(content) => {
-                    append_shell_output_line(&output_tail, format!("[{stream_label}] {content}"));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-}
-
-pub(crate) fn snapshot_shell_output(output_tail: &Arc<Mutex<VecDeque<String>>>) -> String {
-    let Ok(lines) = output_tail.lock() else {
-        return String::new();
-    };
-
-    lines.iter().cloned().collect::<Vec<_>>().join("\n")
-}
-
 pub fn open_shell_session(
     workspace_path: String,
     shell: Option<String>,
@@ -120,10 +74,11 @@ pub fn open_shell_session(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     prepare_new_process_group(&mut shell_cmd);
-    let mut child = shell_cmd
+    let mut process = shell_cmd
         .spawn()
+        .map(ProcessTree::private)
         .map_err(|err| format!("启动 Shell 会话失败: {err}"))?;
-
+    let child = &mut process.child;
     let stdin = child
         .stdin
         .take()
@@ -131,10 +86,20 @@ pub fn open_shell_session(
     let output_tail = Arc::new(Mutex::new(VecDeque::new()));
 
     if let Some(stdout) = child.stdout.take() {
-        spawn_shell_output_reader(stdout, Arc::clone(&output_tail), "out");
+        spawn_log_reader(
+            stdout,
+            Arc::clone(&output_tail),
+            "out",
+            MAX_TERMINAL_OUTPUT_LINES,
+        );
     }
     if let Some(stderr) = child.stderr.take() {
-        spawn_shell_output_reader(stderr, Arc::clone(&output_tail), "err");
+        spawn_log_reader(
+            stderr,
+            Arc::clone(&output_tail),
+            "err",
+            MAX_TERMINAL_OUTPUT_LINES,
+        );
     }
 
     let session_id = create_shell_session_id()?;
@@ -145,7 +110,7 @@ pub fn open_shell_session(
         sessions.insert(
             session_id.clone(),
             ManagedShellSession {
-                child,
+                process,
                 stdin: Arc::new(Mutex::new(stdin)),
                 shell: shell.clone(),
                 workspace_path: workspace_path.clone(),
@@ -214,19 +179,27 @@ pub fn read_shell_output(session_id: String) -> Result<ShellReadOutputResult, St
     })
 }
 
-pub fn send_shell_input(
-    session_id: String,
-    input: String,
+fn send_checked_payload(
+    session_id: &str,
+    prepare: impl FnOnce(&Path, &str) -> Result<String, String>,
 ) -> Result<ShellSendInputResult, String> {
-    // 注册表锁内只做校验并取出 stdin 句柄；实际写出在锁外执行。
-    // 子进程不读 stdin 时管道缓冲写满会让 write_all 长时间阻塞，
-    // 若在注册表锁内执行会卡死所有会话的全部操作。
-    let stdin = with_shell_sessions(|sessions| {
+    // Neither filesystem checks nor a full stdin pipe should delay close.
+    let (stdin, workspace, shell) = with_shell_sessions(|sessions| {
         let session = sessions
-            .get(&session_id)
+            .get(session_id)
             .ok_or_else(|| format!("Shell 会话不存在: {session_id}"))?;
+        Ok((
+            Arc::clone(&session.stdin),
+            session.workspace_path.clone(),
+            session.shell.clone(),
+        ))
+    })?;
+    let payload = prepare(Path::new(&workspace), &shell)?;
+    write_shell_payload(session_id, &stdin, payload)
+}
 
-        let workspace = Path::new(&session.workspace_path);
+pub fn send_shell_input(session_id: String, input: String) -> Result<ShellSendInputResult, String> {
+    send_checked_payload(&session_id, |workspace, _| {
         validate_restricted_shell_command(&input, workspace)?;
         crate::shell::path_guard::ensure_command_paths_accessible(workspace, &input, &[])?;
 
@@ -242,9 +215,8 @@ pub fn send_shell_input(
             ));
         }
 
-        Ok(Arc::clone(&session.stdin))
-    })?;
-    write_shell_payload(&session_id, &stdin, input)
+        Ok(input)
+    })
 }
 
 pub fn send_shell_command(
@@ -252,58 +224,42 @@ pub fn send_shell_command(
     command: String,
     args: Option<Vec<String>>,
 ) -> Result<ShellSendInputResult, String> {
-    // 注册表锁内只做校验并取出 stdin 句柄；实际写出在锁外执行（同 send_shell_input）。
-    let (stdin_handle, payload) = with_shell_sessions(|sessions| {
-        let session = sessions
-            .get(&session_id)
-            .ok_or_else(|| format!("Shell 会话不存在: {session_id}"))?;
-        let command_args = args.as_deref().unwrap_or(&[]);
-        let workspace = Path::new(&session.workspace_path);
-        validate_restricted_command(&command, command_args, workspace)?;
-        crate::shell::path_guard::ensure_command_paths_accessible(
-            workspace,
-            &command,
-            args.as_deref().unwrap_or(&[]),
-        )?;
-        if let Some(reason) = detect_fatal_block_invocation(&command, args.as_deref().unwrap_or(&[]))
-        {
+    send_checked_payload(&session_id, |workspace, shell| {
+        let args = args.as_deref().unwrap_or(&[]);
+        validate_restricted_command(&command, args, workspace)?;
+        crate::shell::path_guard::ensure_command_paths_accessible(workspace, &command, args)?;
+        if let Some(reason) = detect_fatal_block_invocation(&command, args) {
             return Err(format!(
                 "高危命令被拦截：{reason}。如确需执行，请用户在终端手动运行。"
             ));
         }
-        let payload =
-            build_shell_command_line(&session.shell, &command, &args.unwrap_or_default())?;
-        Ok((Arc::clone(&session.stdin), payload))
-    })?;
-    write_shell_payload(&session_id, &stdin_handle, payload)
+        build_shell_command_line(shell, &command, args)
+    })
 }
 
 pub fn close_shell_session(session_id: String) -> Result<ShellCloseSessionResult, String> {
     // 锁内只做移除；kill + 等待退出（最多 3s+）在锁外执行，
     // 否则单个慢退出进程会把所有会话操作卡住。
     let removed = with_shell_sessions(|sessions| Ok(sessions.remove(&session_id)))?;
-    let Some(mut session) = removed else {
+    let Some(session) = removed else {
         return Ok(ShellCloseSessionResult {
             session_id,
             closed: false,
         });
     };
 
-    let still_running = match session.child.try_wait() {
-        Ok(Some(_)) => false,
-        Ok(None) => true,
-        Err(_) => true,
-    };
-
-    if still_running {
-        let _ = kill_process_tree(&mut session.child);
-        wait_for_child_exit(&mut session.child, child_reap_timeout());
-    }
+    stop_session(session);
 
     Ok(ShellCloseSessionResult {
         session_id,
         closed: true,
     })
+}
+
+fn stop_session(mut session: ManagedShellSession) {
+    // Never acquire the stdin lock: a writer may be waiting for these readers.
+    let _ = session.process.stop();
+    wait_for_child_exit(&mut session.process.child, child_reap_timeout());
 }
 
 pub fn stop_all_shell_sessions() {
@@ -312,8 +268,7 @@ pub fn stop_all_shell_sessions() {
         Ok(mut sessions) => sessions.drain().map(|(_, session)| session).collect(),
         Err(_) => return,
     };
-    for mut session in drained {
-        let _ = kill_process_tree(&mut session.child);
-        wait_for_child_exit(&mut session.child, child_reap_timeout());
+    for session in drained {
+        stop_session(session);
     }
 }

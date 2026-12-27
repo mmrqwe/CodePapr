@@ -26,9 +26,11 @@ vi.mock('monaco-editor/esm/vs/editor/editor.api', () => ({
 
 vi.mock('./MonacoTextEditor', () => ({
   configureMonacoLanguageServices: vi.fn(),
+  colorizeMarkdownCode: colorizeMock,
 }));
 
 import { normalizeSettings, useAgentStore, type UIMessage } from '../store/agentStore';
+import { ProjectSaveBaseline } from '../store/internals/projectSaveBaseline';
 import { useCharactersStore } from '../store/charactersStore';
 import {
   completeSubagentProgress,
@@ -113,6 +115,7 @@ describe('ChatPanel', () => {
       ...state,
       settings: normalizeSettings({ fastModelEnabled: false }),
       workspacePath: '/tmp/codepapr-chat',
+      _saveBaseline: new ProjectSaveBaseline(),
       sessions: [
         {
           id: 'session-1',
@@ -613,25 +616,13 @@ describe('ChatPanel', () => {
     expect(chatScroll.scrollTop).toBe(900);
   });
 
-  it('scrolls to the bottom when message rendering is un-deferred', async () => {
-    await act(async () => {
-      root.render(<ChatPanel deferMessages />);
-    });
-
-    const chatScroll = container.querySelector('[data-chat-scroll="true"]') as HTMLDivElement;
-    expect(chatScroll).not.toBeNull();
-    expect(container.querySelector('[data-message-role="user"]')).toBeNull();
-    Object.defineProperty(chatScroll, 'scrollHeight', {
-      value: 1100,
-      writable: true,
-      configurable: true,
-    });
-
-    await act(async () => {
-      root.render(<ChatPanel deferMessages={false} />);
-    });
-    flushRAF();
-
+  it('returns to the latest message when the session tab is remounted', async () => {
+    await act(async () => { root.render(<ChatPanel />); });
+    await act(async () => { root.render(null); });
+    await act(async () => { root.render(<ChatPanel />); });
+    const chatScroll = container.querySelector<HTMLDivElement>('[data-chat-scroll="true"]')!;
+    Object.defineProperty(chatScroll, 'scrollHeight', { value: 1100, configurable: true });
+    await act(async () => { flushRAF(); });
     expect(chatScroll.scrollTop).toBe(1100);
   });
 
@@ -765,7 +756,9 @@ describe('ChatPanel', () => {
 
     const input = container.querySelector('textarea');
 
-    expect(input?.getAttribute('placeholder')).toBe('Shift+Enter 换行 Enter 发送 /help 帮助');
+    expect(input?.getAttribute('placeholder')).toBe('可先写草稿，发送前请设置模型 · /help');
+    act(() => { useAgentStore.setState({ settings: normalizeSettings({ apiKey: 'fixture' }) }); });
+    expect(input?.getAttribute('placeholder')).toBe('Enter 发送 · Shift+Enter 换行 · /help');
     expect(container.textContent).not.toContain('Shift+Enter 换行 · Enter 发送');
   });
 
@@ -806,7 +799,7 @@ describe('ChatPanel', () => {
 
     let textarea = container.querySelector('textarea');
     expect(textarea?.value).toBe('会话 1 的草稿');
-    expect(container.textContent).toContain('Ask');
+    expect(container.querySelector<HTMLSelectElement>('[data-mode-selector]')?.value).toBe('ask');
 
     await act(async () => {
       useAgentStore.getState().selectSession('session-2');
@@ -814,7 +807,7 @@ describe('ChatPanel', () => {
 
     textarea = container.querySelector('textarea');
     expect(textarea?.value).toBe('会话 2 的草稿');
-    expect(container.textContent).toContain('Plan');
+    expect(container.querySelector<HTMLSelectElement>('[data-mode-selector]')?.value).toBe('plan');
 
     await act(async () => {
       useAgentStore.getState().selectSession('session-1');
@@ -822,7 +815,7 @@ describe('ChatPanel', () => {
 
     textarea = container.querySelector('textarea');
     expect(textarea?.value).toBe('会话 1 的草稿');
-    expect(container.textContent).toContain('Ask');
+    expect(container.querySelector<HTMLSelectElement>('[data-mode-selector]')?.value).toBe('ask');
   });
 
   it('allows typing and sending in a project without any session', async () => {
@@ -871,6 +864,81 @@ describe('ChatPanel', () => {
       'agent',
       undefined
     );
+  });
+
+  it.each(['session', 'reopened project'])('keeps a delayed attachment out of a different %s', async (target) => {
+    setTwoSessions();
+    const workspacePath = useAgentStore.getState().workspacePath;
+    await act(async () => { root.render(<ChatPanel />); });
+    let complete!: (text: string) => void;
+    const read = new Promise<string>((resolve) => { complete = resolve; });
+    const file = new File(['pending'], 'private.txt', { type: 'text/plain' });
+    Object.defineProperty(file, 'arrayBuffer', { value: async () => new TextEncoder().encode(await read).buffer });
+    const paste = new Event('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, 'clipboardData', { value: { files: [file], items: [] } });
+    await act(async () => { container.querySelector('textarea')!.dispatchEvent(paste); });
+    await act(async () => {
+      if (target === 'session') useAgentStore.getState().selectSession('session-2');
+      else {
+        useAgentStore.getState().closeWorkspace();
+        setTwoSessions({ workspacePath });
+      }
+    });
+    await act(async () => { complete('first session only'); });
+    expect(container.textContent).not.toContain('private.txt');
+    const drafts = useAgentStore.getState()._sessionInputState;
+    expect(drafts['session-2']?.files ?? []).toEqual([]);
+    if (target === 'session') {
+      expect(drafts['session-1']?.files[0]?.content).toBe('first session only');
+    } else {
+      expect(drafts['session-1']?.files ?? []).toEqual([]);
+    }
+  });
+
+  it('restores the first draft if a failed default workspace creates an error session', async () => {
+    useAgentStore.setState({
+      workspacePath: '', activeSessionId: null, sessions: [], messages: [], sessionMessages: {},
+      settings: normalizeSettings({ apiKey: 'fixture' }), _sessionInputState: {}, sessionMessagesLoading: false,
+      sendMessage: async () => {
+        if (!useAgentStore.getState().activeSessionId) useAgentStore.getState().newSession();
+        return false;
+      },
+    });
+    await act(async () => { root.render(<ChatPanel />); });
+    const input = container.querySelector('textarea')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, '第一条草稿');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    expect(useAgentStore.getState().activeSessionId).toBeTruthy();
+    expect(input.value).toBe('第一条草稿');
+  });
+
+  it('claims a slash draft once, clears it during the turn and restores only its original session on refusal', async () => {
+    let finish!: (accepted: boolean) => void;
+    const pending = new Promise<boolean>((resolve) => { finish = resolve; });
+    const send = vi.fn(() => pending);
+    setTwoSessions({
+      settings: normalizeSettings({ apiKey: 'fixture' }), sendMessage: send,
+      _sessionInputState: {
+        'session-1': { draft: '/review work', mode: 'agent', images: [], files: [] },
+        'session-2': { draft: 'second', mode: 'agent', images: [], files: [] },
+      },
+    });
+    await act(async () => { root.render(<ChatPanel />); });
+    const input = container.querySelector('textarea')!;
+    await act(async () => {
+      for (const repeat of [false, true, false]) {
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat, bubbles: true }));
+      }
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(input.value).toBe('');
+    await act(async () => { useAgentStore.getState().selectSession('session-2'); });
+    await act(async () => { finish(false); });
+    expect(input.value).toBe('second');
+    expect(useAgentStore.getState()._sessionInputState['session-1']?.draft).toBe('/review work');
   });
 
   it('sends pending text attachments in the prompt and as display chips', async () => {
@@ -1643,6 +1711,84 @@ describe('ChatPanel', () => {
       expect(container.textContent).not.toContain('加载更新');
     });
 
+    it.each(['before', 'with'])('keeps a requested turn when navigation happens %s history hydration', async (when) => {
+      setLongConversation(10, 3);
+      const loaded = useAgentStore.getState().messages;
+      useAgentStore.setState({ messages: [], sessionMessagesLoading: true });
+      await act(async () => { root.render(<ChatPanel />); });
+      const chat = container.querySelector<HTMLElement>('[data-chat-scroll]')!;
+      Object.defineProperty(chat, 'scrollHeight', { value: 5000, configurable: true });
+      if (when === 'before') {
+        await act(async () => { useAgentStore.getState().requestChatScrollToMessage('user-2'); });
+        expect(useAgentStore.getState()._pendingChatJump?.messageId).toBe('user-2');
+      }
+      await act(async () => {
+        useAgentStore.setState({ messages: loaded, sessionMessagesLoading: false });
+        if (when === 'with') useAgentStore.getState().requestChatScrollToMessage('user-2');
+      });
+      await act(async () => { flushRAF(); });
+      expect(useAgentStore.getState()._pendingChatJump).toBeNull();
+      expect(chat.querySelector('[data-window-item][data-message-id="user-2"]')).toBeTruthy();
+      expect(chat.scrollTop).toBe(0);
+    });
+
+    it('discards a queued navigation after switching sessions even if a restored id matches', async () => {
+      setLongConversation(10, 3);
+      useAgentStore.getState().requestChatScrollToMessage('user-2');
+      useAgentStore.setState({ activeSessionId: 'session-2' });
+      await act(async () => { root.render(<ChatPanel />); });
+      expect(container.querySelector('[data-message-id="user-2"]')).toBeNull();
+      expect(container.querySelector('[data-message-id="user-10"]')).toBeTruthy();
+      expect(useAgentStore.getState()._pendingChatJump).toBeNull();
+    });
+
+    it('resumes following new messages from the jump to latest action', async () => {
+      setLongConversation(20, 4);
+      await act(async () => { root.render(<ChatPanel />); });
+      const chat = container.querySelector<HTMLElement>('[data-chat-scroll]')!;
+      Object.defineProperty(chat, 'scrollHeight', { value: 4800, configurable: true });
+      await act(async () => { useAgentStore.getState().requestChatScrollToMessage('user-4'); });
+      const latest = container.querySelector<HTMLButtonElement>('[data-chat-latest]')!;
+      expect(latest).toBeTruthy();
+      await act(async () => { latest.click(); });
+      await act(async () => { flushRAF(); });
+      expect(chat.querySelector('[data-message-id="user-20"]')).toBeTruthy();
+      expect(chat.scrollTop).toBe(4800);
+      expect(container.querySelector('[data-chat-latest]')).toBeNull();
+    });
+
+    it('applies a new render batch size without waiting for another turn', async () => {
+      setLongConversation(20, 6);
+      await act(async () => { root.render(<ChatPanel />); });
+      expect(container.querySelectorAll('[data-window-item]')).toHaveLength(12);
+      await act(async () => {
+        useAgentStore.setState((state) => ({ settings: { ...state.settings, chatRenderBatchRounds: 2 } }));
+      });
+      expect(container.querySelectorAll('[data-window-item]')).toHaveLength(4);
+      expect(container.querySelector('[data-message-id="user-20"]')).toBeTruthy();
+    });
+
+    it('measures the first window before any unrelated render and releases it on a tab switch', async () => {
+      setLongConversation(3, 6);
+      await act(async () => { root.render(<ChatPanel />); });
+      const first = container.querySelector('[data-window-item]');
+      const observer = resizeObservers.find((o) => o.observe.mock.calls.some(([item]) => item === first));
+      expect(observer).toBeTruthy();
+      await act(async () => { root.render(null); });
+      expect(observer!.disconnect).toHaveBeenCalled();
+    });
+
+    it('finds a restored message by its exact id without interpreting selector characters', async () => {
+      setLongConversation(10, 3);
+      const id = 'legacy"row]\\text';
+      useAgentStore.setState(state => ({ messages: state.messages.map(message =>
+        message.id === 'user-2' ? { ...message, id } : message) }));
+      await act(async () => { root.render(<ChatPanel />); });
+      await act(async () => { useAgentStore.getState().requestChatScrollToMessage(id); });
+      expect([...container.querySelectorAll('[data-message-id]')].some(el => el.getAttribute('data-message-id') === id)).toBe(true);
+      expect(useAgentStore.getState()._pendingChatJump).toBeNull();
+    });
+
     it('moves the window when a jump request targets an unloaded message', async () => {
       setLongConversation(10, 3);
 
@@ -2133,6 +2279,26 @@ describe('ChatPanel', () => {
       expect(callArgs?.[2]).toBe('plan');
     });
 
+    it('allows retrying a refused answer and ignores duplicate confirms while sending', async () => {
+      let finish!: (value: boolean) => void;
+      const first = new Promise<boolean>((resolve) => { finish = resolve; });
+      const send = makeSendSpy().mockReturnValueOnce(first);
+      setPlanQuestion(send, [{
+        id: 'plan-q', role: 'assistant', workMode: 'plan', content: '', timestamp: 3,
+        question: { question: '选择框架', header: '框架', options: [{ label: 'Vue' }], multiple: false },
+      }]);
+      await act(async () => { root.render(<ChatPanel />); });
+      await clickText('Vue');
+      const confirm = Array.from(container.querySelectorAll('button')).find((el) => el.textContent?.includes('确认选择'))!;
+      await act(async () => { confirm.click(); confirm.click(); });
+      expect(send).toHaveBeenCalledTimes(1);
+      await act(async () => { finish(false); });
+      expect(useAgentStore.getState().messages.at(-1)?.questionAnswered).toBeFalsy();
+      await clickText('确认选择');
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(useAgentStore.getState().messages.at(-1)?.questionAnswered).toBe(true);
+    });
+
     it('marks the question card answered and disables further interaction', async () => {
       const sendSpy = makeSendSpy();
       setPlanQuestion(sendSpy, [
@@ -2310,7 +2476,7 @@ describe('ChatPanel', () => {
     });
     await act(async () => {
       const retryButton = Array.from(container.querySelectorAll('button')).find(
-        (el) => el.textContent?.includes('重试')
+        (el) => el.textContent === '重试'
       );
       retryButton?.click();
     });
@@ -2341,7 +2507,7 @@ describe('ChatPanel', () => {
     invokeMock.mockRejectedValueOnce(new Error('db locked'));
     await act(async () => {
       const retryButton = Array.from(container.querySelectorAll('button')).find(
-        (el) => el.textContent?.includes('重试')
+        (el) => el.textContent === '重试'
       );
       retryButton?.click();
     });

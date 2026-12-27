@@ -1,6 +1,6 @@
 {
   "name": "@codepapr/api",
-  "version": "0.1.0",
+  "version": "0.1.3",
   "private": true,
   "description": "LLM API adapters (DeepSeek, OpenAI, Claude)",
   "type": "module",

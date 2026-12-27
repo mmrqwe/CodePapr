@@ -65,6 +65,7 @@ describe('AppModal', () => {
     vi.stubEnv('TAURI_ENV_PLATFORM', 'macos');
     invokeMock.mockReset();
     invokeMock.mockResolvedValue(null);
+    usePaprPermissionStore.getState().setAppSettings({ defaultLocal: 'none', defaultNetwork: false, appOverrides: {} });
     useAppRuntimeStore.setState({
       apps: [],
       activeAppId: null,
@@ -93,6 +94,19 @@ describe('AppModal', () => {
     });
     usePaprPermissionStore.getState().clearAll();
     vi.unstubAllEnvs();
+  });
+
+  it('uses a literal file name for entries with spaces, plus, percent and fragment characters', async () => {
+    const entry = 'views/图 表+1%20#2.html';
+    useAppRuntimeStore.getState().mountApp({
+      appId: 'chart', title: 'Chart', html: '', filePath: entry,
+      manifestJson: JSON.stringify({ name: 'Chart', entry }),
+    });
+    useAppRuntimeStore.getState().openAppModal('chart');
+    await act(async () => { root.render(<AppModal lang="en" />); });
+    const src = new URL(container.querySelector('iframe')!.src);
+    expect(src.hash).toBe('');
+    expect(decodeURIComponent(src.pathname)).toBe('/' + entry);
   });
 
   it('#15 uses manifest.entry as the iframe entry file, falling back to index.html', async () => {
@@ -284,6 +298,26 @@ describe('AppModal', () => {
     expect(container.textContent).toContain('Restart');
   });
 
+  it('切到另一应用时不继承旧的重启进度或延迟错误', async () => {
+    const apps = ['app-1', 'app-2'].map((appId) => ({
+      appId, title: appId, createdAt: 1, updatedAt: 2, command: 'node', port: 3456,
+      manifestJson: JSON.stringify({ local: 'read', network: false }), html: '', filePath: 'index.html',
+    }));
+    let fail!: (reason: Error) => void;
+    const pending = new Promise((_, reject) => { fail = reject; });
+    invokeMock.mockImplementation(async (cmd: string) => cmd === 'install_app_npm_deps' ? pending : null);
+    useAppRuntimeStore.setState({ apps, openedAppId: 'app-1' });
+    await act(async () => { root.render(<AppModal lang="en" />); });
+    const restart = Array.from(container.querySelectorAll('button')).find((button) => button.textContent?.includes('Restart'));
+    await act(async () => { restart?.click(); });
+    expect(invokeMock).toHaveBeenCalledWith('install_app_npm_deps', expect.objectContaining({ appId: 'app-1' }));
+    act(() => { useAppRuntimeStore.getState().openAppModal('app-2'); });
+    const next = container.textContent;
+    await act(async () => { fail(new Error('old app failed')); });
+    expect(next).toContain('Restart');
+    expect(container.textContent).not.toContain('old app failed');
+  });
+
   it('Info 展示两轴访问档，不再展示废弃的 permissions[]', async () => {
     useAppRuntimeStore.setState({
       apps: [
@@ -423,7 +457,7 @@ describe('AppModal', () => {
 
     const cancelAppAgent = vi.fn();
     const fakeAgent = {
-      runAppAgent: vi.fn(() => new Promise<never>(() => {})),
+      runAppAgent: vi.fn((_payload: unknown, _stream: unknown, _id: string) => new Promise<never>(() => {})),
       cancelAppAgent,
       destroy: vi.fn(),
     };
@@ -455,9 +489,33 @@ describe('AppModal', () => {
       });
       await flush();
 
-      expect(cancelAppAgent).toHaveBeenCalledWith('run-1');
+      const workerId = fakeAgent.runAppAgent.mock.calls[0][2];
+      expect(workerId).toBeTruthy();
+      expect(workerId).not.toBe('run-1');
+      expect(cancelAppAgent).toHaveBeenCalledExactlyOnceWith(workerId);
     } finally {
       useAgentStore.setState({ ensureAgentForApp, _appAgent });
+    }
+  });
+
+  it('does not start an App Agent at manifest privileges if stored restrictions cannot be read', async () => {
+    usePaprPermissionStore.getState().clearAll();
+    invokeMock.mockRejectedValue(new Error('database busy'));
+    openAgentFixture('write', true);
+    const ensure = vi.spyOn(useAgentStore.getState(), 'ensureAgentForApp');
+    try {
+      await act(async () => { root.render(<AppModal lang="en" />); });
+      const iframe = container.querySelector('iframe')!;
+      const send = vi.spyOn(iframe.contentWindow!, 'postMessage');
+      dispatchAgentRun(iframe);
+      await flush();
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({
+        error: expect.objectContaining({ code: 'PERMISSION_DENIED' }),
+      }), 'codepapr-app://app-1');
+      expect(usePaprPermissionStore.getState().appSettings).toBeNull();
+      expect(ensure).not.toHaveBeenCalled();
+    } finally {
+      ensure.mockRestore();
     }
   });
 
@@ -483,7 +541,7 @@ describe('AppModal', () => {
       await act(async () => dispatchAgentRun(container.querySelector('iframe')));
       expect(runAppAgent).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({ workspacePath: defaultWorkspace, local: 'read', network: false }),
-        expect.any(Function), 'run-1',
+        expect.any(Function), expect.stringMatching(/^(?!run-1$).+/),
       );
     } finally {
       useAgentStore.setState({ ensureAgentForApp, workspacePath, _appAgent });

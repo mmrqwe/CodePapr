@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { enqueueProjectStateSave } from './projectStorage';
 
 export interface EnsureResult {
   ready: boolean;
@@ -24,9 +25,13 @@ export interface FileChange {
   status: string;
   additions: number;
   deletions: number;
+  lineStatsUnavailable?: boolean;
 }
 
 export interface RestorePlan {
+  noChanges?: boolean;
+  /** Snapshot of the workspace at preview time, checked before overwriting files. */
+  workspaceState?: string;
   targetSha: string;
   targetLabel: string;
   targetFileCount: number;
@@ -40,6 +45,7 @@ export interface RestorePlan {
 }
 
 export interface RestoreResult {
+  noChanges?: boolean;
   ok: boolean;
   filesRestored: number;
   filesDeleted: number;
@@ -49,12 +55,7 @@ export interface RestoreResult {
   error: string | null;
 }
 
-export interface FileDiff {
-  path: string;
-  oldPath: string | null;
-  status: string;
-  additions: number;
-  deletions: number;
+export interface FileDiff extends FileChange {
   patch: string | null;
 }
 
@@ -164,6 +165,7 @@ export async function snapshotCreateWithRetry(
         break;
       }
       await new Promise((resolve) => setTimeout(resolve, baseDelayMs * (attempt + 1)));
+      if (options?.shouldAbort?.()) break;
     }
   }
   throw lastError;
@@ -181,17 +183,21 @@ export async function restorePlan(workspacePath: string, targetSha: string): Pro
   return invoke<RestorePlan>('restore_plan', { workspacePath, targetSha });
 }
 
-export async function restoreExecute(workspacePath: string, targetSha: string): Promise<RestoreResult> {
-  return invoke<RestoreResult>('restore_execute', { workspacePath, targetSha });
+export async function restoreExecute(workspacePath: string, targetSha: string, expectedWorkspaceState?: string): Promise<RestoreResult> {
+  return invoke<RestoreResult>('restore_execute', {
+    workspacePath, targetSha, ...(expectedWorkspaceState === undefined ? {} : { expectedWorkspaceState }),
+  });
 }
 
 export async function restoreUndo(
   workspacePath: string,
   expectedBackupSha?: string | null,
+  expectedWorkspaceState?: string,
 ): Promise<void> {
   return invoke<void>('restore_undo', {
     workspacePath,
     expectedBackupSha: expectedBackupSha ?? null,
+    ...(expectedWorkspaceState === undefined ? {} : { expectedWorkspaceState }),
   });
 }
 
@@ -204,20 +210,24 @@ export async function diffSnapshots(workspacePath: string, fromSha: string, toSh
   return invoke<FileDiff[]>('diff_snapshots', { workspacePath, fromSha, toSha });
 }
 
-export async function snapshotFileContent(workspacePath: string, sha: string, path: string): Promise<string> {
-  return invoke<string>('snapshot_file_content', { workspacePath, sha, path });
+export async function snapshotFileContent(workspacePath: string, sha: string, path: string, maxBytes?: number): Promise<string> {
+  return invoke<string>('snapshot_file_content', { workspacePath, sha, path, maxBytes });
 }
 
-export async function snapshotIndexFileContent(workspacePath: string, path: string): Promise<string> {
-  return invoke<string>('snapshot_index_file_content', { workspacePath, path });
+export async function snapshotIndexFileContent(workspacePath: string, path: string, maxBytes?: number): Promise<string> {
+  return invoke<string>('snapshot_index_file_content', { workspacePath, path, maxBytes });
 }
 
 export async function gitStatus(workspacePath: string): Promise<GitStatusResult> {
   return invoke<GitStatusResult>('git_status', { workspacePath });
 }
 
-export async function gitDiff(workspacePath: string, staged?: boolean, pathspecs?: string[]): Promise<GitDiffResult> {
-  return invoke<GitDiffResult>('git_diff', { workspacePath, staged: staged ?? null, pathspecs: pathspecs ?? null });
+export async function gitDiff(
+  workspacePath: string, staged?: boolean, pathspecs?: string[], options?: { literalPaths: boolean },
+): Promise<GitDiffResult> {
+  return invoke<GitDiffResult>('git_diff', {
+    workspacePath, staged: staged ?? null, pathspecs: pathspecs ?? null, ...options,
+  });
 }
 
 export async function gitLog(workspacePath: string, limit?: number): Promise<GitLogEntry[]> {
@@ -262,18 +272,25 @@ export async function gitBranchCheckout(
   });
 }
 
-export async function gitRestoreFiles(
-  workspacePath: string,
-  pathspecs?: string[],
-  source?: string,
-  includeUntracked?: boolean,
-): Promise<GitOperationResult> {
-  return invoke<GitOperationResult>('git_restore_files', {
-    workspacePath,
-    pathspecs: pathspecs ?? null,
-    source: source ?? null,
-    includeUntracked: includeUntracked ?? null,
-  });
+export interface GitRestoreFilesPlan {
+  workspaceState: string;
+  filesToRestore: string[];
+  filesToDelete: string[];
+}
+
+export interface GitDiscardTarget {
+  workspacePath: string;
+  pathspecs: string[] | null;
+  source: string | null;
+  includeUntracked: boolean | null;
+}
+
+export function gitRestoreFilesPlan(target: GitDiscardTarget): Promise<GitRestoreFilesPlan> {
+  return invoke<GitRestoreFilesPlan>('git_restore_files_plan', { ...target });
+}
+
+export function gitRestoreFiles(target: GitDiscardTarget, expectedWorkspaceState: string): Promise<GitOperationResult> {
+  return invoke<GitOperationResult>('git_restore_files', { ...target, expectedWorkspaceState });
 }
 
 // ── Checkpoint Timeline ───────────────────────────────────────────────
@@ -296,9 +313,9 @@ export async function saveCheckpointRecord(
   label: string,
   fileCount: number,
 ): Promise<void> {
-  return invoke<void>('save_checkpoint_record', {
+  return enqueueProjectStateSave(workspacePath, () => invoke<void>('save_checkpoint_record', {
     workspacePath, sessionId, messageId, sha, label, fileCount,
-  });
+  }));
 }
 
 export async function loadCheckpointRecords(
@@ -315,12 +332,14 @@ export async function deleteCheckpointByMessage(
   workspacePath: string,
   messageId: string,
 ): Promise<void> {
-  return invoke<void>('delete_checkpoint_by_message', { workspacePath, messageId });
+  return enqueueProjectStateSave(workspacePath, () =>
+    invoke<void>('delete_checkpoint_by_message', { workspacePath, messageId }));
 }
 
 export async function deleteCheckpointsForSession(
   workspacePath: string,
   sessionId: string,
 ): Promise<void> {
-  return invoke<void>('delete_checkpoints_for_session', { workspacePath, sessionId });
+  return enqueueProjectStateSave(workspacePath, () =>
+    invoke<void>('delete_checkpoints_for_session', { workspacePath, sessionId }));
 }

@@ -37,12 +37,11 @@ import {
   ContextStage,
   CompactionTrigger,
 } from '@codepapr/types';
-import { Logger, estimateTokens } from '@codepapr/common';
-import { PARALLEL_SAFE_TOOL_NAMES } from './agentConfig';
+import { Logger, errorMessage as toErrorMessage, estimateTokens } from '@codepapr/common';
+import { runToolBatch, type ToolCallRecord } from './toolBatch';
 import { ToolLoopGuard } from './toolLoopGuard';
-import { prioritizeTodoProgress } from './todoList';
 import { Session, mergeOptionalTokenCount } from './Session';
-import { MessageFactory, redactTranscriptOutputString } from '../message/Message';
+import { MessageFactory, redactImagePayloadsForTranscript, redactTranscriptOutputString } from '../message/Message';
 import { Serializer } from '../cache/Serializer';
 import {
   truncateToolOutput,
@@ -60,15 +59,13 @@ import {
   decideContextBudgetAction,
   type ContextBudgetBreakdown,
 } from '../context/ContextBudget';
-import type { LogWireFootprint } from '../context/wireShape';
+import { findLastUnconsumedImageIndex, uniqueToolCalls, type LogWireFootprint } from '../context/wireShape';
 
 const log = new Logger('Agent');
 
 const DEFAULT_TOOL_TIMEOUT_MS = 270_000;
 
-/** 单个并行段内同时执行的工具调用上限：只读突发（一次发十几个 read/grep）
- *  分块并发，避免瞬时打满 IPC/Tauri 命令通道。块间串行、块内并行。 */
-export const PARALLEL_TOOL_CHUNK_SIZE = 8;
+export { PARALLEL_TOOL_CHUNK_SIZE } from './toolBatch';
 
 /** 输出被 max_tokens 截断（finish_reason='length'）后，单回合自动续写的上限。
  *  防止无限续写。达到上限后保留已合并内容，并报告截断。 */
@@ -115,6 +112,8 @@ function withTimeout<T>(
   onTimeout?: () => void
 ): Promise<T> {
   if (signal?.aborted) {
+    // The handler may have synchronously cancelled its parent before returning.
+    void promise.catch(() => undefined);
     return Promise.reject(new DOMException('已取消', 'AbortError'));
   }
 
@@ -233,11 +232,6 @@ export interface ContextSnapshotSource {
 
 export function buildContextSnapshot(request: ContextSnapshotSource, round: number): IContextSnapshot {
   const toolCallNameById = new Map<string, string>();
-  for (const message of request.messages) {
-    for (const toolCall of message.toolCalls ?? []) {
-      toolCallNameById.set(toolCall.id, toolCall.name);
-    }
-  }
 
   const tokensByStage: Record<ContextStage, number> = {
     'stable-prefix': 0,
@@ -246,6 +240,10 @@ export function buildContextSnapshot(request: ContextSnapshotSource, round: numb
   };
 
   const messages: IContextMessageView[] = request.messages.map((message) => {
+    if (message.role === 'assistant') {
+      toolCallNameById.clear();
+      for (const call of message.toolCalls ?? []) toolCallNameById.set(call.id, call.name);
+    }
     const stage = classifyContextStage(message);
     const estimatedTokens = estimateTokens(message.content ?? '');
     tokensByStage[stage] += estimatedTokens;
@@ -474,7 +472,9 @@ export interface ContextCompactionConfig {
   handler: (
     messages: IMessage[],
     /** 压缩触发来源（token-limit / manual / provider-overflow）。 */
-    trigger?: CompactionTrigger
+    trigger?: CompactionTrigger,
+    /** Non-log cost covers the stable prompt, tools, pending suffix and output reserve. */
+    turn?: { signal: AbortSignal; userMessageId: string; reservedTokens?: number }
   ) => Promise<{ messages: IMessage[]; cacheStats?: ICacheStatistics } | null>;
 }
 
@@ -489,6 +489,8 @@ export interface AgentOptions {
   toolOutputTruncation?: ToolOutputTruncationOptions;
   toolContextConfig?: ToolContextConfig;
   contextCompaction?: ContextCompactionConfig;
+  /** Defaults to both the snapshot and JSON debug text. Snapshot-only events have empty content. */
+  requestContext?: 'debug' | 'snapshot' | 'off';
   /** 空完成退避重试的延迟表（毫秒）。缺省使用 EMPTY_COMPLETION_RETRY_DELAYS_MS；
    *  测试可注入 0 跳过等待。 */
   emptyCompletionRetryDelaysMs?: readonly number[];
@@ -518,9 +520,13 @@ function normalizeMaxToolRounds(value: number | undefined): number {
 }
 
 function safeStringifyOutput(value: unknown): string {
-  if (typeof value === 'string') return value;
+  if (typeof value === 'string') return redactTranscriptOutputString(value);
   try {
-    return JSON.stringify(value);
+    // Avoid serializing and parsing multi-megabyte image payloads only to discard them.
+    if (value && typeof value === 'object' && '__images' in value) {
+      return JSON.stringify(redactImagePayloadsForTranscript(value)) ?? '{}';
+    }
+    return redactTranscriptOutputString(JSON.stringify(value) ?? '{}');
   } catch {
     return String(value);
   }
@@ -533,9 +539,11 @@ export class Agent {
   private requestBuilder: IRequestBuilder;
   private cacheValidator: ICacheValidator;
   private maxToolRounds: number;
+  private readonly allowedToolNames: ReadonlySet<string>;
   private toolTimeouts: Record<string, number>;
   private toolOutputTruncation?: ToolOutputTruncationOptions;
   private toolContextConfig?: ToolContextConfig;
+  private readonly requestContext: AgentOptions['requestContext'];
   private contextCompaction?: ContextCompactionConfig;
   private emptyCompletionRetryDelaysMs: readonly number[];
   private abortController: AbortController | null = null;
@@ -558,10 +566,14 @@ export class Agent {
   private lastProviderUsage: {
     measuredTotalTokens: number;
     logLength: number;
+    logHash: string;
+    wireBytes: number;
+    imageTokens: number;
   } | null = null;
 
   constructor(opts: AgentOptions) {
     this.session = opts.session;
+    this.allowedToolNames = new Set(opts.session.prefix.getToolDefinitions().map((tool) => tool.name));
     this.provider = opts.provider;
     this.providerName = opts.providerName;
     this.requestBuilder = opts.requestBuilder;
@@ -571,6 +583,7 @@ export class Agent {
     this.toolOutputTruncation = opts.toolOutputTruncation;
     this.toolContextConfig = opts.toolContextConfig;
     this.contextCompaction = opts.contextCompaction;
+    this.requestContext = opts.requestContext ?? 'debug';
     this.emptyCompletionRetryDelaysMs =
       opts.emptyCompletionRetryDelaysMs ?? EMPTY_COMPLETION_RETRY_DELAYS_MS;
   }
@@ -586,17 +599,11 @@ export class Agent {
     contextResult: unknown;
     subagentToolInvocations?: ISubagentToolInvocation[];
   } {
-    if (!result || typeof result !== 'object') {
+    if (!result || typeof result !== 'object' || !('__subagentToolInvocations' in result)) {
       return { contextResult: result };
     }
-    const record = { ...(result as Record<string, unknown>) };
-
-    let subagentToolInvocations: ISubagentToolInvocation[] | undefined;
-    if ('__subagentToolInvocations' in record) {
-      subagentToolInvocations = record.__subagentToolInvocations as ISubagentToolInvocation[];
-      delete record.__subagentToolInvocations;
-    }
-    return { contextResult: record, subagentToolInvocations };
+    const { __subagentToolInvocations, ...contextResult } = result;
+    return { contextResult, subagentToolInvocations: __subagentToolInvocations as ISubagentToolInvocation[] };
   }
 
   cancel(): void {
@@ -741,25 +748,29 @@ export class Agent {
     return Math.max(0, Math.floor(maxTokens));
   }
 
-  /**
-   * PR3：provider 上下文溢出后的 emergency-compact（每回合至多一次，由
-   * overflowCompactionAttempted 保证）。成功返回 true（调用方 continue
-   * roundLoop 重试同一轮请求），失败返回 false（调用方按原始错误上抛）。
-   */
-  private async tryEmergencyCompact(
+  /** 预算触发与 provider 溢出共用同一提交路径，已取消的摘要不能覆盖现有日志。 */
+  private async compactContext(
+    trigger: 'token-limit' | 'provider-overflow',
     roundNumber: number,
+    signal: AbortSignal,
+    userMessageId: string,
+    reservedTokens: number,
     onStreamEvent?: (event: IChatStreamEvent) => void
-  ): Promise<boolean> {
-    if (!this.contextCompaction) return false;
+  ): ReturnType<ContextCompactionConfig['handler']> {
+    if (!this.contextCompaction) return null;
     try {
+      if (signal.aborted) throw new DOMException('已取消', 'AbortError');
       const tokensBefore = this.logWireTokens();
       const compacted = await this.contextCompaction.handler(
-        this.session.logStore.getAllMessages().slice(),
-        'provider-overflow'
+        this.session.logStore.toMessageArray(),
+        trigger,
+        { signal, userMessageId, reservedTokens }
       );
+      if (signal.aborted) throw new DOMException('已取消', 'AbortError');
       if (!compacted || compacted.messages.length === 0) {
+        this.lastCompactionFailed = true;
         this.compactionsThisChat++;
-        return false;
+        return null;
       }
       this.lastCompactionFailed = false;
       this.session.replaceLog(compacted.messages);
@@ -770,10 +781,13 @@ export class Agent {
         this.session.recordStats(compacted.cacheStats);
       }
       onStreamEvent?.({ type: 'context-compacted', round: roundNumber });
-      return true;
-    } catch {
-      // 压缩失败：不吞掉原始 provider 错误，由调用方按原错误处理。
-      return false;
+      return compacted;
+    } catch (err) {
+      if ((err instanceof DOMException || err instanceof Error) && err.name === 'AbortError') throw err;
+      if (signal.aborted) throw new DOMException('已取消', 'AbortError');
+      if (trigger !== 'provider-overflow') throw err;
+      // 紧急压缩失败时保留原始 provider 错误。
+      return null;
     }
   }
 
@@ -782,23 +796,23 @@ export class Agent {
    * cache creation）。两种有效场景：
    *  - log 与测量时完全一致（续写/空完成重试：suffix 是临时消息）→ 直接用实测；
    *  - log 只在测量之后追加（工具结果 / 图片消息，即每个工具轮的常态）→
-   *    实测 + 追加部分的 wire 口径增量。旧实现对任何增长都直接放弃实测，等于
-   *    把预算决策永久交给被图片 base64 抬高的 heuristic，这是压缩风暴的另一半
-   *    根因（压缩/prune 后 lastProviderUsage 被清空，实测再也赶不上）。
+   *    只累加文本和图片各自的净增长。上一批工具全文可能已经变为摘要，
+   *    上一轮的图片也已被消费。估算的缩减不倒扣 provider 实报量。
    *  log 变短（replaceLog / truncateTo / pop）时实测作废，回落 heuristic。
    */
   private currentProviderMeasuredTokens(): number | undefined {
     const usage = this.lastProviderUsage;
     if (!usage) return undefined;
     const logLength = this.session.logStore.length();
-    if (logLength < usage.logLength) return undefined;
+    // 会话恢复或 Worker 裁剪后重新追加，长度可能相同但前缀已变。
+    if (logLength < usage.logLength ||
+        this.session.logStore.computeHashUpTo(usage.logLength) !== usage.logHash) return undefined;
     if (logLength === usage.logLength) return usage.measuredTotalTokens;
-    const appended = this.session.logStore.getWireFootprintSince?.(usage.logLength);
-    if (!appended) return undefined;
+    const current = this.logWireFootprint();
     return (
       usage.measuredTotalTokens +
-      Math.ceil(appended.wireBytes / 4) +
-      appended.imageTokens
+      Math.ceil(Math.max(0, current.wireBytes - usage.wireBytes) / 4) +
+      Math.max(0, current.imageTokens - usage.imageTokens)
     );
   }
 
@@ -847,6 +861,11 @@ export class Agent {
     let finalReasoningContent: string | undefined;
     let finalToolCalls: IToolCall[] | undefined;
     let aggregatedStats: ICacheStatistics | undefined;
+    let usagePending = false;
+    const usageSnapshot = () => {
+      usagePending = false;
+      return aggregatedStats;
+    };
     let question: QuestionData | undefined;
 
     try {
@@ -885,17 +904,16 @@ export class Agent {
       }
 
       // Mid-loop context budget decision (round-start check, v4 单层触发)：
-      // 7 阶段 token 分解 → decideContextBudgetAction，动作在发请求前执行，保证
-      // 任何请求都不超限：
+      // 7 阶段 token 分解 → decideContextBudgetAction，动作在发请求前执行。
+      // 单个不可再拆的工具组可能仍超估算值，此时以 provider 是否接受为准。
       //  - none：放行；
       //  - compact / emergency-compact：走压缩 handler 换 epoch；
       //  - reject-request：紧急压缩已尝试仍超限 → 抛结构化错误终止回合。
-      // 冷却语义（旧实现 round - lastCompactionRound >= 2）会在「刚压缩过」的
-      // 下一轮把超预算请求照发出去，与上面注释「任何请求都不超限」矛盾——
-      // 压缩成功后日志已低于预算，重试压缩不会抖动；只有压缩失败（handler 返回
-      // null）时下一轮才可能再次超限，此时空试无意义，冷却一轮再重试。
+      // 只有压缩失败（handler 返回 null）后才冷却一轮再重试。
+      let reservedTokens = 0;
       if (this.contextCompaction) {
         const breakdown = this.computeBudgetBreakdown(0);
+        reservedTokens = breakdown.stablePrefixTokens + breakdown.toolsTokens + breakdown.outputReserveTokens;
         const decision = decideContextBudgetAction({
           breakdown,
           hardBudgetTokens: this.contextCompaction.maxContextTokens,
@@ -935,28 +953,12 @@ export class Agent {
               });
             }
           } else if (!(this.lastCompactionFailed && round === this.lastCompactionRound + 1)) {
-            const tokensBefore = this.logWireTokens();
-            const compacted = await this.contextCompaction.handler(
-              this.session.logStore.getAllMessages().slice(),
-              'token-limit'
+            const compacted = await this.compactContext(
+              'token-limit', roundNumber, effectiveSignal, userMsg.id, reservedTokens, onStreamEvent
             );
             this.lastCompactionRound = round;
-            if (compacted && compacted.messages.length > 0) {
-              this.lastCompactionFailed = false;
-              this.session.replaceLog(compacted.messages);
-              this.lastProviderUsage = null;
-              this.requestBuilder.resetLogTracking?.();
-              if (compacted.cacheStats) {
-                this.session.recordStats(compacted.cacheStats);
-                aggregatedStats = accumulateStats(aggregatedStats, compacted.cacheStats);
-              }
-              this.recordCompactionOutcome(tokensBefore, this.logWireTokens());
-              onStreamEvent?.({ type: 'context-compacted', round: roundNumber });
-            } else {
-              // 无法压缩：本次请求只能超预算发出（别无选择），记录失败状态，
-              // 下一轮冷却（不重复空试），再之后重试。
-              this.lastCompactionFailed = true;
-              this.compactionsThisChat++;
+            if (compacted?.cacheStats) {
+              aggregatedStats = accumulateStats(aggregatedStats, compacted.cacheStats);
             }
           }
         }
@@ -979,6 +981,7 @@ export class Agent {
       //    输出（"Called X to proceed."），若因思考非空放行，回合会静默终止。
       let continuationAttempt = 0;
       let emptyAttempt = 0;
+      let retryWithoutImages = false;
       let mergedContent = '';
       let mergedReasoning = '';
       let roundThinking = baseThinking;
@@ -1023,6 +1026,8 @@ export class Agent {
         }
 
         const requestLogLength = this.session.logStore.length();
+        const measuredLog = this.contextCompaction && !suffixMessages?.length
+          ? this.logWireFootprint() : undefined;
         request = this.requestBuilder.build({
           prefix: this.session.prefix,
           appendLog: this.session.logStore,
@@ -1036,13 +1041,25 @@ export class Agent {
           answerOnly: !!stopReason,
           suffixMessages: suffixMessages.length ? suffixMessages : undefined,
         });
+        // Let RequestBuilder check the previous prefix before extending the
+        // cached chain to this request. Computing the full hash first discards it.
+        const requestLogHash = this.session.logStore.computeHash();
+        if (retryWithoutImages) {
+          request = {
+            ...request,
+            messages: request.messages.map(message =>
+              message.role === 'user' && message.images?.length ? { ...message, images: undefined } : message),
+          };
+        }
 
-        onStreamEvent?.({
-          type: 'request-context',
-          round: roundNumber,
-          content: buildRequestContextDebugText(request, roundNumber),
-          snapshot: buildContextSnapshot(request, roundNumber),
-        });
+        if (this.requestContext !== 'off') {
+          onStreamEvent?.({
+            type: 'request-context',
+            round: roundNumber,
+            content: this.requestContext === 'debug' ? buildRequestContextDebugText(request, roundNumber) : '',
+            snapshot: buildContextSnapshot(request, roundNumber),
+          });
+        }
 
         let response: IChatResponse;
         const requestStartedAt = Date.now();
@@ -1059,10 +1076,13 @@ export class Agent {
             (usage?.cache_read_input_tokens ?? 0) +
             (usage?.cache_creation_input_tokens ?? 0);
           // 部分中转在没有 usage 时返回全 0。续写的临时消息也不属于 log。
-          if (!suffixMessages?.length && Number.isFinite(measuredInput) && measuredInput > 0) {
+          if (measuredLog && Number.isFinite(measuredInput) && measuredInput > 0) {
             this.lastProviderUsage = {
               measuredTotalTokens: measuredInput,
               logLength: requestLogLength,
+              logHash: requestLogHash,
+              wireBytes: measuredLog.wireBytes,
+              imageTokens: retryWithoutImages ? 0 : measuredLog.imageTokens,
             };
           }
         } catch (err) {
@@ -1075,9 +1095,16 @@ export class Agent {
             isProviderContextOverflowError(err)
           ) {
             this.overflowCompactionAttempted = true;
-            const recovered = await this.tryEmergencyCompact(roundNumber, onStreamEvent);
+            const suffixTokens = suffixMessages.length ? estimateTokens(Serializer.stringify(suffixMessages)) : 0;
+            const recovered = await this.compactContext(
+              'provider-overflow', roundNumber, effectiveSignal, userMsg.id, reservedTokens + suffixTokens, onStreamEvent
+            );
             if (recovered) {
-              continue roundLoop;
+              if (recovered.cacheStats) {
+                aggregatedStats = accumulateStats(aggregatedStats, recovered.cacheStats);
+              }
+              // 压缩只替换历史。留在本轮重建请求，保留续写片段、重试上限和图片降级状态。
+              continue;
             }
           }
           // PR2：emergency-compact 已尝试仍溢出 → 结构化 reject-request 错误
@@ -1086,7 +1113,9 @@ export class Agent {
             this.overflowCompactionAttempted &&
             isProviderContextOverflowError(err)
           ) {
-            const breakdown = this.computeBudgetBreakdown(0);
+            const breakdown = this.computeBudgetBreakdown(
+              suffixMessages.length ? estimateTokens(Serializer.stringify(suffixMessages)) : 0
+            );
             const decision = decideContextBudgetAction({
               breakdown,
               hardBudgetTokens: this.contextCompaction?.maxContextTokens ?? 0,
@@ -1099,28 +1128,11 @@ export class Agent {
               decision.estimateSource
             );
           }
-          if (isImageError(err)) {
-            // 被拒绝的图片可能位于任意一条 user 消息（工具 __images 会在日志中段
-            // 插入图片消息），而不只是最后一条；且必须保留消息文本（旧实现整条
-            // pop 会丢掉用户输入）。找不到任何可剥离的图片时必须抛出——否则
-            // 会反复重发完全相同的请求，循环到 maxToolRounds。
-            const messages = this.session.logStore.getAllMessages();
-            let strippedImages = false;
-            const stripped = messages.map((message) => {
-              if (!(message.role === 'user' && message.images && message.images.length > 0)) {
-                return message;
-              }
-              strippedImages = true;
-              const next: IMessage = { ...message };
-              delete next.images;
-              return next;
-            });
-            if (!strippedImages) {
-              throw err;
-            }
-            this.session.replaceLog(stripped);
-            this.lastProviderUsage = null;
-            this.requestBuilder.resetLogTracking?.();
+          if (isImageError(err) && !retryWithoutImages) {
+            // 只在本轮确实发送了图片时降级一次。保留历史附件、原始日志和续写进度。
+            const imageIndex = findLastUnconsumedImageIndex(request.messages);
+            if (!request.messages[imageIndex]?.images?.some(image => image.data)) throw err;
+            retryWithoutImages = true;
             onStreamEvent?.({
               type: 'tool-call-end',
               toolCallId: '',
@@ -1129,7 +1141,7 @@ export class Agent {
               error: `Image rejected: ${(err as Error).message}`,
               output: '',
             });
-            continue roundLoop;
+            continue;
           }
           throw err;
         }
@@ -1154,6 +1166,7 @@ export class Agent {
         };
         this.session.recordStats(stats);
         aggregatedStats = accumulateStats(aggregatedStats, stats);
+        usagePending = true;
 
         const choice = response.choices[0];
         if (!choice) throw new Error('No choices in response');
@@ -1190,6 +1203,7 @@ export class Agent {
             type: 'round-retry',
             reason: 'length-continue',
             attempt: continuationAttempt,
+            cumulativeCacheStats: usageSnapshot(),
           });
           log.warn('Output truncated by max_tokens; continuing without thinking', {
             round: roundNumber,
@@ -1202,7 +1216,7 @@ export class Agent {
         // 空完成 = 无内容且无工具调用。reasoningContent 不参与判定：仅有
         // 思考的响应没有任何可执行载荷，与空响应等价（见守卫头部注释）。
         const isEmptyCompletion =
-          !(segment.content ?? '') &&
+          !segment.content?.trim() &&
           (!segment.toolCalls || segment.toolCalls.length === 0);
         if (isEmptyCompletion) {
           emptyAttempt += 1;
@@ -1211,13 +1225,16 @@ export class Agent {
             // 持续空完成说明 provider/模型配置异常，抛错终止而不是无限重试。
             log.error('Empty completion retry limit exceeded; aborting round', {
               round: roundNumber,
-              attempts: emptyAttempt - 1,
+              attempts: emptyAttempt,
             });
             throw new Error(
-              `模型连续 ${MAX_EMPTY_COMPLETION_RETRIES_PER_ROUND} 次返回空完成，回合终止（请检查模型配置或中转服务是否正常）`
+              `模型连续 ${emptyAttempt} 次返回空完成，回合终止（请检查模型配置或中转服务是否正常）`
             );
           }
-          onStreamEvent?.({ type: 'round-retry', reason: 'empty', attempt: emptyAttempt });
+          onStreamEvent?.({
+            type: 'round-retry', reason: 'empty', attempt: emptyAttempt,
+            cumulativeCacheStats: usageSnapshot(),
+          });
           if (emptyAttempt >= EMPTY_COMPLETION_DISABLE_THINKING_AFTER) {
             roundThinking = thinkingDisabled;
           }
@@ -1232,7 +1249,9 @@ export class Agent {
           continue;
         }
 
-        assistant = segment;
+        // Validate before appending the assistant row or dispatching any tool.
+        const calls = segment.toolCalls && uniqueToolCalls(segment.toolCalls, 'response');
+        assistant = calls === segment.toolCalls ? segment : { ...segment, toolCalls: calls };
         break;
       }
 
@@ -1258,6 +1277,7 @@ export class Agent {
       onStreamEvent?.({
         type: 'assistant-round-complete',
         round: roundNumber,
+        cumulativeCacheStats: usageSnapshot(),
         content: roundContent,
         reasoningContent: roundReasoning,
         hasToolCalls,
@@ -1276,194 +1296,86 @@ export class Agent {
         break;
       }
 
-      // ── 分段执行：并行安全工具并行，其余串行 ──────────────────────────
-      // 连续命中 PARALLEL_SAFE_TOOL_NAMES 的调用合并为一个并行段并发执行
-      // （墙钟从 sum 降到 max）；变更/交互类工具（question/bash/git 等）
-      // 各自成串行段，保留 question 短路等原语义。task 在并行名单内，由
-      // handler 侧 withTaskSlot 限制同时进行的子会话数。全部结果按原始
-      // 调用顺序落账——日志字节顺序与串行执行一致。
-      interface ToolCallRecord {
-        call: IToolCall;
-        result: unknown;
-        success: boolean;
-        errorMessage?: string;
-        toolDurationMs?: number;
-      }
-
-      const executeOne = async (call: IToolCall): Promise<ToolCallRecord> => {
-        if (call.arguments._parseError) {
-          const parseErrorMessage = `工具参数 JSON 解析失败: ${call.arguments.error}. 原始参数(前500字符): ${call.arguments._raw}`;
-          log.error(`Tool argument parse failed: ${call.name}`, { error: parseErrorMessage });
-          return { call, result: { error: parseErrorMessage }, success: false, errorMessage: parseErrorMessage };
-        }
-        // 每个工具调用独立 AbortController：主会话取消或工具超时都会
-        // abort 它，并通过 ToolExecutionContext.signal 下发给工具实现
-        // （bash 杀进程、task 取消子代理等）。旧实现 withTimeout 只抛弃
-        // promise，工具继续在后台跑完并滞后落地副作用。
-        const callController = new AbortController();
-        const propagateAbort = (): void => callController.abort();
-        if (effectiveSignal?.aborted) {
-          callController.abort();
-        } else {
-          effectiveSignal?.addEventListener('abort', propagateAbort, { once: true });
-        }
-        const toolStartedAt = Date.now();
+      // An observer can disconnect after a successful write. Stop any
+      // further work, pair all remaining tool IDs, then surface its error.
+      let listenerFailure: { cause: unknown } | undefined;
+      const postToolEvent = (event: IChatStreamEvent) => {
+        if (listenerFailure) return;
         try {
-          const toolTimeoutMs = this.toolTimeouts[call.name] ?? DEFAULT_TOOL_TIMEOUT_MS;
-          const result = await withTimeout(
-            this.session.toolRegistry.execute(call.name, call.arguments, {
-              toolCallId: call.id,
-              signal: callController.signal,
-            }),
-            toolTimeoutMs,
-            effectiveSignal,
-            () => callController.abort()
-          );
-          return { call, result, success: true, toolDurationMs: Math.round(Date.now() - toolStartedAt) };
-        } catch (err) {
-          const errorMessage = (err as Error).message;
-          log.error(`Tool execution failed: ${call.name}`, { error: err });
-          return {
-            call,
-            result: { error: errorMessage },
-            success: false,
-            errorMessage,
-            toolDurationMs: Math.round(Date.now() - toolStartedAt),
-          };
-        } finally {
-          effectiveSignal?.removeEventListener('abort', propagateAbort);
+          onStreamEvent?.(event);
+        } catch (cause) {
+          listenerFailure = { cause };
+          controller.abort();
         }
       };
 
-      const executionOrder = prioritizeTodoProgress(assistant.toolCalls);
-      const records = new Map<IToolCall, ToolCallRecord>();
-      const isParallelSafe = (call: IToolCall): boolean =>
-        PARALLEL_SAFE_TOOL_NAMES.has(call.name) && !call.arguments._parseError;
-      let cursor = 0;
-      while (cursor < executionOrder.length) {
-        if (effectiveSignal?.aborted || question) {
-          break;
-        }
-        const head = executionOrder[cursor];
-
-        if (!isParallelSafe(head)) {
-          // 串行段：question 短路依赖执行后立即提取 __question
-          onStreamEvent?.({
-            type: 'tool-call-start',
-            toolCallId: head.id,
-            toolName: head.name,
-            arguments: head.arguments,
-          });
-          const record = await executeOne(head);
-          records.set(head, record);
-          if (
-            record.result &&
-            typeof record.result === 'object' &&
-            '__question' in record.result &&
-            (record.result as Record<string, unknown>).__question === true
-          ) {
-            const q = record.result as Record<string, unknown>;
-            question = {
-              question: (q.question as string) || '',
-              header: (q.header as string) || '',
-              options: Array.isArray(q.options) ? q.options as QuestionData['options'] : undefined,
-              multiple: q.multiple === true,
-            };
+      const toolImages: IImageContent[] = [];
+      const imageSources: string[] = [];
+      question = await runToolBatch({
+        calls: assistant.toolCalls,
+        controller,
+        start: (call) => postToolEvent({
+          type: 'tool-call-start', toolCallId: call.id, toolName: call.name, arguments: call.arguments,
+        }),
+        execute: (call) => this.executeToolCall(call, effectiveSignal, () => {
+          // A cancelled worker can acknowledge before the task has a terminal event.
+          // Carry the parent's cumulative total alongside the runtime's child snapshot.
+          if (aggregatedStats && !effectiveSignal.aborted) {
+            postToolEvent({ type: 'request-usage', cumulativeCacheStats: aggregatedStats });
           }
-          cursor += 1;
-          continue;
-        }
-
-        // 并行段：合并连续安全调用，全段先发 start，再按块并发执行
-        const group: IToolCall[] = [head];
-        let next = cursor + 1;
-        while (next < executionOrder.length && isParallelSafe(executionOrder[next])) {
-          group.push(executionOrder[next]);
-          next += 1;
-        }
-        for (const call of group) {
-          onStreamEvent?.({
-            type: 'tool-call-start',
+        }),
+        commit: async (record) => {
+          const { call, result, success, errorMessage, toolDurationMs } = record;
+          const consumed = this.consumeToolResultSideChannels(result);
+          const contextResult = consumed.contextResult;
+          const subagentToolInvocations = consumed.subagentToolInvocations;
+          // A fresh spill path is not progress, and an identical preview can
+          // hide changed output. Compare the original deterministic text once.
+          const original = stringifyToolResult(contextResult);
+          await guard.record(call, original, success, effectiveSignal);
+          const toolMsg = await this.buildToolMessage(record, contextResult, original, effectiveSignal);
+          await this.session.logStore.append(toolMsg);
+          if (onStreamEvent && !listenerFailure) postToolEvent({
+            type: 'tool-call-end',
             toolCallId: call.id,
             toolName: call.name,
-            arguments: call.arguments,
+            success,
+            error: errorMessage,
+            // 转录投影只留图片引用（data 置空）：事件输出会进 UI store 并被
+            // 持久化，base64 曾把兼容快照撑爆 20MB 上限（保存失败根因）。
+            output: safeStringifyOutput(contextResult),
+            // 未执行的工具没有 start 事件，重建日志仍需要原始参数。
+            ...(record.skipped ? { arguments: call.arguments } : {}),
+            contextContent: toolMsg.content,
+            contextSummary:
+              typeof toolMsg.metadata?.[TOOL_SUMMARY_METADATA_KEY] === 'string'
+                ? (toolMsg.metadata[TOOL_SUMMARY_METADATA_KEY] as string)
+                : undefined,
+            ...(subagentToolInvocations ? { subagentToolInvocations } : {}),
+            ...(toolDurationMs !== undefined ? { durationMs: toolDurationMs } : {}),
           });
-        }
-        for (let chunkStart = 0; chunkStart < group.length; chunkStart += PARALLEL_TOOL_CHUNK_SIZE) {
-          if (effectiveSignal?.aborted) {
-            // 段内取消：尚未发出的块不再执行，稍后补占位结果
-            break;
-          }
-          const chunk = group.slice(chunkStart, chunkStart + PARALLEL_TOOL_CHUNK_SIZE);
-          const chunkRecords = await Promise.all(chunk.map((call) => executeOne(call)));
-          for (const record of chunkRecords) {
-            records.set(record.call, record);
-          }
-        }
-        cursor = next;
-      }
 
-      // 按原始调用顺序落账：tool 消息 + end 事件。工具 `__images` 生成的 user
-      // 消息必须等本批全部 tool 消息落完后再落账：OpenAI/DeepSeek 要求
-      // assistant tool_calls 之后紧跟每个 tool_call_id 的 tool 消息，中间插入
-      // user 消息会被 400 拒绝（insufficient tool messages following tool_calls）。
-      const deferredToolImageMessages: IMessage[] = [];
-      const skipReason = question
-        ? '该工具调用被跳过：会话已进入提问流程'
-        : '该工具调用未执行：会话已取消';
-      for (const call of assistant.toolCalls) {
-        const record = records.get(call);
-        // 取消或提问后，未执行的调用仍需在原位置配对工具结果。
-        const { result, success, errorMessage, toolDurationMs } = record ?? {
-          result: { error: skipReason },
-          success: false,
-          errorMessage: skipReason,
-          toolDurationMs: undefined,
-        };
-        const consumed = this.consumeToolResultSideChannels(result);
-        const contextResult = consumed.contextResult;
-        const subagentToolInvocations = consumed.subagentToolInvocations;
-        const toolMsg = await this.buildToolMessage(call, contextResult, success, toolDurationMs);
-        guard.record(call, toolMsg.content, success);
-        await this.session.logStore.append(toolMsg);
-        onStreamEvent?.({
-          type: 'tool-call-end',
-          toolCallId: call.id,
-          toolName: call.name,
-          success,
-          error: errorMessage,
-          // 转录投影只留图片引用（data 置空）：事件输出会进 UI store 并被
-          // 持久化，base64 曾把兼容快照撑爆 20MB 上限（保存失败根因）。
-          output: redactTranscriptOutputString(safeStringifyOutput(contextResult)),
-          // 未执行的工具没有 start 事件，重建日志仍需要原始参数。
-          ...(!record ? { arguments: call.arguments } : {}),
-          contextContent: toolMsg.content,
-          contextSummary:
-            typeof toolMsg.metadata?.[TOOL_SUMMARY_METADATA_KEY] === 'string'
-              ? (toolMsg.metadata[TOOL_SUMMARY_METADATA_KEY] as string)
-              : undefined,
-          ...(subagentToolInvocations ? { subagentToolInvocations } : {}),
-          ...(toolDurationMs !== undefined ? { durationMs: toolDurationMs } : {}),
+          if (result && typeof result === 'object' && '__images' in result) {
+            const images = result.__images;
+            if (Array.isArray(images) && images.length > 0) {
+              toolImages.push(...images);
+              imageSources.push(call.name);
+            }
+          }
+        },
+      });
+
+      // Keep the assistant's tool results contiguous before appending any
+      // user image message, including on cancellation or a question.
+      // stripConsumedImages 只保留最后一条图片消息，整批图片需按调用顺序合并。
+      if (toolImages.length) {
+        await this.session.logStore.append({
+          ...MessageFactory.user(`[Image from tool ${imageSources.join(', ')}]`, toolImages),
+          metadata: { toolImage: true },
         });
-
-        if (result && typeof result === 'object' && '__images' in result) {
-          const images = (result as Record<string, unknown>).__images as IImageContent[] | undefined;
-          if (images && images.length > 0) {
-            deferredToolImageMessages.push({
-              ...MessageFactory.user(`[Image from tool ${call.name}]`, images),
-              metadata: { toolImage: true },
-            });
-          }
-        }
       }
 
-      // 图片按调用顺序跟在全部 tool 消息（含补占位）之后：合法 wire 形状为
-      // assistant(tool_calls) → tool* → user(images)，图片仍会在下一轮请求
-      // 作为「最后一条未消费图片」上线。
-      for (const imageMsg of deferredToolImageMessages) {
-        await this.session.logStore.append(imageMsg);
-      }
-
+      if (listenerFailure) throw listenerFailure.cause;
       if (question || effectiveSignal.aborted) {
         break;
       }
@@ -1474,6 +1386,17 @@ export class Agent {
         onStreamEvent?.({ type: 'tool-rounds-stopped', reason: stopReason, rounds: toolRounds });
       }
     }
+    } catch (error) {
+      // The provider returned a metered response but validation or logging
+      // failed before a retry/completion event could carry its usage.
+      if (usagePending && aggregatedStats) {
+        try {
+          onStreamEvent?.({ type: 'request-usage', cumulativeCacheStats: aggregatedStats });
+        } catch {
+          // Keep the original failure if the stream consumer also disconnected.
+        }
+      }
+      throw error;
     } finally {
       if (signal) {
         signal.removeEventListener('abort', onExternalAbort);
@@ -1494,23 +1417,72 @@ export class Agent {
     };
   }
 
+  private async executeToolCall(
+    call: IToolCall, effectiveSignal: AbortSignal, notifyUsage: () => void,
+  ): Promise<ToolCallRecord> {
+    // 注册表还包含内部处理器及子代理白名单之外的工具。仅允许模型直接
+    // 调用已声明的工具，工具内部仍可通过注册表分发到细粒度实现。
+    if (!this.allowedToolNames.has(call.name)) {
+      const errorMessage = `当前会话未开放工具 ${call.name}，请使用工具列表中已声明的工具。`;
+      return { call, result: { error: errorMessage }, success: false, errorMessage };
+    }
+    if (call.arguments._parseError) {
+      const parseErrorMessage = `工具参数 JSON 解析失败: ${call.arguments.error}. 原始参数(前500字符): ${call.arguments._raw}`;
+      log.error(`Tool argument parse failed: ${call.name}`, { error: parseErrorMessage });
+      return { call, result: { error: parseErrorMessage }, success: false, errorMessage: parseErrorMessage };
+    }
+    // 每个工具调用独立 AbortController：主会话取消或工具超时都会
+    // abort 它，并通过 ToolExecutionContext.signal 下发给工具实现
+    // （bash 杀进程、task 取消子代理等）。旧实现 withTimeout 只抛弃
+    // promise，工具继续在后台跑完并滞后落地副作用。
+    const callController = new AbortController();
+    const propagateAbort = (): void => callController.abort();
+    if (effectiveSignal.aborted) {
+      callController.abort();
+    } else {
+      effectiveSignal.addEventListener('abort', propagateAbort, { once: true });
+    }
+    const toolStartedAt = Date.now();
+    try {
+      const toolTimeoutMs = this.toolTimeouts[call.name] ?? DEFAULT_TOOL_TIMEOUT_MS;
+      const result = await withTimeout(
+        this.session.toolRegistry.execute(call.name, call.arguments, {
+          toolCallId: call.id,
+          signal: callController.signal,
+          ...(call.name === 'task' ? { notifyUsage, timeoutMs: toolTimeoutMs } : {}),
+        }),
+        toolTimeoutMs,
+        effectiveSignal,
+        () => callController.abort()
+      );
+      return { call, result, success: true, toolDurationMs: Math.round(Date.now() - toolStartedAt) };
+    } catch (err) {
+      const errorMessage = toErrorMessage(err);
+      log.error(`Tool execution failed: ${call.name}`, { error: err });
+      return {
+        call,
+        result: { error: errorMessage },
+        success: false,
+        errorMessage,
+        toolDurationMs: Math.round(Date.now() - toolStartedAt),
+      };
+    } finally {
+      effectiveSignal.removeEventListener('abort', propagateAbort);
+    }
+  }
+
   private async buildToolMessage(
-    call: IToolCall,
+    { call, success, toolDurationMs }: ToolCallRecord,
     result: unknown,
-    success: boolean,
-    durationMs?: number
+    original: string,
+    signal: AbortSignal,
   ) {
-    let content: string;
-    let originalChars: number;
+    let content = original;
     let spilledPath: string | undefined;
     if (this.toolOutputTruncation) {
-      const truncated = await truncateToolOutput(result, call.name, this.toolOutputTruncation);
+      const truncated = await truncateToolOutput(original, call.name, this.toolOutputTruncation, signal);
       content = truncated.content;
-      originalChars = truncated.originalChars;
       spilledPath = truncated.spilledPath;
-    } else {
-      content = stringifyToolResult(result);
-      originalChars = content.length;
     }
 
     let metadata: Record<string, unknown> | undefined;
@@ -1521,7 +1493,7 @@ export class Agent {
           args: call.arguments,
           result,
           success,
-          originalChars,
+          originalChars: original.length,
           spilledPath,
         },
         this.toolContextConfig
@@ -1531,6 +1503,6 @@ export class Agent {
       }
     }
 
-    return MessageFactory.tool(call.id, content, success, metadata, durationMs);
+    return MessageFactory.tool(call.id, content, success, metadata, toolDurationMs);
   }
 }

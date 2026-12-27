@@ -6,6 +6,7 @@ import {
   finalizeSubagentRunsForSession,
   resetSubagentProgress,
   getSubagentRuns,
+  getSubagentProgressSnapshot,
   getSubagentRunsForSession,
   pushSubagentStep,
   toggleSubagentCollapse,
@@ -16,6 +17,19 @@ beforeEach(() => {
 });
 
 describe('subagentProgress 完成即移除', () => {
+  it('只在进度变动时替换快照，展开与步骤不会污染前一帧', () => {
+    const run = startSubagentProgress('mentor', 'review');
+    const initial = getSubagentProgressSnapshot();
+    expect(getSubagentProgressSnapshot()).toBe(initial);
+    pushSubagentStep(run, { name: 'read', summary: 'file', status: 'success' });
+    const stepped = getSubagentProgressSnapshot();
+    toggleSubagentCollapse(run);
+    expect(initial[0].steps).toHaveLength(0);
+    expect(stepped[0].steps).toHaveLength(1);
+    expect(stepped[0].collapsed).toBe(true);
+    expect(getSubagentProgressSnapshot()[0].collapsed).toBe(false);
+  });
+
   it('complete 后条目从面板数据中消失，不留下已完成残留', () => {
     for (let i = 0; i < 60; i += 1) {
       const id = startSubagentProgress(`agent-${i}`);

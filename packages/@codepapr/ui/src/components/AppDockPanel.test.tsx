@@ -17,6 +17,8 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 }));
 
 import { normalizeSettings, useAgentStore } from '../store/agentStore';
+import { save } from '@tauri-apps/plugin-dialog';
+import { beginAppWorkspace, replaceVisibleApp } from '../papr/appWorkspaceLifecycle';
 import { useAppRuntimeStore } from '../store/appRuntimeStore';
 import { AppDockPanel } from './AppDockPanel';
 
@@ -80,13 +82,10 @@ describe('AppDockPanel', () => {
     });
   }
 
-  async function clickDelete(): Promise<void> {
-    // 先点选 app 行（选中后才能启用底部操作按钮），等重渲染后再点删除
-    const row = Array.from(container.querySelectorAll('div')).find(
-      (el) =>
-        el.className.includes('cursor-pointer') &&
-        el.textContent?.includes('我的应用'),
-    );
+  const selectRow = (name: string) => container.querySelector<HTMLButtonElement>(`button[aria-pressed][aria-label="${name}"]`);
+
+  async function clickAction(label: string): Promise<void> {
+    const row = selectRow('我的应用');
     if (!row) throw new Error('App row not found');
     act(() => {
       row.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -96,15 +95,58 @@ describe('AppDockPanel', () => {
     });
     const button = Array.from(container.querySelectorAll('button')).find(
       (el) =>
-        el.textContent?.includes('删除') ||
-        el.getAttribute('title')?.includes('删除') ||
-        el.getAttribute('aria-label')?.includes('删除'),
+        el.textContent?.includes(label) ||
+        el.getAttribute('title')?.includes(label) ||
+        el.getAttribute('aria-label')?.includes(label),
     );
-    if (!button) throw new Error('Delete button not found');
+    if (!button) throw new Error(`Missing button: ${label}`);
     act(() => {
       button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
   }
+
+  const clickDelete = () => clickAction('删除');
+
+  it.each(['workspace', 'market'])('导出路径确认期间应用被替换（%s）不应写入其他副本', async (change) => {
+    let finish!: (path: string) => void;
+    vi.mocked(save).mockImplementationOnce(() => new Promise<string>((resolve) => { finish = resolve; }));
+    renderPanel();
+    await clickAction('导出');
+    await act(async () => {
+      if (change === 'workspace') {
+        beginAppWorkspace();
+        useAgentStore.setState({ workspacePath: '/another' });
+      } else {
+        await replaceVisibleApp('app-1', async () => undefined);
+      }
+      useAppRuntimeStore.setState({ apps: [makeApp({ title: '新副本' })] });
+      finish('/out/old.zip');
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith('papr_export_app', expect.anything());
+    if (change === 'market') expect(container.textContent).toContain('导出失败');
+  });
+
+  it('导出中切换项目，旧打包错误不写入新项目', async () => {
+    let fail!: (error: Error) => void;
+    vi.mocked(save).mockResolvedValueOnce('/out/chart.zip');
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'papr_export_app') {
+        return new Promise<never>((_, reject) => { fail = reject; });
+      }
+    });
+    renderPanel();
+    await clickAction('导出');
+    await act(async () => {});
+    expect(invokeMock).toHaveBeenCalledWith('papr_export_app', {
+      workspacePath: '/ws', appId: 'app-1', destZip: '/out/chart.zip',
+    });
+    act(() => {
+      beginAppWorkspace();
+      useAgentStore.setState({ workspacePath: '/another' });
+    });
+    await act(async () => { fail(new Error('old export error')); });
+    expect(container.textContent).not.toContain('old export error');
+  });
 
   function confirmDialogButton(): HTMLButtonElement {
     const button = container.querySelector<HTMLButtonElement>('[data-action="confirm-delete"]');
@@ -171,6 +213,7 @@ describe('AppDockPanel', () => {
 
   it('N18：后端未启动时双击会先启动再打开；启动失败则留在 dock', async () => {
     invokeMock.mockImplementation(async (command?: string) => {
+      if (command === 'papr_get_app_settings') return { defaultLocal: 'none', defaultNetwork: false, appOverrides: {} };
       if (command === 'install_app_npm_deps') return 'skipped';
       if (command === 'allocate_app_port') throw new Error('没有可用的本地端口');
       return undefined;
@@ -187,9 +230,7 @@ describe('AppDockPanel', () => {
     });
     renderPanel();
 
-    const row = Array.from(container.querySelectorAll('div')).find(
-      (el) => el.className.includes('cursor-pointer') && el.textContent?.includes('我的应用'),
-    );
+    const row = selectRow('我的应用');
     act(() => {
       row?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
     });
@@ -203,6 +244,7 @@ describe('AppDockPanel', () => {
 
   it('N18：后端未启动时双击启动成功后打开 app', async () => {
     invokeMock.mockImplementation(async (command?: string, args?: Record<string, unknown>) => {
+      if (command === 'papr_get_app_settings') return { defaultLocal: 'none', defaultNetwork: false, appOverrides: {} };
       if (command === 'install_app_npm_deps') return 'skipped';
       if (command === 'allocate_app_port') return args?.preferred ?? 3000;
       if (command === 'start_app_background_command') return { pid: 42 };
@@ -224,9 +266,7 @@ describe('AppDockPanel', () => {
     });
     renderPanel();
 
-    const row = Array.from(container.querySelectorAll('div')).find(
-      (el) => el.className.includes('cursor-pointer') && el.textContent?.includes('我的应用'),
-    );
+    const row = selectRow('我的应用');
     act(() => {
       row?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
     });
@@ -250,9 +290,7 @@ describe('AppDockPanel', () => {
     });
     renderPanel();
 
-    const row = Array.from(container.querySelectorAll('div')).find(
-      (el) => el.className.includes('cursor-pointer') && el.textContent?.includes('我的应用'),
-    );
+    const row = selectRow('我的应用');
     act(() => {
       row?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
     });
@@ -271,9 +309,7 @@ describe('AppDockPanel', () => {
     });
     renderPanel();
 
-    const row = Array.from(container.querySelectorAll('div')).find(
-      (el) => el.className.includes('cursor-pointer') && el.textContent?.includes('我的应用'),
-    );
+    const row = selectRow('我的应用');
     act(() => {
       row?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
     });
@@ -325,9 +361,7 @@ describe('AppDockPanel', () => {
     renderPanel();
     expect(container.textContent).toContain('插件');
 
-    const row = Array.from(container.querySelectorAll('div')).find(
-      (el) => el.className.includes('cursor-pointer') && el.textContent?.includes('股票看板'),
-    );
+    const row = selectRow('股票看板');
     if (!row) throw new Error('Plugin row not found');
     act(() => {
       row.dispatchEvent(new MouseEvent('click', { bubbles: true }));

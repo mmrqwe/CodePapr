@@ -1,7 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { applySearchReplaceDiff, applySearchReplacePatch, locateSearchOccurrences } from '../src';
+import { applySearchReplaceDiff, applySearchReplacePatch, locateSearchOccurrences, summarizeSearchOccurrences } from '../src';
 
 describe('applySearchReplacePatch', () => {
+  it.each(['', '\n\r\n'])('checks expanded UTF-8 size before replaceAll (suffix=%j)', (suffix) => {
+    const input = 'x'.repeat(4_000) + suffix;
+    expect(() => applySearchReplacePatch(input, {
+      search: 'x', replace: '界'.repeat(1_667), replaceAll: true,
+    })).toThrow('20000000');
+  });
+
+  it('permits large output when its UTF-8 size is within the write limit', () => {
+    const result = applySearchReplacePatch('x'.repeat(4_000), {
+      search: 'x', replace: 'a'.repeat(1_667), replaceAll: true,
+    });
+    expect(result.content).toHaveLength(6_668_000);
+  });
+
   it('applies a single precise search replace block', () => {
     expect(
       applySearchReplacePatch('const value = 1;\n', {
@@ -223,6 +237,20 @@ describe('applySearchReplaceDiff', () => {
 });
 
 describe('locateSearchOccurrences', () => {
+  it('counts all matches but keeps only the requested samples for ambiguity diagnostics', () => {
+    const summary = summarizeSearchOccurrences('甲x\r\nx\rx\n'.repeat(10_000), 'x', 8);
+    expect(summary.total).toBe(30_000);
+    expect(summary.locations).toHaveLength(8);
+    expect(summary.locations[0]).toEqual({ line: 1, column: 2 });
+    expect(summary.locations[1]).toEqual({ line: 2, column: 1 });
+    expect(summary.locations[2]).toEqual({ line: 3, column: 1 });
+  });
+
+  it('counts non-overlapping occurrences when sampling is disabled', () => {
+    expect(summarizeSearchOccurrences('aaaaa', 'aa', 0)).toEqual({ total: 2, locations: [] });
+    expect(summarizeSearchOccurrences('abc', '', 8)).toEqual({ total: 0, locations: [] });
+  });
+
   it('returns empty for an empty search', () => {
     expect(locateSearchOccurrences('a\nb\n', '')).toEqual([]);
   });

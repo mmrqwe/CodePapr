@@ -60,6 +60,11 @@ import {
   markerSeverityToValue,
 } from '@codepapr/editor';
 import { filterDeclaredModuleResolutionDiagnostics } from '../utils/editorWorkspaceModules';
+import type { PreviewLocation } from '../utils/projectDiagnosticLocations';
+import { editorColumn } from '../utils/editorLocation';
+import { type EditorCloseAction, useEditorDialogEscape } from './useEditorDialogEscape';
+import { movePreviewWindow, type PreviewTabView } from './usePreviewTab';
+import { useEditorInputs } from './useEditorInputs';
 import {
   summarizeEditorDiagnostics,
   type EditorDiagnosticsSummary,
@@ -85,17 +90,21 @@ const EMPTY_DECLARED_MODULE_NAMES: readonly string[] = [];
 const EMPTY_EXTERNAL_MARKERS: readonly MonacoExternalMarker[] = [];
 const EMPTY_EXCLUDED_MARKER_OWNERS: readonly string[] = [];
 
-function repaintMonacoEditor(
-  editor:
-    | monaco.editor.IStandaloneCodeEditor
-    | monaco.editor.IStandaloneDiffEditor
-    | null
-): void {
+function repaintMonacoEditor(editor: monaco.editor.IStandaloneCodeEditor | null): void {
   if (!editor) {
     return;
   }
 
+  // An error banner can take space from the bottom of a short editor. Only
+  // follow the caret if it was actually visible before the viewport shrank.
+  const cursor = editor.getPosition();
+  const box = cursor && editor.getScrolledVisiblePosition(cursor);
+  const height = editor.getLayoutInfo().height;
   editor.layout();
+  if (cursor && box && box.top >= 0 && box.top + box.height <= height &&
+      box.top + box.height > editor.getLayoutInfo().height) {
+    editor.revealPosition(cursor, monaco.editor.ScrollType.Immediate);
+  }
   (editor as unknown as { render?: (forceRedraw?: boolean) => void }).render?.(true);
 }
 
@@ -110,6 +119,12 @@ export function scheduleSecondPassRelayout(callback: () => void): void {
 
 export function detectMonacoThemeName(): string {
   return detectMonacoThemeNameFromTheme();
+}
+
+/** Share the editor's language and theme registration with Markdown snippets. */
+export function colorizeMarkdownCode(code: string, language: string): Promise<string> {
+  configureMonacoLanguageServices();
+  return monaco.editor.colorize(code, language, { tabSize: 2 });
 }
 
 function ensureMonacoThemeAutoSync(): void {
@@ -159,14 +174,16 @@ export function configureMonacoLanguageServices(): void {
 
 interface MonacoTextEditorProps {
   value: string;
+  tabView?: PreviewTabView;
+  closeAction?: EditorCloseAction;
   onChange?: (value: string) => void;
   language?: string;
   minHeight?: number;
   readOnly?: boolean;
   ariaLabel?: string;
   modelPath?: string;
-  revealLineNumber?: number;
-  revealColumn?: number;
+  revealLocation?: PreviewLocation;
+  lineNumberOffset?: number;
   onDiagnosticsChange?: (summary: EditorDiagnosticsSummary) => void;
   declaredModuleNames?: readonly string[];
   externalMarkers?: readonly MonacoExternalMarker[];
@@ -197,8 +214,10 @@ function toModelUri(path: string | undefined): monaco.Uri | undefined {
     return undefined;
   }
 
-  const normalized = trimmed.replace(/^\/+/, '');
-  return monaco.Uri.parse(`file:///workspace/${normalized}`);
+  const normalized = trimmed.replace(/\\/g, '/').replace(/^\/+/, '').split('/').map(encodeURIComponent).join('/');
+  const uri = monaco.Uri.parse(`file:///workspace/${normalized}`);
+  // 只读预览与配置编辑可能同时显示同一文件，草稿永远独立于已保存的内容。
+  return monaco.editor.getModel(uri) ? undefined : uri;
 }
 
 function summarizeModelDiagnostics(
@@ -219,14 +238,16 @@ function summarizeModelDiagnostics(
 
 export function MonacoTextEditor({
   value,
+  tabView,
+  closeAction,
   onChange,
   language = 'markdown',
   minHeight = 220,
   readOnly = false,
   ariaLabel = '编辑器',
   modelPath,
-  revealLineNumber,
-  revealColumn,
+  revealLocation,
+  lineNumberOffset = 0,
   onDiagnosticsChange,
   declaredModuleNames = EMPTY_DECLARED_MODULE_NAMES,
   externalMarkers = EMPTY_EXTERNAL_MARKERS,
@@ -237,43 +258,17 @@ export function MonacoTextEditor({
   onOpenLocation,
 }: MonacoTextEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const bindEscape = useEditorDialogEscape(closeAction);
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const modelRef = useRef<monaco.editor.ITextModel | null>(null);
-  const onChangeRef = useRef(onChange);
-  const onDiagnosticsChangeRef = useRef(onDiagnosticsChange);
-  const declaredModuleNamesRef = useRef(declaredModuleNames);
-  const excludedDiagnosticMarkerOwnersRef = useRef(excludedDiagnosticMarkerOwners);
-  const lspHoverProviderRef = useRef(lspHoverProvider);
-  const lspDefinitionProviderRef = useRef(lspDefinitionProvider);
-  const onOpenLocationRef = useRef(onOpenLocation);
-
-  useEffect(() => {
-    onChangeRef.current = onChange;
-  }, [onChange]);
-
-  useEffect(() => {
-    onDiagnosticsChangeRef.current = onDiagnosticsChange;
-  }, [onDiagnosticsChange]);
-
-  useEffect(() => {
-    declaredModuleNamesRef.current = declaredModuleNames;
-  }, [declaredModuleNames]);
-
-  useEffect(() => {
-    excludedDiagnosticMarkerOwnersRef.current = excludedDiagnosticMarkerOwners;
-  }, [excludedDiagnosticMarkerOwners]);
-
-  useEffect(() => {
-    lspHoverProviderRef.current = lspHoverProvider;
-  }, [lspHoverProvider]);
-
-  useEffect(() => {
-    lspDefinitionProviderRef.current = lspDefinitionProvider;
-  }, [lspDefinitionProvider]);
-
-  useEffect(() => {
-    onOpenLocationRef.current = onOpenLocation;
-  }, [onOpenLocation]);
+  const applyingValue = useRef(false);
+  const appliedLocation = useRef<PreviewLocation>();
+  const currentTab = useRef({ tabView, lineNumberOffset });
+  const inputs = useEditorInputs({
+    modelPath, value, language, readOnly, ariaLabel, tabView, lineNumberOffset, revealLocation,
+    onChange, onDiagnosticsChange, declaredModuleNames, excludedDiagnosticMarkerOwners,
+    lspHoverProvider, lspDefinitionProvider, onOpenLocation,
+  });
 
   useEffect(() => {
     const model = modelRef.current;
@@ -289,8 +284,14 @@ export function MonacoTextEditor({
     if (!container) return;
     configureMonacoLanguageServices();
 
-    const model = monaco.editor.createModel(value, language, toModelUri(modelPath));
+    const initial = inputs.current;
+    currentTab.current = { tabView: initial.tabView, lineNumberOffset: initial.lineNumberOffset };
+    const model = monaco.editor.createModel(initial.value, initial.language, toModelUri(modelPath));
     modelRef.current = model;
+    // Old focus and input events can arrive after the next file committed
+    // but before React disposes this model.
+    const isCurrent = () => modelRef.current === model && inputs.current.modelPath === modelPath;
+    appliedLocation.current = undefined;
 
     const editor = monaco.editor.create(
       container,
@@ -300,9 +301,9 @@ export function MonacoTextEditor({
         automaticLayout: false,
         minimap: { enabled: false },
         bracketPairColorization: { enabled: true },
-        codeLens: !readOnly,
-        readOnly,
-        domReadOnly: readOnly,
+        codeLens: !initial.readOnly,
+        readOnly: initial.readOnly,
+        domReadOnly: initial.readOnly,
         fontSize: 13,
         folding: true,
         formatOnPaste: true,
@@ -328,57 +329,47 @@ export function MonacoTextEditor({
         overviewRulerBorder: false,
         hideCursorInOverviewRuler: true,
         accessibilitySupport: 'auto',
-        ariaLabel,
+        ariaLabel: initial.ariaLabel,
       },
-      onOpenLocation
-        ? ({
-            codeEditorService: {
-              openCodeEditor: async (input: {
-                resource?: { toString: () => string };
-                options?: {
-                  selection?: {
-                    startLineNumber?: number;
-                    startColumn?: number;
-                    endLineNumber?: number;
-                    endColumn?: number;
-                  };
-                };
-              }) => {
-                const resource = input.resource?.toString();
-                if (!resource) {
-                  return null;
-                }
-
-                const selection = input.options?.selection;
-                onOpenLocationRef.current?.({
-                  uri: resource,
-                  lineNumber: selection?.startLineNumber ?? 1,
-                  column: selection?.startColumn ?? 1,
-                  endLineNumber: selection?.endLineNumber,
-                  endColumn: selection?.endColumn,
-                });
-                return null;
-              },
-            },
-          } as monaco.editor.IEditorOverrideServices)
-        : undefined
     );
 
+    // 创建文本模型时 Monaco 已初始化服务。导航应注册到来源编辑器，卸载时解除。
+    const opener = monaco.editor.registerEditorOpener({
+      openCodeEditor(source, resource, selection) {
+        const navigate = inputs.current.onOpenLocation;
+        if (!navigate || source !== editor || !isCurrent() ||
+            resource.toString() === model.uri.toString()) return false;
+        const range = selection && 'startLineNumber' in selection ? selection : undefined;
+        const point = selection && 'lineNumber' in selection ? selection : undefined;
+        navigate({
+          uri: resource.toString(),
+          lineNumber: range?.startLineNumber ?? point?.lineNumber ?? 1,
+          column: range?.startColumn ?? point?.column ?? 1,
+          endLineNumber: range?.endLineNumber,
+          endColumn: range?.endColumn,
+        });
+        return true;
+      },
+    });
+
     editorRef.current = editor;
+    const saved = initial.tabView?.source;
+    if (saved?.state && saved.offset === initial.lineNumberOffset) {
+      editor.restoreViewState(saved.state);
+      appliedLocation.current = initial.revealLocation;
+    }
+    // StrictMode's immediate replay must not record an unfinished initial reveal.
+    let mounted = false;
+    if (initial.tabView) queueMicrotask(() => { mounted = true; });
+    const unbindEscape = bindEscape(editor);
     const contentSubscription = editor.onDidChangeModelContent(() => {
-      onChangeRef.current?.(editor.getValue());
+      if (!applyingValue.current && isCurrent()) inputs.current.onChange?.(editor.getValue());
     });
     const emitDiagnostics = () => {
-      if (!onDiagnosticsChangeRef.current) {
-        return;
-      }
-
-      onDiagnosticsChangeRef.current(
-        summarizeModelDiagnostics(
-          model,
-          declaredModuleNamesRef.current,
-          excludedDiagnosticMarkerOwnersRef.current
-        )
+      if (!isCurrent()) return;
+      const live = inputs.current;
+      live.onDiagnosticsChange?.(
+        summarizeModelDiagnostics(model, live.declaredModuleNames, live.excludedDiagnosticMarkerOwners)
       );
     };
     const markerSubscription = monaco.editor.onDidChangeMarkers((resources) => {
@@ -397,20 +388,45 @@ export function MonacoTextEditor({
       window.removeEventListener('resize', relayoutEditor);
       contentSubscription.dispose();
       markerSubscription.dispose();
+      opener.dispose();
+      unbindEscape?.();
+      const { tabView: tab, lineNumberOffset: offset } = currentTab.current;
+      if (mounted && tab) tab.source = { offset, state: editor.saveViewState() };
       editor.dispose();
       model.dispose();
       editorRef.current = null;
       modelRef.current = null;
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- D-4 ratchet：接入插件时的存量欠账，勿新增
-  }, [ariaLabel, modelPath, readOnly]);
+  }, [modelPath, inputs, bindEscape]);
+
+  // 保存和加载期间短暂只读。保留 Monaco 模型、选区、滚动位置和撤销栈。
+  useEffect(() => {
+    editorRef.current?.updateOptions({
+      ariaLabel, readOnly, domReadOnly: readOnly, codeLens: !readOnly,
+      lineNumbers: lineNumberOffset ? (line) => String(line + lineNumberOffset) : 'on',
+      lineNumbersMinChars: Math.max(3, String(lineNumberOffset + (modelRef.current?.getLineCount() ?? 0)).length),
+    });
+  }, [ariaLabel, readOnly, lineNumberOffset, modelPath]);
 
   useEffect(() => {
+    const oldOffset = currentTab.current.lineNumberOffset;
+    currentTab.current = { tabView, lineNumberOffset };
     const model = modelRef.current;
-    if (model && model.getValue() !== value) {
-      model.setValue(value);
+    if (!model) return;
+    const changed = model.getValue() !== value;
+    if (!changed && oldOffset === lineNumberOffset) return;
+    applyingValue.current = true;
+    try {
+      // Updating a preview resets Monaco's view. Editable models manage their own history.
+      const view = !inputs.current.onChange ? editorRef.current?.saveViewState() : null;
+      if (changed) model.setValue(value);
+      if (view) editorRef.current?.restoreViewState(
+        movePreviewWindow(view, oldOffset, lineNumberOffset, model.getLineCount(), inputs.current.revealLocation?.line),
+      );
+    } finally {
+      applyingValue.current = false;
     }
-  }, [value]);
+  }, [value, lineNumberOffset, tabView, inputs]);
 
   useEffect(() => {
     const model = modelRef.current;
@@ -425,7 +441,7 @@ export function MonacoTextEditor({
       return;
     }
     monaco.editor.setModelMarkers(model, externalMarkerOwner, externalMarkers.map(toMonacoMarker));
-  }, [externalMarkerOwner, externalMarkers]);
+  }, [externalMarkerOwner, externalMarkers, modelPath]);
 
   useEffect(() => {
     const model = modelRef.current;
@@ -433,22 +449,22 @@ export function MonacoTextEditor({
       return;
     }
 
-    const modelUri = model.uri.toString();
     const registrations: monaco.IDisposable[] = [];
+    const isCurrent = () => modelRef.current === model && inputs.current.modelPath === modelPath;
 
     if (lspHoverProvider) {
       registrations.push(
         monaco.languages.registerHoverProvider(language, {
-          provideHover: async (currentModel, position) => {
-            if (currentModel.uri.toString() !== modelUri) {
+          provideHover: async (currentModel, position, token) => {
+            if (currentModel !== model || !isCurrent() || token.isCancellationRequested) {
               return null;
             }
 
-            const result = await lspHoverProviderRef.current?.({
+            const result = await inputs.current.lspHoverProvider?.({
               lineNumber: position.lineNumber,
               column: position.column,
             });
-            if (!result || result.contents.length === 0) {
+            if (token.isCancellationRequested || !isCurrent() || !result || result.contents.length === 0) {
               return null;
             }
 
@@ -471,16 +487,16 @@ export function MonacoTextEditor({
     if (lspDefinitionProvider) {
       registrations.push(
         monaco.languages.registerDefinitionProvider(language, {
-          provideDefinition: async (currentModel, position) => {
-            if (currentModel.uri.toString() !== modelUri) {
+          provideDefinition: async (currentModel, position, token) => {
+            if (currentModel !== model || !isCurrent() || token.isCancellationRequested) {
               return [];
             }
 
-            const result = await lspDefinitionProviderRef.current?.({
+            const result = await inputs.current.lspDefinitionProvider?.({
               lineNumber: position.lineNumber,
               column: position.column,
             });
-            if (!result || result.length === 0) {
+            if (token.isCancellationRequested || !isCurrent() || !result || result.length === 0) {
               return [];
             }
 
@@ -503,20 +519,22 @@ export function MonacoTextEditor({
         registration.dispose();
       }
     };
-  }, [language, lspDefinitionProvider, lspHoverProvider, modelPath]);
+  }, [language, lspDefinitionProvider, lspHoverProvider, modelPath, inputs]);
 
   useEffect(() => {
     const editor = editorRef.current;
     const model = modelRef.current;
-    if (!editor || !model || !revealLineNumber) {
-      return;
-    }
+    if (!editor || !model || appliedLocation.current === revealLocation) return;
+    appliedLocation.current = revealLocation;
+    if (!revealLocation) return;
 
-    const safeLine = Math.min(Math.max(Math.floor(revealLineNumber), 1), model.getLineCount());
-    const safeColumn = Math.min(
-      Math.max(Math.floor(revealColumn ?? 1), 1),
-      model.getLineMaxColumn(safeLine)
-    );
+    const safeLine = Math.floor(revealLocation.line) - lineNumberOffset;
+    if (safeLine < 1 || safeLine > model.getLineCount()) return;
+    const column = Math.max(Math.floor(revealLocation.column ?? 1), 1);
+    const safeColumn = revealLocation.columnEncoding === 'codepoint'
+      ? editorColumn(model.getLineContent(safeLine), column, revealLocation.columnEncoding)
+      : Math.min(column, model.getLineMaxColumn(safeLine));
+    if (safeColumn === undefined) return;
     const position = {
       lineNumber: safeLine,
       column: safeColumn,
@@ -525,8 +543,12 @@ export function MonacoTextEditor({
     editor.setPosition(position);
     editor.setSelection(new monaco.Range(safeLine, safeColumn, safeLine, safeColumn));
     editor.revealPositionInCenter(position, monaco.editor.ScrollType.Smooth);
+    // Reading the file or loading Monaco can outlast the next input action.
+    const active = document.activeElement;
+    if (active?.closest('input, textarea, select, [contenteditable="true"], dialog[open], [role="dialog"]')
+        && !containerRef.current?.contains(active)) return;
     editor.focus();
-  }, [modelPath, revealColumn, revealLineNumber, value]);
+  }, [modelPath, revealLocation, lineNumberOffset]);
 
   return (
     <div

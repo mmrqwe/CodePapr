@@ -1,8 +1,10 @@
-export function countFunctionLines(content: string, startLine: number): number {
-  const lines = content.split(/\r?\n/);
+import { maskNonCode } from './codeMask';
+
+export function countFunctionLines(content: string | readonly string[], startLine: number): number {
+  const lines = typeof content === 'string' ? maskNonCode(content, 'c-like').split(/\r?\n/) : content;
+  if (startLine < 1 || startLine > lines.length) return 0;
   let depth = 0;
   let started = false;
-  let endLine = startLine;
 
   for (let i = startLine - 1; i < lines.length; i++) {
     for (const ch of lines[i]) {
@@ -10,16 +12,16 @@ export function countFunctionLines(content: string, startLine: number): number {
       if (ch === '}') {
         depth--;
         if (started && depth <= 0) {
-          endLine = i + 1;
-          return endLine - startLine + 1;
+          return i + 2 - startLine;
         }
       }
     }
-    if (!started && i - (startLine - 1) >= 3) {
-      return 0;
+    if (!started && (/;\s*$/.test(lines[i]) || /=>\s*[^\s({]/.test(lines[i]))) {
+      return i + 2 - startLine;
     }
+    if (!started && i - (startLine - 1) >= 3) return 0;
   }
-  return endLine - startLine + 1;
+  return 0;
 }
 
 // Python 等语言用缩进而非花括号定界代码块，countFunctionLines/estimateNestingDepth
@@ -29,8 +31,8 @@ export function isIndentationBasedLanguage(path: string, language?: string): boo
   return path.toLowerCase().endsWith('.py');
 }
 
-export function countFunctionLinesIndentBased(content: string, startLine: number): number {
-  const lines = content.split(/\r?\n/);
+export function countFunctionLinesIndentBased(content: string | readonly string[], startLine: number): number {
+  const lines = typeof content === 'string' ? content.split(/\r?\n/) : content;
   if (startLine < 1 || startLine > lines.length) return 0;
   const baseIndent = lines[startLine - 1].search(/\S/);
   if (baseIndent < 0) return 0;
@@ -46,8 +48,8 @@ export function countFunctionLinesIndentBased(content: string, startLine: number
   return endLine - startLine + 1;
 }
 
-export function estimateNestingDepthIndentBased(content: string, startLine: number): number {
-  const lines = content.split(/\r?\n/);
+export function estimateNestingDepthIndentBased(content: string | readonly string[], startLine: number): number {
+  const lines = typeof content === 'string' ? content.split(/\r?\n/) : content;
   if (startLine < 1 || startLine > lines.length) return 1;
   const baseIndent = lines[startLine - 1].search(/\S/);
   if (baseIndent < 0) return 1;
@@ -64,8 +66,9 @@ export function estimateNestingDepthIndentBased(content: string, startLine: numb
   return Math.max(1, Math.round((maxIndent - baseIndent) / 4));
 }
 
-export function estimateNestingDepth(content: string, startLine: number): number {
-  const lines = content.split(/\r?\n/);
+export function estimateNestingDepth(content: string | readonly string[], startLine: number): number {
+  const lines = typeof content === 'string' ? content.split(/\r?\n/) : content;
+  if (startLine < 1 || startLine > lines.length) return 1;
   let depth = 0;
   let started = false;
   let maxDepth = 0;

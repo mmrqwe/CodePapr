@@ -1,7 +1,6 @@
 use codepapr_core::shell::process_tree::background_command;
 use std::{
     collections::VecDeque,
-    io::{BufRead, BufReader},
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio},
@@ -42,19 +41,19 @@ pub(super) struct ServerProcess {
 impl ServerProcess {
     pub(super) fn check_active(&self) -> Result<(), String> {
         if self.cancelled.load(Ordering::Acquire) {
-            return Err("TTS server startup was cancelled".to_string());
+            return Err("TTS operation cancelled".to_string());
         }
         Ok(())
     }
 
-    fn launch(&self, cmd: &mut Command) -> Result<(Option<ChildStdout>, Option<ChildStderr>), String> {
+    pub(super) fn launch(&self, cmd: &mut Command) -> Result<(Option<ChildStdout>, Option<ChildStderr>), String> {
         let mut slot = self.child.lock().map_err(|_| "Could not lock the TTS server process")?;
         self.check_active()?;
         if slot.is_some() {
             return Err("TTS server is already running".to_string());
         }
         let mut child = cmd.spawn()
-            .map_err(|e| format!("Failed to start GPT-SoVITS server: {e}"))?;
+            .map_err(|e| format!("Failed to start TTS process: {e}"))?;
         let output = (child.stdout.take(), child.stderr.take());
         *slot = Some(child);
         Ok(output)
@@ -65,7 +64,7 @@ impl ServerProcess {
         self.stop_child()
     }
 
-    fn stop_child(&self) -> Result<(), String> {
+    pub(super) fn stop_child(&self) -> Result<(), String> {
         let child = self.child.lock().map_err(|_| "Could not lock the TTS server process")?.take();
         if let Some(child) = child {
             reap_child(child);
@@ -73,7 +72,7 @@ impl ServerProcess {
         Ok(())
     }
 
-    fn try_wait(&self) -> Result<Option<ExitStatus>, String> {
+    pub(super) fn try_wait(&self) -> Result<Option<ExitStatus>, String> {
         self.check_active()?;
         let mut child = self.child.lock().map_err(|_| "Could not lock the TTS server process")?;
         child.as_mut().ok_or("TTS server process has been stopped")?
@@ -504,14 +503,11 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
     app_handle: Option<AppHandle>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let reader = BufReader::new(pipe);
-        for bytes in reader.split(b'\n').map_while(Result::ok) {
-            let line = String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(&bytes));
+        super::job::read_lines(pipe, |line| {
             // Skip internal PyTorch/model noise that isn't useful during normal operation.
-            if line.is_empty() { continue; }
-            if line.contains("Removing weight norm") { continue; }
-            if line.contains("All keys matched successfully") { continue; }
-            if line.contains("pkg_resources is deprecated") { continue; }
+            if line.contains("Removing weight norm") { return; }
+            if line.contains("All keys matched successfully") { return; }
+            if line.contains("pkg_resources is deprecated") { return; }
 
             if let Ok(mut buf) = buffer.lock() {
                 let cur_len = buf.len();
@@ -524,10 +520,10 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
             if let Some(ref app) = app_handle {
                 let _ = app.emit(
                     "tts-server-log",
-                    ServerLogPayload { stream: stream_name, line: line.into_owned() },
+                    ServerLogPayload { stream: stream_name, line: line.to_owned() },
                 );
             }
-        }
+        });
     })
 }
 

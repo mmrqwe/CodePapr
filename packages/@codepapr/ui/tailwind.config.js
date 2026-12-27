@@ -1,9 +1,23 @@
 /** @type {import('tailwindcss').Config} */
 export default {
   darkMode: 'class',
-  content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
+  content: {
+    relative: true,
+    files: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
+  },
   theme: {
     extend: {
+      textColor: {
+        accent: 'var(--accent-text)',
+        ok: 'var(--ok-text, var(--green))',
+        warn: 'var(--warn-text, var(--amber))',
+        danger: 'var(--danger-text, var(--red))',
+        info: 'var(--info-text, var(--cyan))',
+        'on-accent': 'var(--on-accent, #111)',
+        'on-danger': 'var(--on-danger, #fff)',
+        'on-info': 'var(--on-info, #fff)',
+        'on-fg': 'var(--bg-base)',
+      },
       colors: {
         // 语义色：全部映射到主题 CSS 变量（themeEngine 运行时注入）。
         deep: 'var(--bg-deep)',

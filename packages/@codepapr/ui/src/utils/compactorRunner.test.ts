@@ -30,6 +30,7 @@ import { resolveProviderName } from '../store/internals/settingsNormalizer';
 import {
   resolveEffectiveCompactorTier,
   buildCompactorDefinition,
+  createSubagentSummarizer,
   runCompactorSession,
 } from './compactorRunner';
 
@@ -63,6 +64,17 @@ beforeEach(() => {
     cacheStats: undefined,
     tier: 'fast',
   });
+});
+
+it('forwards cancellation to a nested compactor without falling back to local text', async () => {
+  const controller = new AbortController();
+  const summarize = createSubagentSummarizer(makeSettings({ compactionModel: 'primary' }), 'en');
+  vi.mocked(runSubagentSession).mockImplementationOnce(async () => {
+    controller.abort();
+    throw controller.signal.reason;
+  });
+  await expect(summarize('large history', controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  expect(vi.mocked(runSubagentSession).mock.calls[0][0].abortSignal).toBe(controller.signal);
 });
 
 describe('resolveEffectiveCompactorTier', () => {

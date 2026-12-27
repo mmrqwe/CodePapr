@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useToastStore, type ToastItem, type ToastVariant } from '../store/toastStore';
 import { useAgentStore } from '../store/agentStore';
@@ -70,29 +70,37 @@ function ToastCard({
   onDismiss: (id: string) => void;
 }) {
   const styles = VARIANT_CLASS[toast.variant];
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const remaining = useRef(toast.durationMs ?? 0);
+  const paused = hovered || focused;
 
   useEffect(() => {
-    const duration = toast.durationMs ?? 0;
-    if (duration <= 0) return;
-    timerRef.current = setTimeout(() => onDismiss(toast.id), duration);
+    if (paused || !toast.durationMs || toast.durationMs <= 0) return;
+    const start = Date.now();
+    const timer = setTimeout(() => onDismiss(toast.id), remaining.current);
     return () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
+      clearTimeout(timer);
+      remaining.current -= Math.max(0, Date.now() - start);
     };
-  }, [toast.id, toast.durationMs, onDismiss]);
+  }, [toast.id, toast.durationMs, onDismiss, paused]);
 
   return (
     <div
       role={toast.variant === 'error' ? 'alert' : 'status'}
       aria-live={toast.variant === 'error' ? 'assertive' : 'polite'}
-      className={`pointer-events-auto relative w-80 max-w-[92vw] overflow-hidden rounded-xl border ${styles.frame} backdrop-blur-md`}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false); }}
+      className={`pointer-events-auto relative flex min-h-12 max-h-[40dvh] w-80 max-w-[92vw] flex-col overflow-hidden rounded-xl border ${styles.frame} backdrop-blur-md`}
     >
       <div className={`absolute left-0 top-0 h-full w-1 ${styles.accent}`} />
-      <div className="flex items-start gap-2.5 px-3.5 py-2.5 pl-4">
+      <div className="flex min-h-0 items-start gap-2.5 px-3.5 py-2.5 pl-4">
         <VariantIcon variant={toast.variant} />
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 self-stretch overflow-y-auto overscroll-contain scrollbar-thin">
           {toast.title && (
-            <div className="mb-0.5 truncate text-[12px] font-semibold">{toast.title}</div>
+            <div className="mb-0.5 break-words text-[12px] font-semibold">{toast.title}</div>
           )}
           <div className="whitespace-pre-wrap break-words text-[12px] leading-relaxed opacity-90">
             {toast.message}
@@ -123,7 +131,7 @@ export function ToastContainer() {
   return (
     <div
       data-toast-container
-      className="pointer-events-none fixed bottom-4 right-4 z-[1000] flex flex-col items-end gap-2"
+      className="pointer-events-none fixed bottom-4 right-4 z-[1000] flex max-h-[calc(100dvh-2rem)] flex-col items-end gap-2"
     >
       {toasts.map((item) => (
         <ToastCard

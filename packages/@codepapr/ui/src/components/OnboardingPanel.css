@@ -1,0 +1,9 @@
+/* Keep the provider switch and submit action within reach even when the
+   window is scaled down. Long errors can still scroll with the form. */
+@media (max-height: 480px) {
+  .onboarding-form :is(header, fieldset, footer) { padding-block: 0.5rem; }
+  .onboarding-form :is(fieldset, footer) { gap: 0.625rem; }
+  .onboarding-form :is(input, select) { padding-block: 0.4375rem; }
+  .onboarding-form footer button { padding-inline: 0.625rem; }
+  .onboarding-form footer > button { padding-inline: 0; }
+}

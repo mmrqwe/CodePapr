@@ -14,12 +14,20 @@ describe('resolveToolIpcTimeoutMs', () => {
     expect(resolveToolIpcTimeoutMs('bash', { command: 'x', timeout: 120 }, TOOL_IPC_TIMEOUT_MS)).toBe(135_000);
   });
 
-  it('falls back to timeoutSeconds for internal callers', () => {
+  it('uses timeoutSeconds before timeout, as both Rust and the desktop dispatcher do', () => {
     expect(resolveToolIpcTimeoutMs('bash', { command: 'x', timeoutSeconds: 120 }, TOOL_IPC_TIMEOUT_MS)).toBe(135_000);
-    // timeout 优先于 timeoutSeconds
     expect(
       resolveToolIpcTimeoutMs('bash', { command: 'x', timeout: 300, timeoutSeconds: 60 }, TOOL_IPC_TIMEOUT_MS)
-    ).toBe(315_000);
+    ).toBe(TOOL_IPC_TIMEOUT_MS);
+    expect(resolveToolIpcTimeoutMs('bash', { timeout: 1, timeoutSeconds: 400 }, TOOL_IPC_TIMEOUT_MS)).toBe(415_000);
+    expect(resolveToolIpcTimeoutMs('bash', { timeout: 400, timeoutSeconds: 0 }, 5_000)).toBe(16_000);
+  });
+
+  it('skips values serde_json cannot read as unsigned seconds', () => {
+    for (const timeoutSeconds of [-1, 2.5, '30', NaN, Infinity, 1e30]) {
+      expect(resolveToolIpcTimeoutMs('bash', { timeout: 400, timeoutSeconds }, 5_000)).toBe(415_000);
+    }
+    expect(resolveToolIpcTimeoutMs('bash', { timeout: 90.5 }, 5_000)).toBe(45_000);
   });
 
   it('keeps the base floor when the requested timeout is small or absent', () => {

@@ -11,6 +11,7 @@ import {
   skillRootFromPath,
 } from '@codepapr/core';
 import { toolByName } from './workspaceToolDefinitions';
+import { runForegroundCommand } from './runForegroundCommand';
 import {
   asHttpOrHttpsUrl,
   type ReadFileResult,
@@ -54,7 +55,7 @@ export function registerWorkspaceSearchWebTools(ctx: WorkspaceToolContext): void
       includeGlobs: asOptionalStringArray(args.includeGlobs),
       excludeGlobs: asOptionalStringArray(args.excludeGlobs),
     };
-    return await invoke<SearchResult>('search_workspace_text', {
+    return await runForegroundCommand<SearchResult>('search_workspace_text', {
       workspacePath: workspace(),
       query: parsed.query,
       caseSensitive: parsed.caseSensitive,
@@ -63,11 +64,11 @@ export function registerWorkspaceSearchWebTools(ctx: WorkspaceToolContext): void
       maxResults: parsed.maxResults,
       maxMatchesPerFile: parsed.maxMatchesPerFile,
       maxBytesPerFile: parsed.maxBytesPerFile,
-      includeCodePaprApps: includeCodePaprAppsFor(context?.appAccess),
+      includeCodepaprApps: includeCodePaprAppsFor(context?.appAccess),
       includeIgnoredDirs: parsed.includeIgnoredDirs,
       includeGlobs: parsed.includeGlobs,
       excludeGlobs: parsed.excludeGlobs,
-    });
+    }, context?.signal);
   });
 
   registry.register(toolByName('workspace_search_files'), async (args: Record<string, unknown>, context) => {
@@ -80,17 +81,17 @@ export function registerWorkspaceSearchWebTools(ctx: WorkspaceToolContext): void
       includeGlobs: asOptionalStringArray(args.includeGlobs),
       excludeGlobs: asOptionalStringArray(args.excludeGlobs),
     };
-    return await invoke<PathSearchResult>('search_workspace_paths', {
+    return await runForegroundCommand<PathSearchResult>('search_workspace_paths', {
       workspacePath: workspace(),
       query: parsed.query,
       caseSensitive: parsed.caseSensitive,
       isRegexp: parsed.isRegexp,
       maxResults: parsed.maxResults,
-      includeCodePaprApps: includeCodePaprAppsFor(context?.appAccess),
+      includeCodepaprApps: includeCodePaprAppsFor(context?.appAccess),
       includeIgnoredDirs: parsed.includeIgnoredDirs,
       includeGlobs: parsed.includeGlobs,
       excludeGlobs: parsed.excludeGlobs,
-    });
+    }, context?.signal);
   });
 
   registry.register(toolByName('skill_load'), async (args: Record<string, unknown>) => {

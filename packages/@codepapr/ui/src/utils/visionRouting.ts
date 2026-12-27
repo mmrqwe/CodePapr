@@ -118,26 +118,25 @@ export function slotSupportsVision(settings: Settings, slot: VisionSlot): boolea
 }
 
 /** The running model itself can take image inputs. */
-export function modelSupportsVision(settings: Settings, currentModel: string): boolean {
+export function modelSupportsVision(settings: Settings, currentModel: string, slot?: VisionSlot): boolean {
   // Slot resolution already honors an explicit profile `multimodalEnabled` flag
   // first and only falls back to the known-text-only heuristic when the user
   // left the slot unconfigured — do not re-veto here.
-  return slotSupportsVision(settings, inferVisionSlot(settings, currentModel));
+  return slotSupportsVision(settings, slot ?? inferVisionSlot(settings, currentModel));
 }
 
 /**
  * Offload only to the fast slot, and only when it has multimodal enabled.
  * Mentor is never a vision fallback.
  */
-export function shouldOffloadVision(settings: Settings, currentModel: string): boolean {
-  const slot = inferVisionSlot(settings, currentModel);
+export function shouldOffloadVision(settings: Settings, currentModel: string, slot = inferVisionSlot(settings, currentModel)): boolean {
   if (slot === 'fast') return false;
   return !slotSupportsVision(settings, slot) && fastSlotSupportsVision(settings);
 }
 
 /** Show `read_image` when this model can see, or when fast can see on its behalf. */
-export function shouldExposeReadImage(settings: Settings, currentModel: string): boolean {
-  return modelSupportsVision(settings, currentModel) || shouldOffloadVision(settings, currentModel);
+export function shouldExposeReadImage(settings: Settings, currentModel: string, slot?: VisionSlot): boolean {
+  return modelSupportsVision(settings, currentModel, slot) || shouldOffloadVision(settings, currentModel, slot);
 }
 
 export type VisionInputAction = 'native' | 'offload' | 'drop';
@@ -145,8 +144,9 @@ export type VisionInputAction = 'native' | 'offload' | 'drop';
 export function resolveVisionInputAction(
   settings: Settings,
   currentModel: string,
+  slot?: VisionSlot,
 ): VisionInputAction {
-  if (modelSupportsVision(settings, currentModel)) return 'native';
-  if (shouldOffloadVision(settings, currentModel)) return 'offload';
+  if (modelSupportsVision(settings, currentModel, slot)) return 'native';
+  if (shouldOffloadVision(settings, currentModel, slot)) return 'offload';
   return 'drop';
 }

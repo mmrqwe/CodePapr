@@ -9,12 +9,15 @@ export interface RoutingSettings {
   temperature: number;
   maxTokens: number;
   fastMaxTokens?: number;
+  mentorModel?: string;
+  mentorMaxTokens?: number;
+  mentorThinkingEnabled?: boolean;
   thinkingEnabled: boolean;
   compactionTemperature?: number;
 }
 
 export interface TaskModelRoute {
-  tier: 'primary' | 'fast';
+  tier: 'primary' | 'fast' | 'mentor';
   model: string;
   temperature: number;
   maxTokens: number;
@@ -80,9 +83,20 @@ export function selectTaskModelRoute(
   settings: RoutingSettings,
   mode: RoutingWorkMode,
   input: string,
-  preferredTier?: 'primary' | 'fast'
+  preferredTier?: TaskModelRoute['tier']
 ): TaskModelRoute {
   const fastModel = settings.fastModel?.trim();
+
+  if (preferredTier === 'mentor' && settings.mentorModel?.trim()) {
+    return {
+      tier: 'mentor',
+      model: settings.mentorModel.trim(),
+      temperature: settings.temperature,
+      maxTokens: settings.mentorMaxTokens ?? settings.maxTokens,
+      thinkingEnabled: settings.mentorThinkingEnabled ?? false,
+      reason: 'default',
+    };
+  }
 
   if (preferredTier === 'fast' && settings.fastModelEnabled && fastModel) {
     return {

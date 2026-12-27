@@ -1,11 +1,11 @@
 # CodePapr System Design
 
-> This revision is rewritten around the **host / client split**. Every claim below was checked against the tree at `c4597827c403e59d6ff0ae52f897a70f9feca685`.
+> This guide describes communication and state ownership across desktop, CLI and the local host.
 > TypeScript-side topics — context layering, memory, cache partitions, TodoList, sub-agents — live in `docs/adr/ADR-001` … `ADR-016`, `docs/web/context-architecture.en.html`, and `docs/USAGE.en.md`.
 
 ## 1. Positioning
 
-CodePapr is a local-first coding agent runtime. It is **not** a monolithic Tauri app:
+CodePapr is a local-first coding agent runtime built from cooperating components.
 
 - domain capabilities (filesystem, Git, shell, LSP, symbols, SQLite, snapshots, MCP, web, agent runtime) are implemented in the library crate `codepapr-core`;
 - the only process that serves them is `codepapr-server`;
@@ -19,7 +19,7 @@ Rationale and trade-offs: [ADR-012](./adr/ADR-012-host-client-split.md).
   ┌──────────────────────────┐        ┌──────────────────────────┐
   │  Desktop  bin: codepapr  │        │  CLI  bin: codepapr-cli  │
   │  WebView: React + Monaco │        │  ping/doctor/status/git/ │
-  │  @codepapr/core agent    │        │  fs/shell/lsp/server/chat│
+  │  @codepapr/core agent    │        │  fs/shell/lsp/chat/run   │
   │  src-tauri/src/host.rs   │        └────────────┬─────────────┘
   └────────────┬─────────────┘                     │
                │   JSON-RPC 2.0 (line-delimited)   │
@@ -30,7 +30,7 @@ Rationale and trade-offs: [ADR-012](./adr/ADR-012-host-client-split.md).
          │  codepapr-server  (host)                │
          │  main.rs   : --port / --port-file /     │
          │              stdio                      │
-         │  handler.rs: initialize + ping + 159    │
+         │  handler.rs → RPC routing               │
          │  tasks.rs  : serial task queue          │
          └──────────────────┬─────────────────────┘
                             ▼
@@ -67,127 +67,62 @@ Four kinds of executables are involved at runtime: clients (`codepapr` / `codepa
 | `@codepapr/editor` | Editor types and helpers |
 | `@codepapr/ui` | Tauri desktop (React + Monaco), contains `src-tauri` |
 
-Note the agent loop, prompt assembly, and cache partitioning are on the **TypeScript side** (`@codepapr/core`); every side effect they need (reading files, running commands, resolving symbols) is performed by the host.
+TypeScript drives the agent loop and prompt assembly. The host executes tools for files, commands and symbols. Desktop-specific interactions return to the client.
 
 ## 4. Host protocol
 
 ### 4.1 Transport
 
-Line-delimited JSON-RPC 2.0, one JSON object per line. `codepapr-server` has two shapes:
+Desktop connects over loopback TCP. The CLI starts a private stdio host by default and can attach over TCP. Both use `codepapr-core/src/host_rpc.rs` with one JSON-RPC object per line and named parameters. See `codepapr-server/src/main.rs`, `client.rs` and `output.rs` for connection handling and output queues.
 
-- `--port <N>` → TCP; `--port 0` lets the kernel pick, `--port-file <path>` writes the bound port to disk;
-- no `--port` → stdio (the shape the CLI auto-spawns).
+### 4.2 Startup
 
-`--workspace <path>` supplies a default workspace. When a request omits `workspacePath` the host falls back to it; if neither exists the error is `workspacePath is required in params or via --workspace flag`.
-
-### 4.2 Startup (`src-tauri/src/host.rs`)
-
-```
-host::start(app)
-  ├─ CODEPAPR_SERVER_URL set → connect_tcp(addr, child=None)
-  └─ otherwise spawn_and_connect()
-        ├─ find_server_binary()
-        │    CODEPAPR_SERVER_BIN
-        │  → next to current_exe
-        │  → resourceDir/ , resourceDir/bin/ , resourceDir/_up_/
-        │  → target/{debug,release}
-        │  → ../../../../target/{debug,release}
-        │  → PATH
-        ├─ spawn: --port 0 --port-file <temp>/codepapr-server-<pid>.port
-        │        stdin=null, stdout=null, stderr=piped; CREATE_NO_WINDOW on Windows
-        ├─ wait_for_bound_port(): 15 s deadline, 40 ms poll
-        │        source A = port-file contents
-        │        source B = stderr line "[codepapr-server] listening on <addr>"
-        └─ connect_tcp("127.0.0.1:<port>", child=Some)
-  └─ invoke("initialize") → stored in Tauri state + a GLOBAL OnceLock
-```
-
-No port in time gives `Timed out waiting for codepapr-server to bind a TCP port`; no binary gives `Could not locate 'codepapr-server' binary. Build it with 'cargo build -p codepapr-server' or set CODEPAPR_SERVER_BIN.`
-
-`initialize` returns `serverInfo` (name / version), `capabilities` (fs, git, shell, lsp, agent, db, snapshot, mcp, web) and the default `workspace`. `ping` returns `"pong"`.
-
-The CLI (`crates/codepapr-cli/src/rpc_client.rs`) mirrors this: `--server` → TCP, `CODEPAPR_SERVER_URL` → TCP, otherwise spawn a stdio daemon.
+- Set both `CODEPAPR_SERVER_URL` and `CODEPAPR_AUTH_TOKEN` to attach to a loopback host. The CLI also accepts `--server` and `--auth-token`. See [setup](SETUP.en.md) for manual startup and token files.
+- By default desktop starts a private host. The explicit path in `CODEPAPR_SERVER_BIN` takes precedence. The app bundles the server as `codepapr-host` so that it can coexist with Cargo's `codepapr-server` executable for the CLI.
+- The private host runs with `--port 0 --port-file <path> --auth-stdin --exit-on-stdin-close`. Desktop sends a fresh token line over stdin and keeps the pipe open. It reads the port from the file or stderr, authenticates and sends `initialize`.
+- The host starts the Node agent on demand. Each client connection can reuse its own process across turns.
 
 ### 4.3 Requests and responses
 
-The client allocates an `id` (`AtomicU64`, starting at 1), parks a `oneshot::Sender` in a `pending` map, and writes one JSON line. A single reader task dispatches each incoming line:
+An explicit `id` requires a reply, even when the ID is `null`. Omit it for notifications. The client matches replies by ID and removes pending entries on timeout, cancellation or disconnect. The server limits concurrency and bounds output by frame count and byte size, reserving capacity for cancellation and approval replies.
 
-- with an `id` → take the sender out of `pending`; an `error` becomes `RPC error [<code>]: <message>`, otherwise `result` is returned;
-- without an `id` (or `id: null`) → treated as a notification.
-
-When the connection drops, every pending request fails with `codepapr-server closed the connection`. **There is currently no automatic reconnect.**
+Desktop serializes reconnections to its private host. It automatically retries only requests known to be unsent. A write that lost its response may already have taken effect. Read the state before deciding to try again. An external host remains under its launcher's control.
 
 ### 4.4 Events
 
-Events produced through `codepapr_core::events::EventSink` on the host travel back as JSON-RPC notifications:
-
-```json
-{ "jsonrpc": "2.0", "method": "event", "params": { "event": "<name>", "payload": <value> } }
-```
-
-`dispatch_incoming_line` pulls out `event` / `payload` and calls `app.emit(event, payload)` — **the event name is unchanged**, so frontend listeners look exactly as they did before the split. Event names currently in tree:
-
-| Event | Source |
-|---|---|
-| `workspace-files-changed` | `workspace_fs::watcher` (150 ms debounce poll) |
-| `project-stats-progress` | `workspace_fs::stats` |
-| `codepapr://lsp-managed-status` | `lsp` (managed install / startup progress) |
-| `agent-runtime://frame` | `agent_runtime` / `agent_runtime_tools` (stream frames) |
-| `agent-runtime://exit` | `agent_runtime` (sidecar exit) |
-| `agent-runtime://permission-request` | `agent_runtime_tools` |
-| `agent-runtime://permission-cancel` | `agent_runtime_tools` |
-| `agent-runtime://workspace-mutated` | `agent_runtime_tools` (files a tool wrote) |
-| `mcp-confirm-request` | `mcp_host` (mutating-tool confirmation) |
+The `event` notification carries `{ event, payload }` to the Tauri event bus. Shared events such as workspace changes can be broadcast. Agent frames, permissions, MCP confirmations, foreground cancellation tokens and queue results belong to individual client connections. Random runtime and approval IDs prevent reuse after a restart. Desktop emits `agent-runtime://exit` for an active runtime when the host connection drops unexpectedly.
 
 ### 4.5 Shutdown
 
-`HostHandle::shutdown()` runs in a fixed order:
+1. Closing the main window or quitting emits `codepapr:flush-settings`. The frontend pauses queued messages, drains pending form, settings, character, background activity, conversation and project saves, then emits `codepapr:flush-complete`. The desktop waits asynchronously for a matching response for up to five seconds. Users can retry after a save failure or timeout. After a successful save, the response flags unsaved edits, drafts, queued messages and submissions still waiting to enter chat history as `unsent`. The desktop asks before discarding them. Draft text and attachments stay out of the response.
+2. Desktop closes the private host's stdin and gives it time to clean up subprocesses before resorting to termination. An external host stays running when the desktop exits.
+3. A TCP disconnect cancels that client's foreground and queued commands. On stdin EOF a private stdio host releases interactive terminals and the agent while allowing ordinary piped requests to return results. The host cleans up language servers, background jobs, watchers and MCP connections at shutdown.
 
-1. `lsp/stopAll`
-2. `agent/stopAll`
-3. `fs/stopWatcher`
-4. `shell/stopAllBackground { source: "host-exit" }`
-5. `mcp/disconnectAll`
-6. `child.kill()` + `child.wait()` (only for a child it spawned itself)
+## 5. Responsibilities
 
-`Drop` calls `kill()` once more as a backstop. When attached to an external host (`CODEPAPR_SERVER_URL`) `child` is `None`, so the session is cleaned up but the process is left alone.
+| Module | Responsibilities |
+|---|---|
+| React and TypeScript | Interaction, workspace and conversation state, agent orchestration, tool responses and model configuration |
+| Tauri client | Windows and events, RPC forwarding, browsers, speech, exports, App protocol and installation, legacy keyring migration |
+| `codepapr-server` | Authentication, dispatch, connection lifecycle, job scheduling and event routing |
+| `codepapr-core` | Files, Git, shell, language services, SQLite, settings vault, MCP, snapshots, Node processes and hosted tools |
 
-Before that, the desktop waits for settings to flush: it emits `codepapr:flush-settings` to the UI and polls `db/settingsSaveState` (500 ms probe window, 2000 ms flush budget) before `app.exit(0)`. On `RunEvent::Exit` it calls `enter_fast_child_reap()` and then the shutdown sequence above plus TTS / browser / power-lock cleanup.
-
-## 5. Responsibility matrix
-
-| Layer | Location | Owns | Does not own |
-|---|---|---|---|
-| **UI (React)** | `packages/@codepapr/ui/src` | Interaction, panels, store orchestration, driving the agent loop, prompt assembly | Any direct file / process / database access |
-| **Tauri client** | `src-tauri/src` | `host.rs` RPC client; `commands.rs` proxies; GUI-only: `codepapr-app://` protocol, embedded/headless browser, TTS, vault/secrets, `file_export`, `asset_scope`, `character_card`, `power`, app install and port probing | Filesystem, Git, shell, LSP, MCP, snapshots, web, the main SQLite databases |
-| **codepapr-server** | `crates/codepapr-server` | Method routing, parameter validation, event broadcast, in-memory secrets, serial task queue | Domain implementation (all delegated to core) |
-| **codepapr-core** | `crates/codepapr-core` | Every domain implementation and the lifecycle of its child processes | UI, protocol layer |
-
-Two deliberate exceptions (the desktop crate has a direct path dependency on `codepapr-core`, so it can bypass RPC):
-
-1. **Papr App storage**: `papr_runtime/app_storage.rs` calls `codepapr_core::db::papr_storage_get/set/delete/keys` and `papr_inbox_append` in process, after `check_permission`. (The host also exposes `db/paprStorage*` for CLI / agent callers.)
-2. **Secrets**: plaintext lives only in the client-side Stronghold vault + keyring; `host::import_vault_secrets` pushes `api_key` / `mentor_api_key` one-way into the host `InMemorySecretStorage` through `secrets/import`. The host never persists secrets.
+Desktop uses `db/loadSettings` and `db/saveSettings`. The host handles Stronghold credentials via the shared `settings_vault` implementation. The compatibility method `secrets/import` writes only to in-memory storage. Papr App storage can call the core SQLite methods directly after checking permissions.
 
 ## 6. RPC surface
 
-`crates/codepapr-server/src/handler.rs` routes `initialize`, `ping`, and 159 namespaced methods; anything else returns `Unknown JSON-RPC method: <name>`.
+See `crates/codepapr-server/src/handler.rs` and its submodules for current method names. When adding a desktop command, check the parameter names in `commands.rs` and the registration in `main.rs` together.
 
-| Namespace | Methods | Backed by | Representative methods |
-|---|---|---|---|
-| `fs/*` | 23 | `workspace_fs` | `readTextFile` `writeTextFile` `listFiles` `search` `searchPaths` `startWatcher` `stopWatcher` `computeProjectStats` `grantExternalAccess` |
-| `git/*` | 8 | `git_operations` | `status` `diff` `log` `stage` `commit` `branchList` `branchCheckout` `restoreFiles` |
-| `shell/*` | 17 | `shell` | `execute` `executeShell` `startBackground` `stopAllBackground` `openSession` `sendCommand` `readOutput` `listSessions` |
-| `lsp/*` | 12 | `lsp` / `lsp_managed_tools` | `startServer` `request` `openDocument` `diagnostics` `batchSymbols` `queryAvailability` `stopAll` |
-| `symbols/*` | 8 | `symbol_provider` / `lsp_fallback` | `definition` `references` `hover` `resolve` `extractFileSymbols` `checkSyntax` |
-| `db/*` | 45 | `db` | `loadSettings` `saveSettings` `settingsSaveState` `saveMessageBatch` `loadSessions` `saveProjectState` `saveProjectgraphCache` `paprStorage*` |
-| `snapshot/*` | 11 | `snapshot` | `ensure` `create` `list` `diff` `changedFiles` `restorePlan` `restoreExecute` `restoreUndo` |
-| `mcp/*` | 10 | `mcp_host` / `mcp_sse` | `listTools` `callTool` `listStatus` `updateSettings` `confirmResponse` `disconnectAll` |
-| `agent/*` | 5 | `agent_runtime` | `start` `send` `stop` `stopAll` `respondPermission` |
-| `web/*` | 3 | `web` | `search` `fetchUrl` `downloadFile` |
-| `task/*` | 2 | `codepapr-server/src/tasks.rs` | `enqueue` `poll` |
-| `secrets/import` | 1 | `handler.rs` | Populate in-memory secrets |
+| Method family | Purpose |
+|---|---|
+| `initialize`, `ping` | Capabilities and connectivity |
+| `fs/`, `git/`, `snapshot/` | File access, search, version control and rollback |
+| `shell/`, `task/` | Foreground commands, background services, interactive sessions and serial jobs |
+| `agent/`, `mcp/`, `web/` | Agent lifecycle, external tools and web operations |
+| `lsp/`, `symbols/` | Language servers and symbol analysis |
+| `db/`, `secrets/import` | Application and project state, legacy secret import |
 
-Parameter conventions: camelCase; `workspacePath` may be omitted (falls back to `--workspace`); file paths accept either `path` or `relativePath`.
+`task/enqueue` returns an integer ID that JavaScript can represent exactly. On the same connection, use `task/poll` to collect the completed result once, including Rust's `{ Ok: value }` or `{ Err: message }` wrapper. `task/cancel` discards the reply and cancels a pending job or active foreground command. A file read already in progress may finish in the background.
 
 ## 7. Data flow
 
@@ -195,7 +130,7 @@ Parameter conventions: camelCase; `workspacePath` may be omitted (falls back to 
 
 ```
 React component / agent loop
-   │  invoke("read_text_file", { workspacePath, path })
+   │  invoke("read_text_file", { workspacePath, relativePath })
    ▼
 src-tauri/src/commands.rs   #[tauri::command]
    │  host::call(app, "fs/readTextFile", params)
@@ -206,7 +141,7 @@ codepapr-server  handler.rs → validate params →
    ▼
 codepapr_core::workspace_fs::read::read_text_file(...)
    ▼  back as {"jsonrpc":"2.0","id":N,"result":...}
-host.rs → pending[N].send(Ok(result)) → Tauri command returns → UI
+host_rpc.rs → pending[N].send(Ok(result)) → Tauri command returns → UI
 ```
 
 ### 7.2 One event
@@ -219,7 +154,7 @@ codepapr-server wraps it as a notification
    │  {"jsonrpc":"2.0","method":"event",
    │   "params":{"event":"workspace-files-changed","payload":{}}}\n
    ▼
-host.rs dispatch_incoming_line → app.emit("workspace-files-changed", {})
+host.rs connect_tcp → app.emit("workspace-files-changed", {})
    ▼
 React listen("workspace-files-changed", ...)
 ```
@@ -228,7 +163,7 @@ Agent streaming uses the same channel: `agent/start` returns a `runtimeId`, and 
 
 ## 8. Persistence and SQLite ownership
 
-Every SQLite database is opened by `codepapr-core::db`, i.e. **written by the host process** (app storage is the exception, see §5). Three locations:
+The host uses `codepapr-core::db` for SQLite. The table lists the three databases and the separate project memory file.
 
 | Database | Path | Contents |
 |---|---|---|
@@ -239,9 +174,19 @@ Every SQLite database is opened by `codepapr-core::db`, i.e. **written by the ho
 
 Directory constants (`crates/codepapr-core/src/db/mod.rs`): `APP_DATA_DIR = ".codepapr"`, `APP_DB_FILE = "codepapr.sqlite"`, `PROJECT_STORAGE_DIR = ".CodePapr"`, `PROJECT_DB_FILE = "project.sqlite"`, `PAPR_APP_DB_FILE = "db.sqlite"`.
 
-Legacy `state.json` / `project.json` are imported into SQLite on first open or save; the legacy memory ledger is exported into a `.CodePapr/MEMORY.md` seed (`confirmed + active` entries, skipped if the file exists) and retired by the v9 migration ([ADR-016](./adr/ADR-016-memory-v5-memory-md.md)).
+When the host creates the database, it imports legacy `state.json` or a session-bearing `project.json` in one transaction. If an earlier version created the schema but left only a snapshot, loading the session list completes that import only when the session table (including archives) and project metadata are both empty. Failed imports preserve the source file. Each legacy checkpoint follows its message ID to the original session.
 
-Settings flushing at exit is not a blind sleep — it polls the request / epoch counters returned by `db/settingsSaveState` (see §4.5).
+The desktop queues saves per workspace. The host compares the loaded `history_revision` under the SQLite writer lock. Archiving, restoring and changing messages all advance that revision. A reset or undo commits the conversation, undo history and checkpoint cleanup together. Permanent deletion also checks creation time and archive status. A failed primary write leaves the compatibility snapshot intact. If another reader blocks database cleanup, the desktop reports that the data was saved and retries cleanup on the next save in the same workspace.
+
+File restoration has a separate confirmation step. The preview includes a workspace state token, which is checked again before execution. An external program can still edit files after this check. Filesystem changes and SQLite commits cannot share one transaction. If a save fails, keep a copy of any needed messages and check the workspace files.
+
+The desktop and CLI hosts use `shared::atomic_write::StagedFile` to create a sibling file named `.cp-<16 hex digits>.tmp`. The host locks it, writes and syncs its contents, then renames it. File listings, searches, checkpoints and bulk staging check both the name and the lock to recognize writes in progress. A branch switch updates only paths that differ between commits and checks the published contents again before rolling back a failed switch.
+
+After a cancellation or failure, the host tries to clean up the temporary file it created. An abrupt exit releases the lock but can leave unsaved contents on disk. Users can also create files with this naming pattern. On restart CodePapr keeps these files visible and never deletes them by name alone. Review them before staging everything and move any drafts you need outside the project.
+
+The v9 migration exports active, confirmed memories to `.CodePapr/MEMORY.md` and preserves existing files. When a complete export cannot be verified, recoverable records stay available for inspection. See [ADR-016](./adr/ADR-016-memory-v5-memory-md.md).
+
+For pending conversation and settings saves at exit, see §4.5.
 
 ## 9. Subsystem ownership
 
@@ -254,10 +199,10 @@ Settings flushing at exit is not a blind sleep — it polls the request / epoch 
 | Agent runtime | Host | `agent_runtime` launches the Node `agent-runtime.mjs`; tools are implemented in `agent_runtime_tools` / `agent_runtime_lsp`; permission prompts surface as events and are answered with `agent/respondPermission` |
 | Snapshot / rollback | Host | `snapshot` provides shadow-git snapshots, diffs, and restore plan / execute / undo |
 | Web | Host | `web` provides multi-engine search aggregation, page fetch, and download |
-| Task queue | Host | `task/enqueue` + `task/poll`, serial execution of long jobs |
+| Task queue | Host | `task/enqueue`, `task/poll` and `task/cancel` serialize jobs per host and keep results per connection |
 | Browser (headless / embedded) | Client | `browser/` (headless_chrome) and `embedded_browser/` (multi-WebView; WKWebView screenshots on macOS) |
 | TTS | Client | `tts/`: GPT-SoVITS server child process, rodio playback, WebSocket batch synthesis, installer, fine-tuning |
-| Secrets | Client | `vault.rs` / `secrets.rs` (Stronghold + keyring), imported one-way into the host |
+| Credentials | Shared core | `settings_vault.rs` handles Stronghold credentials. Desktop `vault.rs` handles legacy keyring migration. |
 | Papr App runtime | Client | `app_runtime*.rs` + `papr_runtime/`, see §10 |
 
 ## 10. Papr App marketplace and runtime
@@ -268,7 +213,7 @@ Full decision: [ADR-013](./adr/ADR-013-app-install-scope.md).
 
 - Official registry: `https://raw.githubusercontent.com/mmrqwe/codepapr-apps/main/registry.json` (`src/tools/marketAppApi.ts`);
 - the frontend `src/tools/marketAppInstall.ts` downloads files one by one and calls the Tauri command `papr_install_app_files` to write them (`src-tauri/src/app_market_install.rs`);
-- scope type `AppInstallScope = 'global' | 'workspace'` (`src/utils/marketAppTypes.ts`).
+- Installation can target a workspace or the global directory. Updates validate the staged manifest and entry point before stopping the affected backend and swapping directories. The installer preserves the database, its companion files and `data/`, and attempts rollback on a failed swap.
 
 ### 10.2 Locations and precedence
 
@@ -307,9 +252,9 @@ A manifest may declare `command` / `args` / `port`. `app_runtime_pt2.rs` probes 
 ### 11.1 Host and domain layer (Rust)
 
 - `crates/codepapr-server/src/main.rs` — CLI args, TCP and stdio serve loops, port file, `listening on` log
-- `crates/codepapr-server/src/handler.rs` — RPC routing and parameter validation (`require_workspace` / `require_path` / `opt_*`)
+- `crates/codepapr-server/src/handler.rs` and `handler/` route RPCs and validate parameters. `client.rs` tracks connection state.
 - `crates/codepapr-server/src/tasks.rs` — serial task queue
-- `crates/codepapr-core/src/lib.rs` — module exports and `version()`
+- `crates/codepapr-core/src/host_rpc.rs` handles requests, replies and disconnects for both desktop and CLI.
 - `crates/codepapr-core/src/events.rs` — `EventSink` / `FnEventSink` / `NoopEventSink`
 - `crates/codepapr-core/src/workspace_fs/` — read/write, search, watcher (`watcher.rs`), project stats (`stats.rs`)
 - `crates/codepapr-core/src/git_operations/` — git2 wrappers
@@ -331,7 +276,7 @@ A manifest may declare `command` / `args` / `port`. `app_runtime_pt2.rs` probes 
 - `.../src/app_runtime.rs` with `app_runtime_pt1/pt2/pt3.rs` — `codepapr-app://` protocol, port probing, CSP, app scan
 - `.../src/app_market_install.rs` — marketplace install / uninstall on disk
 - `.../src/papr_runtime/` — `manifest.rs`, `permission.rs`, `app_context.rs`, `app_storage.rs`, `services.rs`, `sdk_inject.rs`, `protocol.rs`
-- `.../src/vault.rs`, `secrets.rs` — Stronghold vault and keyring
+- `.../src/vault.rs` migrates legacy OS keyring credentials.
 - `.../src/browser/`, `embedded_browser/`, `tts/`, `file_export.rs`, `asset_scope.rs`, `character_card.rs`, `power.rs` — GUI-only capabilities
 - `.../resources/papr-sdk.js` — the `window.papr` API injected into app frames
 
@@ -348,11 +293,11 @@ A manifest may declare `command` / `args` / `port`. `app_runtime_pt2.rs` probes 
 
 ### 11.4 Build scripts
 
-- `packages/@codepapr/ui/scripts/prepare-host-server.mjs` — compile and stage `codepapr-server`
+- `packages/@codepapr/ui/scripts/prepare-host-server.mjs` builds `codepapr-server` and stages `codepapr-host-<target>`.
 - `packages/@codepapr/ui/scripts/build-sidecar.mjs` — esbuild bundle for `agent-runtime.mjs`
 - `packages/@codepapr/ui/scripts/tauri-cli.mjs` — pre-hooks for `dev` and `build`
 - `scripts/run-desktop-workflow.mjs` — orchestrates `debug` / `release` / `publish` / `root-check-tauri`
-- `packages/@codepapr/ui/src-tauri/tauri.conf.json` — `externalBin` (codepapr-server) and `resources` (agent-runtime.mjs)
+- `packages/@codepapr/ui/src-tauri/tauri.conf.json` configures `externalBin` (codepapr-host) and `resources` (agent-runtime.mjs).
 
 ## 12. Further reading
 

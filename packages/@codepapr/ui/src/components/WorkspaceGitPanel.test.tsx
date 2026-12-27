@@ -35,6 +35,12 @@ function click(element: Element | null): void {
 
 describe('WorkspaceGitPanel', () => {
   let container: HTMLDivElement;
+  const openTab = async (name: string) => {
+    const tab = Array.from(container.querySelectorAll('[role="tab"]')).find(item => item.textContent === name);
+    click(tab ?? null);
+    await flushEffects();
+    expect(tab?.getAttribute('aria-selected')).toBe('true');
+  };
   let root: Root;
 
   beforeEach(() => {
@@ -131,6 +137,7 @@ describe('WorkspaceGitPanel', () => {
         return {
           targetSha: String(args?.targetSha ?? 'aaaaaaaa'),
           targetLabel: 'checkpoint',
+          workspaceState: 'preview-state',
           targetFileCount: 2,
           filesToRestore: [
             { path: 'README.md', oldPath: null, status: 'M', additions: 1, deletions: 0 },
@@ -138,6 +145,10 @@ describe('WorkspaceGitPanel', () => {
           filesToDelete: [],
           filesUnchanged: 0,
         };
+      }
+
+      if (command === 'git_restore_files_plan') {
+        return { workspaceState: 'confirmed', filesToRestore: ['README.md'], filesToDelete: [] };
       }
 
       if (command === 'restore_undo') {
@@ -770,6 +781,7 @@ describe('WorkspaceGitPanel', () => {
     click(container.querySelector('button[aria-label="Git Delta"]'));
     await flushEffects();
 
+    await openTab('History');
     // 在新 UI 中，需要点击行内的"Set as reset target"按钮来选中提交（而不是直接点行头）。
     const resetTargetButton =
       Array.from(container.querySelectorAll('button')).find((button) =>
@@ -779,6 +791,7 @@ describe('WorkspaceGitPanel', () => {
     click(resetTargetButton);
     await flushEffects();
 
+    await openTab('Branch');
     const branchInput = container.querySelector('input[type="text"]') as HTMLInputElement | null;
     expect(branchInput).not.toBeNull();
     act(() => {
@@ -820,6 +833,7 @@ describe('WorkspaceGitPanel', () => {
       await new Promise((resolve) => setTimeout(resolve, 250));
     });
     expect(useAgentStore.getState().workspaceMutationVersion).toBeGreaterThan(versionBeforeCheckout);
+    await openTab('History');
 
     click(
       Array.from(container.querySelectorAll('button')).find((button) =>
@@ -856,7 +870,7 @@ describe('WorkspaceGitPanel', () => {
       )
     ).toBe(true);
 
-    // N8：备份存在时出现撤销入口，点击后调用 restore_undo，
+    // N8：备份存在时出现撤销入口，预览并确认后才调用 restore_undo，
     // 且携带回退时的备份 SHA 校验（防止 BACKUP_REF 被其它操作覆盖后误恢复）。
     const undoButton =
       Array.from(container.querySelectorAll('button')).find((button) =>
@@ -865,12 +879,17 @@ describe('WorkspaceGitPanel', () => {
     expect(undoButton).not.toBeNull();
     click(undoButton);
     await flushEffects();
+    expect(invokeMock.mock.calls.some(([command]) => command === 'restore_undo')).toBe(false);
+    const confirmUndo = Array.from(container.querySelectorAll('button')).find((button) => button.textContent === 'Confirm undo');
+    expect(confirmUndo).toBeDefined();
+    click(confirmUndo ?? null);
+    await flushEffects();
     await flushEffects();
 
     expect(
       invokeMock.mock.calls.some(
         ([command, payload]) =>
-          command === 'restore_undo' && payload?.expectedBackupSha === 'backup-sha-001'
+          command === 'restore_undo' && payload?.expectedWorkspaceState === 'preview-state' && payload?.expectedBackupSha === 'backup-sha-001'
       )
     ).toBe(true);
   });
@@ -927,12 +946,17 @@ describe('WorkspaceGitPanel', () => {
     expect(undoButton).not.toBeNull();
     click(undoButton);
     await flushEffects();
+    expect(invokeMock.mock.calls.some(([command]) => command === 'restore_undo')).toBe(false);
+    const confirmUndo = Array.from(container.querySelectorAll('button')).find((button) => button.textContent === 'Confirm undo');
+    expect(confirmUndo).toBeDefined();
+    click(confirmUndo ?? null);
+    await flushEffects();
     await flushEffects();
 
     expect(
       invokeMock.mock.calls.some(
         ([command, payload]) =>
-          command === 'restore_undo' && payload?.expectedBackupSha === 'restore-backup-sha'
+          command === 'restore_undo' && payload?.expectedWorkspaceState === 'preview-state' && payload?.expectedBackupSha === 'restore-backup-sha'
       )
     ).toBe(true);
 
@@ -961,8 +985,9 @@ describe('WorkspaceGitPanel', () => {
     click(container.querySelector('button[aria-label="Git Delta"]'));
     await flushEffects();
 
-    // 点击第一条 commit 的"行头"以展开它（toggleGitHistoryEntry 的载入效果）。
-    const commitHeader = Array.from(container.querySelectorAll('[role="button"]')).find((el) =>
+    await openTab('History');
+    // 打开第一条提交的文件详情。
+    const commitHeader = Array.from(container.querySelectorAll('button[aria-expanded]')).find((el) =>
       el.textContent?.includes('Improve parser')
     ) as HTMLElement | undefined;
     expect(commitHeader).toBeDefined();
@@ -1115,8 +1140,8 @@ describe('WorkspaceGitPanel', () => {
 
     expect(container.textContent).toContain('Discard this file?');
     click(
-      Array.from(container.querySelectorAll('button')).find(
-        (button) => button.textContent === 'Discard file' && button.className.includes('text-white')
+      Array.from(container.querySelectorAll('[role="dialog"] button')).find(
+        (button) => button.textContent === 'Discard file'
       ) ?? null
     );
     await flushEffects();
@@ -1127,7 +1152,7 @@ describe('WorkspaceGitPanel', () => {
         ([command, payload]) =>
           command === 'git_restore_files' &&
           Array.isArray(payload?.pathspecs) &&
-          payload.pathspecs.includes('README.md')
+          payload.pathspecs.includes('README.md') && payload.expectedWorkspaceState === 'confirmed'
       )
     ).toBe(true);
   });
@@ -1148,6 +1173,7 @@ describe('WorkspaceGitPanel', () => {
     click(container.querySelector('button[aria-label="Git Delta"]'));
     await flushEffects();
 
+    await openTab('Branch');
     const select = container.querySelector('select[aria-label="Current branch"]') as HTMLSelectElement | null;
     expect(select).not.toBeNull();
     expect(Array.from(select!.options).map((option) => option.value)).toEqual([
@@ -1188,6 +1214,7 @@ describe('WorkspaceGitPanel', () => {
     click(container.querySelector('button[aria-label="Git Delta"]'));
     await flushEffects();
 
+    await openTab('History');
     expect(container.textContent).toContain('Empty baseline (cannot restore)');
 
     const baselineTarget = Array.from(container.querySelectorAll('button')).find((button) => {

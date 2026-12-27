@@ -59,7 +59,7 @@ describe('AgentContribution', () => {
     container.remove();
   });
 
-  it('aggregates cumulative contribution from checkpoint diffs', async () => {
+  it('aggregates the difference between the first checkpoint and the snapshot head', async () => {
     await act(async () => {
       root.render(<AgentContribution workspacePath="/tmp/project" lang="en" />);
     });
@@ -83,6 +83,60 @@ describe('AgentContribution', () => {
       fromSha: 'sha1',
       toSha: 'head-sha',
     });
+    expect(text).toContain('Net changes');
+  });
+
+  it('distinguishes failed diffs from zero changes and offers a retry', async () => {
+    const actual = invokeMock.getMockImplementation()!;
+    let fail = true;
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === 'diff_snapshots' && fail) throw new Error('fixture failure');
+      return actual(command, args);
+    });
+    await act(async () => root.render(<AgentContribution workspacePath="/one" lang="en" />));
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('checkpoint');
+    expect(container.textContent).not.toContain('No checkpoint data');
+    expect(container.textContent).not.toContain('+0');
+    fail = false;
+    const retry = container.querySelector('button')!;
+    expect(retry.getAttribute('aria-label')).toContain('Agent Contribution');
+    await act(async () => retry.click());
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).toContain('+155');
+  });
+
+  it('includes readable files in a partial result and never ranks files with unknown counts', async () => {
+    const actual = invokeMock.getMockImplementation()!;
+    const unreadable = { path: 'unreadable.txt', status: 'M', additions: 0, deletions: 0, lineStatsUnavailable: true };
+    let rows = [{ path: 'known.txt', status: 'A', additions: 37, deletions: 0 }, unreadable];
+    invokeMock.mockImplementation(async (command: string, args?: unknown) =>
+      command === 'diff_snapshots' ? rows : actual(command, args));
+    await act(async () => root.render(<AgentContribution workspacePath="/one" lang="en" />));
+    expect(container.textContent).toContain('+37');
+    expect(container.textContent).toContain('known.txt');
+    expect(container.textContent).not.toContain('unreadable.txt');
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('Line totals exclude');
+    rows = [unreadable];
+    await act(async () => container.querySelector('button')!.click());
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('Line counts unavailable');
+    expect(container.textContent).not.toContain('+0');
+  });
+
+  it('ignores an old workspace response without requesting another diff after switching projects', async () => {
+    const actual = invokeMock.getMockImplementation()!;
+    let finish!: (records: unknown[]) => void;
+    const delayed = new Promise(resolve => { finish = resolve; });
+    invokeMock.mockImplementation(async (command: string, args: { workspacePath: string }) => {
+      if (command === 'load_checkpoint_records' && args.workspacePath === '/old') return delayed;
+      return actual(command, args);
+    });
+    await act(async () => root.render(<AgentContribution workspacePath="/old" lang="en" />));
+    await act(async () => root.render(<AgentContribution workspacePath="/new" lang="en" />));
+    expect(container.textContent).toContain('+155');
+    await act(async () => finish([{ id: 3, sessionId: 'old-note', sha: 'old-sha', createdAt: 1 }]));
+    expect(container.textContent).not.toContain('old-note');
+    expect(invokeMock).not.toHaveBeenCalledWith('snapshot_head_sha', { workspacePath: '/old' });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'diff_snapshots')).toHaveLength(1);
   });
 
   it('shows unavailable state when there are no checkpoints', async () => {

@@ -1,3 +1,17 @@
+import type { ProjectGraphSymbolInput } from './graphTypes';
+
+export function fileNodeId(path: string): string {
+  return `file:${path}`;
+}
+
+export function symbolNodeId(path: string, symbol: ProjectGraphSymbolInput, index: number): string {
+  return `symbol:${path}:${symbol.line}:${symbol.kind}:${symbol.containerName ?? ''}:${symbol.name}:${index}`;
+}
+
+export function qualifiedSymbolName(symbol: ProjectGraphSymbolInput): string {
+  return symbol.containerName ? `${symbol.containerName}.${symbol.name}` : symbol.name;
+}
+
 /**
  * ProjectGraph 节点 ID：
  * - 文件：`file:${path}`

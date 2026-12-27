@@ -1,9 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
 import { useAppRuntimeStore, type AppInstance } from '../store/appRuntimeStore';
-import { useAgentStore } from '../store/agentStore';
-import { usePaprBridge } from '../papr/usePaprBridge';
-import { APP_IFRAME_SANDBOX, appOriginFor } from '../papr/appIframe';
+import { appMountKey, usePaprFrame } from '../papr/usePaprFrame';
+import type { PluginChrome } from '../papr/pluginUiStorage';
 import {
   applyOverlayResize,
   clampOverlayOrigin,
@@ -15,9 +13,7 @@ import {
   OVERLAY_CHROME_HEIGHT,
   readAppManifest,
   resolveOverlaySurface,
-  resolvePaprEntryFile,
   resolveShowPlacement,
-  shouldPersistPluginPosition,
   type OverlayLayout,
   type OverlayResizeDir,
 } from '../papr/pluginSurface';
@@ -54,25 +50,20 @@ function useViewportSize(): { width: number; height: number } {
   return size;
 }
 
-function resolveCardLayout(
+function initialLayout(
   app: AppInstance,
-  stored: OverlayLayout | undefined,
   viewport: { width: number; height: number },
   index: number,
+  chrome: PluginChrome | undefined,
 ): OverlayLayout {
-  const manifest = readAppManifest(app);
-  const surface = resolveOverlaySurface(manifest);
+  const surface = resolveOverlaySurface(readAppManifest(app));
   const size = {
-    width: stored?.width ?? surface.width,
-    height: stored?.height ?? surface.height,
+    width: chrome?.width ?? surface.width,
+    height: chrome?.height ?? surface.height,
   };
-  if (stored && shouldPersistPluginPosition(manifest)) {
-    return clampOverlayRect({ ...stored, ...size }, viewport);
-  }
-  return clampOverlayRect(
-    { ...defaultOverlayOrigin(surface.position, size, viewport, index), ...size, sizeSource: stored?.sizeSource ?? 'manifest' },
-    viewport,
-  );
+  // A plugin may save its size without coordinates. Keep its preferred size
+  // even on a narrow startup and clamp only the rect we actually render.
+  return { ...defaultOverlayOrigin(surface.position, size, viewport, index), ...size, sizeSource: chrome?.sizeSource ?? 'manifest' };
 }
 
 export function PluginOverlayHost({ lang }: PluginOverlayHostProps) {
@@ -98,7 +89,7 @@ export function PluginOverlayHost({ lang }: PluginOverlayHostProps) {
       if (overlayLayouts[app.appId]) return;
       const placement = resolveShowPlacement(readAppManifest(app), pluginChrome[app.appId]);
       if (placement === 'right') return;
-      setOverlayLayout(app.appId, resolveCardLayout(app, undefined, viewport, index));
+      setOverlayLayout(app.appId, initialLayout(app, viewport, index, pluginChrome[app.appId]));
     });
   }, [pinned, overlayLayouts, pluginChrome, setOverlayLayout, viewport]);
 
@@ -120,10 +111,10 @@ export function PluginOverlayHost({ lang }: PluginOverlayHostProps) {
               height: dockRect.height,
               sizeSource: overlayLayouts[app.appId]?.sizeSource,
             }
-          : resolveCardLayout(app, overlayLayouts[app.appId], viewport, index);
+          : clampOverlayRect(overlayLayouts[app.appId] ?? initialLayout(app, viewport, index, pluginChrome[app.appId]), viewport);
         return (
           <PluginOverlayCard
-            key={app.appId}
+            key={appMountKey(app)}
             app={app}
             lang={lang}
             layout={layout}
@@ -148,7 +139,6 @@ interface PluginOverlayCardProps {
 
 function PluginOverlayCard({ app, lang, layout, zIndex, hidden, docked }: PluginOverlayCardProps) {
   const t = getTranslation(lang);
-  const workspacePath = useAgentStore((state) => state.workspacePath);
   const unpinPlugin = useAppRuntimeStore((state) => state.unpinPlugin);
   const pinPlugin = useAppRuntimeStore((state) => state.pinPlugin);
   const dockPlugin = useAppRuntimeStore((state) => state.dockPlugin);
@@ -156,104 +146,22 @@ function PluginOverlayCard({ app, lang, layout, zIndex, hidden, docked }: Plugin
   const reloadApp = useAppRuntimeStore((state) => state.reloadApp);
   const setOverlayLayout = useAppRuntimeStore((state) => state.setOverlayLayout);
   const persistPluginUi = useAppRuntimeStore((state) => state.persistPluginUi);
-  const iframeRef = useRef<HTMLIFrameElement>(null);
-  const [error, setError] = useState('');
+  const { manifest, documentKey, issue, frame, postWindowBounds } = usePaprFrame(app);
   const [dragging, setDragging] = useState(false);
   const [resizing, setResizing] = useState<OverlayResizeDir | null>(null);
   const dragOffset = useRef({ x: 0, y: 0 });
   const resizeStart = useRef<{ x: number; y: number; layout: OverlayLayout } | null>(null);
-  const loadedRef = useRef(false);
-  const readyRef = useRef(false);
-  const loadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const sdkCheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const manifest = useMemo(() => readAppManifest(app), [app]);
   const resizable = isOverlayResizable(manifest);
-  const entryFile = resolvePaprEntryFile(manifest);
-  const iframeSrc = `${appOriginFor(app.appId)}/${entryFile}`;
   const interacting = !docked && (dragging || !!resizing);
-
-  const clearTimers = useCallback(() => {
-    if (loadTimerRef.current) {
-      clearTimeout(loadTimerRef.current);
-      loadTimerRef.current = null;
-    }
-    if (sdkCheckTimerRef.current) {
-      clearTimeout(sdkCheckTimerRef.current);
-      sdkCheckTimerRef.current = null;
-    }
-  }, []);
-
-  const { postThemeNow, postWindowBounds, cancelAllRuns } = usePaprBridge({
-    iframeRef,
-    appId: app.appId,
-    manifest,
-    onAppReady: () => {
-      readyRef.current = true;
-      loadedRef.current = true;
-      clearTimers();
-      setError('');
-    },
-  });
-
-  // C-1：热重载换 iframe 文档（key 含 updatedAt）时宿主卡片不卸载，
-  // 订阅 cleanup 不触发 → 在纪元切换时显式取消旧文档的 agent run。
-  useEffect(
-    () => () => {
-      cancelAllRuns();
-    },
-    [app.appId, app.updatedAt, cancelAllRuns],
-  );
+  const { x, y, width, height } = layout;
 
   useEffect(() => {
-    loadedRef.current = false;
-    readyRef.current = false;
-    setError('');
-    clearTimers();
-    loadTimerRef.current = setTimeout(() => {
-      if (!loadedRef.current) setError(t.appModalLoadFailed);
-    }, 10_000);
-    return () => clearTimers();
-  }, [app.appId, app.updatedAt, clearTimers, t.appModalLoadFailed]);
-
-  useEffect(() => {
-    if (!workspacePath) return;
-    let cancelled = false;
-    let last = 0;
-    const tick = async () => {
-      try {
-        const mtime = await invoke<number>('app_frontend_mtime', {
-          workspacePath,
-          appId: app.appId,
-        });
-        if (cancelled) return;
-        const next = Number(mtime) || 0;
-        if (last > 0 && next > last) reloadApp(app.appId);
-        last = next;
-      } catch {
-        // 轮询失败不打断使用
-      }
-    };
-    void tick();
-    const id = window.setInterval(() => {
-      void tick();
-    }, 1500);
-    return () => {
-      cancelled = true;
-      window.clearInterval(id);
-    };
-  }, [app.appId, workspacePath, reloadApp]);
-
-  useEffect(() => {
-    if (interacting) return;
-    postWindowBounds(overlayToWindowBounds(layout));
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- D-4 ratchet：接入插件时的存量欠账，勿新增
-  }, [layout.x, layout.y, layout.width, layout.height, interacting, postWindowBounds]);
-
+    if (!interacting) postWindowBounds(overlayToWindowBounds({ x, y, width, height }));
+  }, [x, y, width, height, interacting, postWindowBounds]);
   const onPointerDown = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
       if ((event.target as HTMLElement).closest('button')) return;
-      if (docked) return;
+      if (docked || event.button !== 0) return;
       pinPlugin(app.appId);
       setDragging(true);
       dragOffset.current = { x: event.clientX - layout.x, y: event.clientY - layout.y };
@@ -270,7 +178,8 @@ function PluginOverlayCard({ app, lang, layout, zIndex, hidden, docked }: Plugin
         layout,
         { width: window.innerWidth, height: window.innerHeight },
       );
-      setOverlayLayout(app.appId, { ...layout, ...origin });
+      const preferred = useAppRuntimeStore.getState().overlayLayouts[app.appId] ?? layout;
+      setOverlayLayout(app.appId, { ...preferred, ...origin });
     },
     [app.appId, dragging, layout, setOverlayLayout],
   );
@@ -282,6 +191,7 @@ function PluginOverlayCard({ app, lang, layout, zIndex, hidden, docked }: Plugin
 
   const onResizePointerDown = useCallback(
     (dir: OverlayResizeDir, event: React.PointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0) return;
       event.stopPropagation();
       pinPlugin(app.appId);
       setResizing(dir);
@@ -325,7 +235,7 @@ function PluginOverlayCard({ app, lang, layout, zIndex, hidden, docked }: Plugin
     >
       <div className="flex h-full flex-col overflow-hidden rounded-lg">
         <div
-          className={`flex h-7 shrink-0 items-center gap-1.5 border-b border-line px-2 ${
+          className={`flex h-7 shrink-0 touch-none select-none items-center gap-1.5 border-b border-line px-2 ${
             docked ? '' : dragging ? 'cursor-grabbing' : 'cursor-grab'
           }`}
           style={{ height: OVERLAY_CHROME_HEIGHT }}
@@ -338,7 +248,7 @@ function PluginOverlayCard({ app, lang, layout, zIndex, hidden, docked }: Plugin
           <span className="flex-shrink-0 text-[11px] leading-none">
             {app.icon && app.icon.trim().length > 0 ? app.icon.trim().slice(0, 2) : '📌'}
           </span>
-          <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-fg">{app.title}</span>
+          <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-fg" title={app.title}>{app.title}</span>
           {docked ? (
             <button
               type="button"
@@ -360,55 +270,43 @@ function PluginOverlayCard({ app, lang, layout, zIndex, hidden, docked }: Plugin
           )}
           <button
             type="button"
-            className="rounded px-1 py-0.5 text-[10px] text-fg-muted hover:bg-raised hover:text-fg"
+            className="min-h-6 min-w-6 rounded px-1 py-0.5 text-xs text-fg-muted hover:bg-raised hover:text-fg"
             title={t.appModalReload}
-            onClick={() => {
-              setError('');
-              reloadApp(app.appId);
-            }}
+            aria-label={t.appModalReload}
+            onClick={() => reloadApp(app.appId)}
           >
             ⟳
           </button>
           <button
             type="button"
-            className="rounded px-1 py-0.5 text-[10px] text-fg-muted hover:bg-raised hover:text-fg"
+            className="min-h-6 min-w-6 rounded px-1 py-0.5 text-xs text-fg-muted hover:bg-raised hover:text-fg"
             title={t.appPluginClose}
+            aria-label={t.appPluginClose}
             onClick={() => unpinPlugin(app.appId)}
           >
             ×
           </button>
         </div>
-        {error && (
-          <div className="shrink-0 border-b border-danger-bg bg-danger-bg px-2 py-1 text-[10px] text-danger">
-            {error}
+        {issue && (
+          <div role="alert" className="max-h-[45%] shrink-0 overflow-y-auto border-b border-danger-bg bg-danger-bg px-2 py-1 text-[10px] text-danger">
+            {t[issue]}
           </div>
         )}
         <iframe
-          ref={iframeRef}
-          key={`${app.appId}-${app.updatedAt}`}
-          src={iframeSrc}
-          title={app.title}
-          sandbox={APP_IFRAME_SANDBOX}
-          className={`min-h-0 flex-1 border-0 bg-white ${interacting ? 'pointer-events-none' : ''}`}
+          key={documentKey}
+          {...frame}
+          className={`min-h-0 min-w-0 flex-1 border-0 bg-white ${interacting ? 'pointer-events-none' : ''}`}
           onLoad={() => {
-            loadedRef.current = true;
-            clearTimers();
-            postThemeNow();
+            frame.onLoad();
             postWindowBounds(overlayToWindowBounds(layout));
-            if (!readyRef.current) {
-              sdkCheckTimerRef.current = setTimeout(() => {
-                if (!readyRef.current) setError(t.appModalSdkLoadFailed);
-              }, 2_500);
-            }
           }}
-          onError={() => setError(t.appModalLoadFailed)}
         />
       </div>
       {resizable && !hidden && !docked && RESIZE_HANDLES.map((handle) => (
         <div
           key={handle.dir}
           data-plugin-resize={handle.dir}
-          className={`absolute z-10 ${handle.className}`}
+          className={`absolute z-10 touch-none ${handle.className}`}
           title={t.appPluginResize}
           onPointerDown={(event) => onResizePointerDown(handle.dir, event)}
           onPointerMove={onResizePointerMove}

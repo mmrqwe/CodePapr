@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { Lang, UIToolInvocation } from '../../store/internals/types';
 import { chatImageAssetSrc } from '../../utils/chatImageStore';
@@ -26,10 +26,22 @@ function readMediaResult(tool: UIToolInvocation): MediaResult | null {
 }
 
 function SpeechResult({ workspacePath, path, copy }: { workspacePath: string; path: string; copy: typeof labels.en }) {
+  const player = useRef<HTMLAudioElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
   const [src, setSrc] = useState('');
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
+  useLayoutEffect(() => {
+    const audio = player.current;
+    if (!loading && restoreFocus.current) {
+      restoreFocus.current = false;
+      if (document.activeElement === document.body) (audio ?? button.current)?.focus({ preventScroll: true });
+    }
+    return () => { if (audio && !audio.paused) audio.pause(); };
+  }, [src, loading]);
   async function loadAudio() {
+    restoreFocus.current = document.activeElement === button.current;
     setLoading(true);
     setFailed(false);
     try {
@@ -45,8 +57,13 @@ function SpeechResult({ workspacePath, path, copy }: { workspacePath: string; pa
   return (
     <div className="mb-2 text-sm">
       <p className="mb-1 text-xs text-fg-muted">{copy.speech}</p>
-      {src ? <audio className="max-w-full" controls aria-label={copy.speech} src={src} /> : (
-        <button type="button" disabled={loading} onClick={() => void loadAudio()} className="rounded border border-line px-2 py-1">
+      {src ? <audio ref={player} className="max-w-full" controls tabIndex={0} preload="none" aria-label={copy.speech} src={src}
+        onError={() => {
+          restoreFocus.current = document.activeElement === player.current;
+          setSrc('');
+          setFailed(true);
+        }} /> : (
+        <button ref={button} type="button" disabled={loading} onClick={() => void loadAudio()} className="rounded border border-line px-2 py-1">
           {copy.load}
         </button>
       )}
@@ -71,7 +88,8 @@ export function AgentMediaResults({ tools, workspacePath, lang, onPreviewImage }
         <p className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap select-text">{result.text}</p>
       </details>
     );
-    if (result.kind === 'speech') return <SpeechResult key={`${workspacePath}:${tool.id}`} workspacePath={workspacePath} path={result.path} copy={copy} />;
+    if (result.kind === 'speech') return <SpeechResult key={JSON.stringify([workspacePath, tool.id, result.path])}
+      workspacePath={workspacePath} path={result.path} copy={copy} />;
     const src = chatImageAssetSrc(workspacePath, result.path);
     if (!src) return null;
     return (

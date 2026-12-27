@@ -55,7 +55,11 @@ This application includes code from the following open source projects.
 |---------|---------|---------|
 | React | 18.x | MIT |
 | react-dom | 18.x | MIT |
-| Monaco Editor | — | MIT |
+| Monaco Editor | 0.52.x | MIT |
+| d3-force, d3-dispatch, d3-quadtree, d3-timer | 3.x | ISC |
+| KaTeX | 0.18.x | MIT |
+| rehype-katex | 7.x | MIT |
+| remark-math | 6.x | MIT |
 | Zustand | 5.x | MIT |
 | Vite | 8.x | MIT |
 | @vitejs/plugin-react | 6.x | MIT |
@@ -135,7 +139,23 @@ This application includes code from the following open source projects.
 
 | Runtime | Version | License |
 |---------|---------|---------|
-| Node.js | v20.12.2 | MIT |
+| Node.js | v22.24.0 | MIT |
+
+## d3-force, d3-dispatch, d3-quadtree, d3-timer
+
+Copyright 2010-2021 Mike Bostock
+
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
 
 ---
 

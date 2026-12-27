@@ -1,5 +1,6 @@
 import type { WorkspaceEntry } from './types';
-import { pathsEquivalent } from '../../utils/pathComparison';
+import { detectPlatform } from '../../utils/pathComparison';
+import { workspacePathKey } from '../../utils/workspaceIdentity';
 
 export function upsertRecentWorkspace(
   recent: WorkspaceEntry[],
@@ -9,19 +10,18 @@ export function upsertRecentWorkspace(
   if (!normalizedPath) {
     return recent;
   }
-  const name = normalizedPath.split(/[\\/]/).filter(Boolean).pop() ?? normalizedPath;
-  // 平台感知大小写去重：macOS/Windows 上同目录的不同大小写写法是同一目录，
-  // 不应产生两条 recent 记录。
-  const existingIndex = recent.findIndex((entry) => pathsEquivalent(entry.path, normalizedPath));
-  const now = Date.now();
-  if (existingIndex >= 0) {
-    const entry = recent[existingIndex];
-    const updated = { ...entry, name: name || entry.name, lastOpenedAt: now, path: normalizedPath };
-    const rest = recent.filter((_, i) => i !== existingIndex);
-    return [updated, ...rest];
-  }
-  const newEntry: WorkspaceEntry = { path: normalizedPath, name, lastOpenedAt: now, pinned: false };
-  return [newEntry, ...recent].slice(0, 10);
+  const separators = normalizedPath.startsWith('/') && detectPlatform() !== 'win32' ? '/' : /[\\/]/;
+  const name = normalizedPath.split(separators).filter(Boolean).pop() ?? normalizedPath;
+  // The native list also resolves ambiguous case differences. Offline,
+  // only consolidate spellings known to identify the same directory.
+  const key = workspacePathKey(normalizedPath);
+  const matches = (entry: WorkspaceEntry) => workspacePathKey(entry.path) === key;
+  const existing = recent.filter(matches);
+  const updated: WorkspaceEntry = {
+    ...existing[0], path: normalizedPath, name, lastOpenedAt: Date.now(),
+    pinned: existing.some(entry => entry.pinned),
+  };
+  return [updated, ...recent.filter(entry => !matches(entry))].slice(0, 10);
 }
 
 export function sortRecentWorkspaces(recent: WorkspaceEntry[]): WorkspaceEntry[] {

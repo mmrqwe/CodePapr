@@ -1,5 +1,8 @@
 export type AppInstallScope = 'global' | 'workspace';
 
+export const APP_LOCK_WARNING = 'app-lock-write-failed';
+export const APP_REFRESH_WARNING = 'app-refresh-failed';
+
 export interface PaprAppListing {
   id: string;
   name: string;

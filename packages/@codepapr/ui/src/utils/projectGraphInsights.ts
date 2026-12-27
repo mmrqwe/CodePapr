@@ -23,7 +23,7 @@ export interface ProjectGraphInsights {
   hubs: HubFile[];
   orphans: ProjectGraphNode[];
   testGaps: ProjectGraphNode[];
-  entryPoints: WorkspaceEntrypointsResult;
+  entryPoints: Omit<WorkspaceEntrypointsResult, 'entries'> & { entries: ProjectGraphNode[] };
 }
 
 const HUB_LIMIT = 10;
@@ -44,28 +44,26 @@ export function computeProjectGraphInsights(
 ): ProjectGraphInsights {
   const deadCode = detectDeadCode(graph);
   const circularDeps = detectCircularDependencies(graph);
-  const entryPoints = findWorkspaceEntrypoints(graph, 20);
+  const ranked = findWorkspaceEntrypoints(graph, 20);
+  const byId = new Map(graph.nodes.filter(node => node.entryPoint).map(node => [node.id, node]));
+  // Keep core's ranking, but preserve symbol locations for editor navigation.
+  const entryPoints = { ...ranked, entries: ranked.entries.map(entry => byId.get(entry.nodeId)!) };
 
   const fileNodes = graph.nodes.filter((node) => node.kind === 'file');
   const inDegree = new Map<string, number>();
-  const outDegree = new Map<string, number>();
-  const totalDegree = new Map<string, number>();
-  for (const node of fileNodes) {
-    inDegree.set(node.id, 0);
-    outDegree.set(node.id, 0);
-    totalDegree.set(node.id, 0);
-  }
+  const dependencies = new Map<string, Set<string>>();
 
-  // 符号级边归并到所属文件，得到文件级度数。
+  // 同一来源文件的模块导入、具名导入和调用只构成一次文件依赖。
   for (const edge of graph.edges) {
     if (!DEGREE_EDGE_KINDS.has(edge.kind)) continue;
     const from = fileIdFromGraphNodeId(edge.from);
     const to = fileIdFromGraphNodeId(edge.to);
     if (!from || !to || from === to) continue;
-    outDegree.set(from, (outDegree.get(from) ?? 0) + 1);
+    let targets = dependencies.get(from);
+    if (!targets) dependencies.set(from, targets = new Set());
+    if (targets.has(to)) continue;
+    targets.add(to);
     inDegree.set(to, (inDegree.get(to) ?? 0) + 1);
-    totalDegree.set(from, (totalDegree.get(from) ?? 0) + 1);
-    totalDegree.set(to, (totalDegree.get(to) ?? 0) + 1);
   }
 
   const hubs = fileNodes
@@ -73,7 +71,7 @@ export function computeProjectGraphInsights(
       nodeId: node.id,
       path: node.path,
       inDegree: inDegree.get(node.id) ?? 0,
-      outDegree: outDegree.get(node.id) ?? 0,
+      outDegree: dependencies.get(node.id)?.size ?? 0,
     }))
     .filter((hub) => hub.inDegree > 0)
     .sort((a, b) => b.inDegree - a.inDegree || a.path.localeCompare(b.path))
@@ -85,7 +83,7 @@ export function computeProjectGraphInsights(
       (node) =>
         !node.entryPoint &&
         (node.fileType === 'source' || node.fileType === undefined) &&
-        (totalDegree.get(node.id) ?? 0) === 0,
+        !inDegree.has(node.id) && !dependencies.has(node.id),
     )
     .sort((a, b) => a.path.localeCompare(b.path))
     .slice(0, ORPHAN_LIMIT);

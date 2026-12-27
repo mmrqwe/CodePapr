@@ -18,6 +18,14 @@ pub struct ListFilesResult {
     pub(crate) root: String,
     pub(crate) entries: Vec<FileEntry>,
     pub(crate) truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) page: Option<DirectoryRange>,
+}
+
+#[derive(Serialize, Clone)]
+pub(crate) struct DirectoryRange {
+    pub start: usize,
+    pub total: usize,
 }
 
 #[derive(Serialize, Clone)]

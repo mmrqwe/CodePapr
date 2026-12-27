@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import {
   clearLanguageIntelligencePaths,
+  clearLanguageIntelligenceWorkspace,
   scheduleLanguageIntelligenceRefresh,
 } from '../../utils/languageIntelligence';
 import {
@@ -253,7 +254,10 @@ export function handleWorkspaceMutation(params: {
 
   const workspacePath = params.get().workspacePath.trim();
   const changedPaths = params.paths ?? [];
-  if (workspacePath && changedPaths.length > 0) {
+  if (workspacePath && changedPaths.length === 0) {
+    // 整包回退、撤销和外部文件变更都可能没有逐文件清单。
+    clearLanguageIntelligenceWorkspace(workspacePath);
+  } else if (workspacePath) {
     clearLanguageIntelligencePaths(workspacePath, changedPaths);
     scheduleLanguageIntelligenceRefresh({
       invoke,
@@ -261,7 +265,7 @@ export function handleWorkspaceMutation(params: {
       paths: changedPaths,
       delayMs: 80,
       maxFiles: changedPaths.length,
-      force: true,
+      disabledFamilies: params.get().settings.lspDisabledFamilies,
     });
   }
 

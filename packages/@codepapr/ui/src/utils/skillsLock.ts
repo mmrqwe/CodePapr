@@ -6,8 +6,10 @@
  */
 
 import { sha256 } from '@codepapr/common';
+import { readProjectFile } from './projectConfigFiles';
 
 export const SKILLS_LOCK_PATH = '.CodePapr/skills-lock.json';
+const MAX_LOCK_BYTES = 1_000_000;
 
 export interface SkillLockFileEntry {
   listingId: string;
@@ -33,6 +35,8 @@ export interface SkillListingRef {
 export interface SkillCatalogRef {
   id?: string;
   name?: string;
+  sourcePath?: string;
+  rootPath?: string;
 }
 
 export interface SkillLockInvoke {
@@ -45,6 +49,25 @@ export function emptySkillsLock(): SkillsLockFile {
 
 export function skillMarkdownPath(skillId: string): string {
   return `.CodePapr/skills/${skillId}/SKILL.md`;
+}
+
+export function isSkillPathSegment(part: string): boolean {
+  return !!part && part.trim() === part && !part.endsWith('.') && !/[\\/:*?"<>|#]/.test(part) &&
+    ![...part].some(char => char.charCodeAt(0) < 32);
+}
+
+export function isSkillId(id: string): boolean {
+  return id.split('/').every(isSkillPathSegment);
+}
+
+export function isSkillSource(id: string, path: string): boolean {
+  const root = `.CodePapr/skills/${id}`;
+  return isSkillId(id) && path.startsWith(root) && /^(?:\.md|\/skill\.md)$/i.test(path.slice(root.length));
+}
+
+export function isSkillFile(id: string, path: string): boolean {
+  return isSkillId(id) && (isSkillSource(id, path) ||
+    (path.startsWith(`.CodePapr/skills/${id}/`) && path.split('/').every(isSkillPathSegment)));
 }
 
 export function hashSkillContent(content: string): string {
@@ -122,24 +145,30 @@ function parseLockEntry(key: string, value: unknown): SkillLockFileEntry | null 
   };
 }
 
-export function parseSkillsLock(raw: string | null | undefined): SkillsLockFile {
-  if (!raw?.trim()) {
-    return emptySkillsLock();
-  }
+export function parseSkillsLock(raw: string | null | undefined, strict = false): SkillsLockFile {
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed) || !isRecord(parsed.skills)) {
-      return emptySkillsLock();
+    const parsed: unknown = JSON.parse(raw ?? '');
+    if (!isRecord(parsed) || !isRecord(parsed.skills) || (parsed.version != null && parsed.version !== 1)) {
+      throw new Error(SKILLS_LOCK_PATH);
     }
-    const skills: Record<string, SkillLockFileEntry> = {};
+    const skills: Record<string, SkillLockFileEntry> = Object.create(null);
     for (const [key, value] of Object.entries(parsed.skills)) {
       const entry = parseLockEntry(key, value);
-      if (entry) {
-        skills[entry.listingId] = entry;
+      if (!entry || !isRecord(value) || Object.hasOwn(skills, entry.listingId) ||
+          !entry.skillIds.every(isSkillId) ||
+          (value.skillIds != null && (!Array.isArray(value.skillIds) ||
+            value.skillIds.some(id => typeof id !== 'string' || !isSkillId(id)))) ||
+          (value.files != null && (!isRecord(value.files) ||
+            Object.keys(value.files).some(path => !Object.hasOwn(entry.files, path)))) ||
+          Object.keys(entry.files).some(path => !entry.skillIds.some(id => isSkillFile(id, path)))) {
+        if (strict) throw new Error(SKILLS_LOCK_PATH);
+        continue;
       }
+      skills[entry.listingId] = entry;
     }
     return { version: 1, skills };
   } catch {
+    if (strict) throw new Error(`Invalid ${SKILLS_LOCK_PATH}`);
     return emptySkillsLock();
   }
 }
@@ -153,11 +182,22 @@ export function serializeSkillsLock(lock: SkillsLockFile): string {
  * frontmatter `name` 用户可随时改、也可能恰好撞上市场卡片名，
  * 参与匹配会误报已安装、卸载时误删用户手建的同名 skill。
  */
-export function collectDefinitionIds(skills: readonly SkillCatalogRef[]): Set<string> {
+export function collectDefinitionIds(skills: readonly SkillCatalogRef[], lock?: SkillsLockFile): Set<string> {
   const ids = new Set<string>();
+  const sources = new Map<string, string>();
+  for (const entry of Object.values(lock?.skills ?? {})) {
+    const paths = Object.keys(entry.files);
+    for (const id of entry.skillIds) {
+      const source = paths.find(path => isSkillSource(id, path));
+      if (source) sources.set(id, source);
+    }
+  }
   for (const skill of skills) {
     const id = skill.id?.trim();
-    if (id) ids.add(id);
+    if (id && isSkillId(id) &&
+        (!skill.sourcePath || (isSkillSource(id, skill.sourcePath) &&
+          (!sources.has(id) || skill.sourcePath === sources.get(id)))) &&
+        (!skill.rootPath || skill.rootPath === `.CodePapr/skills/${id}`)) ids.add(id);
   }
   return ids;
 }
@@ -166,7 +206,9 @@ export function findLockEntry(
   lock: SkillsLockFile,
   listing: SkillListingRef
 ): SkillLockFileEntry | undefined {
-  return lock.skills[listing.id] ?? lock.skills[listing.name];
+  if (Object.hasOwn(lock.skills, listing.id)) return lock.skills[listing.id];
+  if (Object.hasOwn(lock.skills, listing.name)) return lock.skills[listing.name];
+  return undefined;
 }
 
 /**
@@ -182,7 +224,7 @@ export function isSkillListingInstalled(
   if (entry) {
     return entry.skillIds.some((id) => definitionIds.has(id));
   }
-  return definitionIds.has(listing.id) || definitionIds.has(listing.name);
+  return collectUninstallSkillIds(listing, lock, definitionIds).length > 0;
 }
 
 export function collectOverwriteCandidates(
@@ -223,6 +265,7 @@ export function buildLockEntry(params: {
   listingName: string;
   sourceRepo: string;
   skillFiles: Array<{ skillId: string; relativePath: string; content: string }>;
+  extraFiles?: Array<{ relativePath: string; content: string }>;
   installedAt?: number;
 }): SkillLockFileEntry {
   const files: Record<string, string> = {};
@@ -232,6 +275,9 @@ export function buildLockEntry(params: {
     if (!skillIds.includes(file.skillId)) {
       skillIds.push(file.skillId);
     }
+  }
+  for (const file of params.extraFiles ?? []) {
+    files[file.relativePath] = hashSkillContent(file.content);
   }
   return {
     listingId: params.listingId,
@@ -246,44 +292,34 @@ export function buildLockEntry(params: {
 }
 
 export function upsertLockEntry(lock: SkillsLockFile, entry: SkillLockFileEntry): SkillsLockFile {
-  const skills = { ...lock.skills };
-  if (entry.listingName !== entry.listingId) {
-    delete skills[entry.listingName];
-  }
-  skills[entry.listingId] = entry;
+  const skills = { ...lock.skills, [entry.listingId]: entry };
   return { version: 1, skills };
 }
 
-export function pruneSkillFromLock(lock: SkillsLockFile, skillId: string): SkillsLockFile {
-  const normalized = skillId.trim();
-  if (!normalized) {
-    return lock;
-  }
-  const skills: Record<string, SkillLockFileEntry> = {};
-  const markdownPath = skillMarkdownPath(normalized);
-  const dirPrefix = `.CodePapr/skills/${normalized}/`;
-  const flatPath = `.CodePapr/skills/${normalized}.md`;
-  let changed = false;
+/** 子技能允许嵌套，文件归所属路径最长的技能管理。 */
+export function trackedSkillPaths(entry: SkillLockFileEntry, skillId: string): string[] {
+  const children = entry.skillIds.filter(id => id.startsWith(`${skillId}/`));
+  return Object.keys(entry.files).filter(path =>
+    isSkillFile(skillId, path) && !children.some(id => isSkillFile(id, path)));
+}
 
+export function pruneSkillFromLock(lock: SkillsLockFile, skillId: string): SkillsLockFile {
+  const id = skillId.trim();
+  if (!id) return lock;
+  const skills = { ...lock.skills };
+  let changed = false;
   for (const [key, entry] of Object.entries(lock.skills)) {
-    const skillIds = entry.skillIds.filter((id) => id !== normalized);
-    const files: Record<string, string> = {};
-    for (const [filePath, hash] of Object.entries(entry.files)) {
-      if (filePath === markdownPath || filePath === flatPath || filePath.startsWith(dirPrefix)) {
-        continue;
-      }
-      files[filePath] = hash;
-    }
-    if (skillIds.length !== entry.skillIds.length || Object.keys(files).length !== Object.keys(entry.files).length) {
-      changed = true;
-    }
-    if (skillIds.length === 0) {
-      changed = true;
+    if (!entry.skillIds.includes(id)) continue;
+    changed = true;
+    const skillIds = entry.skillIds.filter(other => other !== id);
+    if (!skillIds.length) {
+      delete skills[key];
       continue;
     }
+    const files = { ...entry.files };
+    for (const path of trackedSkillPaths(entry, id)) delete files[path];
     skills[key] = { ...entry, skillIds, files };
   }
-
   return changed ? { version: 1, skills } : lock;
 }
 
@@ -297,17 +333,10 @@ export function collectUninstallSkillIds(
   if (entry) {
     return [...new Set(entry.skillIds)];
   }
-  const ids: string[] = [];
-  if (definitionIds.has(listing.id)) {
-    ids.push(listing.id);
-  }
-  if (listing.name !== listing.id && definitionIds.has(listing.name)) {
-    ids.push(listing.name);
-  }
-  if (ids.length === 0) {
-    ids.push(listing.name);
-  }
-  return ids;
+  // 避免将另一张卡片的子技能识别为旧版单包。
+  const match = [listing.id, listing.name].find(id =>
+    definitionIds.has(id) && !Object.values(lock.skills).some(other => other.skillIds.includes(id)));
+  return match ? [match] : [];
 }
 
 /** 从锁中去掉整张市场卡片（含其全部子 Skill）。 */
@@ -316,67 +345,62 @@ export function removeListingFromLock(
   listing: SkillListingRef
 ): SkillsLockFile {
   const entry = findLockEntry(lock, listing);
-  if (!entry) {
-    let next = pruneSkillFromLock(lock, listing.name);
-    if (listing.id !== listing.name) {
-      next = pruneSkillFromLock(next, listing.id);
-    }
-    return next;
-  }
-  let next = lock;
-  for (const skillId of entry.skillIds) {
-    next = pruneSkillFromLock(next, skillId);
-  }
-  return next;
+  if (!entry) return lock;
+  const skills = { ...lock.skills };
+  delete skills[entry.listingId];
+  return { version: 1, skills };
+}
+
+/** 保留磁盘上的原文，重新序列化会丢掉旧版字段和不同的缩进。 */
+export interface SkillsLockSnapshot {
+  lock: SkillsLockFile;
+  original: string | null;
+}
+
+export async function loadSkillsLockSnapshot(
+  invoke: SkillLockInvoke,
+  workspacePath: string
+): Promise<SkillsLockSnapshot> {
+  const original = await readProjectFile(invoke, workspacePath, SKILLS_LOCK_PATH, MAX_LOCK_BYTES);
+  const lock = original === null ? emptySkillsLock() : parseSkillsLock(original, true);
+  return { lock, original };
 }
 
 export async function loadSkillsLock(
   invoke: SkillLockInvoke,
   workspacePath: string
 ): Promise<SkillsLockFile> {
-  try {
-    const result = await invoke<{ content: string }>('read_text_file', {
-      workspacePath,
-      relativePath: SKILLS_LOCK_PATH,
-      maxBytes: 1_000_000,
-    });
-    return parseSkillsLock(result.content);
-  } catch {
-    return emptySkillsLock();
-  }
+  return (await loadSkillsLockSnapshot(invoke, workspacePath)).lock;
 }
 
 export async function saveSkillsLock(
   invoke: SkillLockInvoke,
   workspacePath: string,
-  lock: SkillsLockFile
+  lock: SkillsLockFile,
+  original: string | null,
 ): Promise<void> {
+  const content = serializeSkillsLock(lock);
+  if (new TextEncoder().encode(content).byteLength > MAX_LOCK_BYTES) {
+    throw new Error(`${SKILLS_LOCK_PATH} exceeds ${MAX_LOCK_BYTES} bytes`);
+  }
   await invoke('write_text_file', {
     workspacePath,
     relativePath: SKILLS_LOCK_PATH,
-    content: serializeSkillsLock(lock),
+    content,
+    expectedOriginal: { content: original },
   });
 }
 
-export async function listExistingSkillPaths(
+/** 安装前保留将被覆盖的内容，写入失败时用于恢复。 */
+export async function readExistingSkillFiles(
   invoke: SkillLockInvoke,
   workspacePath: string,
   candidates: readonly string[]
-): Promise<string[]> {
-  const unique = [...new Set(candidates.filter(Boolean))];
-  const existing = await Promise.all(
-    unique.map(async (relativePath) => {
-      try {
-        await invoke('read_text_file', {
-          workspacePath,
-          relativePath,
-          maxBytes: 1,
-        });
-        return relativePath;
-      } catch {
-        return null;
-      }
-    })
-  );
-  return existing.filter((path): path is string => path !== null).sort();
+): Promise<Map<string, string>> {
+  const originals = new Map<string, string>();
+  for (const relativePath of new Set(candidates)) {
+    const content = await readProjectFile(invoke, workspacePath, relativePath, 20_000_000);
+    if (content !== null) originals.set(relativePath, content);
+  }
+  return originals;
 }

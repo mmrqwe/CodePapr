@@ -6,6 +6,7 @@
 //! 消息后调用 load_chat_images 回填预览。
 
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -53,6 +54,25 @@ fn chat_images_dir(workspace: &Path) -> PathBuf {
     workspace.join(PROJECT_STORAGE_DIR).join(CHAT_IMAGES_DIR)
 }
 
+fn prepare_chat_images_dir(workspace: &Path) -> Result<PathBuf, String> {
+    let mut dir = workspace.to_path_buf();
+    for name in [PROJECT_STORAGE_DIR, CHAT_IMAGES_DIR] {
+        dir.push(name);
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(format!("创建聊天图片目录失败: {err}")),
+        }
+        // Validate each parent before creating its child. Loading can only
+        // resolve references inside this project, including after a move.
+        dir = fs::canonicalize(&dir).map_err(|err| format!("无法访问聊天图片目录: {err}"))?;
+        if !dir.is_dir() || !path_is_same_or_child(&dir, workspace) {
+            return Err("聊天图片目录必须位于当前项目内".into());
+        }
+    }
+    Ok(dir)
+}
+
 /// 相对工作区的规范化引用形式（落库用），与 save/load 两侧保持一致。
 fn relative_image_path(file_name: &str) -> String {
     format!("{PROJECT_STORAGE_DIR}/{CHAT_IMAGES_DIR}/{file_name}")
@@ -88,6 +108,9 @@ pub struct LoadChatImagesResult {
     /// 成功读到的图片；缺失/非法/超限的路径不出现在结果中，
     /// 前端按剩余内容展示（图片位缺失，不影响其它消息）。
     pub(crate) images: Vec<ChatImageEntry>,
+    /// Number of input paths consumed, including missing or invalid files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) next_index: Option<usize>,
 }
 
 pub async fn save_chat_image(
@@ -95,8 +118,10 @@ pub async fn save_chat_image(
     media_type: String,
     data_base64: String,
 ) -> Result<SaveChatImageResult, String> {
-    run_blocking_workspace_task(move || save_chat_image_impl(workspace_path, media_type, data_base64))
-        .await
+    run_blocking_workspace_task(move || {
+        save_chat_image_impl(workspace_path, media_type, data_base64)
+    })
+    .await
 }
 
 pub(crate) fn save_chat_image_impl(
@@ -121,25 +146,26 @@ pub(crate) fn save_chat_image_impl(
     }
 
     let workspace = canonical_workspace(&workspace_path)?;
-    let dir = chat_images_dir(&workspace);
-    fs::create_dir_all(&dir).map_err(|err| format!("创建聊天图片目录失败: {err}"))?;
+    let dir = prepare_chat_images_dir(&workspace)?;
 
-    // O_EXCL create_new + O_NOFOLLOW（write_tmp_file_exclusive）：文件名不可
-    // 预测且拒绝符号链接，不会写穿到其它文件；冲突（AlreadyExists）时换名重试。
-    let mut last_err = String::new();
+    // 只在同名文件冲突时换名重试。
     for _ in 0..MAX_NAME_RETRIES {
         let name = unique_file_name(extension);
         let target = dir.join(&name);
-        match super::write::write_tmp_file_exclusive(&target, &bytes) {
+        match super::write::write_tmp_file_exclusive(&target, |file| {
+            file.write_all(&bytes)?;
+            file.sync_all()
+        }) {
             Ok(()) => {
                 return Ok(SaveChatImageResult {
                     path: relative_image_path(&name),
                 });
             }
-            Err(err) => last_err = err,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("保存图片失败: {err}")),
         }
     }
-    Err(format!("保存图片失败: {last_err}"))
+    Err("保存图片失败: 无法分配唯一的图片文件名".into())
 }
 
 pub async fn load_chat_images(
@@ -149,9 +175,36 @@ pub async fn load_chat_images(
     run_blocking_workspace_task(move || load_chat_images_impl(workspace_path, paths)).await
 }
 
+/// Bound the total decoded bytes before base64 and JSON serialization. Older
+/// callers omit the budget and still receive the entire requested batch.
+pub async fn load_chat_image_page(
+    workspace_path: String,
+    paths: Vec<String>,
+    max_bytes: Option<usize>,
+) -> Result<LoadChatImagesResult, String> {
+    let Some(budget) = max_bytes else {
+        return load_chat_images(workspace_path, paths).await;
+    };
+    if budget == 0 {
+        return Err("maxBytes must be positive".into());
+    }
+    run_blocking_workspace_task(move || {
+        read_image_page(workspace_path, paths, budget.min(MAX_CHAT_IMAGE_BYTES))
+    })
+    .await
+}
+
 pub(crate) fn load_chat_images_impl(
     workspace_path: String,
     paths: Vec<String>,
+) -> Result<LoadChatImagesResult, String> {
+    read_image_page(workspace_path, paths, usize::MAX)
+}
+
+fn read_image_page(
+    workspace_path: String,
+    paths: Vec<String>,
+    budget: usize,
 ) -> Result<LoadChatImagesResult, String> {
     if paths.len() > MAX_BATCH_PATHS {
         return Err(format!("单次读取路径过多（上限 {MAX_BATCH_PATHS}）"));
@@ -160,7 +213,10 @@ pub(crate) fn load_chat_images_impl(
     let base_dir = chat_images_dir(&workspace);
 
     let mut images = Vec::new();
-    for raw in paths {
+    let mut remaining = budget;
+    let mut next_index = None;
+    let single_limit = budget.min(MAX_CHAT_IMAGE_BYTES);
+    for (index, raw) in paths.into_iter().enumerate() {
         let name = raw.trim();
         // 只接受 chat-images 目录下的直接文件名：拒绝绝对路径、目录分隔符、
         // 穿越（..）。兼容存量的 ".CodePapr/chat-images/" 与裸 "chat-images/" 前缀。
@@ -188,10 +244,9 @@ pub(crate) fn load_chat_images_impl(
         let Ok(meta) = fs::symlink_metadata(&target) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.len() as usize > MAX_CHAT_IMAGE_BYTES {
+        // A file larger than an empty page cannot fit on retry. Skip it
+        // like a missing file so every continuation makes forward progress.
+        if !meta.is_file() || meta.len() == 0 || meta.len() > single_limit as u64 {
             continue;
         }
         let Ok(canonical) = fs::canonicalize(&target) else {
@@ -200,9 +255,25 @@ pub(crate) fn load_chat_images_impl(
         if !path_is_same_or_child(&canonical, &workspace) {
             continue;
         }
-        let Ok(data) = fs::read(&target) else {
+        if meta.len() > remaining as u64 {
+            next_index = Some(index);
+            break;
+        }
+        let Ok(file) = fs::File::open(canonical) else {
             continue;
         };
+        // Size can change after stat. Read at most one extra byte, never
+        // return a truncated image, and retry growth on a fresh page.
+        let mut data = Vec::with_capacity(meta.len() as usize + 1);
+        let mut reader = file.take(remaining.min(single_limit) as u64 + 1);
+        if reader.read_to_end(&mut data).is_err() || data.is_empty() || data.len() > single_limit {
+            continue;
+        }
+        if data.len() > remaining {
+            next_index = Some(index);
+            break;
+        }
+        remaining -= data.len();
 
         images.push(ChatImageEntry {
             path: relative_image_path(file_name),
@@ -211,7 +282,7 @@ pub(crate) fn load_chat_images_impl(
         });
     }
 
-    Ok(LoadChatImagesResult { images })
+    Ok(LoadChatImagesResult { images, next_index })
 }
 
 #[cfg(test)]
@@ -223,6 +294,38 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(payload)
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn image_save_never_publishes_an_unreadable_reference_outside_the_project() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir as symlink;
+
+        for redirected in [PROJECT_STORAGE_DIR, ".CodePapr/chat-images"] {
+            let fixture = TestWorkspace::new("chat-linked-folder");
+            let project = fixture.file_path("project");
+            let other = fixture.file_path("other");
+            fs::create_dir(&other).unwrap();
+            let link = project.join(redirected);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            if let Err(err) = symlink(&other, &link) {
+                #[cfg(windows)]
+                if err.raw_os_error() == Some(1314) {
+                    return;
+                }
+                panic!("could not prepare linked directory: {err}");
+            }
+            let result = save_chat_image_impl(
+                project.to_string_lossy().into_owned(),
+                "image/png".into(),
+                png_base64(b"synthetic"),
+            );
+            assert!(result.is_err(), "{redirected}: {result:?}");
+            assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+        }
+    }
+
     #[test]
     fn save_and_load_chat_image_roundtrip() {
         let workspace = TestWorkspace::new("chat-image-roundtrip");
@@ -232,9 +335,7 @@ mod tests {
         let saved = save_chat_image_impl(ws.clone(), "image/png".to_string(), data.clone())
             .expect("save should succeed");
         assert!(saved.path.starts_with(".CodePapr/chat-images/"));
-        assert!(workspace
-            .file_path(&saved.path)
-            .exists());
+        assert!(workspace.file_path(&saved.path).exists());
 
         let loaded = load_chat_images_impl(ws, vec![saved.path.clone()]).expect("load");
         assert_eq!(loaded.images.len(), 1);
@@ -248,12 +349,8 @@ mod tests {
         let workspace = TestWorkspace::new("chat-image-reject");
         let ws = workspace.workspace_arg();
 
-        let err = save_chat_image_impl(
-            ws.clone(),
-            "application/pdf".to_string(),
-            png_base64(b"x"),
-        )
-        .expect_err("unknown media type must fail");
+        let err = save_chat_image_impl(ws.clone(), "application/pdf".to_string(), png_base64(b"x"))
+            .expect_err("unknown media type must fail");
         assert!(err.contains("不支持的图片类型"), "got: {err}");
 
         let err = save_chat_image_impl(ws, "image/png".to_string(), String::new())
@@ -283,6 +380,40 @@ mod tests {
         .expect("load should succeed with skips");
         assert_eq!(loaded.images.len(), 1);
         assert_eq!(loaded.images[0].path, saved.path);
+    }
+
+    #[test]
+    fn image_pages_count_skips_and_never_slice_images_or_repeat_the_same_path() {
+        let fixture = TestWorkspace::new("image-pages");
+        let ws = fixture.workspace_arg();
+        let dir = fixture.file_path(".CodePapr/chat-images");
+        fs::create_dir_all(&dir).unwrap();
+        for (name, len) in [("large", 10), ("a", 4), ("b", 5), ("empty", 0), ("c", 2)] {
+            fs::write(dir.join(format!("{name}.png")), vec![1; len]).unwrap();
+        }
+        let paths: Vec<_> = ["large", "a", "b", "missing", "empty", "c"]
+            .map(|name| format!(".CodePapr/chat-images/{name}.png"))
+            .into();
+        let first = read_image_page(ws.clone(), paths.clone(), 9).unwrap();
+        assert_eq!(first.next_index, Some(5));
+        assert_eq!(first.images.len(), 2);
+        assert_eq!(first.images[0].data, png_base64(&[1; 4]));
+        assert_eq!(first.images[1].data, png_base64(&[1; 5]));
+        let rest = paths[5..].to_vec();
+        let next = read_image_page(ws.clone(), rest.clone(), 9).unwrap();
+        assert_eq!(next.images[0].path, paths[5]);
+        assert_eq!(next.next_index, None);
+        // The next item can grow after the first page was published.
+        fs::write(dir.join("c.png"), [1; 10]).unwrap();
+        let skipped = read_image_page(ws.clone(), rest, 9).unwrap();
+        assert!(skipped.images.is_empty());
+        assert_eq!(skipped.next_index, None);
+        let legacy = load_chat_images_impl(ws, paths).unwrap();
+        assert_eq!(legacy.images.len(), 4);
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("nextIndex")
+            .is_none());
     }
 
     #[test]

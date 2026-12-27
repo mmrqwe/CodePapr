@@ -37,6 +37,23 @@ describe('previewUrlMatchesPort', () => {
 });
 
 describe('findPreviewProcessForPort', () => {
+  it('does not associate ordinary jobs or a different app directory by port alone', () => {
+    const jobs = [
+      { pid: 1, appDir: null, previewUrl: 'http://localhost:3000/' },
+      { pid: 2, appDir: '/old/.CodePapr/apps/demo', previewUrl: 'http://localhost:3000/' },
+    ];
+    expect(findPreviewProcessForPort(jobs, 3000, '/new/.CodePapr/apps/demo')).toBeUndefined();
+    expect(findPreviewProcessForPort(jobs, 3000)).toBeUndefined();
+  });
+
+  it('recovers a dynamically assigned port by canonical app directory', () => {
+    const appDir = '/ws/.CodePapr/apps/demo';
+    const jobs = [
+      { pid: 1, appDir: null, previewUrl: 'http://localhost:3000/' },
+      { pid: 2, appDir, previewUrl: 'http://127.0.0.1:45001/' },
+    ];
+    expect(findPreviewProcessForPort(jobs, 3000, appDir)?.pid).toBe(2);
+  });
   it('matches a 127.0.0.1 registry entry against an app on localhost', () => {
     const match = findPreviewProcessForPort(
       [{ pid: 42, previewUrl: 'http://127.0.0.1:3456/' }],

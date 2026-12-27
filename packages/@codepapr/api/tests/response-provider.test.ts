@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { IChatRequest, IChatStreamEvent } from '@codepapr/types';
 import { ResponseProvider } from '../src/providers/ResponseProvider';
+import { CODEPAPR_OPENCODE_USER_AGENT } from '../src/providers/opencodeGateway';
 
 function createMockStream(chunks: string[]): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -1128,7 +1129,7 @@ describe('ResponseProvider: OpenCode Go gateway contract', () => {
     const init = fetchMock.mock.calls[0][1] as { headers: Record<string, string>; body: string };
     expect(init.headers['x-opencode-session']).toMatch(/\S/);
     expect(init.headers['x-opencode-client']).toBe('codepapr');
-    expect(init.headers['User-Agent']).toBe('codepapr/0.1.0');
+    expect(init.headers['User-Agent']).toBe(CODEPAPR_OPENCODE_USER_AGENT);
     const body = JSON.parse(init.body);
     expect(body.prompt_cache_key).toBe(true);
     expect(body.store).toBe(false);
@@ -1208,7 +1209,7 @@ describe('ResponseProvider: OpenCode Go gateway contract', () => {
     expect(init.headers['x-opencode-client']).toBe('codepapr');
     expect(init.headers['Authorization']).toBe('Bearer sk-test');
     expect(init.headers['Content-Type']).toBe('application/json');
-    expect(init.headers['User-Agent']).toBe('codepapr/0.1.0');
+    expect(init.headers['User-Agent']).toBe(CODEPAPR_OPENCODE_USER_AGENT);
     expect(init.headers['blank-value']).toBeUndefined();
     expect(Object.keys(init.headers).some((k) => k.trim() === '')).toBe(false);
   });

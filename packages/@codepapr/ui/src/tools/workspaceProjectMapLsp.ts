@@ -1,7 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
 import { lspLanguageFromPath } from '../utils/editorLanguage';
 import { describeLspSupport } from '../utils/lspSupport';
-import { workspaceFileUri } from '@codepapr/core';
+import { extractStructuralSymbols, workspaceFileUri } from '@codepapr/core';
+import { graphBatches } from './graphBatches';
+import { lspBatchDeadline } from './lspBatchDeadline';
+import { withLspPoolHandles } from './lspConnectionPool';
+export { globalLspPool, withLspPoolHandles, type LspConnectionHandle, type LspConnectionPool } from './lspConnectionPool';
 import type { WorkspaceMapSymbolSummary } from './workspaceToolUtils';
 
 interface ProjectMapFileContent {
@@ -34,129 +38,6 @@ interface LspDocumentSymbolLike {
   location?: LspLocation;
   children?: LspDocumentSymbolLike[];
 }
-
-// LSP 连接池接口
-export interface LspConnectionHandle {
-  languageId: string;
-  workspacePath: string;
-  acquiredAt: number;
-  lastUsedAt: number;
-  refCount: number;
-  activeDocuments: Set<string>;
-}
-
-export interface LspConnectionPool {
-  acquire(languageId: string, workspacePath: string): Promise<LspConnectionHandle>;
-  release(handle: LspConnectionHandle): void;
-  closeAll(): Promise<void>;
-  closeWorkspace?(workspacePath: string): Promise<void>;
-}
-
-// 全局 LSP 连接池实例
-class GlobalLspConnectionPool implements LspConnectionPool {
-  private connections: Map<string, LspConnectionHandle> = new Map();
-  private poolSize = 0;
-  private readonly maxPoolSize = 10;
-
-  async acquire(languageId: string, workspacePath: string): Promise<LspConnectionHandle> {
-    const key = `${languageId}:${workspacePath}`;
-    let handle = this.connections.get(key);
-    if (handle) {
-      handle.lastUsedAt = Date.now();
-      handle.refCount += 1;
-      return handle;
-    }
-
-    // 创建新连接
-    handle = {
-      languageId,
-      workspacePath,
-      acquiredAt: Date.now(),
-      lastUsedAt: Date.now(),
-      refCount: 1,
-      activeDocuments: new Set(),
-    };
-    this.connections.set(key, handle);
-    this.poolSize = this.connections.size;
-
-    await this.evictOverflow();
-    return handle;
-  }
-
-  release(handle: LspConnectionHandle): void {
-    handle.refCount = Math.max(0, handle.refCount - 1);
-    handle.lastUsedAt = Date.now();
-    void this.evictOverflow();
-  }
-
-  private findOldestIdleKey(): string | null {
-    let evictKey: string | null = null;
-    let oldestTime = Infinity;
-    for (const [k, v] of this.connections.entries()) {
-      if (v.refCount > 0) continue;
-      if (v.lastUsedAt < oldestTime) {
-        oldestTime = v.lastUsedAt;
-        evictKey = k;
-      }
-    }
-    return evictKey;
-  }
-
-  private async evictOverflow(): Promise<void> {
-    while (this.connections.size > this.maxPoolSize) {
-      const evictKey = this.findOldestIdleKey();
-      if (!evictKey) break;
-      const evicted = this.connections.get(evictKey);
-      this.connections.delete(evictKey);
-      this.poolSize = this.connections.size;
-      if (evicted) {
-        await this.shutdownConnection(evicted);
-      }
-    }
-  }
-
-  private async shutdownConnection(handle: LspConnectionHandle): Promise<void> {
-    for (const doc of handle.activeDocuments) {
-      try {
-        await invoke('lsp_close_document', {
-          workspacePath: handle.workspacePath,
-          languageId: handle.languageId,
-          relativePath: doc,
-        });
-      } catch {
-        // 忽略：文档可能已经关闭
-      }
-    }
-    try {
-      await invoke('lsp_stop_server', {
-        workspacePath: handle.workspacePath,
-        languageId: handle.languageId,
-      });
-    } catch {
-      // 忽略：进程可能已经退出
-    }
-  }
-
-  async closeWorkspace(workspacePath: string): Promise<void> {
-    for (const [key, handle] of [...this.connections.entries()]) {
-      if (handle.workspacePath !== workspacePath) continue;
-      this.connections.delete(key);
-      this.poolSize = this.connections.size;
-      await this.shutdownConnection(handle);
-    }
-  }
-
-  async closeAll(): Promise<void> {
-    for (const handle of this.connections.values()) {
-      await this.shutdownConnection(handle);
-    }
-    this.connections.clear();
-    this.poolSize = 0;
-  }
-}
-
-// 全局连接池实例
-export const globalLspPool = new GlobalLspConnectionPool();
 
 const LSP_SYMBOL_KIND_LABELS: Record<number, string> = {
   1: 'file',
@@ -196,6 +77,9 @@ const CONTAINER_SYMBOL_KINDS = new Set([
   'package',
   'struct',
   'object',
+  'function',
+  'method',
+  'constructor',
 ]);
 
 function collapseWhitespace(value: string): string {
@@ -217,9 +101,24 @@ function lspSymbolKindLabel(kind: number | undefined): string {
   return LSP_SYMBOL_KIND_LABELS[Math.trunc(kind)] ?? 'symbol';
 }
 
-function lspSymbolLine(symbol: LspDocumentSymbolLike): number {
-  const range = symbol.selectionRange ?? symbol.range ?? symbol.location?.range;
-  return Math.max((range?.start?.line ?? 0) + 1, 1);
+function symbolPosition(symbol: LspDocumentSymbolLike) {
+  const start = symbol.selectionRange?.start;
+  const line = [start?.line, symbol.range?.start?.line, symbol.location?.range?.start?.line]
+    .find((value): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) ?? 0;
+  const character = start?.character;
+  const end = symbol.range?.end;
+  const endLine = end?.line;
+  const endCharacter = end?.character;
+  const hasBody = typeof endLine === 'number' && Number.isSafeInteger(endLine)
+    && typeof endCharacter === 'number' && Number.isSafeInteger(endCharacter) && endCharacter >= 0
+    && (endLine > line || (endLine === line && typeof character === 'number'
+      && endCharacter > character + (symbol.name?.length ?? 0)));
+  return {
+    line: line + 1,
+    ...(hasBody ? { endLine: endLine + 1, endCharacter } : {}),
+    ...(start?.line === line && typeof character === 'number' && Number.isSafeInteger(character) && character >= 0
+      ? { character } : {}),
+  };
 }
 
 function buildLspSymbolSignature(
@@ -240,80 +139,77 @@ function buildLspSymbolSignature(
   return `${qualifiedName} ${normalizedDetail}`;
 }
 
-function appendDocumentSymbols(
-  result: unknown,
-  maxSymbols: number,
-  symbols: WorkspaceMapSymbolSummary[],
-  inheritedContainerName?: string
-): void {
-  if (!Array.isArray(result) || symbols.length >= maxSymbols) {
-    return;
-  }
-
-  for (const rawSymbol of result) {
-    if (symbols.length >= maxSymbols) {
-      break;
-    }
-
-    if (!rawSymbol || typeof rawSymbol !== 'object') {
-      continue;
-    }
-
-    const symbol = rawSymbol as LspDocumentSymbolLike;
-    const name = typeof symbol.name === 'string' ? collapseWhitespace(symbol.name) : '';
-    if (!name) {
-      continue;
-    }
-
-    const kind = lspSymbolKindLabel(symbol.kind);
-    const containerName =
-      typeof symbol.containerName === 'string' && symbol.containerName.trim().length > 0
-        ? collapseWhitespace(symbol.containerName)
-        : inheritedContainerName;
-
-    symbols.push({
-      name,
-      kind,
-      signature: buildLspSymbolSignature(name, containerName, symbol.detail),
-      line: lspSymbolLine(symbol),
-      containerName,
-      exported: !containerName,
-    });
-
-    if (symbols.length >= maxSymbols) {
-      break;
-    }
-
-    if (Array.isArray(symbol.children) && symbol.children.length > 0) {
-      const nextContainerName = CONTAINER_SYMBOL_KINDS.has(kind) ? name : containerName;
-      appendDocumentSymbols(symbol.children, maxSymbols, symbols, nextContainerName);
-    }
-  }
-}
-
 export function normalizeProjectMapDocumentSymbols(
   result: unknown,
   maxSymbols: number = 8
 ): WorkspaceMapSymbolSummary[] {
+  if (!Array.isArray(result)) return [];
   const symbols: WorkspaceMapSymbolSummary[] = [];
-  appendDocumentSymbols(result, Math.max(1, maxSymbols), symbols);
+  const limit = Math.max(1, maxSymbols);
+  const pending: Array<{ items: unknown[]; index: number; parent?: string }> = [{ items: result, index: 0 }];
+  while (pending.length && symbols.length < limit) {
+    const group = pending[pending.length - 1];
+    if (group.index === group.items.length) {
+      pending.pop();
+      continue;
+    }
+    const raw = group.items[group.index++];
+    if (!raw || typeof raw !== 'object') continue;
+    const symbol = raw as LspDocumentSymbolLike;
+    const name = typeof symbol.name === 'string' ? collapseWhitespace(symbol.name) : '';
+    const containerName = (typeof symbol.containerName === 'string' && collapseWhitespace(symbol.containerName))
+      || group.parent;
+    const kind = lspSymbolKindLabel(symbol.kind);
+    if (name) {
+      const detail = typeof symbol.detail === 'string' ? symbol.detail : undefined;
+      symbols.push({
+        name, kind, signature: buildLspSymbolSignature(name, containerName, detail),
+        ...symbolPosition(symbol), containerName, exported: !containerName,
+      });
+    }
+    if (Array.isArray(symbol.children) && symbol.children.length) {
+      const parent = name && CONTAINER_SYMBOL_KINDS.has(kind) ? name : containerName;
+      pending.push({ items: symbol.children, index: 0, parent });
+    }
+  }
   return symbols;
 }
 
-export async function withLspPoolHandles<T>(
-  workspacePath: string,
-  languageIds: Iterable<string>,
-  run: () => Promise<T>,
-): Promise<T> {
-  const unique = [...new Set([...languageIds].filter(Boolean))];
-  const handles = await Promise.all(unique.map((languageId) => globalLspPool.acquire(languageId, workspacePath)));
-  try {
-    return await run();
-  } finally {
-    for (const handle of handles) {
-      globalLspPool.release(handle);
+// Some documentSymbol providers return just the name, or classify all arrow
+// functions as constants. Keep the server's symbol set and ranges, and recover
+// the declaration from the exact same file snapshot, never by name alone.
+function applyTypeScriptDeclarations(path: string, content: string, symbols: WorkspaceMapSymbolSummary[]) {
+  if (!symbols.length || !/\.[cm]?[jt]sx?$/i.test(path)) return;
+  const declarations = new Map<string, WorkspaceMapSymbolSummary[]>();
+  const key = (s: WorkspaceMapSymbolSummary) => [s.line, s.containerName, s.name].join('\0');
+  for (const declaration of extractStructuralSymbols(path, content)) {
+    const id = key(declaration);
+    const matches = declarations.get(id) ?? [];
+    matches.push(declaration);
+    declarations.set(id, matches);
+  }
+  for (const symbol of symbols) {
+    const matches = declarations.get(key(symbol));
+    const decl = matches?.length === 1 ? matches[0] : matches?.find(d => d.character === symbol.character);
+    if (!decl) continue;
+    if ((symbol.kind === 'constant' || symbol.kind === 'variable' || symbol.kind === 'property')
+        && (decl.kind === 'function' || decl.kind === 'method')) symbol.kind = decl.kind;
+    symbol.exported = decl.exported;
+    if (decl.async) symbol.async = true;
+    if (decl.kind === symbol.kind && decl.signature) symbol.signature = decl.signature;
+    symbol.character ??= decl.character;
+    if (symbol.endLine == null) {
+      symbol.endLine = decl.endLine;
+      symbol.endCharacter = decl.endCharacter;
     }
   }
+}
+
+interface SymbolOutput {
+  path: string;
+  result: unknown;
+  builtin?: boolean;
+  error?: string | null;
 }
 
 export const LSP_BATCH_SYMBOLS_DEADLINE_MS = 12_000;
@@ -323,98 +219,46 @@ export async function resolveProjectMapSymbolOverrides(
   fileContents: Record<string, ProjectMapFileContent>,
   maxSymbols: number,
   concurrencyLimit: number = 5,
-  isCancelled?: () => boolean,
+  cancellation?: AbortSignal | (() => boolean),
   deadlineMs: number = LSP_BATCH_SYMBOLS_DEADLINE_MS,
 ): Promise<Record<string, WorkspaceMapSymbolSummary[]>> {
   const overrides: Record<string, WorkspaceMapSymbolSummary[]> = {};
-  const started = Date.now();
-  const timedOut = () => Date.now() - started >= Math.max(1, deadlineMs);
-
-  // 收集有 LSP 支持的文件
-  const lspSupportedFiles: Array<{ path: string; languageId: string; content: string }> = [];
-  for (const [path, file] of Object.entries(fileContents)) {
+  const deadline = lspBatchDeadline(deadlineMs, cancellation);
+  if (deadline.stopped() || maxSymbols <= 0) return overrides;
+  const supported: Array<{ path: string; languageId: string; content: string }> = [];
+  for (const [path, { content }] of Object.entries(fileContents)) {
     const languageId = lspLanguageFromPath(path);
-    if (languageId && isProjectMapLspLanguage(languageId)) {
-      lspSupportedFiles.push({ path, languageId, content: file.content });
-    }
+    if (languageId && isProjectMapLspLanguage(languageId)) supported.push({ path, languageId, content });
   }
+  if (!supported.length) return overrides;
 
-  if (lspSupportedFiles.length === 0) {
-    return overrides;
-  }
-
-  return withLspPoolHandles(
-    workspacePath,
-    lspSupportedFiles.map((file) => file.languageId),
-    async () => {
-      // 批量路径：一次 IPC 往返内完成整批文件的 open→documentSymbol→close，
-      // 避免旧实现每文件 3 次往返（500 文件 = 1500 次）的传输与解析开销。
-      // 分批限制单次 IPC payload 大小（每块约 40 个文件），块间并发。
-      const BATCH_CHUNK_SIZE = 40;
-      const chunks: Array<Array<(typeof lspSupportedFiles)[number]>> = [];
-      for (let i = 0; i < lspSupportedFiles.length; i += BATCH_CHUNK_SIZE) {
-        chunks.push(lspSupportedFiles.slice(i, i + BATCH_CHUNK_SIZE));
-      }
-
-      for (let i = 0; i < chunks.length; i += Math.max(1, concurrencyLimit)) {
-        if (isCancelled?.() || timedOut()) break;
-        const chunkBatch = chunks.slice(i, i + Math.max(1, concurrencyLimit));
-        const remainingMs = Math.max(1, deadlineMs - (Date.now() - started));
-        const batchResults = await Promise.allSettled(
-          chunkBatch.map(async (chunk) => {
-            if (isCancelled?.() || timedOut()) return [];
-            try {
-              const outputs = await new Promise<Array<{ path: string; result: unknown; error?: string | null }>>(
-                (resolve, reject) => {
-                  const timer = setTimeout(() => reject(new Error('lsp_batch_symbols deadline')), remainingMs);
-                  invoke<Array<{ path: string; result: unknown; error?: string | null }>>(
-                    'lsp_batch_symbols',
-                    {
-                      workspacePath,
-                      files: chunk.map((file) => ({
-                        path: file.path,
-                        languageId: file.languageId,
-                        content: file.content,
-                      })),
-                    }
-                  ).then(
-                    (value) => {
-                      clearTimeout(timer);
-                      resolve(value);
-                    },
-                    (error) => {
-                      clearTimeout(timer);
-                      reject(error);
-                    }
-                  );
-                }
-              );
-              const collected: Array<{ path: string; symbols: WorkspaceMapSymbolSummary[] }> = [];
-              for (const output of outputs ?? []) {
-                if (output.error || !output.result) continue;
-                collected.push({
-                  path: output.path,
-                  symbols: normalizeProjectMapDocumentSymbols(output.result, maxSymbols),
-                });
-              }
-              return collected;
-            } catch {
-              return [];
-            }
-          })
-        );
-
-        for (const result of batchResults) {
-          if (result.status !== 'fulfilled') continue;
-          for (const item of result.value) {
-            // 空数组也要写入：LSP 明确回答「这个文件没有符号」时不能再降级 AST。
-            // 出错/无 result 的文件不会进入 collected，仍走 structural/regex。
-            overrides[item.path] = item.symbols;
-          }
+  // Send up to 40 documents per IPC. Workers pull the next chunk as soon as
+  // one finishes, so a stalled language cannot hold up every other source.
+  const width = Number.isFinite(concurrencyLimit) ? Math.max(1, Math.floor(concurrencyLimit)) : 5;
+  const batches = graphBatches(supported, 40, file =>
+    Math.max(file.content.length, fileContents[file.path].bytes));
+  const count = Math.min(width, batches.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < batches.length && !deadline.stopped()) {
+      const files = batches[next++];
+      try {
+        const outputs = await withLspPoolHandles(workspacePath, files.map(f => f.languageId), () =>
+          deadline.run(() => invoke<SymbolOutput[]>('lsp_batch_symbols', { workspacePath, files })));
+        if (!Array.isArray(outputs) || deadline.stopped()) continue;
+        const requested = new Set(files.map(f => f.path));
+        for (const output of outputs) {
+          // Only an actual empty documentSymbol array is authoritative. A
+          // fallback parser, an error or an invalid payload still needs AST.
+          if (!output || output.error || output.builtin || !Array.isArray(output.result)
+            || !requested.delete(output.path)) continue;
+          const symbols = normalizeProjectMapDocumentSymbols(output.result, maxSymbols);
+          applyTypeScriptDeclarations(output.path, fileContents[output.path].content, symbols);
+          if (symbols.length || !output.result.length) overrides[output.path] = symbols;
         }
-      }
-
-      return overrides;
-    },
-  );
+      } catch { /* Keep successes from other batches and use the AST fallback. */ }
+    }
+  };
+  await Promise.all(Array.from({ length: count }, worker));
+  return overrides;
 }

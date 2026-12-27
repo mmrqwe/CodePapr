@@ -1,13 +1,13 @@
 //! Node sidecar for the Agent chat loop.
 //!
-//! App-level singleton Node process. Session switch reuses the live process
+//! One live Node process per client sink. Session switch reuses the live process
 //! (`init` from the new agent). Crash recovery calls `agent_runtime_stop`
 //! then start. UI talks NDJSON over stdin/stdout.
 //! P2: `tool-request` for fs/bash/git/lsp/images/web/skill/shell is executed here instead of WebView JS.
 
-use crate::agent_runtime_tools::{
-    self, HostedTools, RuntimeSearxngSettings, RuntimeSkillEntry, RuntimeToolContext,
-};
+use crate::agent_runtime_tools::{self, HostedTools};
+mod context;
+pub(crate) use context::{ToolContexts, TurnContext};
 use crate::lsp_managed_tools;
 use crate::shell::process_tree::{
     background_command, kill_process_tree, prepare_new_process_group, wait_for_child_exit,
@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use crate::events::SharedEventSink;
@@ -27,24 +26,11 @@ const EXIT_EVENT: &str = "agent-runtime://exit";
 
 struct RuntimeProcess {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Arc<Mutex<ChildStdin>>,
     hosted_tools: Arc<HostedTools>,
     sink: SharedEventSink,
 }
 
-#[derive(Clone, Default)]
-struct RuntimeMeta {
-    workspace_path: Option<String>,
-    mode: String,
-    searxng: RuntimeSearxngSettings,
-    skill_catalog: Vec<RuntimeSkillEntry>,
-}
-
-static RUNTIME_META: OnceLock<Mutex<HashMap<String, RuntimeMeta>>> = OnceLock::new();
-
-fn runtime_meta() -> &'static Mutex<HashMap<String, RuntimeMeta>> {
-    RUNTIME_META.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,7 +48,6 @@ struct ExitEvent {
     error: Option<String>,
 }
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static RUNTIMES: OnceLock<Mutex<HashMap<String, RuntimeProcess>>> = OnceLock::new();
 static START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -92,7 +77,7 @@ fn find_path_node() -> Option<PathBuf> {
     None
 }
 
-fn resolve_node() -> Result<PathBuf, String> {
+pub fn resolve_node() -> Result<PathBuf, String> {
     if let Ok(custom) = std::env::var("CODEPAPR_AGENT_NODE") {
         let path = PathBuf::from(custom);
         if path.is_file() {
@@ -146,7 +131,7 @@ fn sidecar_script_candidates(resource_dir: Option<&Path>) -> Vec<PathBuf> {
     candidates
 }
 
-fn resolve_sidecar_script(resource_dir: Option<&Path>) -> Result<PathBuf, String> {
+pub fn resolve_sidecar_script(resource_dir: Option<&Path>) -> Result<PathBuf, String> {
     sidecar_script_candidates(resource_dir)
         .into_iter()
         .find(|path| path.is_file())
@@ -198,11 +183,26 @@ fn emit_frames(
         };
         map.remove(&runtime_id)
     };
-    clear_runtime_meta(&runtime_id);
     if let Some(mut runtime) = child {
         drop(runtime.stdin);
-        emit_runtime_exit(&runtime.sink, runtime_id, runtime.child.wait());
+        // A broken pipe (including invalid UTF-8) does not imply process
+        // exit. The worker is no longer reachable through the runtime map.
+        let status = reap_disconnected_worker(&mut runtime.child);
+        emit_runtime_exit(&runtime.sink, runtime_id, status);
     }
+}
+
+fn reap_disconnected_worker(child: &mut Child) -> std::io::Result<ExitStatus> {
+    wait_for_child_exit(child, std::time::Duration::from_millis(200));
+    if let Some(status) = child.try_wait()? {
+        return Ok(status);
+    }
+    kill_process_tree(child)?;
+    wait_for_child_exit(child, crate::shared::child_reap_timeout());
+    child.try_wait()?.ok_or_else(|| std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "Agent worker is still running after losing its output pipe",
+    ))
 }
 
 fn emit_runtime_exit(sink: &SharedEventSink, runtime_id: String, status: std::io::Result<ExitStatus>) {
@@ -226,6 +226,9 @@ fn dispatch_sidecar_frame(
     message: serde_json::Value,
 ) {
     let ty = message.get("type").and_then(|value| value.as_str()).unwrap_or("");
+    if let Some(id) = message.get("requestId").and_then(serde_json::Value::as_str) {
+        hosted_tools.contexts.complete(ty, id);
+    }
     if ty == "tool-request" && agent_runtime_tools::should_host_in_rust(&message) {
         agent_runtime_tools::spawn_hosted_tool_request(
             hosted_tools, Arc::clone(sink), runtime_id.to_string(), message,
@@ -245,214 +248,44 @@ fn dispatch_sidecar_frame(
     );
 }
 
-pub(crate) fn runtime_tool_context(runtime_id: &str) -> Option<RuntimeToolContext> {
-    let map = runtime_meta().lock().ok()?;
-    let meta = map.get(runtime_id)?;
-    Some(RuntimeToolContext {
-        workspace_path: meta.workspace_path.clone().unwrap_or_default(),
-        mode: if meta.mode.is_empty() {
-            "agent".to_string()
-        } else {
-            meta.mode.clone()
-        },
-        searxng: meta.searxng.clone(),
-        skill_catalog: meta.skill_catalog.clone(),
-    })
-}
-
 pub(crate) fn write_sidecar_stdin(runtime_id: &str, line: &str) -> Result<(), String> {
-    let mut map = lock_runtimes()?;
-    let runtime = map
-        .get_mut(runtime_id)
+    // Native tool responses do not start a new turn and may contain large bodies.
+    send_frame(runtime_id, line, false)
+}
+
+fn send_frame(runtime_id: &str, line: &str, from_client: bool) -> Result<(), String> {
+    // A stalled pipe must not block other clients or prevent stop from killing its child.
+    let (pipe, tools) = lock_runtimes()?
+        .get(runtime_id)
+        .map(|runtime| (Arc::clone(&runtime.stdin), Arc::clone(&runtime.hosted_tools)))
         .ok_or_else(|| format!("unknown agent runtime {runtime_id}"))?;
-    runtime
-        .stdin
-        .write_all(line.as_bytes())
-        .map_err(|err| format!("write sidecar stdin: {err}"))?;
+    let mut stdin = crate::shared::lock(&pipe);
+    let request = if from_client { tools.contexts.record(line)? } else { None };
+    let result = write_line(&mut *stdin, line);
+    if result.is_err() {
+        if let Some(id) = request {
+            tools.contexts.discard(&id);
+        }
+    }
+    result.map_err(|err| format!("write sidecar stdin: {err}"))
+}
+
+fn write_line(writer: &mut impl Write, line: &str) -> std::io::Result<()> {
+    writer.write_all(line.as_bytes())?;
     if !line.ends_with('\n') {
-        runtime
-            .stdin
-            .write_all(b"\n")
-            .map_err(|err| format!("write sidecar stdin newline: {err}"))?;
+        writer.write_all(b"\n")?;
     }
-    runtime
-        .stdin
-        .flush()
-        .map_err(|err| format!("flush sidecar stdin: {err}"))
+    writer.flush()
 }
 
-fn note_outbound_message(runtime_id: &str, line: &str) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-        return;
-    };
-    let ty = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    let workspace = match ty {
-        "init" | "chat" | "harness/init" => value
-            .pointer("/payload/workspacePath")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        "run-app-agent" => value
-            .pointer("/payload/workspacePath")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        _ => None,
-    };
-    let mode = match ty {
-        "init" | "chat" => value
-            .pointer("/payload/runtime/mode")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        // harness 模式：init 帧带顶层 mode；run 帧无 mode，沿用 init 登记的。
-        "harness/init" => value
-            .pointer("/payload/mode")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        "run-app-agent" => value
-            .pointer("/payload/mode")
-            .or_else(|| value.pointer("/payload/runtime/mode"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        _ => None,
-    };
-    let searxng = match ty {
-        "init" | "chat" | "run-app-agent" => value
-            .pointer("/payload/settings")
-            .map(parse_searxng_settings),
-        "harness/init" => value
-            .pointer("/payload/settingsOverride")
-            .map(parse_searxng_settings),
-        _ => None,
-    };
-    let skill_catalog = match ty {
-        "init" | "chat" | "run-app-agent" => value
-            .pointer("/payload/runtime/skillDefinitions")
-            .and_then(parse_skill_catalog),
-        _ => None,
-    };
-    if workspace.is_none() && mode.is_none() && searxng.is_none() && skill_catalog.is_none() {
-        return;
-    }
-    if let Ok(mut map) = runtime_meta().lock() {
-        // Frames submitted after shutdown must not recreate a stopped runtime.
-        let Some(meta) = map.get_mut(runtime_id) else {
-            return;
-        };
-        if let Some(workspace) = workspace {
-            meta.workspace_path = Some(workspace);
-        }
-        if let Some(mode) = mode {
-            meta.mode = mode;
-        }
-        if let Some(searxng) = searxng {
-            meta.searxng = searxng;
-        }
-        if let Some(skill_catalog) = skill_catalog {
-            meta.skill_catalog = skill_catalog;
-        }
-    }
-}
-
-fn parse_searxng_settings(settings: &serde_json::Value) -> RuntimeSearxngSettings {
-    RuntimeSearxngSettings {
-        enabled: settings
-            .get("searxngEnabled")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        base_url: settings
-            .get("searxngBaseUrl")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string(),
-        categories: settings
-            .get("searxngCategories")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string(),
-        time_range: settings
-            .get("searxngTimeRange")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string(),
-        language: settings
-            .get("searxngLanguage")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string(),
-        safe_search: settings
-            .get("searxngSafeSearch")
-            .and_then(serde_json::Value::as_u64)
-            .or_else(|| {
-                settings
-                    .get("searxngSafeSearch")
-                    .and_then(serde_json::Value::as_f64)
-                    .map(|n| n as u64)
-            })
-            .unwrap_or(1)
-            .min(2) as u8,
-        engines: settings
-            .get("searxngEngines")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string(),
-    }
-}
-
-fn parse_skill_catalog(value: &serde_json::Value) -> Option<Vec<RuntimeSkillEntry>> {
-    let items = value.as_array()?;
-    Some(
-        items
-            .iter()
-            .filter_map(|item| {
-                if !item.is_object() {
-                    return None;
-                }
-                Some(RuntimeSkillEntry {
-                    name: item
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    id: item
-                        .get("id")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    display_name: item
-                        .get("displayName")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    source_path: item
-                        .get("sourcePath")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    enabled: item
-                        .get("enabled")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(true),
-                })
-            })
-            .collect(),
-    )
-}
-
-fn clear_runtime_meta(runtime_id: &str) {
-    if let Ok(mut map) = runtime_meta().lock() {
-        map.remove(runtime_id);
-    }
-}
-
-fn live_runtime_id() -> Result<Option<String>, String> {
+fn live_runtime_id(sink: &SharedEventSink) -> Result<Option<String>, String> {
     let mut map = lock_runtimes()?;
     let mut dead = Vec::new();
     let mut live = None;
     for (id, runtime) in map.iter_mut() {
+        if !Arc::ptr_eq(&runtime.sink, sink) {
+            continue;
+        }
         match runtime.child.try_wait() {
             Ok(None) => {
                 live = Some(id.clone());
@@ -472,7 +305,6 @@ fn live_runtime_id() -> Result<Option<String>, String> {
     drop(map);
     for (id, mut runtime, status) in finished {
         runtime.hosted_tools.close();
-        clear_runtime_meta(&id);
         if status.is_err() {
             drop(runtime.stdin);
             let _ = kill_process_tree(&mut runtime.child);
@@ -492,7 +324,7 @@ pub fn agent_runtime_start(
     let _guard = start_lock()
         .lock()
         .map_err(|_| "agent runtime start lock poisoned".to_string())?;
-    if let Some(existing) = live_runtime_id()? {
+    if let Some(existing) = live_runtime_id(&sink)? {
         return Ok(existing);
     }
     let node = resolve_node()?;
@@ -514,6 +346,8 @@ pub fn agent_runtime_start(
             script.display()
         )
     })?;
+    #[cfg(windows)]
+    crate::shell::process_tree::assign_kill_on_close_job(&child);
     let stdin = child
         .stdin
         .take()
@@ -525,7 +359,9 @@ pub fn agent_runtime_start(
     if let Some(stderr) = child.stderr.take() {
         pipe_stderr(stderr);
     }
-    let runtime_id = format!("rt-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
+    // A delayed send or stop may reach a replacement host after reconnect.
+    // Do not recycle process-local IDs across host lifetimes.
+    let runtime_id = format!("rt-{}", crate::shared::unique_id());
     let hosted_tools = Arc::new(HostedTools::new());
     {
         let mut map = lock_runtimes()?;
@@ -533,14 +369,11 @@ pub fn agent_runtime_start(
             runtime_id.clone(),
             RuntimeProcess {
                 child,
-                stdin,
+                stdin: Arc::new(Mutex::new(stdin)),
                 hosted_tools: hosted_tools.clone(),
                 sink: Arc::clone(&sink),
             },
         );
-    }
-    if let Ok(mut map) = runtime_meta().lock() {
-        map.insert(runtime_id.clone(), RuntimeMeta::default());
     }
     let sink_frames = Arc::clone(&sink);
     let id_frames = runtime_id.clone();
@@ -549,8 +382,7 @@ pub fn agent_runtime_start(
 }
 
 pub fn agent_runtime_send(runtime_id: String, line: String) -> Result<(), String> {
-    note_outbound_message(&runtime_id, &line);
-    write_sidecar_stdin(&runtime_id, &line)
+    send_frame(&runtime_id, &line, true)
 }
 
 pub fn agent_runtime_stop(runtime_id: String) -> Result<(), String> {
@@ -565,7 +397,6 @@ pub fn agent_runtime_stop(runtime_id: String) -> Result<(), String> {
         return Ok(());
     };
     runtime.hosted_tools.close();
-    clear_runtime_meta(&runtime_id);
     drop(runtime.stdin);
     let _ = kill_process_tree(&mut runtime.child);
     wait_for_child_exit(&mut runtime.child, crate::shared::child_reap_timeout());
@@ -617,10 +448,10 @@ mod tests {
         let id = "test-startup-exit".to_string();
         lock_runtimes().unwrap().insert(
             id.clone(),
-            RuntimeProcess { child, stdin, hosted_tools: hosted_tools.clone(), sink: sink.clone() },
+            RuntimeProcess { child, stdin: Arc::new(Mutex::new(stdin)), hosted_tools: hosted_tools.clone(), sink: sink.clone() },
         );
 
-        live_runtime_id().unwrap();
+        live_runtime_id(&sink).unwrap();
         emit_frames(sink, id.clone(), stdout, hosted_tools);
 
         let exit = receiver.try_recv().unwrap();

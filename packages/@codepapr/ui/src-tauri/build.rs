@@ -4,7 +4,6 @@ use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use std::{
     env, fs,
-    io::Read,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -15,7 +14,7 @@ mod download_verification;
 use download_verification::NODE_RUNTIME_VERSION;
 mod build_lsp_packs;
 #[cfg(not(windows))]
-use std::{io::Write, time::Instant};
+use std::{io::{Read, Write}, time::Instant};
 use tar::Archive;
 use xz2::read::XzDecoder;
 use zip::ZipArchive;
@@ -73,6 +72,11 @@ fn main() {
 fn register_build_inputs() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_lsp_packs.rs");
+    if env::var_os("CARGO_FEATURE_CUSTOM_PROTOCOL").is_some() {
+        // generate_context! embeds this tree. Cover direct Cargo builds and
+        // native integration tests too, even when only the frontend changed.
+        println!("cargo:rerun-if-changed=../dist");
+    }
     println!("cargo:rerun-if-env-changed=CODEPAPR_BUNDLED_LSP_DIR");
     println!("cargo:rerun-if-env-changed=CODEPAPR_SKIP_BUNDLED_LSP_PREPARE");
     println!("cargo:rerun-if-env-changed=CODEPAPR_SKIP_DOWNLOAD_CHECKSUM");
@@ -1660,7 +1664,8 @@ fn which_dotnet() -> Result<String, ()> {
 }
 
 fn executable_name(base: &str) -> String {
-    if cfg!(windows) {
+    // These names describe packaged LSP assets, not tools run on the host.
+    if target_os() == "windows" {
         format!("{base}.exe")
     } else {
         base.to_string()

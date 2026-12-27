@@ -66,8 +66,10 @@ function heritageText(
   return heritageClauses?.map((clause) => collapseWhitespace(clause.getText(sourceFile))).join(' ') ?? '';
 }
 
-function symbolLine(node: ts.Node, sourceFile: ts.SourceFile): number {
-  return sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+function symbolLocation(node: ts.NamedDeclaration, sourceFile: ts.SourceFile) {
+  const start = sourceFile.getLineAndCharacterOfPosition((node.name ?? node).getStart(sourceFile));
+  const end = sourceFile.getLineAndCharacterOfPosition(node.getEnd());
+  return { line: start.line + 1, character: start.character, endLine: end.line + 1, endCharacter: end.character };
 }
 
 function bindingNameText(name: ts.BindingName): string | undefined {
@@ -211,7 +213,7 @@ export function extractTypeScriptProjectMapSymbols(
           name: memberName,
           kind,
           signature,
-          line: symbolLine(member, sourceFile),
+          ...symbolLocation(member, sourceFile),
           containerName: className,
           exported,
           async: ts.isMethodDeclaration(member) ? hasModifier(member, ts.SyntaxKind.AsyncKeyword) : false,
@@ -237,7 +239,7 @@ export function extractTypeScriptProjectMapSymbols(
         name,
         kind: 'function',
         signature: `${hasModifier(statement, ts.SyntaxKind.ExportKeyword) ? 'export ' : ''}${hasModifier(statement, ts.SyntaxKind.DefaultKeyword) ? 'default ' : ''}${hasModifier(statement, ts.SyntaxKind.AsyncKeyword) ? 'async ' : ''}function ${name}${typeParametersText(statement.typeParameters, sourceFile)}(${parametersText(statement.parameters, sourceFile)})${returnTypeText(statement, sourceFile)}`,
-        line: symbolLine(statement, sourceFile),
+        ...symbolLocation(statement, sourceFile),
         exported: hasModifier(statement, ts.SyntaxKind.ExportKeyword),
         async: hasModifier(statement, ts.SyntaxKind.AsyncKeyword),
       });
@@ -256,7 +258,7 @@ export function extractTypeScriptProjectMapSymbols(
         name,
         kind: 'class',
         signature: `${exported ? 'export ' : ''}${hasModifier(statement, ts.SyntaxKind.DefaultKeyword) ? 'default ' : ''}${hasModifier(statement, ts.SyntaxKind.AbstractKeyword) ? 'abstract ' : ''}class ${name}${typeParametersText(statement.typeParameters, sourceFile)}${heritage ? ` ${heritage}` : ''}`,
-        line: symbolLine(statement, sourceFile),
+        ...symbolLocation(statement, sourceFile),
         exported,
       });
       visitClassMembers(statement, exported);
@@ -269,7 +271,7 @@ export function extractTypeScriptProjectMapSymbols(
         name: statement.name.text,
         kind: 'interface',
         signature: `${hasModifier(statement, ts.SyntaxKind.ExportKeyword) ? 'export ' : ''}interface ${statement.name.text}${typeParametersText(statement.typeParameters, sourceFile)}${heritage ? ` ${heritage}` : ''}`,
-        line: symbolLine(statement, sourceFile),
+        ...symbolLocation(statement, sourceFile),
         exported: hasModifier(statement, ts.SyntaxKind.ExportKeyword),
       });
       return;
@@ -280,7 +282,7 @@ export function extractTypeScriptProjectMapSymbols(
         name: statement.name.text,
         kind: 'type',
         signature: `${hasModifier(statement, ts.SyntaxKind.ExportKeyword) ? 'export ' : ''}type ${statement.name.text}${typeParametersText(statement.typeParameters, sourceFile)} = ${collapseWhitespace(statement.type.getText(sourceFile))}`,
-        line: symbolLine(statement, sourceFile),
+        ...symbolLocation(statement, sourceFile),
         exported: hasModifier(statement, ts.SyntaxKind.ExportKeyword),
       });
       return;
@@ -291,7 +293,7 @@ export function extractTypeScriptProjectMapSymbols(
         name: statement.name.text,
         kind: 'enum',
         signature: `${hasModifier(statement, ts.SyntaxKind.ExportKeyword) ? 'export ' : ''}enum ${statement.name.text}`,
-        line: symbolLine(statement, sourceFile),
+        ...symbolLocation(statement, sourceFile),
         exported: hasModifier(statement, ts.SyntaxKind.ExportKeyword),
       });
       return;
@@ -325,7 +327,7 @@ export function extractTypeScriptProjectMapSymbols(
             name,
             kind,
             signature: `${exported ? 'export ' : ''}${keyword} ${name}${declaration.type ? `: ${collapseWhitespace(declaration.type.getText(sourceFile))}` : ''}${initializer ? ` = ${initializerPreview(initializer, sourceFile)}` : ''}`,
-            line: symbolLine(declaration, sourceFile),
+            ...symbolLocation(declaration, sourceFile),
             exported,
             async,
           })

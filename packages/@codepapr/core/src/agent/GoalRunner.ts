@@ -23,6 +23,7 @@ import type {
   ConditionClauseResult,
   QuestionData,
 } from '@codepapr/types';
+import { errorMessage } from '@codepapr/common';
 
 export interface WorkerTurnResult {
   /** Worker 的最终文本回复 */
@@ -99,12 +100,15 @@ export class GoalRunner {
   }
 
   getState(): GoalRunnerState {
-    return { ...this.state };
+    return { ...this.state, feedbackHistory: [...this.state.feedbackHistory] };
+  }
+
+  private wasInterrupted(err: unknown): boolean {
+    return this.callbacks.isAborted() ||
+      ((err instanceof DOMException || err instanceof Error) && err.name === 'AbortError');
   }
 
   async run(): Promise<GoalRunnerState> {
-    // eslint-disable-next-line no-console
-    console.log('[GoalRunner] run() started', { maxIterations: this.limits.maxIterations });
     for (let iteration = 0; iteration < this.limits.maxIterations; iteration++) {
       if (this.callbacks.isAborted()) {
         return this.markInterrupted();
@@ -121,25 +125,18 @@ export class GoalRunner {
       const workerPrompt = useFeedback
         ? this.buildFeedbackPrompt()
         : this.buildInitialPrompt();
-      // eslint-disable-next-line no-console
-      console.log('[GoalRunner] iteration', iteration + 1, { isFeedback, promptLength: workerPrompt.length });
 
       let workerResult: WorkerTurnResult;
       try {
-        // eslint-disable-next-line no-console
-        console.log('[GoalRunner] calling runWorkerTurn', { iteration: iteration + 1, isFeedback });
         workerResult = await this.callbacks.runWorkerTurn(workerPrompt, isFeedback);
-        // eslint-disable-next-line no-console
-        console.log('[GoalRunner] runWorkerTurn completed', { iteration: iteration + 1, contentLength: workerResult.content.length, outputTokens: workerResult.outputTokens });
       } catch (err) {
-        console.error('[GoalRunner] runWorkerTurn failed', err);
         // 取消/销毁（用户切会话/新建/改设置导致 agent 被销毁）：不是执行
         // 错误，按用户中断处理，静默停止循环，不显示「Goal 出错」。
-        if (err instanceof DOMException && err.name === 'AbortError') {
+        if (this.wasInterrupted(err)) {
           return this.markInterrupted();
         }
         this.state.status = 'error';
-        this.state.error = (err as Error).message;
+        this.state.error = errorMessage(err);
         this.state.elapsedMs = Date.now() - this.state.startedAt;
         this.notifyAndPersist();
         return this.getState();
@@ -167,8 +164,6 @@ export class GoalRunner {
 
       // ── plan-first 模式：第 1 轮只规划，跳过评估 ──────────────
       if (this.limits.planFirst && iteration === 0) {
-        // eslint-disable-next-line no-console
-        console.log('[GoalRunner] plan-first: skipping evaluation for iteration 1');
         this.state.elapsedMs = Date.now() - this.state.startedAt;
         this.notifyAndPersist();
         continue;
@@ -182,13 +177,13 @@ export class GoalRunner {
         conditionResult = await this.callbacks.evaluateCondition();
       } catch (err) {
         // 用户中断（验证命令之间检测到 aborted，回调抛 AbortError）
-        if (err instanceof DOMException && err.name === 'AbortError') {
+        if (this.wasInterrupted(err)) {
           return this.markInterrupted();
         }
         // 条件评估本身出错（如命令不存在），记录但继续让 Verifier 判断
         conditionResult = {
           met: false,
-          evidence: `条件评估出错: ${(err as Error).message}`,
+          evidence: `条件评估出错: ${errorMessage(err)}`,
           details: [],
         };
       }
@@ -207,7 +202,7 @@ export class GoalRunner {
         );
       } catch (err) {
         // 用户中断（verifier 调用前检测到 aborted，回调抛 AbortError）
-        if (err instanceof DOMException && err.name === 'AbortError') {
+        if (this.wasInterrupted(err)) {
           return this.markInterrupted();
         }
         // N23：主观目标没有客观条件兜底——verifier 失败时循环永远无法判定
@@ -215,7 +210,7 @@ export class GoalRunner {
         // 给出明确提示（结果文案在 sendMessage 的 goal 收尾中展示）。
         if (this.condition.clauses.length === 0) {
           this.state.status = 'error';
-          this.state.error = `Verifier 调用失败，无法评估目标：${(err as Error).message}`;
+          this.state.error = `Verifier 调用失败，无法评估目标：${errorMessage(err)}`;
           this.state.elapsedMs = Date.now() - this.state.startedAt;
           this.notifyAndPersist();
           return this.getState();
@@ -262,12 +257,15 @@ export class GoalRunner {
 
       // ── 上下文压缩 ────────────────────────────────────────────
       const compactionInterval = this.limits.compactionEveryNIterations ?? DEFAULT_GOAL_COMPACTION_INTERVAL;
-      if (compactionInterval > 0 && (iteration + 1) % compactionInterval === 0) {
+      if (iteration + 1 < this.limits.maxIterations &&
+          compactionInterval > 0 && (iteration + 1) % compactionInterval === 0) {
         try {
           await this.callbacks.onCompaction?.();
-        } catch {
+        } catch (err) {
+          if (this.wasInterrupted(err)) return this.markInterrupted();
           // 压缩失败不阻断 goal 循环
         }
+        if (this.callbacks.isAborted()) return this.markInterrupted();
       }
 
       this.state.elapsedMs = Date.now() - this.state.startedAt;
@@ -386,26 +384,17 @@ export class GoalRunner {
     }
     lines.push('');
 
-    for (let i = 0; i < shown.length; i++) {
-      const fb = shown[i];
-      const roundNum = history.length - shown.length + i + 1;
+    for (const fb of shown) {
+      const roundNum = fb.iteration;
       const v = fb.verdict;
-      const cond = fb.conditionResult;
-
-      let reason = '';
-      if (cond.details.length > 0) {
-        const failed = cond.details.filter(d => !d.met);
-        const firstFailed = failed[0];
-        if (firstFailed) {
-          const firstLine = firstFailed.evidence.split('\n').find(
-            l => l.includes('stdout') || l.includes('退出碼') || l.includes('退出码')
-          ) ?? firstFailed.evidence.split('\n')[0];
-          reason = firstLine.slice(0, 120);
-        }
-      } else if (v.missing) {
-        reason = v.missing.slice(0, 120);
-      } else {
-        reason = v.evidence.slice(0, 120);
+      const firstFailed = fb.conditionResult.details.find(d => !d.met);
+      let reason = (v.missing || v.evidence).slice(0, 120);
+      if (firstFailed) {
+        const evidence = firstFailed.evidence.split('\n');
+        const firstLine = evidence.find(
+          l => l.includes('stdout') || l.includes('退出碼') || l.includes('退出码')
+        ) ?? evidence[0];
+        reason = firstLine.slice(0, 120);
       }
 
       const progressInfo = typeof v.progress === 'number'

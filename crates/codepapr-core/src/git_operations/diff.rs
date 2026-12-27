@@ -1,12 +1,14 @@
 use git2::DiffOptions;
+use crate::snapshot::ignore_resolver::git_relative_path;
 use crate::snapshot::types::{GitDiffResult, FileDiff};
-use super::open_repo;
+use super::scope::Scope;
+use std::{collections::HashSet, path::PathBuf};
 
 fn delta_status(delta: &git2::DiffDelta) -> &'static str {
     match delta.status() {
-        git2::Delta::Added => "A",
+        git2::Delta::Added | git2::Delta::Untracked => "A",
         git2::Delta::Deleted => "D",
-        git2::Delta::Modified => "M",
+        git2::Delta::Modified | git2::Delta::Typechange => "M",
         git2::Delta::Renamed => "R",
         git2::Delta::Copied => "C",
         _ => "U",
@@ -15,119 +17,240 @@ fn delta_status(delta: &git2::DiffDelta) -> &'static str {
 
 const MAX_DIFF_BYTES: usize = 160_000;
 
+/// Limit both the raw print buffer and the decoded UTF-8 result. A single large
+/// patch (even a single long line) can consume the entire response budget.
+fn append_patch(diff: &mut String, patch: &mut git2::Patch<'_>) -> bool {
+    use crate::workspace_fs::read::{
+        decode_text_bytes_with_encoding, decode_text_prefix, detect_text_encoding,
+    };
+
+    let remaining = MAX_DIFF_BYTES - diff.len();
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    let printed = patch.print(&mut |_, _, line| {
+        // libgit2 returns the leading +/-/space separately from the line body.
+        let prefix: &[u8] = match line.origin() {
+            '+' => b"+",
+            '-' => b"-",
+            ' ' => b" ",
+            _ => b"",
+        };
+        for bytes in [prefix, line.content()] {
+            let take = bytes.len().min(remaining - buf.len());
+            buf.extend_from_slice(&bytes[..take]);
+            if take < bytes.len() {
+                truncated = true;
+                return false;
+            }
+        }
+        true
+    });
+    let text = if truncated {
+        decode_text_prefix(&buf).ok()
+    } else {
+        detect_text_encoding(&buf)
+            .and_then(|encoding| decode_text_bytes_with_encoding(&buf, encoding).ok())
+    }
+    .unwrap_or_else(|| String::from_utf8_lossy(&buf).into_owned());
+    diff.push_str(&text[..text.floor_char_boundary(remaining)]);
+    truncated || printed.is_err() || text.len() > remaining
+}
+
+fn unavailable(message: impl Into<String>) -> GitDiffResult {
+    GitDiffResult {
+        available: false,
+        stat: String::new(),
+        diff: String::new(),
+        truncated: false,
+        files: Vec::new(),
+        message: Some(message.into()),
+    }
+}
+
+/// Only compare the two selected files. The worktree side can be untracked,
+/// so check its size and type before allowing libgit2 to read its contents.
+fn rename_sizes(
+    scope: &Scope<'_>,
+    diff: &git2::Diff<'_>,
+    selected: &HashSet<PathBuf>,
+    staged: bool,
+) -> Option<(u64, u64)> {
+    let removed = diff.deltas().find(|d| d.status() == git2::Delta::Deleted)?;
+    let added = diff.deltas().find(|d| {
+        matches!(d.status(), git2::Delta::Added | git2::Delta::Untracked)
+    })?;
+    let old = removed.old_file();
+    let new = added.new_file();
+    let path = new.path()?;
+    if !selected.contains(old.path()?) || !selected.contains(path) {
+        return None;
+    }
+    let odb = scope.repo.odb().ok()?;
+    let before = odb.read_header(old.id()).ok()?.0 as u64;
+    let after = if staged {
+        odb.read_header(new.id()).ok()?.0 as u64
+    } else {
+        let meta = scope.workspace.join(scope.relative(path)?).symlink_metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_DIFF_BYTES as u64 {
+            return None;
+        }
+        meta.len()
+    };
+    Some((before, after))
+}
+
 pub fn git_diff_impl(
     workspace: &std::path::Path,
     staged: bool,
     pathspecs: &[String],
 ) -> GitDiffResult {
-    let repo = match open_repo(workspace) {
+    // Agent pathspecs support globs, unlike concrete files selected in the UI.
+    diff_for_paths(workspace, staged, pathspecs, false)
+}
+
+fn diff_for_paths(
+    workspace: &std::path::Path,
+    staged: bool,
+    pathspecs: &[String],
+    literal_paths: bool,
+) -> GitDiffResult {
+    if let Err(error) = super::validate_pathspecs(pathspecs) {
+        return unavailable(error);
+    }
+    let scope = match Scope::open(workspace, false) {
         Ok(r) => r,
-        Err(e) => return GitDiffResult {
-            available: false, stat: String::new(), diff: String::new(),
-            truncated: false, files: vec![], message: Some(e),
-        },
+        Err(e) => return unavailable(e),
     };
 
+    let repo = &scope.repo;
     let mut opts = DiffOptions::new();
     if staged {
         opts.include_untracked(false);
     } else {
-        opts.include_untracked(true);
+        opts.include_untracked(true).recurse_untracked_dirs(true);
+        opts.show_untracked_content(!pathspecs.is_empty());
     }
-    for spec in pathspecs {
-        opts.pathspec(spec);
-    }
-
-    let diff = if staged {
-        let head_tree = repo.head().ok()
-            .and_then(|h| h.target())
-            .and_then(|oid| repo.find_commit(oid).ok())
-            .and_then(|c| c.tree().ok());
-        match repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut opts)) {
-            Ok(d) => d,
-            Err(e) => return GitDiffResult {
-                available: true, stat: String::new(), diff: String::new(),
-                truncated: false, files: vec![], message: Some(e.message().to_string()),
-            },
+    let mut selected = HashSet::new();
+    let filter = if literal_paths {
+        if pathspecs.is_empty() {
+            return unavailable("literalPaths 需要非空的 pathspecs 文件列表");
         }
+        opts.disable_pathspec_match(true);
+        for spec in pathspecs {
+            let relative = match super::literal_path(spec) {
+                Ok(path) => path,
+                Err(error) => return unavailable(error),
+            };
+            let path = git_relative_path(&scope.prefix.join(relative));
+            opts.pathspec(path.as_path());
+            selected.insert(path);
+        }
+        None
+    } else if scope.nested() {
+        // The workspace directory itself is always literal, even if it
+        // contains wildcard characters. Match user patterns relative to it.
+        opts.disable_pathspec_match(true).pathspec(scope.prefix.as_path());
+        match git2::Pathspec::new(pathspecs.iter().map(String::as_str)) {
+            Ok(spec) => Some(spec),
+            Err(e) => return unavailable(e.message()),
+        }
+    } else {
+        for spec in pathspecs {
+            opts.pathspec(spec);
+        }
+        None
+    };
+
+    // 仅尚无首个提交的分支以空树为基线。HEAD 或树对象损坏时不能把全部文件算作新增。
+    let head_tree = match repo.head() {
+        Ok(head) => match head.peel_to_tree() {
+            Ok(tree) => Some(tree),
+            Err(error) => return unavailable(error.message()),
+        },
+        Err(error) if error.code() == git2::ErrorCode::UnbornBranch => None,
+        Err(error) => return unavailable(error.message()),
+    };
+    let result = if staged {
+        repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut opts))
     } else {
         // 「未提交改动」= HEAD vs 工作区（含未跟踪文件）。旧实现用
         // index→workdir：index 与 HEAD 分叉时（例如 agent 调过 stage），
         // 已暂存的改动会从 diff 里消失，与面板"去暂存概念"的语义矛盾。
-        let head_tree = repo.head().ok()
-            .and_then(|h| h.target())
-            .and_then(|oid| repo.find_commit(oid).ok())
-            .and_then(|c| c.tree().ok());
-        match repo.diff_tree_to_workdir(head_tree.as_ref(), Some(&mut opts)) {
-            Ok(d) => d,
-            Err(e) => return GitDiffResult {
-                available: true, stat: String::new(), diff: String::new(),
-                truncated: false, files: vec![], message: Some(e.message().to_string()),
-            },
-        }
+        repo.diff_tree_to_workdir(head_tree.as_ref(), Some(&mut opts))
     };
+    let mut diff = match result {
+        Ok(diff) => diff,
+        Err(e) => return unavailable(e.message()),
+    };
+    // Git's default 50% similarity is impossible if one file is more than
+    // twice the size of the other. libgit2 alone can overmatch short files.
+    if selected.len() == 2 && diff.deltas().len() == 2
+        && rename_sizes(&scope, &diff, &selected, staged)
+            .is_some_and(|(a, b)| a.min(b) >= a.max(b).div_ceil(2))
+    {
+        let mut find = git2::DiffFindOptions::new();
+        find.renames(true).for_untracked(true);
+        if let Err(error) = diff.find_similar(Some(&mut find)) {
+            return unavailable(error.message());
+        }
+    }
 
     let mut stat = String::new();
     let mut diff_text = String::new();
     let mut truncated = false;
 
-    let deltas: Vec<_> = diff.deltas().collect();
-    for (i, delta) in deltas.iter().enumerate() {
-        let status = delta_status(delta).to_string();
-        let path = delta.new_file().path()
-            .or_else(|| delta.old_file().path())
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let (additions, deletions) = if let Ok(Some(patch)) = git2::Patch::from_diff(&diff, i) {
-            let (_context, additions, deletions) = patch.line_stats().unwrap_or((0, 0, 0));
-            (additions, deletions)
-        } else { (0, 0) };
-
-        stat.push_str(&format!(" {} | {} +{} -{}\n", path, status, additions, deletions));
-
-        if !truncated && diff_text.len() < MAX_DIFF_BYTES {
-            if let Ok(Some(mut patch)) = git2::Patch::from_diff(&diff, i) {
-                let mut buf = Vec::new();
-                let _ = patch.print(&mut |_d: git2::DiffDelta, _h: Option<git2::DiffHunk>, line: git2::DiffLine| {
-                    // content() 不含行首的 +/-/空格 前缀（origin 单独存放）：
-                    // 不补前缀的话，面板 diff 无法按 unified diff 着色，
-                    // summarizeGitDiff 也统计不出增删行数。
-                    // 文件头/hunk 头（F/H/B）的 content 自带完整文本，不加前缀。
-                    let prefix: &[u8] = match line.origin() {
-                        '+' => b"+",
-                        '-' => b"-",
-                        ' ' => b" ",
-                        _ => b"",
-                    };
-                    buf.extend_from_slice(prefix);
-                    buf.extend_from_slice(line.content());
-                    true
-                });
-                // 非 UTF-8 文件（GBK 等）的 diff 走编码探测兜底，避免整段替换字符
-                let patch_text = crate::workspace_fs::read::decode_text_bytes(buf.clone())
-                    .unwrap_or_else(|_| String::from_utf8_lossy(&buf).into_owned());
-                diff_text.push_str(&patch_text);
-            }
-        } else if diff_text.len() >= MAX_DIFF_BYTES && i < deltas.len() {
-            truncated = true;
+    let mut files = Vec::with_capacity(diff.deltas().len());
+    for (i, delta) in diff.deltas().enumerate() {
+        let status = delta_status(&delta).to_string();
+        let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path()) else {
+            continue;
+        };
+        // libgit2 also accepts directory prefixes. A file that became a
+        // directory must not expose the new descendants in a single-file diff.
+        if literal_paths && !selected.contains(path) {
+            continue;
         }
-    }
-
-    let mut files = Vec::new();
-    for (i, delta) in deltas.iter().enumerate() {
-        let status = delta_status(delta).to_string();
-        let path = delta.new_file().path()
-            .or_else(|| delta.old_file().path())
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let Some(path) = scope.relative(path) else { continue };
+        if delta.status() == git2::Delta::Untracked
+            && crate::shared::atomic_write::is_staging(&workspace.join(&path))
+        {
+            continue;
+        }
+        if !pathspecs.is_empty() && filter.as_ref().is_some_and(|spec| {
+            !spec.matches_path(std::path::Path::new(&path), git2::PathspecFlags::DEFAULT)
+        }) {
+            continue;
+        }
         let old_path = if delta.status() == git2::Delta::Renamed {
-            delta.old_file().path().map(|p| p.to_string_lossy().to_string())
+            delta.old_file().path().and_then(|p| scope.relative(p))
         } else { None };
-        let (additions, deletions) = if let Ok(Some(patch)) = git2::Patch::from_diff(&diff, i) {
-            let (_context, additions, deletions) = patch.line_stats().unwrap_or((0, 0, 0));
-            (additions, deletions)
-        } else { (0, 0) };
-        files.push(FileDiff { path, old_path, status, additions, deletions, patch: None });
+        // libgit2 loads untracked data when creating a patch. A repository
+        // listing, directory or wildcard must never pull in those contents.
+        let can_read = delta.status() != git2::Delta::Untracked || (
+            (literal_paths || pathspecs.contains(&path))
+            && workspace.join(&path).symlink_metadata()
+                .is_ok_and(|info| info.is_file() && info.len() <= MAX_DIFF_BYTES as u64)
+        );
+        let stats = if can_read {
+            crate::snapshot::DiffEngine::patch_stats(&diff, i, |patch| {
+                if !truncated {
+                    truncated = append_patch(&mut diff_text, patch);
+                }
+            })
+        } else {
+            None
+        };
+        let (additions, deletions) = stats.unwrap_or_default();
+        if stats.is_some() {
+            stat.push_str(&format!(" {path} | {status} +{additions} -{deletions}\n"));
+        } else {
+            stat.push_str(&format!(" {path} | {status} +? -?\n"));
+        }
+        files.push(FileDiff {
+            path, old_path, status, additions, deletions,
+            line_stats_unavailable: stats.is_none(),
+            patch: None,
+        });
     }
 
     GitDiffResult {
@@ -144,24 +267,26 @@ pub async fn git_diff(
     workspace_path: String,
     staged: Option<bool>,
     pathspecs: Option<Vec<String>>,
+    literal_paths: Option<bool>,
 ) -> GitDiffResult {
     // git2 diff 是重阻塞操作，放阻塞线程池，别卡 tokio 共享 runtime。
     crate::shared::run_blocking_workspace_task(move || -> Result<GitDiffResult, String> {
         let workspace = std::path::PathBuf::from(workspace_path);
         Ok(crate::shared::with_workspace_git_read_lock(&workspace, || {
-            git_diff_impl(&workspace, staged.unwrap_or(false), &pathspecs.unwrap_or_default())
+            diff_for_paths(
+                &workspace,
+                staged.unwrap_or(false),
+                &pathspecs.unwrap_or_default(),
+                literal_paths.unwrap_or(false),
+            )
         }))
     })
     .await
-    .unwrap_or_else(|err| GitDiffResult {
-        available: false,
-        stat: String::new(),
-        diff: String::new(),
-        truncated: false,
-        files: Vec::new(),
-        message: Some(err),
-    })
+    .unwrap_or_else(unavailable)
 }
+
+#[cfg(test)]
+mod literal_tests;
 
 #[cfg(test)]
 mod tests {
@@ -181,6 +306,43 @@ mod tests {
         path.push(unique);
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn line_stats_can_compare_a_new_repository_before_its_first_commit() {
+        let ws = crate::test_helpers::TestWorkspace::new("first-git-diff");
+        let repo = git2::Repository::init(&ws.path).unwrap();
+        fs::write(ws.file_path("a.txt"), "new code\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        let staged = git_diff_impl(&ws.path, true, &[]);
+        assert!(staged.available);
+        assert_eq!(staged.files[0].additions, 1);
+    }
+
+    #[test]
+    fn diff_limits_a_single_large_utf8_patch_but_keeps_all_stats() {
+        let ws = crate::test_helpers::TestWorkspace::new("diff-byte-limit");
+        let engine = SnapshotEngine::new(&ws.path);
+        assert!(engine.ensure().ready);
+        fs::write(ws.file_path("a.txt"), "old\n").unwrap();
+        fs::write(ws.file_path("z.txt"), "same\n").unwrap();
+        engine.create("baseline").unwrap();
+        fs::write(ws.file_path("a.txt"), "新内容\n".repeat(20_000)).unwrap();
+        fs::write(ws.file_path("z.txt"), "changed\n").unwrap();
+
+        let result = git_diff_impl(&ws.path, false, &[]);
+        assert!(result.truncated);
+        assert!(result.diff.len() <= MAX_DIFF_BYTES);
+        assert!(!result.diff.contains('\u{fffd}'));
+        assert_eq!(result.files.len(), 2);
+        assert_eq!(result.files[0].additions, 20_000);
+        assert_eq!(result.files[1].deletions, 1);
+
+        let single = git_diff_impl(&ws.path, false, &["a.txt".into()]);
+        assert!(single.truncated);
+        assert!(single.diff.len() <= MAX_DIFF_BYTES);
     }
 
     /// 回归 #1：line_stats() 返回 (context, additions, deletions)，

@@ -4,7 +4,7 @@ import {
   buildMinimalToolSurfaceSection,
   buildSkillsSection,
   buildRuntimeUserPrompt,
-  Serializer,
+  clearConsumedImageData,
   type SkillDefinition,
   type WorkspaceProjectGraphResult,
 } from '@codepapr/core';
@@ -34,17 +34,18 @@ export function toCoreMessages(
   options?: { omitImages?: boolean }
 ): IMessage[] {
   const restoredMessages = buildEffectiveContextMessages(messages);
-  const withoutImages = options?.omitImages
+  // A new log can drop consumed image bytes before hashing and IPC. Keep UI originals for previews and reset.
+  const modelMessages = options?.omitImages
     ? restoredMessages.map((message) => {
         if (!message.images?.length) return message;
         const next = { ...message };
         delete next.images;
         return next;
       })
-    : restoredMessages;
+    : clearConsumedImageData(restoredMessages);
   const normalizedBootstrapPrompt = sessionBootstrapPrompt?.trim();
   if (!normalizedBootstrapPrompt) {
-    return withoutImages;
+    return modelMessages;
   }
 
   return [
@@ -58,7 +59,7 @@ export function toCoreMessages(
         isPrefixSystem: true,
       },
     },
-    ...withoutImages,
+    ...modelMessages,
   ];
 }
 
@@ -70,16 +71,7 @@ export function createLogFromMessages(
 ): AppendOnlyLog {
   const log = new AppendOnlyLog(sessionId);
   const restoredMessages = toCoreMessages(messages, sessionBootstrapPrompt, options);
-  if (restoredMessages.length === 0) return log;
-
-  log.loadFromSnapshot({
-    messages: restoredMessages,
-    lastMessageIndex: restoredMessages.length - 1,
-    totalBytes: restoredMessages.reduce(
-      (sum, message) => sum + Serializer.getByteLength(message),
-      0
-    ),
-  });
+  if (restoredMessages.length) log.replaceMessages(restoredMessages);
   return log;
 }
 

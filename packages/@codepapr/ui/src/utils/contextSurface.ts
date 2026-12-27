@@ -12,6 +12,7 @@
 import type { CompactionTrigger } from '@codepapr/types';
 import {
   getLatestCheckpoint,
+  isConversationMessage,
   type ContextCheckpointPayload,
   type ContextMessageLike,
 } from './contextCompaction';
@@ -45,25 +46,9 @@ export interface SurfaceNodeInput {
   nodeKind: SurfaceNodeKind;
 }
 
-/**
- * toCoreTailMessages 的 UI 层过滤规则镜像：
- * 保留 user/assistant 和 CLI 的独立工具结果；synthetic 仅当 assistant 且 carryForwardInContext。
- * session-bootstrap 不是 archive 消息，不进入 surface / 溯源 ID。
- */
+/** The session bootstrap contributes tokens but never belongs to the archive. */
 export function isModelVisibleUiMessage(message: ContextMessageLike): boolean {
-  if (isSessionBootstrapMessage(message)) {
-    return false;
-  }
-  if (message.role === 'tool') {
-    return !!message.toolResult && !message.synthetic && !message.hidden;
-  }
-  if (message.role !== 'user' && message.role !== 'assistant') {
-    return false;
-  }
-  if (message.synthetic) {
-    return message.role === 'assistant' && message.carryForwardInContext === true;
-  }
-  return true;
+  return !isSessionBootstrapMessage(message) && isConversationMessage(message);
 }
 
 /** 计算当前 model-visible 投影的 surface 节点序列。 */
@@ -124,6 +109,34 @@ export function hydrateSurfaceMessages(
   return { messages: hydrated, complete };
 }
 
+/** Preserve the stored ordering and exclusions. The archive can grow while the
+ * other client is open. Include only visible messages newer than every stored
+ * node. This follows db/session_context.rs::project_surface. */
+export function projectSessionMessages(
+  archive: readonly ContextMessageLike[],
+  nodes: readonly SurfaceNodeInput[],
+  allowMissingAfterCheckpoint = false,
+): ContextMessageLike[] | undefined {
+  const checkpointId = nodes[0]?.nodeKind === 'checkpoint' ? nodes[0].messageId : undefined;
+  if (nodes.some((node, i) => i > 0 && node.nodeKind === 'checkpoint')) return;
+  const ids = nodes.map((node) => node.messageId);
+  const projected = new Set(ids);
+  if (projected.size !== nodes.length) return;
+  const prefix = hydrateSurfaceMessages(archive, ids);
+  if (!prefix.complete && !(allowMissingAfterCheckpoint && checkpointId)) return;
+  if (checkpointId && (prefix.messages[0]?.id !== checkpointId || !prefix.messages[0].contextCheckpoint)) return;
+
+  const result = prefix.messages.filter(
+    (message) => message.id === checkpointId || isModelVisibleUiMessage(message)
+  );
+  let tailStart = archive.length;
+  while (tailStart > 0 && !projected.has(archive[tailStart - 1].id)) tailStart--;
+  for (let i = tailStart; i < archive.length; i++) {
+    if (isModelVisibleUiMessage(archive[i])) result.push(archive[i]);
+  }
+  return result;
+}
+
 /**
  * 计算压缩的 UI 级来源区间（ADR-001 不可变 provenance 用 message ID）：
  * - source = 最新 checkpoint 之后、insertIndex 之前的可见消息；
@@ -155,7 +168,20 @@ export function computeCheckpointProvenanceRanges(
  *  model-visible assistant 回合数（worker log 坐标，compactionHandler 计算）。 */
 export interface TurnAnchor {
   userMessageId: string;
+  checkpointMessageId?: string;
   sourceAssistantRoundsInTurn: number;
+}
+
+/** A checkpoint can stand in for this turn's user row only while no new
+ * question has been added. Tool images share the user role on the wire. */
+export function foldedTurnCheckpoint(messages: readonly ContextMessageLike[]) {
+  const checkpoint = getLatestCheckpoint(messages);
+  if (!checkpoint) return null;
+  for (let i = checkpoint.index + 1; i < messages.length; i++) {
+    const row = messages[i]!;
+    if (row.role === 'user' && !row.metadata?.toolImage && isModelVisibleUiMessage(row)) return null;
+  }
+  return checkpoint;
 }
 
 /**
@@ -177,24 +203,31 @@ export function findCheckpointInsertIndex(
   retainedMessageIds: readonly string[],
   turnAnchor?: TurnAnchor
 ): number | null {
+  const checkpointId = turnAnchor?.checkpointMessageId;
+  const checkpoint = checkpointId ? foldedTurnCheckpoint(liveMessages) : null;
+  if (checkpointId && checkpoint?.message.id !== checkpointId) return null;
   const retainedIndex = firstIndexOfAny(liveMessages, retainedMessageIds);
   if (retainedIndex !== null) {
     return retainedIndex;
   }
 
   if (turnAnchor && turnAnchor.sourceAssistantRoundsInTurn >= 0) {
-    const userIndex = firstIndexOfAny(liveMessages, [turnAnchor.userMessageId]);
-    if (userIndex !== null) {
+    const turnIndex = checkpoint?.index ?? firstIndexOfAny(liveMessages, [turnAnchor.userMessageId]);
+    if (turnIndex !== null) {
       if (turnAnchor.sourceAssistantRoundsInTurn === 0) {
-        return userIndex + 1;
+        return turnIndex + 1;
       }
       let seen = 0;
-      for (let i = userIndex + 1; i < liveMessages.length; i++) {
+      for (let i = turnIndex + 1; i < liveMessages.length; i++) {
         const message = liveMessages[i]!;
         if (message.role === 'assistant' && isModelVisibleUiMessage(message)) {
           seen += 1;
           if (seen === turnAnchor.sourceAssistantRoundsInTurn) {
-            return i + 1;
+            // A CLI-origin history may represent a result or image as a separate row.
+            let boundary = i + 1;
+            while (liveMessages[boundary]?.role === 'tool' ||
+              liveMessages[boundary]?.metadata?.toolImage === true) boundary++;
+            return boundary;
           }
         }
       }
@@ -308,15 +341,18 @@ export function validateCompactionCommit(
     }
   }
   if (payload.version === CONTEXT_COMPACTION_VERSION_V4) {
-    // v4 骨架块：skeleton 必须是数组且每行有 userId/q/a；或走二级摘要
-    // （summaryBlock 非空）。两者都空 = 空转 checkpoint，拒绝。
+    // A first-turn fold has no earlier Q/A skeleton. Its activity lines
+    // must actually be present in the rendered summary (ADR-015).
     const skeleton = payload.skeleton;
     const hasSkeleton =
       Array.isArray(skeleton) &&
       skeleton.length > 0 &&
       skeleton.every((e) => e && typeof e.userId === 'string' && typeof e.q === 'string' && typeof e.a === 'string');
     const hasSummary = Boolean(payload.summaryBlock?.trim());
-    if (!hasSkeleton && !hasSummary) {
+    const activity = payload.activityText?.trim();
+    const hasFold = Array.isArray(skeleton) && skeleton.length === 0 && activity &&
+      payload.summary?.includes(activity) && payload.renderedContent?.includes(payload.summary);
+    if (!hasSkeleton && !hasSummary && !hasFold) {
       return { ok: false, error: 'v4 checkpoint 缺少骨架与摘要块' };
     }
     if (!payload.renderedContent?.trim()) {

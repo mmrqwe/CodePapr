@@ -1,5 +1,4 @@
-#[cfg(unix)]
-use codepapr_core::shell::process_tree::background_command;
+use crate::browser::registry::PageRegistry;
 use crate::browser::types::{
     BrowserDomContentType, BrowserPageActionResult, BrowserPageCloseResult, BrowserPageDomResult,
     BrowserPageScreenshotResult, BrowserPageSessionResult, BrowserScreenshotFormat,
@@ -9,38 +8,52 @@ use codepapr_core::shared::{
     canonical_workspace, normalize_relative_path, parse_browser_url, relative_string,
     resolve_existing_path, run_blocking_workspace_task, unix_millis,
 };
+#[cfg(unix)]
+use codepapr_core::shell::process_tree::background_command;
 use headless_chrome::{Browser, LaunchOptionsBuilder, Tab};
 #[cfg(unix)]
 use std::process::Stdio;
 use std::{
-    collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
-use std::sync::mpsc;
 
 pub(crate) const MAX_BROWSER_DOM_BYTES: usize = 500_000;
 pub(crate) const MAX_BROWSER_SCREENSHOT_BYTES: usize = 25_000_000;
 const DEFAULT_BROWSER_TIMEOUT_SECONDS: u64 = 10;
 const MAX_BROWSER_TIMEOUT_SECONDS: u64 = 120;
 
-pub(crate) static BROWSER_PAGE_SESSIONS: OnceLock<
-    Mutex<HashMap<String, ManagedBrowserPageSession>>,
-> = OnceLock::new();
-
-fn browser_page_sessions() -> &'static Mutex<HashMap<String, ManagedBrowserPageSession>> {
-    BROWSER_PAGE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+struct ActiveBrowser {
+    browser: Browser,
+    page: OnceLock<ManagedBrowserPageSession>,
 }
 
-fn with_browser_page_sessions<T>(
-    handler: impl FnOnce(&mut HashMap<String, ManagedBrowserPageSession>) -> Result<T, String>,
+impl ActiveBrowser {
+    fn stop(&self) {
+        if let Some(pid) = self.browser.get_process_id() {
+            codepapr_core::shell::process_tree::kill_process_group_by_pid(pid);
+        }
+    }
+}
+
+fn browser_page_sessions() -> &'static PageRegistry<ActiveBrowser> {
+    static SESSIONS: OnceLock<PageRegistry<ActiveBrowser>> = OnceLock::new();
+    SESSIONS.get_or_init(PageRegistry::new)
+}
+
+fn with_browser_page<T>(
+    key: &str,
+    handler: impl FnOnce(&ManagedBrowserPageSession) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut sessions = browser_page_sessions()
-        .lock()
-        .map_err(|_| "浏览页会话注册表锁定失败".to_string())?;
-    handler(&mut sessions)
+    browser_page_sessions().run(key, |owner| {
+        let session = owner
+            .as_ref()
+            .and_then(|owner| owner.page.get())
+            .ok_or_else(|| "当前工作区没有活动中的浏览页会话，请先打开页面。".to_string())?;
+        handler(session)
+    })
 }
 
 pub(crate) fn parse_browser_selector_kind(raw: Option<&str>) -> Result<BrowserSelectorKind, String> {
@@ -75,38 +88,22 @@ pub(crate) fn browser_action_timeout(timeout_seconds: Option<u64>) -> Duration {
     )
 }
 
-fn capture_screenshot_with_timeout(
+fn capture_screenshot(
     timeout: Duration,
-    tab: Arc<Tab>,
-    selector: Option<String>,
+    tab: &Tab,
+    selector: Option<&str>,
     selector_kind: BrowserSelectorKind,
     screenshot_format: BrowserScreenshotFormat,
 ) -> Result<Vec<u8>, String> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let result = (|| {
-            if let Some(sel) = selector.as_ref() {
-                let el = find_browser_element(&tab, sel, selector_kind, timeout)?;
-                el.capture_screenshot(screenshot_format.capture_format())
-                    .map_err(|err| format!("截取页面元素截图失败: {err}"))
-            } else {
-                tab.capture_screenshot(
-                    screenshot_format.capture_format(),
-                    if matches!(screenshot_format, BrowserScreenshotFormat::Jpeg) {
-                        Some(85)
-                    } else {
-                        None
-                    },
-                    None,
-                    true,
-                )
-                .map_err(|err| format!("截取页面截图失败: {err}"))
-            }
-        })();
-        let _ = tx.send(result);
-    });
-    rx.recv_timeout(timeout)
-        .map_err(|_| format!("截图超时（最长 {} 秒），页面可能过于复杂", timeout.as_secs()))?
+    if let Some(sel) = selector {
+        let el = find_browser_element(tab, sel, selector_kind, timeout)?;
+        el.capture_screenshot(screenshot_format.capture_format())
+            .map_err(|err| format!("截取页面元素截图失败: {err}"))
+    } else {
+        let quality = matches!(screenshot_format, BrowserScreenshotFormat::Jpeg).then_some(85);
+        tab.capture_screenshot(screenshot_format.capture_format(), quality, None, true)
+            .map_err(|err| format!("截取页面截图失败: {err}"))
+    }
 }
 
 fn build_browser_launch_options(
@@ -156,8 +153,10 @@ fn chrome_respects_rendering_mode_and_driver_compatibility() {
 }
 
 /// 探活 tab：能读到 document.readyState 即页面对象仍可用。
+pub(crate) const READY_STATE_SCRIPT: &str = "document.readyState";
+
 fn tab_ready_state(tab: &Arc<Tab>) -> Option<String> {
-    tab.evaluate("function () { return document.readyState; }", false)
+    tab.evaluate(READY_STATE_SCRIPT, false)
         .ok()
         .and_then(|object| object.value)
         .and_then(|value| value.as_str().map(str::to_string))
@@ -368,30 +367,44 @@ fn open_target_in_browser(target: &str) -> Result<(), String> {
 }
 
 fn launch_browser_page_session(
-    sessions: &mut HashMap<String, ManagedBrowserPageSession>,
     workspace_key: &str,
     parsed_url: &str,
-    timeout_seconds: Option<u64>,
+    timeout: Duration,
 ) -> Result<BrowserPageSessionResult, String> {
     let options = build_browser_launch_options(crate::embedded_browser::software_rendering())?;
-    let browser = Browser::new(options)
-        .map_err(|err| format!("启动浏览器自动化会话失败: {err}"))?;
-    let tab = browser
-        .new_tab()
-        .map_err(|err| format!("创建浏览器页面失败: {err}"))?;
-    tab.set_default_timeout(browser_action_timeout(timeout_seconds));
-    let warning = navigate_browser_tab(&tab, parsed_url)?;
-
-    let session = ManagedBrowserPageSession {
-        _browser: browser,
-        tab,
-        workspace_path: workspace_key.to_string(),
-        started_at: unix_millis()?,
-    };
-    let mut result = browser_page_state(&session)?;
-    result.navigation_warning = warning;
-    sessions.insert(workspace_key.to_string(), session);
-    Ok(result)
+    let browser =
+        Browser::new(options).map_err(|err| format!("启动浏览器自动化会话失败: {err}"))?;
+    let owner = Arc::new(ActiveBrowser {
+        browser,
+        page: OnceLock::new(),
+    });
+    let sessions = browser_page_sessions();
+    if let Err(error) = sessions.set(workspace_key, Some(owner.clone())) {
+        owner.stop();
+        return Err(error);
+    }
+    // 首次创建标签页或导航也可能长时间阻塞，退出清理必须能找到它。
+    let result = (|| {
+        let tab = owner
+            .browser
+            .new_tab()
+            .map_err(|err| format!("创建浏览器页面失败: {err}"))?;
+        tab.set_default_timeout(timeout);
+        let warning = navigate_browser_tab(&tab, parsed_url)?;
+        let session = ManagedBrowserPageSession {
+            tab,
+            workspace_path: workspace_key.to_string(),
+            started_at: unix_millis()?,
+        };
+        let mut result = browser_page_state(&session)?;
+        result.navigation_warning = warning;
+        let _ = owner.page.set(session);
+        Ok(result)
+    })();
+    if result.is_err() {
+        let _ = sessions.set(workspace_key, None);
+    }
+    result
 }
 
 fn open_or_navigate_browser_page_session(
@@ -403,9 +416,9 @@ fn open_or_navigate_browser_page_session(
     let parsed_url = parse_browser_url(url)?;
     let timeout = browser_action_timeout(timeout_seconds);
 
-    with_browser_page_sessions(|sessions| {
+    browser_page_sessions().run(&workspace_key, |owner| {
         let mut failed_navigation: Option<String> = None;
-        if let Some(session) = sessions.get_mut(&workspace_key) {
+        if let Some(session) = owner.as_ref().and_then(|owner| owner.page.get()) {
             session.tab.set_default_timeout(timeout);
             match navigate_browser_tab(&session.tab, &parsed_url) {
                 Ok(warning) => {
@@ -417,15 +430,13 @@ fn open_or_navigate_browser_page_session(
                     // 导航硬失败意味着 tab 已失联（renderer 崩溃、会话断开）：
                     // 保留僵尸会话只会让后续每个命令都失败，探活重建一次。
                     failed_navigation = Some(err);
+                    let _ = session.tab.close(true);
+                    browser_page_sessions().set(&workspace_key, None)?;
                 }
             }
         }
-        if failed_navigation.is_some() {
-            if let Some(stale) = sessions.remove(&workspace_key) {
-                let _ = stale.tab.close(true);
-            }
-        }
-        match launch_browser_page_session(sessions, &workspace_key, &parsed_url, Some(timeout.as_secs())) {
+        drop(owner);
+        match launch_browser_page_session(&workspace_key, &parsed_url, timeout) {
             Ok(mut result) => {
                 if let Some(original) = failed_navigation {
                     result.navigation_warning = Some(match result.navigation_warning.take() {
@@ -522,11 +533,12 @@ pub(crate) async fn get_browser_page_state(
     }
     run_blocking_workspace_task(move || {
         let workspace_key = browser_workspace_key(&workspace_path)?;
-        with_browser_page_sessions(|sessions| {
-            match sessions.get_mut(&workspace_key) {
-                Some(session) => Ok(Some(browser_page_state(session)?)),
-                None => Ok(None),
-            }
+        browser_page_sessions().run(&workspace_key, |owner| {
+            owner
+                .as_ref()
+                .and_then(|owner| owner.page.get())
+                .map(browser_page_state)
+                .transpose()
         })
     })
     .await
@@ -546,11 +558,7 @@ pub(crate) async fn reload_browser_page(
     run_blocking_workspace_task(move || {
         let workspace_key = browser_workspace_key(&workspace_path)?;
 
-        with_browser_page_sessions(|sessions| {
-            let session = sessions
-                .get_mut(&workspace_key)
-                .ok_or_else(|| "当前工作区没有活动中的浏览页会话，请先打开页面。".to_string())?;
-
+        with_browser_page(&workspace_key, |session| {
             session.tab.set_default_timeout(browser_action_timeout(timeout_seconds));
             let warning = reload_browser_tab(&session.tab)?;
             let mut state = browser_page_state(session)?;
@@ -579,11 +587,7 @@ pub(crate) async fn click_browser_page_element(
         let selector_kind = parse_browser_selector_kind(selector_type.as_deref())?;
         let timeout = browser_action_timeout(timeout_seconds);
 
-        with_browser_page_sessions(|sessions| {
-            let session = sessions
-                .get_mut(&workspace_key)
-                .ok_or_else(|| "当前工作区没有活动中的浏览页会话，请先打开页面。".to_string())?;
-
+        with_browser_page(&workspace_key, |session| {
             let element =
                 find_browser_element(session.tab.as_ref(), &selector, selector_kind, timeout)?;
             element
@@ -635,11 +639,7 @@ pub(crate) async fn input_browser_page_text(
         let selector_kind = parse_browser_selector_kind(selector_type.as_deref())?;
         let timeout = browser_action_timeout(timeout_seconds);
 
-        with_browser_page_sessions(|sessions| {
-            let session = sessions
-                .get_mut(&workspace_key)
-                .ok_or_else(|| "当前工作区没有活动中的浏览页会话，请先打开页面。".to_string())?;
-
+        with_browser_page(&workspace_key, |session| {
             let element =
                 find_browser_element(session.tab.as_ref(), &selector, selector_kind, timeout)?;
             element
@@ -712,11 +712,7 @@ pub(crate) async fn read_browser_page_dom(
         let selector_kind = parse_browser_selector_kind(selector_type.as_deref())?;
         let dom_content_type = parse_browser_dom_content_type(content_type.as_deref())?;
 
-        with_browser_page_sessions(|sessions| {
-            let session = sessions
-                .get_mut(&workspace_key)
-                .ok_or_else(|| "当前工作区没有活动中的浏览页会话，请先打开页面。".to_string())?;
-
+        with_browser_page(&workspace_key, |session| {
             let content = if let Some(selector) = selector.as_ref() {
                 let element =
                     find_browser_element(session.tab.as_ref(), selector, selector_kind, timeout)?;
@@ -789,95 +785,87 @@ pub(crate) async fn screenshot_browser_page(
             app, workspace_path, relative_path, selector, selector_type, format, timeout_seconds,
         ).await;
     }
-    run_blocking_workspace_task(move || {
+    let screenshot_format = parse_browser_screenshot_format(format.as_deref())?;
+    let timeout = browser_action_timeout(timeout_seconds);
+    let selector_kind = parse_browser_selector_kind(selector_type.as_deref())?;
+    let target = selector.clone();
+    let deadline = Instant::now() + timeout;
+    let timeout_error = move || {
+        format!(
+            "截图超时（最长 {} 秒），页面可能过于复杂",
+            timeout.as_secs()
+        )
+    };
+
+    // 超时后底层 CDP 请求不能取消。让工作线程持有页面锁直至请求返回，
+    // 但只有调用方拿到结果时才允许落盘，避免迟到的截图覆盖后续文件。
+    let capture = run_blocking_workspace_task(move || {
         let workspace = canonical_workspace(&workspace_path)?;
-        let workspace_key = workspace.to_string_lossy().to_string();
-        let screenshot_format = parse_browser_screenshot_format(format.as_deref())?;
-        let timeout = browser_action_timeout(timeout_seconds);
-        let selector_kind = parse_browser_selector_kind(selector_type.as_deref())?;
-
-        with_browser_page_sessions(|sessions| {
-            let session = sessions
-                .get_mut(&workspace_key)
-                .ok_or_else(|| "当前工作区没有活动中的浏览页会话，请先打开页面。".to_string())?;
-
-            let has_selector = selector.is_some();
-            let selector_for_result = selector.clone();
-            let tab = Arc::clone(&session.tab);
-            let bytes = capture_screenshot_with_timeout(
-                timeout,
-                tab,
-                selector,
+        let (bytes, state) = with_browser_page(&workspace.to_string_lossy(), |session| {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(timeout_error)?;
+            let bytes = capture_screenshot(
+                remaining,
+                &session.tab,
+                target.as_deref(),
                 selector_kind,
                 screenshot_format,
             )?;
-
-            let path = write_browser_binary_file(
-                &workspace,
-                relative_path,
-                default_browser_screenshot_path(screenshot_format)?,
-                &bytes,
-            )?;
-            let state = browser_page_state(session)?;
-
-            Ok(BrowserPageScreenshotResult {
-                url: state.url,
-                title: state.title,
-                path,
-                bytes: bytes.len(),
-                format: screenshot_format.label().to_string(),
-                selector: selector_for_result,
-                selector_type: if has_selector {
-                    Some(selector_kind.label().to_string())
-                } else {
-                    None
-                },
-            })
+            Ok((bytes, browser_page_state(session)?))
+        })?;
+        Ok((workspace, bytes, state))
+    });
+    let (workspace, bytes, state) = tokio::time::timeout(timeout, capture)
+        .await
+        .map_err(|_| timeout_error())??;
+    run_blocking_workspace_task(move || {
+        let path = write_browser_binary_file(
+            &workspace,
+            relative_path,
+            default_browser_screenshot_path(screenshot_format)?,
+            &bytes,
+        )?;
+        Ok(BrowserPageScreenshotResult {
+            url: state.url,
+            title: state.title,
+            path,
+            bytes: bytes.len(),
+            format: screenshot_format.label().to_string(),
+            selector_type: selector.as_ref().map(|_| selector_kind.label().to_string()),
+            selector,
         })
     })
     .await
 }
 
 #[tauri::command]
-pub(crate) async fn close_browser_page(app: tauri::AppHandle, workspace_path: String) -> Result<BrowserPageCloseResult, String> {
+pub(crate) async fn close_browser_page(
+    app: tauri::AppHandle,
+    workspace_path: String,
+) -> Result<BrowserPageCloseResult, String> {
     if crate::embedded_browser::is_embedded_engine() {
         return crate::embedded_browser::page::embedded_browser_close(app, workspace_path).await;
     }
     run_blocking_workspace_task(move || {
         let workspace_key = browser_workspace_key(&workspace_path)?;
-
-        with_browser_page_sessions(|sessions| {
-            let Some(session) = sessions.remove(&workspace_key) else {
-                return Ok(BrowserPageCloseResult {
-                    workspace_path: workspace_key,
-                    closed: false,
-                });
-            };
-
-            let _ = session.tab.close(true);
-
-            Ok(BrowserPageCloseResult {
-                workspace_path: workspace_key,
-                closed: true,
-            })
+        let sessions = browser_page_sessions();
+        let closed = sessions.run(&workspace_key, |owner| {
+            let Some(owner) = owner else { return Ok(false) };
+            if let Some(session) = owner.page.get() {
+                let _ = session.tab.close(true);
+            }
+            sessions.set(&workspace_key, None)?;
+            Ok(true)
+        })?;
+        Ok(BrowserPageCloseResult {
+            workspace_path: workspace_key,
+            closed,
         })
-    }).await
+    })
+    .await
 }
 
 pub(crate) fn close_all_browser_pages() {
-    let Ok(mut sessions) = browser_page_sessions().lock() else { return };
-    let pids: Vec<u32> = sessions
-        .values()
-        .filter_map(|s| s._browser.get_process_id())
-        .collect();
-    // 只按 PID 强杀 Chrome，不做任何 CDP 往返：`tab.close()` 是 CDP 调用，
-    // idle_browser_timeout 高达 120s——Chrome 挂死时会在主线程（或退出线程）
-    // 阻塞两分钟，拖死应用退出链路。会话注册表直接清空（drop 触发
-    // BrowserInner::drop 的 close_on_drop，但它内部同样是 try/ok 尽力而为）。
-    for pid in &pids {
-        // 整组/整树杀：只 SIGTERM 主进程会让 renderer/gpu/网络等子进程
-        // 变成孤儿继续存活，长期占用资源与端口。
-        codepapr_core::shell::process_tree::kill_process_group_by_pid(*pid);
-    }
-    sessions.clear();
+    browser_page_sessions().shutdown(Duration::from_millis(400), ActiveBrowser::stop);
 }

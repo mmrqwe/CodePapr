@@ -5,7 +5,7 @@ import htmlParser from '@html-eslint/parser';
 import reactHooks from 'eslint-plugin-react-hooks';
 
 export default tseslint.config(
-  { ignores: ['**/dist/**', '**/coverage/**', '**/target/**', '**/e2e/**', '*.config.js', '*.config.ts', '.opencode/**', '.cargo-vendor/**', '**/generated/**'] },
+  { ignores: ['**/dist/**', '**/coverage/**', '**/target/**', '*.config.js', '*.config.ts', '.opencode/**', '.cargo-vendor/**', '**/generated/**'] },
   eslint.configs.recommended,
   ...tseslint.configs.recommended,
   {

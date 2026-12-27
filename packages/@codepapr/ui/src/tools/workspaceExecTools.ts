@@ -7,6 +7,7 @@ import {
   asPositiveInteger,
 } from '@codepapr/core';
 import { toolByName } from './workspaceToolDefinitions';
+import { runForegroundCommand } from './runForegroundCommand';
 import {
   asHttpOrHttpsUrl,
   type RunCommandArgs,
@@ -43,10 +44,11 @@ const SYSTEM_COMMAND_PATHS = [
 // 否则 ~/.cargo/bin、~/.local/bin（在 PATH 内）等合法工具会被误拒/误弹窗。
 // 每次调用时基于运行时 PATH 构建，避免模块加载时的静态快照过时。
 function buildSandboxAlignedSkipPrefixes(): string[] {
-  const home = process.env.HOME ?? '';
+  const env = typeof process === 'undefined' ? undefined : process.env;
+  const home = env?.HOME ?? '';
   const prefixes = [
     ...SYSTEM_COMMAND_PATHS,
-    ...(process.env.PATH ?? '').split(':').filter(Boolean).map((entry) => `${entry}/`),
+    ...(env?.PATH ?? '').split(':').filter(Boolean).map((entry) => `${entry}/`),
   ];
   if (home) {
     // 注意：不放行 ~/.local 整体（bin/ 可写即能植入持久化二进制），只放行
@@ -78,12 +80,6 @@ export const __workspaceExecToolsTestUtils = {
   extractAbsoluteCommandPaths,
   buildSandboxAlignedSkipPrefixes,
 };
-
-// 可取消前台命令的令牌：Rust 侧 ACTIVE_COMMAND_CANCELS 以它注册取消标志，
-// abort 时 cancel_running_command 置位，阻塞等待的命令轮询到后杀进程树。
-function createCancelToken(): string {
-  return `cmd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-}
 
 export function registerWorkspaceExecTools(ctx: WorkspaceToolContext): void {
   const {
@@ -119,22 +115,12 @@ export function registerWorkspaceExecTools(ctx: WorkspaceToolContext): void {
     };
     await ensureCommandPathsAllowed(parsed.command, parsed.args ?? [], context?.signal);
     assertShellCodePaprAccess([parsed.command, ...(parsed.args ?? [])].join(' '), shellMode(context?.appAccess));
-    // 取消通道：会话取消 / 工具超时（Agent 的 withTimeout）会 abort signal，
-    // 此时通过 cancel_running_command 杀掉 Rust 侧正在执行的进程树，而不是
-    // 让命令在后台继续跑完、副作用滞后落地。
-    const cancelToken = context?.signal ? createCancelToken() : undefined;
-    if (cancelToken && context?.signal) {
-      context.signal.addEventListener('abort', () => {
-        void invoke('cancel_running_command', { token: cancelToken }).catch(() => undefined);
-      }, { once: true });
-    }
-    return invoke('run_workspace_command', {
+    return runForegroundCommand('run_workspace_command', {
       workspacePath: workspace(),
       command: parsed.command,
       args: parsed.args,
       timeoutSeconds: parsed.timeoutSeconds,
-      cancelToken,
-    });
+    }, context?.signal);
   });
 
   registry.register(toolByName('workspace_run_shell_command'), async (args: Record<string, unknown>, context) => {
@@ -146,20 +132,13 @@ export function registerWorkspaceExecTools(ctx: WorkspaceToolContext): void {
     await ensureDangerousCommandAllowed(command, context?.signal);
     // app agent 调用时按两轴构建沙箱：网络关 → 无网络；local 非 write → 工作区只读
     const sandbox = agentSandboxArgs(agentMode, context?.appAccess);
-    const cancelToken = context?.signal ? createCancelToken() : undefined;
-    if (cancelToken && context?.signal) {
-      context.signal.addEventListener('abort', () => {
-        void invoke('cancel_running_command', { token: cancelToken }).catch(() => undefined);
-      }, { once: true });
-    }
-    return invoke('run_workspace_shell_command', {
+    return runForegroundCommand('run_workspace_shell_command', {
       workspacePath: workspace(),
       command,
       workdir,
       timeoutSeconds: asOptionalNumber(args.timeoutSeconds),
       sandbox,
-      cancelToken,
-    });
+    }, context?.signal);
   });
 
   registry.register(toolByName('workspace_start_shell_background_command'), async (args: Record<string, unknown>, context) => {
@@ -169,6 +148,7 @@ export function registerWorkspaceExecTools(ctx: WorkspaceToolContext): void {
     await ensureCommandPathsAllowed(command, [], context?.signal);
     assertShellCodePaprAccess(command, shellMode(context?.appAccess), workdir);
     await ensureDangerousCommandAllowed(command, context?.signal);
+    context?.signal?.throwIfAborted();
     return await invoke<BackgroundCommandResult>('start_workspace_shell_background_command', {
       workspacePath: workspace(),
       command,
@@ -188,6 +168,7 @@ export function registerWorkspaceExecTools(ctx: WorkspaceToolContext): void {
     await ensureCommandPathsAllowed(parsed.command, parsed.args ?? [], context?.signal);
     assertShellCodePaprAccess([parsed.command, ...(parsed.args ?? [])].join(' '), shellMode(context?.appAccess));
     await ensureDangerousCommandAllowed([parsed.command, ...(parsed.args ?? [])].join(' '), context?.signal);
+    context?.signal?.throwIfAborted();
 
     return await invoke<BackgroundCommandResult>('start_workspace_background_command', {
       workspacePath: workspace(),
@@ -208,6 +189,7 @@ export function registerWorkspaceExecTools(ctx: WorkspaceToolContext): void {
     await ensureCommandPathsAllowed(parsed.command, parsed.args ?? [], context?.signal);
     assertShellCodePaprAccess([parsed.command, ...(parsed.args ?? [])].join(' '), shellMode(context?.appAccess));
     await ensureDangerousCommandAllowed([parsed.command, ...(parsed.args ?? [])].join(' '), context?.signal);
+    context?.signal?.throwIfAborted();
 
     const result = await invoke<BackgroundCommandResult>('start_workspace_background_command', {
       workspacePath: workspace(),
@@ -235,9 +217,11 @@ export function registerWorkspaceExecTools(ctx: WorkspaceToolContext): void {
     const parsed: StopBackgroundProcessArgs = {
       pid: asPositiveInteger(args.pid, 'pid'),
     };
+    if (parsed.pid > 0xffff_ffff) throw new Error('pid 必须是 32 位正整数');
 
     return await invoke<StopBackgroundProcessResult>('stop_background_process', {
       pid: parsed.pid,
+      workspacePath: workspace(),
       source: 'workspace_stop_background_process-tool',
     });
   });
@@ -289,12 +273,13 @@ export function registerWorkspaceExecTools(ctx: WorkspaceToolContext): void {
       throw new Error('shell_send_input 不能同时传 input 和 command');
     }
     if (parsed.command) {
-      await ensureCommandPathsAllowed(parsed.command, parsed.args ?? []);
+      await ensureCommandPathsAllowed(parsed.command, parsed.args ?? [], context?.signal);
       assertShellCodePaprAccess([parsed.command, ...(parsed.args ?? [])].join(' '), shellMode(context?.appAccess));
       await ensureDangerousCommandAllowed(
         [parsed.command, ...(parsed.args ?? [])].join(' '),
         context?.signal,
       );
+      context?.signal?.throwIfAborted();
       return await invoke<ShellSendInputResult>('send_shell_command', {
         sessionId: parsed.sessionId,
         command: parsed.command,
@@ -305,9 +290,10 @@ export function registerWorkspaceExecTools(ctx: WorkspaceToolContext): void {
       throw new Error('shell_send_input 必须提供 input 或 command');
     }
 
-    await ensureCommandPathsAllowed(parsed.input);
+    await ensureCommandPathsAllowed(parsed.input, [], context?.signal);
     assertShellCodePaprAccess(parsed.input, shellMode(context?.appAccess));
     await ensureDangerousCommandAllowed(parsed.input, context?.signal);
+    context?.signal?.throwIfAborted();
 
     return await invoke<ShellSendInputResult>('send_shell_input', {
       sessionId: parsed.sessionId,

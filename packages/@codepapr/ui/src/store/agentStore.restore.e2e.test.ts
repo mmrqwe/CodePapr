@@ -149,6 +149,13 @@ describe('desktop restore e2e', () => {
         };
       }
 
+      // 旧快照恢复只适用于两张新表均为空的项目。模拟正常空表，真实读库错误必须上报。
+      if (command === 'load_sessions') return { sessionsJson: '[]' };
+      if (command === 'load_all_project_meta') return { metaJson: '{}' };
+      if (command === 'aggregate_session_runtime') return { runtimeJson: '{}' };
+      if (command === 'save_message_batch') return { revision: 'migrated' };
+      if (command === 'save_project_meta' || command === 'grant_workspace_asset_scope') return;
+
       if (command === 'load_project_state') {
         const workspacePath = String(payload?.workspacePath ?? '');
         return {

@@ -10,15 +10,14 @@ import {
 } from '@codepapr/core';
 import type { IImageContent } from '@codepapr/types';
 import { toolByName } from './workspaceToolDefinitions';
+import { workspaceFileKey, workspaceFileVersions } from './workspaceFileVersions';
+import { readWorkspaceFile } from './workspaceFileRead';
+import { assertReadNotTruncated, assertWritableText, MAX_FILE_BYTES, writeCheckedTextFile } from './workspaceFileChecks';
 import {
-  OUTLINE_LINE_THRESHOLD,
   LIST_SYMBOL_FILE_LIMIT,
   LIST_SYMBOL_FILE_MAX_BYTES,
   LIST_SYMBOLS_PER_FILE,
   extractFileSymbols,
-  findSymbolByName,
-  sliceLines,
-  formatOutline,
   type ListFilesArgs,
   type ListFilesResult,
   type ReadFileArgs,
@@ -26,7 +25,6 @@ import {
   type ReadImageFileArgs,
   type ReadImageFileResult,
   type WriteFileArgs,
-  type WriteTextFileResult,
   type WriteFileResult,
   type ApplyPatchArgs,
   type ApplyPatchResult,
@@ -36,6 +34,8 @@ import {
 } from './workspaceToolHelpers';
 import { applySearchReplaceDiff, applySearchReplacePatch } from './workspaceToolUtils';
 import { lspLanguageFromPath } from '../utils/editorLanguage';
+import { assertWriteVerified, writeWorkspaceBatch } from './workspaceFileBatch';
+import { toolFilePath, withoutFileLocation } from '../utils/toolFilePath';
 import { type WorkspaceToolContext } from './workspaceToolContext';
 import { isMemoryFilePath, MEMORY_WRITE_INTERCEPT_NOTE } from '../utils/memoryFile';
 import { assertAgentCodePaprAccess, effectiveCodePaprMode } from './codepaprAgentAccess';
@@ -49,67 +49,27 @@ function assertNotMemoryFileWrite(relativePath: string): void {
   }
 }
 
-/**
- * 读取结果若被字节上限截断则拒绝用于"读全文 → 局部替换 → 写回"链路：
- * 在截断内容上打补丁并整体写回会静默丢失文件尾部（不可逆数据丢失）。
- */
-function assertReadNotTruncated(result: ReadFileResult, relativePath: string): void {
-  if (result.truncatedByBytes || result.bytes >= 20_000_000) {
-    // `write` 是 LLM 可见的工具名；报错文案里的内部名（workspace_*）模型无法执行。
-    throw new Error(`文件 ${relativePath} 超过 20MB 上限，请改用 write 工具重写整个文件`);
-  }
-}
-
-/** 写后验证：正常全量比对；回读被截断时（读写上限一致，理论上不发生）降级为前缀比对，避免误报失败 */
-function assertWriteVerified(verified: ReadFileResult, expected: string, relativePath: string): void {
-  const matches = verified.truncatedByBytes
-    ? expected.startsWith(verified.content)
-    : verified.content === expected;
-  if (!matches) {
-    throw new Error(
-      `文件写入验证失败：${relativePath} 写入后内容与预期不一致。可能由云同步锁或文件系统问题导致，请重试。`
-    );
-  }
-}
-
 function extractFilePath(args: Record<string, unknown>, paramName = 'relativePath'): string {
-  const value =
-    args.relativePath ??
-    args.path ??
-    args.filePath ??
-    args.file_path ??
-    args.imagePath ??
-    args.image_path ??
-    args.file ??
-    args.src;
-  return asString(value, paramName);
+  return asString(toolFilePath(args), paramName);
 }
 
-function asPatchText(value: unknown, name: 'search' | 'replace'): string {
+/** 位置标记仅用于读取。写入前统一路径，以便权限检查和多次补丁都指向同一个完整文件。 */
+function extractWritePath(args: Record<string, unknown>): string {
+  return asString(withoutFileLocation(extractFilePath(args)), 'relativePath');
+}
+
+function asFileText(value: unknown, name: 'content' | 'search' | 'replace'): string {
   if (typeof value !== 'string') {
     throw new Error(`${name} 必须是字符串`);
   }
   return value;
 }
 
-function extractOptionalFilePath(args: Record<string, unknown>): string | undefined {
-  const value =
-    args.relativePath ??
-    args.path ??
-    args.filePath ??
-    args.file_path ??
-    args.imagePath ??
-    args.image_path ??
-    args.file ??
-    args.src;
-  return asOptionalString(value);
-}
-
 export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
   const {
     registry,
     workspace,
-    readBeforeContent,
+    readBeforeFile,
     astPreCheck,
     lspDiagnosticsHook,
     describeAmbiguousMatches,
@@ -135,7 +95,7 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
 
   registry.register(toolByName('workspace_list_files'), async (args: Record<string, unknown>, context) => {
     const parsed: ListFilesArgs = {
-      relativePath: extractOptionalFilePath(args),
+      relativePath: toolFilePath(args),
       maxDepth: asOptionalNumber(args.maxDepth),
     };
     await ensureExternalPathAllowed(parsed.relativePath, 'list', context?.signal);
@@ -144,7 +104,7 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
       workspacePath: workspace(),
       relativePath: parsed.relativePath,
       maxDepth: parsed.maxDepth,
-      includeCodePaprApps: includeCodePaprAppsFor(context?.appAccess),
+      includeCodepaprApps: includeCodePaprAppsFor(context?.appAccess),
     });
 
     // 轻量逐文件符号：对代码文件附带顶层符号大纲（AST，无 AST 支持或失败则跳过该文件）
@@ -180,6 +140,7 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
   });
 
   registry.register(toolByName('workspace_read_file'), async (args: Record<string, unknown>, context) => {
+    const versions = workspaceFileVersions(registry, context?.signal);
     const parsed: ReadFileArgs = {
       relativePath: extractFilePath(args, 'relativePath'),
       maxBytes: asOptionalNumber(args.maxBytes),
@@ -191,79 +152,11 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
     };
     await ensureExternalPathAllowed(parsed.relativePath, 'read', context?.signal);
     assertCodePapr(parsed.relativePath, 'read', context?.appAccess);
-    const languageId = lspLanguageFromPath(parsed.relativePath);
-    const hasLineAnchor =
-      parsed.startLine != null || parsed.endLine != null || parsed.aroundLine != null;
-
-    // 符号切片：传了 symbol 时，用 AST 定位符号行范围后只读该符号（无 AST 则降级文本搜索）
-    if (parsed.symbol) {
-      const full = await invoke<ReadFileResult>('read_text_file', {
-        workspacePath: workspace(),
-        relativePath: parsed.relativePath,
-        maxBytes: 20_000_000,
-      });
-      const symbols = await extractFileSymbols(languageId, full.content);
-      const target = findSymbolByName(symbols, parsed.symbol);
-      if (target) {
-        return {
-          ...full,
-          content: sliceLines(full.content, target.line, target.endLine),
-          startLine: target.line,
-          endLine: target.endLine,
-          truncatedByRange: false,
-          symbol: target.name,
-          symbolKind: target.kind,
-          note: `已用 AST 定位符号 ${target.name} (${target.kind}) L${target.line}-L${target.endLine}，仅返回该符号代码。`,
-        };
-      }
-      const lines = full.content.split('\n');
-      const lower = parsed.symbol.toLowerCase();
-      const idx = lines.findIndex((l) => l.toLowerCase().includes(lower));
-      if (idx >= 0) {
-        const start = Math.max(1, idx + 1 - 5);
-        const end = Math.min(lines.length, idx + 1 + 20);
-        return {
-          ...full,
-          content: sliceLines(full.content, start, end),
-          startLine: start,
-          endLine: end,
-          truncatedByRange: false,
-          note: `该语言无 AST 支持或未找到符号 "${parsed.symbol}"，已降级文本搜索，返回首个匹配行附近 L${start}-L${end}。`,
-        };
-      }
-      return {
-        ...full,
-        note: `未能定位符号 "${parsed.symbol}"（无 AST 支持且文本未匹配），已返回全文。`,
-      };
+    const result = await readWorkspaceFile(workspace(), parsed);
+    if (!result.truncatedByRange && !result.truncatedByBytes && !context?.signal?.aborted
+      && typeof result.content === 'string' && (result.locationLine == null || result.truncatedByRange === false)) {
+      versions.remember(workspace(), withoutFileLocation(parsed.relativePath), result.content, result.path);
     }
-
-    const result = await invoke<ReadFileResult>('read_text_file', {
-      workspacePath: workspace(),
-      relativePath: parsed.relativePath,
-      maxBytes: parsed.maxBytes,
-      startLine: parsed.startLine,
-      endLine: parsed.endLine,
-      aroundLine: parsed.aroundLine,
-      contextLines: parsed.contextLines,
-    });
-
-    // 自动大纲：整文件读取且文件较大、未截断时附带符号大纲（AST 不支持则降级跳过）
-    if (
-      !hasLineAnchor &&
-      languageId &&
-      result.totalLines > OUTLINE_LINE_THRESHOLD &&
-      !result.truncatedByBytes
-    ) {
-      const symbols = await extractFileSymbols(languageId, result.content);
-      if (symbols.length > 0) {
-        return {
-          ...result,
-          outline: formatOutline(symbols),
-          outlineNote: `文件较大（${result.totalLines} 行），已附带 ${symbols.length} 个符号大纲；可用 read(relativePath, symbol: "符号名") 精确读取某个符号。`,
-        };
-      }
-    }
-
     return result;
   });
 
@@ -296,15 +189,21 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
   });
 
   registry.register(toolByName('workspace_write_file'), async (args: Record<string, unknown>, context) => {
+    const versions = workspaceFileVersions(registry, context?.signal);
     const parsed: WriteFileArgs = {
-      relativePath: extractFilePath(args, 'relativePath'),
-      content: asString(args.content, 'content'),
+      relativePath: extractWritePath(args),
+      content: asFileText(args.content, 'content'),
     };
+    assertWritableText(parsed.content, parsed.relativePath);
     await ensureExternalPathAllowed(parsed.relativePath, 'write', context?.signal);
     assertNotMemoryFileWrite(parsed.relativePath);
     assertCodePapr(parsed.relativePath, 'write', context?.appAccess);
 
-    const before = await readBeforeContent(parsed.relativePath);
+    const original = await readBeforeFile(parsed.relativePath);
+    context?.signal?.throwIfAborted();
+    await versions.check(workspace(), parsed.relativePath, original);
+    const before = original?.content ?? null;
+    context?.signal?.throwIfAborted();
 
     const notes: string[] = [];
     const preCheck = await astPreCheck(parsed.relativePath, before ?? '', parsed.content);
@@ -315,21 +214,16 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
       notes.push(preCheck.note);
     }
 
-    const result = await invoke<WriteTextFileResult>('write_text_file', {
-      workspacePath: workspace(),
-      relativePath: parsed.relativePath,
-      content: parsed.content,
-    });
+    context?.signal?.throwIfAborted();
+    const result = await writeCheckedTextFile(workspace(), parsed.relativePath, parsed.content, before);
 
     const verified = await invoke<ReadFileResult>('read_text_file', {
       workspacePath: workspace(),
       relativePath: parsed.relativePath,
-      maxBytes: Math.max(new TextEncoder().encode(parsed.content).length + 1024, 16384),
+      maxBytes: MAX_FILE_BYTES,
     });
     assertWriteVerified(verified, parsed.content, parsed.relativePath);
-
-    const diag = await lspDiagnosticsHook(parsed.relativePath, parsed.content);
-    notes.push(diag.note);
+    versions.remember(workspace(), parsed.relativePath, parsed.content, verified.path);
 
     editHistory?.record({
       path: result.path,
@@ -337,6 +231,8 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
       after: parsed.content,
     });
     notifyWorkspaceMutation([result.path]);
+    const diag = await lspDiagnosticsHook(parsed.relativePath, parsed.content, context?.signal);
+    notes.push(diag.note);
     return {
       ...result,
       diagnostics: diag.diagnostics,
@@ -346,10 +242,11 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
 
 
   registry.register(toolByName('workspace_apply_patch'), async (args: Record<string, unknown>, context) => {
+    const versions = workspaceFileVersions(registry, context?.signal);
     const parsed: ApplyPatchArgs = {
-      relativePath: extractFilePath(args, 'relativePath'),
-      search: asPatchText(args.search, 'search'),
-      replace: asPatchText(args.replace, 'replace'),
+      relativePath: extractWritePath(args),
+      search: asFileText(args.search, 'search'),
+      replace: asFileText(args.replace, 'replace'),
       replaceAll: asOptionalBoolean(args.replaceAll, 'replaceAll'),
       expectedOccurrences: asOptionalPositiveInteger(args.expectedOccurrences, 'expectedOccurrences'),
     };
@@ -359,8 +256,9 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
     const current = await invoke<ReadFileResult>('read_text_file', {
       workspacePath: workspace(),
       relativePath: parsed.relativePath,
-      maxBytes: 20_000_000,
+      maxBytes: MAX_FILE_BYTES,
     });
+    context?.signal?.throwIfAborted();
     assertReadNotTruncated(current, parsed.relativePath);
     const ambiguity = await describeAmbiguousMatches(
       parsed.relativePath,
@@ -379,6 +277,7 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
     });
 
     assertNotMemoryFileWrite(parsed.relativePath);
+    assertWritableText(patched.content, parsed.relativePath);
 
     // 前置 AST 语法预检：仅当修改引入新语法错误时拦截、不落盘（语言不支持则降级跳过）
     const notes: string[] = [];
@@ -390,23 +289,17 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
       notes.push(preCheck.note);
     }
 
-    const result = await invoke<WriteTextFileResult>('write_text_file', {
-      workspacePath: workspace(),
-      relativePath: parsed.relativePath,
-      content: patched.content,
-    });
+    context?.signal?.throwIfAborted();
+    const result = await writeCheckedTextFile(workspace(), parsed.relativePath, patched.content, current.content);
 
     // 写后验证：重读确认文件内容与写入一致
     const verified = await invoke<ReadFileResult>('read_text_file', {
       workspacePath: workspace(),
       relativePath: parsed.relativePath,
-      maxBytes: Math.max(new TextEncoder().encode(patched.content).length + 1024, 16384),
+      maxBytes: MAX_FILE_BYTES,
     });
     assertWriteVerified(verified, patched.content, parsed.relativePath);
-
-    // 后置 LSP 诊断钩子：返回编译诊断供模型继续修复（无 LSP 则降级跳过）
-    const diag = await lspDiagnosticsHook(parsed.relativePath, patched.content);
-    notes.push(diag.note);
+    versions.remember(workspace(), parsed.relativePath, patched.content, verified.path);
 
     editHistory?.record({
       path: result.path,
@@ -414,6 +307,8 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
       after: patched.content,
     });
     notifyWorkspaceMutation([result.path]);
+    const diag = await lspDiagnosticsHook(parsed.relativePath, patched.content, context?.signal);
+    notes.push(diag.note);
 
     return {
       ...result,
@@ -424,36 +319,62 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
   });
 
   registry.register(toolByName('workspace_apply_diff'), async (args: Record<string, unknown>, context) => {
+    const versions = workspaceFileVersions(registry, context?.signal);
     const parsed: ApplyDiffArgs = {
       patches: asPatchArray(args.patches).map((patch) => ({
-        relativePath: extractFilePath(patch, 'relativePath'),
-        search: asPatchText(patch.search, 'search'),
-        replace: asPatchText(patch.replace, 'replace'),
+        relativePath: extractWritePath(patch),
+        search: asFileText(patch.search, 'search'),
+        replace: asFileText(patch.replace, 'replace'),
         replaceAll: asOptionalBoolean(patch.replaceAll, 'replaceAll'),
         expectedOccurrences: asOptionalPositiveInteger(patch.expectedOccurrences, 'expectedOccurrences'),
       })),
     };
     const uniquePaths = [...new Set(parsed.patches.map((patch) => patch.relativePath))];
-    const fileContents: Record<string, string> = {};
-    const fileBytes: Record<string, number> = {};
+    const fileContents: Record<string, string> = Object.create(null);
+    const workspacePath = workspace();
+    const firstRequest = new Map<string, string>();
+    const aliases = new Map<string, string>();
+    const resolvedPaths = new Map<string, string>();
+    const readCurrent = async (relativePath: string) => {
+      const current = await invoke<ReadFileResult>('read_text_file', {
+        workspacePath, relativePath, maxBytes: MAX_FILE_BYTES,
+      });
+      assertReadNotTruncated(current, relativePath);
+      if (aliases.has(relativePath) && firstRequest.get(current.path) !== relativePath) {
+        throw new Error(`文件 ${relativePath} 的目标路径已变化，请重新读取后重试。`);
+      }
+      return current;
+    };
 
     for (const relativePath of uniquePaths) {
+      // 每个原始请求独立授权，宿主的解析结果只用于核对身份，不能替换写入路径。
       assertNotMemoryFileWrite(relativePath);
       await ensureExternalPathAllowed(relativePath, 'write', context?.signal);
       assertCodePapr(relativePath, 'write', context?.appAccess);
-      const current = await invoke<ReadFileResult>('read_text_file', {
-        workspacePath: workspace(),
-        relativePath,
-        maxBytes: 20_000_000,
-      });
-      assertReadNotTruncated(current, relativePath);
-      fileContents[relativePath] = current.content;
-      fileBytes[relativePath] = current.bytes;
+      const current = await readCurrent(relativePath);
+      context?.signal?.throwIfAborted();
+      const resolved = asString(current.path, 'path');
+      assertNotMemoryFileWrite(resolved);
+      assertCodePapr(resolved, 'write', context?.appAccess);
+      const key = workspaceFileKey(workspacePath, relativePath);
+      if (resolvedPaths.has(key) && resolvedPaths.get(key) !== resolved) {
+        throw new Error(`文件 ${relativePath} 多次解析的目标路径不一致，已取消修改。`);
+      }
+      resolvedPaths.set(key, resolved);
+      const owner = firstRequest.get(resolved) ?? relativePath;
+      if (fileContents[owner] !== undefined && fileContents[owner] !== current.content) {
+        throw new Error(`文件 ${relativePath} 与 ${owner} 的快照不一致，请重新读取后重试。`);
+      }
+      firstRequest.set(resolved, owner);
+      aliases.set(relativePath, owner);
+      fileContents[owner] = current.content;
     }
 
     let diff;
     try {
-      diff = applySearchReplaceDiff(fileContents, parsed.patches);
+      diff = applySearchReplaceDiff(fileContents, parsed.patches.map(patch => ({
+        ...patch, relativePath: aliases.get(patch.relativePath)!,
+      })));
     } catch (error) {
       if (error instanceof SearchReplaceDiffError && !error.patch.replaceAll) {
         const { patch, patchNumber, content } = error;
@@ -472,6 +393,8 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
     // 前置 AST 语法预检：任一文件引入新语法错误则整体拦截、全部不落盘（语言不支持则降级跳过）
     const notes: string[] = [];
     for (const file of writeFiles) {
+      context?.signal?.throwIfAborted();
+      assertWritableText(file.content, file.path);
       const preCheck = await astPreCheck(file.path, fileContents[file.path] ?? '', file.content);
       if (preCheck.rejected) {
         throw new Error(`${file.path}: ${preCheck.rejected}`);
@@ -483,100 +406,16 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
 
     const files: ApplyDiffFileResult[] = [];
 
-    // #25：写盘阶段原子化——旧实现逐文件写+验证，中途失败会留下「前半已应用、
-    // 后半未应用」的部分状态。改为：全部写盘并验证通过后才算成功；任一文件
-    // 失败则回滚已写入的文件（新文件删除、旧文件恢复原内容），整体报错。
-    // 报错文案对齐 Rust 侧 commit_planned_patch_writes：定位到第几个文件、
-    // 说明回滚结果；回滚失败不静默——旧内容转储到 tool-output 供手动恢复。
-    const applied: Array<{ path: string; before: string | null; result: WriteTextFileResult }> = [];
-    let failed: { path: string; index: number; message: string } | null = null;
+    const applied = await writeWorkspaceBatch(
+      writeFiles.map(({ path, content }) => ({ path, before: fileContents[path], after: content })),
+      { workspacePath, signal: context?.signal, readCurrent, notifyWorkspaceMutation, label: 'patch' },
+    );
+
+    // 全部落盘后先登记撤销记录和文件变更，不让可选的诊断延迟或中断登记。
     for (const [index, file] of writeFiles.entries()) {
-      try {
-        const result = await invoke<WriteTextFileResult>('write_text_file', {
-          workspacePath: workspace(),
-          relativePath: file.path,
-          content: file.content,
-        });
-        // 写成功即登记（必须在验证之前）：验证失败时该文件已落新内容，
-        // 若未登记会被回滚漏掉，仍留下部分应用状态。
-        applied.push({ path: file.path, before: fileContents[file.path] ?? null, result });
-
-        // 写后验证
-        const verified = await invoke<ReadFileResult>('read_text_file', {
-          workspacePath: workspace(),
-          relativePath: file.path,
-          maxBytes: Math.max(new TextEncoder().encode(file.content).length + 1024, 16384),
-        });
-        assertWriteVerified(verified, file.content, file.path);
-      } catch (err) {
-        failed = {
-          path: file.path,
-          index,
-          message: err instanceof Error ? err.message : String(err),
-        };
-        break;
-      }
-    }
-    if (failed) {
-      // 回滚失败的旧内容转储到 artifact 目录（模型可用 read 回读），
-      // 路径分隔符/冒号压平防目录逃逸，对齐 Rust 侧 dump_rollback_backup。
-      const dumpRollbackBackup = async (path: string, before: string | null): Promise<string | null> => {
-        if (before === null) {
-          return null;
-        }
-        try {
-          const stamp = Math.floor(Date.now() / 1000);
-          const flattened = path.replace(/[/\\:]/g, '_');
-          const safeName = flattened.replace(/^\.+$/, '') || 'backup';
-          const relativePath = `.CodePapr/tool-output/rollback-failed-${stamp}/${safeName}`;
-          await invoke('write_text_file', { workspacePath: workspace(), relativePath, content: before });
-          return relativePath;
-        } catch {
-          return null;
-        }
-      };
-      let rolledBack = 0;
-      const rollbackFailures: string[] = [];
-      for (const entry of applied.reverse()) {
-        try {
-          if (entry.before === null) {
-            await invoke('delete_workspace_file', {
-              workspacePath: workspace(),
-              relativePath: entry.path,
-            });
-          } else {
-            await invoke('write_text_file', {
-              workspacePath: workspace(),
-              relativePath: entry.path,
-              content: entry.before,
-            });
-          }
-          rolledBack += 1;
-        } catch (rollbackErr) {
-          const backup = await dumpRollbackBackup(entry.path, entry.before);
-          const reason = rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
-          rollbackFailures.push(
-            `${entry.path} 回滚失败: ${reason}${backup ? `（旧内容已备份到 ${backup}）` : ''}`
-          );
-        }
-      }
-      let message = `patch 第 ${failed.index + 1}/${writeFiles.length} 个文件 (${failed.path}) 写入失败: ${failed.message}`;
-      if (rolledBack > 0) {
-        message += `；已自动回滚前 ${rolledBack} 个文件`;
-      }
-      if (rollbackFailures.length > 0) {
-        message += `；${rollbackFailures.length} 个文件回滚失败：${rollbackFailures.join('；')}。请手动恢复或从对话检查点回滚`;
-      }
-      throw new Error(message);
-    }
-
-    // 全部写入成功后才做后置处理：LSP 诊断钩子 + editHistory + 结果
-    for (const file of writeFiles) {
-      const result = applied.find((entry) => entry.path === file.path)!.result;
-      // 后置 LSP 诊断钩子：返回编译诊断供模型继续修复（无 LSP 则降级跳过）
-      const diag = await lspDiagnosticsHook(file.path, file.content);
-      notes.push(`${file.path}: ${diag.note}`);
-
+      const result = applied[index].result;
+      const resolved = resolvedPaths.get(workspaceFileKey(workspacePath, file.path));
+      versions.remember(workspacePath, file.path, file.content, resolved);
       editHistory?.record({
         path: result.path,
         before: fileContents[file.path] ?? null,
@@ -586,11 +425,25 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
         ...result,
         patches: file.patches,
         replacements: file.replacements,
-        diagnostics: diag.diagnostics,
+        diagnostics: [],
       });
     }
 
     notifyWorkspaceMutation(files.map((file) => file.path));
+
+    const batchSize = 4;
+    for (let offset = 0; offset < writeFiles.length; offset += batchSize) {
+      if (context?.signal?.aborted) {
+        notes.push('文件已写入，任务取消后跳过其余 LSP 诊断。');
+        break;
+      }
+      const batch = writeFiles.slice(offset, offset + batchSize);
+      const results = await Promise.all(batch.map(file => lspDiagnosticsHook(file.path, file.content, context?.signal)));
+      results.forEach((diag, index) => {
+        files[offset + index].diagnostics = diag.diagnostics;
+        notes.push(`${batch[index].path}: ${diag.note}`);
+      });
+    }
 
     return {
       files,

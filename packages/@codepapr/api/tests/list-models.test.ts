@@ -30,6 +30,40 @@ describe('parseModelCatalog', () => {
 });
 
 describe('listModels', () => {
+  it.each(['bearer', 'anthropic'] as const)('scopes gateway headers to a single %s catalog request', async (auth) => {
+    const fetchFn = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({ data: ['model'] }));
+    const extraHeaders = {
+      ' X-Tenant ': ' team ', 'X-tenant': 'other', ACCEPT: 'text/plain', 'X-Blank': '  ',
+      ...(auth === 'bearer'
+        ? { AUTHORIZATION: 'other' }
+        : { 'X-Api-Key': 'other', 'ANTHROPIC-VERSION': 'other' }),
+    };
+    await listModels({ baseURL: 'https://relay.test/v1', auth, apiKey: 'first', fetchFn, extraHeaders });
+    await listModels({ baseURL: 'https://other.test/v1', apiKey: 'second', fetchFn });
+    const first = fetchFn.mock.calls[0][1];
+    expect(first).toMatchObject({ redirect: 'error', maxRedirections: 0 });
+    expect(first?.headers).toEqual({
+      Accept: 'application/json', 'X-Tenant': 'team',
+      ...(auth === 'bearer'
+        ? { Authorization: 'Bearer first' }
+        : { 'x-api-key': 'first', 'anthropic-version': '2023-06-01' }),
+    });
+    expect(fetchFn.mock.calls[1][1]?.headers).toEqual({ Accept: 'application/json', Authorization: 'Bearer second' });
+  });
+
+  it.each(['chat/completions', 'messages', 'responses', 'models'])('uses the catalog beside %s and keeps its query', async route => {
+    const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ data: ['model'] }));
+    await listModels({ baseURL: 'https://example.com/v1/' + route + '/?version=2', fetchFn });
+    expect(fetchFn.mock.calls[0][0]).toBe('https://example.com/v1/models?version=2');
+  });
+
+  it.each([401, 403, 404])('releases an unread HTTP %i body', async status => {
+    const cancel = vi.fn();
+    const fetchFn = async () => new Response(new ReadableStream({ cancel }), { status });
+    await expect(listModels({ baseURL: 'https://example.com/v1', fetchFn })).rejects.toMatchObject({ status });
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it('fetches the model catalog beside the full Responses endpoint', async () => {
     const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ data: [{ id: 'gpt-6-luna' }] }));
 

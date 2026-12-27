@@ -8,8 +8,10 @@ import { describe, expect, it, vi } from 'vitest';
 import type { IChatRequest, IChatResponse, IChatStreamEvent, ILLMProvider } from '@codepapr/types';
 import {
   Agent,
+  applyHistoryToolSummaries,
   ImmutablePrefix,
   Session,
+  stripConsumedImages,
   ToolRegistry,
   type ContextCompactionConfig,
 } from '../src';
@@ -36,7 +38,8 @@ function createResponse(
 function createAgent(
   handler: ContextCompactionConfig['handler'],
   maxContextTokens: number,
-  usage?: { input_tokens: number; cache_read_input_tokens?: number }
+  usage?: { input_tokens: number; cache_read_input_tokens?: number },
+  report?: string,
 ) {
   const toolRegistry = new ToolRegistry();
   toolRegistry.register(
@@ -45,7 +48,7 @@ function createAgent(
       description: 'Take a screenshot',
       parameters: { type: 'object', properties: {}, required: [] },
     },
-    async () => ({
+    async () => report ? { ok: true, report } : ({
       ok: true,
       __images: [{ mediaType: 'image/png', data: SCREENSHOT_BASE64, path: '.CodePapr/screenshots/a.png' }],
     })
@@ -57,7 +60,7 @@ function createAgent(
     validate: () => true,
     chat: vi
       .fn<(_: IChatRequest) => Promise<IChatResponse>>()
-      .mockResolvedValueOnce(createResponse('第一轮', [{ id: 's1', name: 'screenshot', arguments: {} }], usage))
+      .mockResolvedValueOnce(createResponse('第一轮', [{ id: 's1', name: 'screenshot', arguments: {} }], report ? undefined : usage))
       .mockResolvedValueOnce(createResponse('第二轮', [{ id: 's2', name: 'screenshot', arguments: {} }], usage))
       .mockResolvedValueOnce(createResponse('第三轮', [{ id: 's3', name: 'screenshot', arguments: {} }], usage))
       .mockResolvedValueOnce(createResponse('最终答案', undefined, usage)),
@@ -76,7 +79,13 @@ function createAgent(
     }),
     provider,
     providerName: 'openai',
-    requestBuilder: { build: ({ model }) => ({ model, messages: [] }), resetLogTracking: () => undefined },
+    requestBuilder: {
+      build: ({ model, appendLog }) => ({
+        model, messages: applyHistoryToolSummaries(stripConsumedImages(appendLog.toMessageArray())),
+      }),
+      resetLogTracking: () => undefined,
+    },
+    toolContextConfig: { defaultMode: 'auto', overrides: {}, summaryMaxChars: 200, autoThresholdChars: 5000 },
     cacheValidator: {
       validate: () => ({
         prefixCached: false,
@@ -90,11 +99,10 @@ function createAgent(
     },
     contextCompaction: {
       maxContextTokens,
-      softMaxTokens: Math.floor(maxContextTokens * 0.7),
       handler,
     },
   });
-  return { agent };
+  return { agent, chat: vi.mocked(provider.chat) };
 }
 
 describe('Agent：截图不再把预算撑爆', () => {
@@ -140,6 +148,32 @@ describe('Agent：压缩熔断（不再空转）', () => {
 });
 
 describe('Agent：provider 实测对账（含缓存读取量，且工具轮后仍生效）', () => {
+  it('does not count two images when a new screenshot replaces a consumed one', async () => {
+    const handler = vi.fn().mockResolvedValue(null);
+    const { agent, chat } = createAgent(handler, 20_000, { input_tokens: 18_000 });
+    await agent.chat('继续查看', undefined, [{ mediaType: 'image/png', data: SCREENSHOT_BASE64 }]);
+    expect(chat.mock.calls.map(([request]) => request.messages.filter(m => m.images?.length).length))
+      .toEqual([1, 1, 1, 1]);
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it('still counts a first screenshot when the measured request was text-only', async () => {
+    const handler = vi.fn().mockResolvedValue(null);
+    const { agent } = createAgent(handler, 20_000, { input_tokens: 18_000 });
+    await agent.chat('继续查看');
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not add a second full tool output when the previous report becomes a summary', async () => {
+    const handler = vi.fn().mockResolvedValue(null);
+    const report = 'x'.repeat(8_000);
+    const { agent, chat } = createAgent(handler, 20_000, { input_tokens: 18_000 }, report);
+    await agent.chat('再检查报告');
+    expect(chat.mock.calls.map(([request]) => request.messages.filter(m => m.content.includes(report)).length))
+      .toEqual([0, 1, 1, 1]);
+    expect(handler).not.toHaveBeenCalled();
+  });
+
   it('真实入站量 = input_tokens + cache read：5K 总量不压缩（不把缓存量当噪声）', async () => {
     const handler = vi.fn();
     const { agent } = createAgent(handler, 20_000, {

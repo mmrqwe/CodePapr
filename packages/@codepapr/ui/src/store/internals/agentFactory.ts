@@ -10,12 +10,10 @@ import {
   isReadOnlyMode,
   applyMinimalToolProfile,
   generateToolOutputFilename,
-  resolveToolContextOverrides,
   type AgentDefinition,
   type EditHistory,
   type SkillDefinition,
   type ToolOutputTruncationOptions,
-  type ToolContextConfig,
   SUBAGENT_WALL_CLOCK_TIMEOUT_MS,
   PERMISSION_WAITING_TOOL_TIMEOUTS,
 } from '@codepapr/core';
@@ -27,27 +25,27 @@ import {
   type AgentRuntimeHandle,
   type AgentRuntimeStreamEvent,
 } from '../../agent/WorkerBackedAgent';
-import type { MidLoopCompactionCommit } from '../../agent/agentWorkerProtocol';
+import type { MidLoopCompactionCommit, WorkerAgentRuntimeConfig } from '../../agent/agentWorkerProtocol';
 import { createContextCompactionHandler } from '../../agent/compactionHandler';
-import { effectiveMaxContextTokens } from '../../utils/contextLimits';
-import { createSubagentSummarizer } from '../../utils/compactorRunner';
+import { buildSubagentContext, buildToolContextConfig } from '../../agent/subagentContext';
 import { SidecarTransport } from '../../agent/sidecarTransport';
 import { registerWorkspaceTools } from '../../tools/workspaceTools';
+import { bindWorkspaceFileTurn } from '../../tools/workspaceFileVersions';
 import { registerMediaTool, resolveMediaProvider } from '../../tools/mediaTools';
 import { registerUiTaskTool, type UiTaskToolContext } from '../../tools/uiTaskTool';
+import { addTierUsage, withSubagentUsage } from '../../utils/agentUsage';
 
 import { registerMcpTools } from '../../tools/mcpTools';
 import { registerTodoListTools } from '../../tools/todoListTool';
 import { mcpSearchHidesNativeWeb } from '../../utils/mcpTypes';
 import {
-  buildFastProviderInstance,
   buildProviderInstance,
   shouldUseSidecarAgentRuntime,
   shouldUseWorkerAgentRuntime,
   toWorkerAgentSettings,
 } from './providerFactory';
 import { resolveProviderName } from './settingsNormalizer';
-import { resolveMentorProviderRoute } from './workerSettings';
+import { chatCompactionSettings, chatProfileOverride, resolveChatProviderRoute, resolveMentorProviderRoute } from './workerSettings';
 import { modelSupportsVision, shouldExposeReadImage } from '../../utils/visionRouting';
 import { replaceImagesInToolResult } from '../../utils/visionOffload';
 import { createSessionProjectMemoryReader } from './sessionProjectMemory';
@@ -59,9 +57,19 @@ import {
 } from './promptBuilders';
 import type { Lang, Settings, UIMessage } from './types';
 
-function subagentMultimodalAllowed(settings: Settings, agentTier: 'primary' | 'fast'): boolean {
-  const model = agentTier === 'fast' ? settings.fastModel : settings.model;
-  return shouldExposeReadImage(settings, model);
+function runtimeAgentDefinitions(settings: Settings, definitions: AgentDefinition[]): AgentDefinition[] {
+  return definitions.filter(agent => agent.model !== 'mentor' || settings.mentorEnabled).map(agent => {
+    if (agent.name !== 'explore' && agent.name !== 'scout') return agent;
+    const preferred = agent.name === 'explore' ? settings.exploreModelTier : settings.scoutModelTier;
+    const fast = preferred === 'fast' && settings.fastModelEnabled && !!settings.fastModel.trim();
+    // An omitted model enables automatic task routing. Pin the user's explicit selection instead.
+    const selected = { ...agent, model: fast ? 'fast' : settings.model };
+    if (selected.tools && !shouldExposeReadImage(settings, selected.model, fast ? 'fast' : 'primary')) {
+      selected.tools = { ...selected.tools };
+      delete selected.tools.read_image;
+    }
+    return selected;
+  });
 }
 
 function buildToolOutputTruncation(
@@ -89,15 +97,6 @@ function buildToolOutputTruncation(
         return null;
       }
     },
-  };
-}
-
-function buildToolContextConfig(settings: Settings): ToolContextConfig {
-  return {
-    defaultMode: settings.toolContextDefaultMode,
-    overrides: resolveToolContextOverrides(settings.toolContextOverrides),
-    summaryMaxChars: settings.toolContextSummaryMaxChars,
-    autoThresholdChars: settings.toolContextAutoThresholdChars,
   };
 }
 
@@ -144,6 +143,8 @@ function buildBootstrapRefresher(
 }
 
 export interface AgentRuntimeConfig {
+  onVisionUsage?: (usage: ICacheStatistics) => void;
+  chatTier?: WorkerAgentRuntimeConfig['chatTier'];
   editHistory?: EditHistory;
   rulesSection?: string;
   customPrompt?: string;
@@ -151,7 +152,7 @@ export interface AgentRuntimeConfig {
   /** Rendered from the owning session before any asynchronous turn preparation. */
   characterPrompt?: CharacterPromptSnapshot | null;
   /** 仅供 explore/scout 子代理注入（主会话 Bootstrap 已不含 project-graph）。 */
-  projectGraphSummary?: string;
+  readProjectGraphSummary?: UiTaskToolContext['readProjectGraphSummary'];
   /** 本回合渲染的会话引导（含 skills/memory/character/custom），优先注入
    *  log[0]；缺省时回退到仅 skills+custom。 */
   sessionBootstrapPrompt?: string;
@@ -171,10 +172,16 @@ export interface AgentRuntimeConfig {
 
 class _MainThreadAgentHandle implements AgentRuntimeHandle {
   private abortController: AbortController | null = null;
+  private readonly activeTools = new Set<string>();
+
+  hasInflightToolExecutions() {
+    return this.activeTools.size > 0;
+  }
 
   constructor(
     private readonly agent: Agent,
-    private readonly subagentCacheStatsRef?: () => Array<{ tier: 'primary' | 'fast' | 'mentor'; stats: ICacheStatistics }>,
+    private readonly usage: Pick<UiTaskToolContext, 'subagentCacheStats'>,
+    readonly chatTier?: AgentRuntimeConfig['chatTier'],
   ) {}
 
   isCrashed(): boolean {
@@ -189,21 +196,25 @@ class _MainThreadAgentHandle implements AgentRuntimeHandle {
   ): Promise<IAgentResponse> {
     this.abortController = new AbortController();
     try {
+      bindWorkspaceFileTurn(this.agent.getSession().toolRegistry, this.abortController.signal);
       const response = await this.agent.chat(
         userInput,
-        onStreamEvent,
+        (event) => {
+          if (event.type === 'tool-call-start') this.activeTools.add(event.toolCallId);
+          if (event.type === 'tool-call-end') this.activeTools.delete(event.toolCallId);
+          onStreamEvent?.(withSubagentUsage(event, this.usage.subagentCacheStats));
+        },
         images,
         this.abortController.signal,
         userMessageId
       );
-      if (this.subagentCacheStatsRef) {
-        const subStats = this.subagentCacheStatsRef();
-        if (subStats.length > 0) {
-          response.subagentCacheStatsByTier = buildSubagentCacheStatsByTier(subStats);
-        }
-      }
+      const subStats = this.usage.subagentCacheStats;
+      if (subStats) response.subagentCacheStatsByTier = subStats;
       return response;
     } finally {
+      // The main-thread registry persists across turns, unlike a Worker request.
+      this.activeTools.clear();
+      this.usage.subagentCacheStats = undefined;
       this.abortController = null;
     }
   }
@@ -234,59 +245,6 @@ class _MainThreadAgentHandle implements AgentRuntimeHandle {
   }
 }
 
-function buildSubagentCacheStatsByTier(
-  subStats: Array<{ tier: 'primary' | 'fast' | 'mentor'; stats: ICacheStatistics }>,
-): { primary?: ICacheStatistics; fast?: ICacheStatistics; mentor?: ICacheStatistics } {
-  const byTier: { primary?: ICacheStatistics; fast?: ICacheStatistics; mentor?: ICacheStatistics } = {};
-  for (const entry of subStats) {
-    const existing = byTier[entry.tier];
-    byTier[entry.tier] = existing ? mergeTwoCacheStats(existing, entry.stats) : { ...entry.stats };
-  }
-  return byTier;
-}
-
-function mergeTwoCacheStats(
-  a: ICacheStatistics,
-  b: ICacheStatistics,
-): ICacheStatistics {
-  const cacheReadTokens = a.cacheReadTokens + b.cacheReadTokens;
-  const cacheCreationTokens = a.cacheCreationTokens + b.cacheCreationTokens;
-  const newInputTokens = a.newInputTokens + b.newInputTokens;
-  const outputTokens = a.outputTokens + b.outputTokens;
-  const totalInput = newInputTokens + cacheReadTokens + cacheCreationTokens;
-  const promptCacheHitTokens =
-    typeof a.promptCacheHitTokens === 'number' || typeof b.promptCacheHitTokens === 'number'
-      ? (a.promptCacheHitTokens ?? 0) + (b.promptCacheHitTokens ?? 0)
-      : undefined;
-  const promptCacheMissTokens =
-    typeof a.promptCacheMissTokens === 'number' || typeof b.promptCacheMissTokens === 'number'
-      ? (a.promptCacheMissTokens ?? 0) + (b.promptCacheMissTokens ?? 0)
-      : undefined;
-  return {
-    cacheReadTokens,
-    cacheCreationTokens,
-    newInputTokens,
-    outputTokens,
-    cacheHitRate: totalInput > 0 ? cacheReadTokens / totalInput : 0,
-    calls: (a.calls ?? 0) + (b.calls ?? 0),
-    ...(typeof promptCacheHitTokens === 'number' ? { promptCacheHitTokens } : {}),
-    ...(typeof promptCacheMissTokens === 'number' ? { promptCacheMissTokens } : {}),
-  };
-}
-
-/**
- * Lazy resolver to break the circular dependency between agentFactory and the
- * main store: the store registers its `noteWorkspaceMutation` here at module
- * init, so factory code can fall back to it when callers omit `onWorkspaceMutated`.
- */
-let defaultOnWorkspaceMutatedResolver: () => (paths?: string[]) => void = () => () => {};
-
-export function setDefaultOnWorkspaceMutatedResolver(
-  resolver: () => (paths?: string[]) => void
-): void {
-  defaultOnWorkspaceMutatedResolver = resolver;
-}
-
 export interface AgentSessionParts {
   prefix: ImmutablePrefix;
   log: AppendOnlyLog;
@@ -314,42 +272,9 @@ export function buildUiTaskToolContext(
     return undefined;
   }
   const mode: PromptMode = runtime.mode ?? 'agent';
-  const onWorkspaceMutated = runtime.onWorkspaceMutated ?? defaultOnWorkspaceMutatedResolver();
 
-  const baseModel = (overrides.model ?? settings.model).trim();
-  const provider = buildProviderInstance(settings, sessionId);
-  const providerName = resolveProviderName(settings);
-  const fastProvider = buildFastProviderInstance(settings, sessionId);
-  const fastProviderName = resolveProviderName({
-    apiMode: settings.fastApiMode,
-    apiFormat: settings.fastApiFormat,
-  });
-
-  // Filter out mentor agent when mentor is not enabled
-  const availableAgents = runtime.agentDefinitions.filter(
-    (agent) => agent.model !== 'mentor' || settings.mentorEnabled
-  ).map((agent) => {
-    // Override model based on tier selection for explore/scout
-    if (agent.name === 'explore') {
-      const tier = settings.exploreModelTier;
-      const agentDef = { ...agent, model: tier === 'primary' ? undefined : 'fast' };
-      if (!subagentMultimodalAllowed(settings, tier) && agentDef.tools) {
-        agentDef.tools = { ...agentDef.tools };
-        delete (agentDef.tools as Record<string, boolean>)['read_image'];
-      }
-      return agentDef;
-    }
-    if (agent.name === 'scout') {
-      const tier = settings.scoutModelTier;
-      const agentDef = { ...agent, model: tier === 'primary' ? undefined : 'fast' };
-      if (!subagentMultimodalAllowed(settings, tier) && agentDef.tools) {
-        agentDef.tools = { ...agentDef.tools };
-        delete (agentDef.tools as Record<string, boolean>)['read_image'];
-      }
-      return agentDef;
-    }
-    return agent;
-  });
+  const baseModel = (runtime.chatTier && runtime.chatTier !== 'primary' ? settings.model : overrides.model ?? settings.model).trim();
+  const availableAgents = runtimeAgentDefinitions(settings, runtime.agentDefinitions);
   if (availableAgents.length === 0) {
     return undefined;
   }
@@ -357,10 +282,7 @@ export function buildUiTaskToolContext(
   return {
     workspacePath,
     sessionId,
-    provider,
-    providerName,
-    fastProvider,
-    fastProviderName,
+    sessionConfig: (tier, runId, onUsage) => buildSubagentContext(settings, tier, runId, sessionId, runtime.lang, onUsage),
     baseModel,
     fastModelEnabled: settings.fastModelEnabled,
     fastModel: settings.fastModel,
@@ -371,7 +293,7 @@ export function buildUiTaskToolContext(
     // present their results in character.
     customPrompt: runtime.customPrompt ?? settings.systemPrompt,
     memorySection: runtime.memorySection,
-    projectGraphSummary: runtime.projectGraphSummary,
+    readProjectGraphSummary: runtime.readProjectGraphSummary,
     lang: runtime.lang ?? settings.lang,
     skillDefinitions: runtime.skillDefinitions ?? [],
     agents: availableAgents,
@@ -388,18 +310,17 @@ export function buildUiTaskToolContext(
       thinkingBudgetTokens: settings.mentorThinkingBudgetTokens,
       thinkingPayload: settings.mentorThinkingPayload,
     },
-    baseURL: settings.baseURL,
-    apiKey: settings.apiKey,
     multimodalEnabled: shouldExposeReadImage(settings, baseModel),
-    readImageEnabledForModel: (model) => shouldExposeReadImage(settings, model),
-    transformToolResultForModel: (result, model) => replaceImagesInToolResult(result, settings, model),
+    readImageEnabledForModel: (model, tier) => shouldExposeReadImage(settings, model, tier),
+    transformToolResultForModel: (result, model, tier, signal) =>
+      replaceImagesInToolResult(result, settings, model, tier, signal, runtime.onVisionUsage),
     toolOutputTruncation: buildToolOutputTruncation(settings, workspacePath),
     thinkingEnabled: settings.thinkingEnabled,
     reasoningEffort: settings.thinkingEffort,
     thinkingBudgetTokens: settings.thinkingBudgetTokens,
     thinkingPayload: settings.thinkingPayload,
     editHistory: runtime.editHistory,
-    onWorkspaceMutated,
+    onWorkspaceMutated: runtime.onWorkspaceMutated,
     exploreTopP: settings.exploreTopP,
     exploreMaxTokens: settings.exploreMaxTokens,
     exploreThinkingEnabled: settings.exploreThinkingEnabled,
@@ -413,16 +334,24 @@ export function buildUiTaskToolContext(
     scoutMaxToolRounds: settings.scoutMaxToolRounds,
     scoutMaxDepth: settings.scoutMaxDepth,
     graphToolTimeoutMs: settings.graphToolTimeoutMs,
-    streamIdleTimeoutMs: settings.streamIdleTimeoutMs,
     mode,
-    // v4：task 子代理与主会话同一压缩引擎（headless：无 surface/archive）。
-    subagentCompaction: {
-      windowTokens: effectiveMaxContextTokens(settings, providerName),
-      summarize: createSubagentSummarizer(
-        settings,
-        (runtime.lang ?? settings.lang) as 'zh-CN' | 'zh-TW' | 'en'
-      ),
-    },
+  };
+}
+
+function chatParameters(
+  settings: Settings,
+  overrides: Partial<Settings>,
+  tier: AgentRuntimeConfig['chatTier'],
+) {
+  const profile = chatProfileOverride(settings, tier);
+  return {
+    temperature: overrides.temperature ?? profile?.temperature ?? settings.temperature,
+    topP: profile?.topP ?? settings.topP,
+    maxTokens: overrides.maxTokens ?? profile?.maxTokens ?? settings.maxTokens,
+    thinkingEnabled: overrides.thinkingEnabled ?? profile?.thinkingEnabled ?? settings.thinkingEnabled,
+    reasoningEffort: overrides.thinkingEffort ?? profile?.thinkingEffort ?? settings.thinkingEffort,
+    thinkingBudgetTokens: overrides.thinkingBudgetTokens ?? profile?.thinkingBudgetTokens ?? settings.thinkingBudgetTokens,
+    thinkingPayload: profile?.thinkingPayload ?? settings.thinkingPayload,
   };
 }
 
@@ -445,7 +374,6 @@ export function buildAgentSessionParts(
   const toolRegistry = isReadOnlyMode(mode)
     ? new FilteringToolRegistry(allowToolForReadOnlyMode, readOnlyModeBlockMessage)
     : new ToolRegistry();
-  const onWorkspaceMutated = runtime.onWorkspaceMutated ?? defaultOnWorkspaceMutatedResolver();
   const sessionBootstrapPrompt =
     runtime.sessionBootstrapPrompt ??
     buildAgentSessionBootstrapPrompt(
@@ -459,11 +387,10 @@ export function buildAgentSessionParts(
     );
   const composedSystemPrompt = (overrides.systemPrompt ?? settings.systemPrompt).trim();
   const currentModel = (overrides.model ?? settings.model).trim();
-  registerWorkspaceTools(toolRegistry, workspacePath, runtime.editHistory, (paths) => {
-    onWorkspaceMutated(paths);
-  }, {
+  registerWorkspaceTools(toolRegistry, workspacePath, runtime.editHistory, runtime.onWorkspaceMutated, {
+    graphOutputChars: Math.min(settings.toolOutputInterceptChars, settings.toolOutputCeilingChars),
     disableWebSearchTools: mcpSearchHidesNativeWeb(settings.mcp, settings.agentToolProfile),
-    multimodalEnabled: shouldExposeReadImage(settings, currentModel),
+    multimodalEnabled: shouldExposeReadImage(settings, currentModel, runtime.chatTier),
     mode,
     sessionId,
   });
@@ -471,7 +398,7 @@ export function buildAgentSessionParts(
   const originalExecute = toolRegistry.execute.bind(toolRegistry);
   toolRegistry.execute = async (name, args, execContext) => {
     const result = await originalExecute(name, args, execContext);
-    return replaceImagesInToolResult(result, settings, currentModel);
+    return replaceImagesInToolResult(result, settings, currentModel, runtime.chatTier, execContext?.signal, runtime.onVisionUsage);
   };
 
   // TodoList 工具：主 Agent 的"短期工作记忆"，与 task 工具正交协作
@@ -494,25 +421,18 @@ export function buildAgentSessionParts(
   applyMinimalToolProfile(toolRegistry, settings.agentToolProfile);
 
   const baseModel = currentModel;
-  const provider = buildProviderInstance(settings, sessionId);
-  const providerName = resolveProviderName(settings);
+  const route = resolveChatProviderRoute(settings, runtime.chatTier);
+  const provider = buildProviderInstance(route, sessionId);
+  const providerName = route.provider;
 
   const prefix = new ImmutablePrefix({
     systemPrompt: composedSystemPrompt,
     tools: toolRegistry.getLlmTools(),
     model: baseModel,
-    parameters: {
-      temperature: overrides.temperature ?? settings.temperature,
-      topP: settings.topP,
-      maxTokens: overrides.maxTokens ?? settings.maxTokens,
-      thinkingEnabled: overrides.thinkingEnabled ?? settings.thinkingEnabled,
-      reasoningEffort: overrides.thinkingEffort ?? settings.thinkingEffort,
-      thinkingBudgetTokens: overrides.thinkingBudgetTokens ?? settings.thinkingBudgetTokens,
-      thinkingPayload: settings.thinkingPayload,
-    },
+    parameters: chatParameters(settings, overrides, runtime.chatTier),
   });
   const log = createLogFromMessages(sessionId, messages, sessionBootstrapPrompt, {
-    omitImages: !modelSupportsVision(settings, baseModel),
+    omitImages: !modelSupportsVision(settings, baseModel, runtime.chatTier),
   });
   return { prefix, log, model: baseModel, toolRegistry, provider, providerName, uiTaskToolContext };
 }
@@ -551,8 +471,11 @@ function _createLocalAgent(
     toolRegistry: parts.toolRegistry,
     log: parts.log,
   });
+  // 即使没有可调用的 task 子代理，独立的摘要模型也可能产生用量。
+  const usage: Pick<UiTaskToolContext, 'subagentCacheStats'> = parts.uiTaskToolContext ?? {};
   return new _MainThreadAgentHandle(new Agent({
     session,
+    requestContext: 'snapshot',
     provider: parts.provider,
     providerName: parts.providerName,
     requestBuilder: new RequestBuilder(),
@@ -571,14 +494,16 @@ function _createLocalAgent(
     toolOutputTruncation: buildToolOutputTruncation(settings, workspacePath),
     toolContextConfig: buildToolContextConfig(settings),
     contextCompaction: createContextCompactionHandler(
-      settings,
+      chatCompactionSettings(settings, chatProfileOverride(settings, runtime.chatTier)?.maxContextTokens),
       parts.providerName,
       sessionId,
       buildBootstrapRefresher(settings, workspacePath, sessionId, runtime),
       undefined,
-      runtime.onMidLoopCompactionCommit
+      runtime.onMidLoopCompactionCommit,
+      undefined,
+      (tier, stats) => addTierUsage(usage.subagentCacheStats ??= {}, tier, stats)
     ),
-  }), () => parts.uiTaskToolContext?.subagentCacheStats ?? []);
+  }), usage, runtime.chatTier);
 }
 
 export function createAgent(
@@ -591,7 +516,7 @@ export function createAgent(
   > = {},
   runtime: AgentRuntimeConfig = {}
 ): AgentRuntimeHandle {
-  const onWorkspaceMutated = runtime.onWorkspaceMutated ?? defaultOnWorkspaceMutatedResolver();
+  const { onWorkspaceMutated } = runtime;
   const baseModel = (overrides.model ?? settings.model).trim();
   const systemPrompt = (overrides.systemPrompt ?? settings.systemPrompt).trim();
   const sessionBootstrapPrompt =
@@ -613,7 +538,7 @@ export function createAgent(
         sessionId,
         workspacePath,
         initialMessages: toCoreMessages(messages, sessionBootstrapPrompt, {
-          omitImages: !modelSupportsVision(settings, baseModel),
+          omitImages: !modelSupportsVision(settings, baseModel, runtime.chatTier),
         }),
         settings: toWorkerAgentSettings(settings),
         mediaProvider: (runtime.mode ?? 'agent') === 'agent' ? resolveMediaProvider(settings) : null,
@@ -621,17 +546,16 @@ export function createAgent(
         model: baseModel,
         systemPrompt,
         parameters: {
-          temperature: overrides.temperature ?? settings.temperature,
-          topP: settings.topP,
-          maxTokens: overrides.maxTokens ?? settings.maxTokens,
-          thinkingEnabled: overrides.thinkingEnabled ?? settings.thinkingEnabled,
-          reasoningEffort: overrides.thinkingEffort ?? settings.thinkingEffort,
-          thinkingBudgetTokens: overrides.thinkingBudgetTokens ?? settings.thinkingBudgetTokens,
-          thinkingPayload: settings.thinkingPayload,
+          ...chatParameters(settings, overrides, runtime.chatTier),
+          maxContextTokens: chatProfileOverride(settings, runtime.chatTier)?.maxContextTokens,
         },
-        exposeReadImage: shouldExposeReadImage(settings, baseModel),
-        transformToolResult: (result) => replaceImagesInToolResult(result, settings, baseModel),
+        exposeReadImage: shouldExposeReadImage(settings, baseModel, runtime.chatTier),
+        transformToolResult: (result, context) => replaceImagesInToolResult(
+          result, settings, baseModel, context.modelTier ?? runtime.chatTier, context.signal,
+          context.appAccess ? undefined : runtime.onVisionUsage,
+        ),
         runtime: {
+          chatTier: runtime.chatTier,
           editHistory: runtime.editHistory,
           rulesSection: runtime.rulesSection,
           customPrompt: runtime.customPrompt ?? settings.systemPrompt,
@@ -641,30 +565,8 @@ export function createAgent(
           skillDefinitions: runtime.skillDefinitions,
           mcpToolDefinitions: runtime.mcpToolDefinitions,
           mcpToolMappings: runtime.mcpToolMappings,
-          agentDefinitions: runtime.agentDefinitions?.filter(
-            (agent) => agent.model !== 'mentor' || settings.mentorEnabled
-          ).map((agent) => {
-            // Override model based on tier selection for explore/scout
-            if (agent.name === 'explore') {
-              const tier = settings.exploreModelTier;
-              const agentDef = { ...agent, model: tier === 'primary' ? undefined : 'fast' };
-              if (!subagentMultimodalAllowed(settings, tier) && agentDef.tools) {
-                agentDef.tools = { ...agentDef.tools };
-                delete (agentDef.tools as Record<string, boolean>)['read_image'];
-              }
-              return agentDef;
-            }
-            if (agent.name === 'scout') {
-              const tier = settings.scoutModelTier;
-              const agentDef = { ...agent, model: tier === 'primary' ? undefined : 'fast' };
-              if (!subagentMultimodalAllowed(settings, tier) && agentDef.tools) {
-                agentDef.tools = { ...agentDef.tools };
-                delete (agentDef.tools as Record<string, boolean>)['read_image'];
-              }
-              return agentDef;
-            }
-            return agent;
-          }),
+          agentDefinitions: runtime.agentDefinitions
+            ? runtimeAgentDefinitions(settings, runtime.agentDefinitions) : undefined,
           onWorkspaceMutated,
         },
         onStreamSnapshot: runtime.onStreamSnapshot,

@@ -1,6 +1,4 @@
-use headless_chrome::{
-    browser::tab::Tab, protocol::cdp::Page::CaptureScreenshotFormatOption, Browser,
-};
+use headless_chrome::{browser::tab::Tab, protocol::cdp::Page::CaptureScreenshotFormatOption};
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -68,7 +66,6 @@ pub(crate) struct BrowserPageCloseResult {
 }
 
 pub(crate) struct ManagedBrowserPageSession {
-    pub(crate) _browser: Browser,
     pub(crate) tab: Arc<Tab>,
     pub(crate) workspace_path: String,
     pub(crate) started_at: i64,

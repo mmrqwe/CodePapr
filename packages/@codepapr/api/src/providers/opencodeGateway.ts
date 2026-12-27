@@ -6,15 +6,22 @@
  * 以便网关优化路由与提示词缓存。缺失会话头会返回 400 MissingSessionID。
  */
 
-/** OpenCode 网关要求专属 User-Agent（形如 my-coding-agent/1.0）。
- *  版本号与应用发布版本同步 bump（见根 package.json）。 */
-export const CODEPAPR_OPENCODE_USER_AGENT = 'codepapr/0.1.0';
+import manifest from '../../package.json' with { type: 'json' };
+
+/** OpenCode 网关要求专属 User-Agent（形如 my-coding-agent/1.0）。 */
+export const CODEPAPR_OPENCODE_USER_AGENT = `codepapr/${manifest.version}`;
 
 /** baseURL 是否命中 opencode 网关（含 Zen 与 Go，如 https://opencode.ai/zen/go/v1）。 */
 export function isOpencodeGatewayBase(baseURL: string | undefined): boolean {
-  return String(baseURL ?? '')
-    .toLowerCase()
-    .includes('opencode.ai');
+  if (!baseURL) return false;
+  try {
+    const { hostname, protocol } = new URL(baseURL);
+    if (protocol !== 'https:' && protocol !== 'http:') return false;
+    const host = hostname.replace(/\.$/, '');
+    return host === 'opencode.ai' || host.endsWith('.opencode.ai');
+  } catch {
+    return false;
+  }
 }
 
 /** 会话 ID：优先使用对话级传入值（agentRuntimeLoop 按 sessionId 透传），

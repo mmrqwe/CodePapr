@@ -18,6 +18,16 @@ use tauri::Manager;
 /// 否则 `allow_directory(recursive=true)` 会把整个用户目录暴露给 webview。
 const MIN_GRANT_COMPONENTS: usize = 3;
 
+/// Check the current and selected directories without changing the asset scope.
+#[tauri::command]
+pub(crate) async fn same_workspace_paths(left: String, right: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || {
+        codepapr_core::shared::paths::same_workspace_directories(left.as_ref(), right.as_ref())
+    })
+    .await
+    .unwrap_or(false)
+}
+
 #[tauri::command]
 pub(crate) fn grant_workspace_asset_scope<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -55,8 +65,25 @@ pub(crate) fn grant_workspace_asset_scope<R: tauri::Runtime>(
 
 #[cfg(test)]
 mod tests {
-    use super::MIN_GRANT_COMPONENTS;
+    use super::{same_workspace_paths, MIN_GRANT_COMPONENTS};
     use std::path::Path;
+
+    #[test]
+    fn workspace_comparison_requires_two_existing_directories_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().display().to_string();
+        let other = dir.path().join("项目 B");
+        let compare = |right: String| {
+            tauri::async_runtime::block_on(same_workspace_paths(path.clone(), right))
+        };
+        assert!(compare(format!("{path}/")));
+        assert!(!compare(other.display().to_string()));
+        assert!(!other.exists());
+        std::fs::create_dir(&other).unwrap();
+        assert!(!compare(other.display().to_string()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(other).unwrap().count(), 0);
+    }
 
     #[test]
     fn min_depth_rejects_root_level_paths() {

@@ -15,6 +15,15 @@ export function appOriginFor(appId: string): string {
   return `http://codepapr-app.${hostId}.papr.localhost`;
 }
 
+/** Paths in the package are literal file names. Encode each component exactly once. */
+export function appFileUrlPath(path: string): string {
+  return path.split('/').map(encodeURIComponent).join('/');
+}
+
+export function appDocumentUrl(appId: string, entry: string): string {
+  return `${appOriginFor(appId)}/${appFileUrlPath(entry)}`;
+}
+
 /** App iframe sandbox flags.
  *  `allow-downloads` is required for `<a download>` / programmatic saves;
  *  Chromium silently drops those without this token, independent of papr permissions. */

@@ -17,25 +17,25 @@ CodePapr is a local coding agent system built around LLM prefix-cache efficiency
 | Capability | Description |
 |-----------|-------------|
 | **Ask / Plan / Agent / App modes** | Single runtime for explanation, execution, and interactive app generation |
-| **Host-client split** | Desktop, CLI, and future clients all speak JSON-RPC to the same local `codepapr-server` host |
+| **Host and clients** | Desktop and CLI both use JSON-RPC. Each can launch a private host or connect to an existing local host. |
 | **Multi-agent collaboration** | Main agent dispatches Explore/Scout/Mentor and custom sub-agents via the `task` tool |
 | **Character background activity** | Opt in from a character's **Background activity** tab. Scheduled runs use the configured model while CodePapr is open, with optional public web search, an activity journal, and an editable daily token limit of 10,000,000 by default. [Usage](docs/USAGE.en.md#character-roleplay) |
 | **TodoList task planning** | Agents auto-create and track task lists with progress reporting and re-planning |
 | **Project memory (auto-maintained)** | Preferences, constraints, and verified facts are curated into `.CodePapr/MEMORY.md`. It is readable, editable, and diffable; the panel is the file's editor, and saves take effect next turn. |
 | **Code intelligence (LSP + AST)** | `lsp` tool with 9 navigation actions (go-to-definition, references, hover, document/workspace symbols, implementations, call hierarchy) — LSP-first with automatic AST project-graph fallback tagged by source/confidence; `list` shows the directory tree with per-file lightweight symbols. The ProjectGraph (UI-facing) further supports dead code detection, circular dependency checks, and refactoring suggestions |
 | **LLM prefix cache** | Three-layer prompt injection strategy to maximize cache hits and reduce costs |
-| **SEARCH/REPLACE Diff** | Validate before writing, with atomic multi-file patch support |
+| **SEARCH/REPLACE Diff** | Preflight the batch and replace each file individually. A conflict stops the operation and reports the result. |
 | **MCP protocol support** | Integrate external MCP tool servers (stdio / SSE / Streamable HTTP); built-in DuckDuckGo Search, Postgres, SQLite presets; MCP marketplace with one-click install from the official registry; per-server permission modes (read-only / read-write / dangerous) and mutating-tool confirmation flow |
 | **App / plugin marketplace** | Install .papr apps from the official registry into a **global** or **per-project** scope, each with its own origin, CSP, and SQLite storage |
 | **Git integration** | 8 Git actions + diff panel + safe rollback with backup ref + undo |
-| **Conversation reset** | One-click reset code and conversation to any point; restore plan preview shows affected files before execution |
+| **Conversation reset** | Return to a message. If a checkpoint exists, preview the files and choose whether to restore code too. |
 | **Conversation turn navigation** | Right-side turn indicator bar with hover-to-expand panel and click-to-jump |
 | **Global search** | Toolbar search with conversation and file search tabs, fully keyboard-operable |
 | **TaskChecklist collapse** | Auto-collapse when all tasks complete, auto-expand when new tasks arrive |
 
 ## Architecture
 
-CodePapr is **not** a monolithic Tauri app. Rust domain logic lives in a shared library crate and is served by a standalone host daemon; clients only call into it over JSON-RPC.
+The desktop and CLI use the same Rust engine. A separate host process exposes its services over JSON-RPC.
 
 ```
   ┌──────────────────────────┐        ┌──────────────────────────┐
@@ -53,7 +53,7 @@ CodePapr is **not** a monolithic Tauri app. Rust domain logic lives in a shared 
             ┌─────────────────────────────────────┐
             │  codepapr-server  (host daemon)     │
             │  crates/codepapr-server             │
-            │  handler.rs → 159 RPC methods       │
+            │  handler.rs → RPC dispatch          │
             │  + initialize / ping                │
             └──────────────────┬──────────────────┘
                                ▼
@@ -66,19 +66,19 @@ CodePapr is **not** a monolithic Tauri app. Rust domain logic lives in a shared 
             └─────────────────────────────────────┘
 ```
 
-The desktop client keeps only what a GUI must own: the `codepapr-app://` protocol handler, the embedded/headless browser, TTS, the Stronghold secrets vault, file-export dialogs, and app install/port probing. Everything else is an RPC proxy in `src-tauri/src/commands.rs`.
+The desktop handles windows, browser views, speech, exports, App installation and the `codepapr-app://` protocol. The host reads and saves settings through the shared SQLite and Stronghold code in `codepapr-core`. The desktop migrates older credentials from the OS keyring.
 
 ### Process lifecycle
 
 | Phase | What happens |
 |-------|--------------|
-| **Attach** | If `CODEPAPR_SERVER_URL` is set, the client connects to that address and never spawns a child |
-| **Spawn** | Otherwise it locates the binary (`CODEPAPR_SERVER_BIN` → next to the app executable → Tauri `resourceDir` → `target/{debug,release}` → `PATH`) and runs `codepapr-server --port 0 --port-file <temp>/codepapr-server-<pid>.port` |
-| **Handshake** | The bound port is read from the port file or from the stderr line `[codepapr-server] listening on <addr>` (15 s deadline, 40 ms poll), then `initialize` is sent |
-| **Events** | Host events arrive as JSON-RPC notifications with method `event` and params `{ event, payload }`, and are re-emitted verbatim onto the Tauri event bus |
-| **Shutdown** | `lsp/stopAll` → `agent/stopAll` → `fs/stopWatcher` → `shell/stopAllBackground` → `mcp/disconnectAll`, then the spawned child is killed and reaped |
+| **Attach** | Set both `CODEPAPR_SERVER_URL` (loopback host and port) and `CODEPAPR_AUTH_TOKEN` to use an existing host. |
+| **Launch** | By default the desktop starts a private host on an available loopback port. It prefers `CODEPAPR_SERVER_BIN` when set. The app bundles the server as `codepapr-host`. |
+| **Handshake** | The desktop passes a fresh token to its child over stdin, discovers the port, authenticates and sends `initialize`. |
+| **Events** | Agent frames, permission requests and MCP confirmations go to the initiating connection. Desktop forwards host events to the Tauri event bus. |
+| **Exit** | Desktop waits up to five seconds for saves, offers a retry on failure and asks before discarding unsent work. The private host cleans up its workers. An external host stays running. |
 
-Running the host yourself is supported — `codepapr-server --port 9090`, then start the desktop with `CODEPAPR_SERVER_URL=127.0.0.1:9090`.
+After a private host disconnects, the desktop reconnects on the next call. Requests with an unknown outcome are never replayed automatically.
 
 See [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md) for the full responsibility table, data flow, and marketplace internals.
 
@@ -89,17 +89,16 @@ See [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md) for the full responsibili
 - Node.js 20.19+
 - npm 9+
 - Rust toolchain + Cargo — **required for `npm run build`**, because the `@codepapr/ui` build compiles the `codepapr-server` sidecar
-- DeepSeek API Key (or OpenAI/Claude-compatible endpoint)
+- Provider credentials for live model calls. Local build and simulated model tests run without API keys.
 
 ### Install
 
 ```bash
-npm install
-npm run build
+npm ci
 npm run verify
 ```
 
-`npm run build` fans out to every workspace package; the `@codepapr/ui` build is `typecheck && build:host-server && build:sidecar && build:frontend`, so it compiles `codepapr-server`, bundles the Node agent runtime, then builds the Vite frontend.
+`npm run verify` includes the workspace build. The UI build checks types, compiles the Rust host, bundles the Node agent runtime and builds the Vite frontend.
 
 > Tree-sitter grammars are pulled from crates.io (latest compatible releases). A git clone no longer needs `--recurse-submodules` for the desktop/CLI build.
 
@@ -111,31 +110,30 @@ npm run release    # Run optimized build directly
 npm run publish    # Generate installer (.dmg/.msi)
 ```
 
-All three go through `scripts/run-desktop-workflow.mjs`, which auto-installs missing `node_modules`, repairs a broken Rust toolchain, and (for release/publish) checks the .NET SDK.
+The desktop workflow checks dependencies and the selected Rust toolchain. It can install missing prerequisites and uses a temporary Rust selection when needed. Release and publish also check the .NET SDK.
 
 On macOS, `npm run publish` uses Finder to position CodePapr and Applications in the installer window and writes the DMG to `Release/`.
 
 ### Host and CLI directly
 
 ```bash
-cargo build -p codepapr-server            # host daemon
-cargo build -p codepapr-cli               # CLI client
+cargo build --locked -p codepapr-server -p codepapr-cli
+npm run build:sidecar --workspace=@codepapr/ui
 
-cargo run -p codepapr-server -- --port 9090          # TCP host
-cargo run -p codepapr-server                         # stdio host
-
-cargo run -p codepapr-cli -- doctor                  # env + server + git report
-cargo run -p codepapr-cli -- --server 127.0.0.1:9090 status
+./target/debug/codepapr-cli doctor
+./target/debug/codepapr-cli status
 ```
 
-CLI subcommands: `ping`, `doctor`, `status`, `git`, `fs`, `shell`, `lsp`, `server start|info`, `chat` (alias `run`). Global flags: `-C/--workspace`, `--server`, `--json`, `-v/--verbose`. With no `--server` it auto-spawns a stdio daemon.
+The CLI starts a private stdio host by default. Use `chat` for the basic chat client or `run` for a task with the desktop Agent runtime. See `codepapr-cli run --help` for permissions and structured output.
+
+To share a host, run `./target/debug/codepapr-server --port 0` in a separate terminal. Use the reported address for `CODEPAPR_SERVER_URL` and the **contents** of the reported token file for `CODEPAPR_AUTH_TOKEN`. The [setup guide](docs/SETUP.en.md) includes shell examples.
 
 ## Four Work Modes
 
 | Mode | Best for | Behavior |
 |------|----------|----------|
 | **Ask** | Explanation, analysis, suggestions | Read-only — no file edits or command execution |
-| **Plan** | Complex task breakdown | Proposes a plan and options, then executes on confirmation |
+| **Plan** | Break down tasks and ask clarifying questions | Can write files and run commands. Choose Ask for a read-only review. |
 | **Agent** | Bug fixes, feature implementation | Autonomous execution: search → modify → verify |
 | **App** | Data visualization, exploration | Instantly generates interactive apps; renders D3/ECharts/Mermaid in a sandboxed panel |
 
@@ -213,11 +211,12 @@ The main agent dispatches sub-agents via the `task` tool. Each sub-agent runs in
 ## Verify
 
 ```bash
-npm run verify    # verify:ci + check:tauri
-npm run verify:ci # lint + audit + build + test
-npm test          # run tests only
-npm run lint      # ESLint
-cargo check --workspace   # core + server + cli + desktop crate
+npm run audit:graph      # compare offline graph declarations with the TypeScript compiler
+npm run verify:ci        # lint, audit, build, workflow and workspace tests
+npm run verify           # also checks the Tauri crate
+npm run test:e2e:ui:install  # first run only, installs Chromium
+npm run verify:full      # also runs Rust, CLI, simulated agent, browser and diagnostics tests
+npm run smoke:desktop-native  # Windows, after a build, requires WebView2
 ```
 
 ## Project Structure

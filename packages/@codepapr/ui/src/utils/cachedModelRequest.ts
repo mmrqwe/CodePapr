@@ -4,6 +4,7 @@ import type {
   ICacheStatistics,
   IChatResponse,
   IChatThinking,
+  IImageContent,
   ILLMProvider,
 } from '@codepapr/types';
 
@@ -13,6 +14,8 @@ export interface CachedModelRequestParams {
   model: string;
   systemPrompt: string;
   userPrompt: string;
+  images?: IImageContent[];
+  signal?: AbortSignal;
   temperature: number;
   maxTokens?: number;
   topP?: number;
@@ -30,6 +33,7 @@ export interface CachedModelRequestResult {
 export async function runCachedModelRequest(
   params: CachedModelRequestParams
 ): Promise<CachedModelRequestResult> {
+  params.signal?.throwIfAborted();
   const prefix = new ImmutablePrefix({
     systemPrompt: params.systemPrompt,
     tools: [],
@@ -48,6 +52,7 @@ export async function runCachedModelRequest(
     id: 'aux-user',
     role: 'user',
     content: params.userPrompt,
+    ...(params.images?.length ? { images: params.images } : {}),
     timestamp: Date.now(),
   });
 
@@ -62,7 +67,9 @@ export async function runCachedModelRequest(
     maxTokens: params.maxTokens,
     tools: [],
   });
-  const response = await params.provider.chat(request);
+  params.signal?.throwIfAborted();
+  const response = await params.provider.chat(request, params.signal);
+  params.signal?.throwIfAborted();
   const validation = new CacheValidator().validate(
     request,
     response,

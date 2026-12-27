@@ -86,6 +86,14 @@ describe('appRuntimeStore plugins', () => {
     expect(useAppRuntimeStore.getState().mountSignal).toBe(1);
   });
 
+  it('ignores a delayed open for an app that disappeared after selection', () => {
+    const store = useAppRuntimeStore.getState();
+    store.mountApp({ appId: 'dash', title: 'Dash', html: '', filePath: 'x' });
+    store.openAppModal('dash');
+    store.openAppModal('missing');
+    expect(useAppRuntimeStore.getState().openedAppId).toBe('dash');
+  });
+
   it('unpin keeps overlay geometry and stays enabled', () => {
     mountTicker();
     useAppRuntimeStore.getState().pinPlugin('ticker');

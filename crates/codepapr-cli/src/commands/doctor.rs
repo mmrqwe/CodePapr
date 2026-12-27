@@ -1,4 +1,5 @@
 use crate::rpc_client::RpcClient;
+use codepapr_core::agent_runtime::{resolve_node, resolve_sidecar_script};
 use serde_json::json;
 use std::path::Path;
 
@@ -10,27 +11,32 @@ pub async fn run(
     let ws_path = Path::new(workspace);
     let ws_exists = ws_path.exists();
     let ws_is_dir = ws_path.is_dir();
+    let (database_version, database_error) = if ws_is_dir {
+        match codepapr_core::db::inspect_project_schema(ws_path) {
+            Ok(version) => (version, None),
+            Err(message) => (None, Some(message)),
+        }
+    } else {
+        (None, None)
+    };
 
     // Check server binary
     let server_bin = crate::rpc_client::find_server_binary();
     let server_bin_ok = server_bin.is_ok();
     let server_bin_path = server_bin.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
 
-    // Check node runtime
-    let node_check = std::process::Command::new("node").arg("--version").output();
+    // Follow the host's overrides and bundled runtime lookup, independent of -C.
+    let node_check = resolve_node().ok().and_then(|path| {
+        std::process::Command::new(path).arg("--version").output().ok()
+    });
     let (node_ok, node_version) = match node_check {
-        Ok(out) if out.status.success() => {
+        Some(out) if out.status.success() => {
             (true, String::from_utf8_lossy(&out.stdout).trim().to_string())
         }
         _ => (false, "Not found".to_string()),
     };
 
-    // Check sidecar script
-    let sidecar_candidates = [
-        ws_path.join("packages/@codepapr/ui/dist-sidecar/agent-runtime.mjs"),
-        ws_path.join("dist-sidecar/agent-runtime.mjs"),
-    ];
-    let sidecar_found = sidecar_candidates.iter().find(|p| p.is_file()).map(|p| p.to_string_lossy().to_string());
+    let sidecar_found = resolve_sidecar_script(None).ok().map(|p| p.display().to_string());
 
     // Check server RPC connectivity
     let mut server_connected = false;
@@ -60,6 +66,8 @@ pub async fn run(
                 "path": workspace,
                 "exists": ws_exists,
                 "isDir": ws_is_dir,
+                "databaseVersion": database_version,
+                "databaseError": database_error,
             },
             "server": {
                 "binaryFound": server_bin_ok,
@@ -87,6 +95,13 @@ pub async fn run(
     println!("\n[Workspace]");
     println!("  Path:        {workspace}");
     println!("  Status:      {}", if ws_exists && ws_is_dir { "✓ Directory exists" } else { "✗ Invalid directory" });
+    if let Some(error) = database_error {
+        println!("  Project DB:  ! {error}");
+    } else if let Some(version) = database_version {
+        println!("  Project DB:  ✓ Schema v{version}");
+    } else if ws_is_dir {
+        println!("  Project DB:  Not created yet");
+    }
 
     // 2. Server
     println!("\n[Host Server]");
@@ -115,7 +130,7 @@ pub async fn run(
     if node_ok {
         println!("  Node.js:     ✓ Found ({node_version})");
     } else {
-        println!("  Node.js:     ✗ Not found in PATH");
+        println!("  Node.js:     ✗ Unable to resolve or start Node.js");
     }
     if let Some(sc) = sidecar_found {
         println!("  Sidecar:     ✓ Found at {sc}");

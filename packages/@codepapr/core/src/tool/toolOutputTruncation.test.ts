@@ -85,6 +85,44 @@ describe('formatOffloadedContent', () => {
 });
 
 describe('truncateToolOutput', () => {
+  it('counts the truncation notice towards the ceiling and never leaves broken unicode', async () => {
+    const input = 'a'.repeat(19) + '🔔' + 'b'.repeat(99) + '🧩' + 'z'.repeat(19);
+    for (const ceilingChars of [1, 2, 20, 100, 140, 1_000]) {
+      for (const offloadChars of [100, 200]) {
+        const result = await truncateToolOutput(input, 'read', { ...TIERS, offloadChars, ceilingChars });
+        expect(result.truncated).toBe(true);
+        expect(result.content.length).toBeLessThanOrEqual(ceilingChars);
+        expect(result.content).not.toMatch(/[\uD800-\uDFFF]/u);
+      }
+    }
+  });
+
+  it('keeps the full spill path when the preview is oversized or the long hint cannot fit', async () => {
+    const path = '.CodePapr/tool-output/中文📁.txt';
+    const input = 'hello'.repeat(10_000);
+    for (const ceilingChars of [1, path.length, 60, 1000]) {
+      const output = await truncateToolOutput(input, 'read', {
+        ...TIERS, ceilingChars, offloadPreviewChars: 200_000, spillToDisk: async value => {
+          expect(value).toBe(input);
+          return path;
+        },
+      });
+      expect(output.content.length).toBeLessThanOrEqual(ceilingChars);
+      expect(output.spilledPath).toBe(path);
+      if (ceilingChars >= path.length) expect(output.content).toContain(path);
+      else expect(output.content).toBe('…');
+    }
+  });
+
+  it('normalizes malformed thresholds instead of bypassing the hard cap', async () => {
+    const output = await truncateToolOutput('x'.repeat(5_000), 'read', {
+      interceptChars: Number.NaN, offloadChars: Infinity, middleKeepChars: Number.NaN,
+      offloadPreviewChars: Infinity, ceilingChars: 1_000,
+    });
+    expect(output.truncated).toBe(true);
+    expect(output.content.length).toBeLessThanOrEqual(1_000);
+  });
+
   it('returns content unchanged when under interceptChars', async () => {
     const result = await truncateToolOutput('x'.repeat(50), 'git', TIERS);
     expect(result.truncated).toBe(false);

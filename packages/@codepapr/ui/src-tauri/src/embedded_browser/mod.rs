@@ -74,6 +74,8 @@ pub(crate) struct EmbeddedSession {
     pub state: Arc<Mutex<EmbeddedPageState>>,
     /// navigate/reload 后等待页面加载完成的一次性信号。
     pub load_waiter: Arc<Mutex<Option<tokio::sync::oneshot::Sender<String>>>>,
+    /// 同一页面一次只执行一个等待、导航或截图，关闭不排队。
+    pub operation: Arc<tokio::sync::Mutex<()>>,
     pub capture: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -104,6 +106,20 @@ pub(crate) fn get_session(key: &str) -> Option<EmbeddedSession> {
 }
 
 impl EmbeddedSession {
+    pub(super) async fn lock_operation(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        let guard = self.operation.lock().await;
+        self.ensure_current()?;
+        Ok(guard)
+    }
+
+    pub(super) fn ensure_current(&self) -> Result<(), String> {
+        if get_session(&self.workspace_path).is_some_and(|current| current.label == self.label) {
+            Ok(())
+        } else {
+            Err("页面已关闭或已被替换".to_string())
+        }
+    }
+
     fn close(self) {
         if let Ok(mut waiter) = self.load_waiter.lock() {
             waiter.take();

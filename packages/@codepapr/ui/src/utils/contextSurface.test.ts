@@ -174,6 +174,17 @@ describe('findCheckpointInsertIndex', () => {
         })
       ).toBe(1);
     });
+
+    it('resumes the same fold only until another checkpoint or user input replaces it', () => {
+      const anchor = { userMessageId: 'turn-user', checkpointMessageId: 'cp', sourceAssistantRoundsInTurn: 1 };
+      const rows = [checkpointMessage('cp', checkpointPayload()), assistant('ui-1'),
+        user('return-image', 'Image', { metadata: { toolImage: true } }), assistant('ui-2')];
+      expect(findCheckpointInsertIndex(rows, ['w1'], ['w2'], anchor)).toBe(3);
+      expect(findCheckpointInsertIndex(rows.slice(1), ['ui-1'], ['ui-2'], anchor)).toBeNull();
+      expect(findCheckpointInsertIndex([...rows, user('retry')], ['w1'], ['ui-2'], anchor)).toBeNull();
+      expect(findCheckpointInsertIndex([...rows, checkpointMessage('new', checkpointPayload())],
+        ['w1'], ['ui-2'], anchor)).toBeNull();
+    });
   });
 });
 
@@ -217,6 +228,17 @@ describe('getLatestCheckpointPayload', () => {
 });
 
 describe('validateCompactionCommit', () => {
+  it('accepts only an actual rendered activity block when a single-turn fold has no full rounds', () => {
+    const payload = checkpointPayload({
+      version: 4, compactionId: 'fold', skeleton: [], activityText: 'read file',
+      summary: 'task\nread file', renderedContent: 'summary:\ntask\nread file',
+    });
+    expect(validateCompactionCommit(payload).ok).toBe(true);
+    expect(validateCompactionCommit({ ...payload, activityText: '' }).ok).toBe(false);
+    expect(validateCompactionCommit({ ...payload, summary: 'task' }).ok).toBe(false);
+    expect(validateCompactionCommit({ ...payload, renderedContent: 'other' }).ok).toBe(false);
+  });
+
   it('rejects missing compactionId', () => {
     expect(validateCompactionCommit(checkpointPayload()).ok).toBe(false);
   });

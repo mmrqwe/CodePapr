@@ -1,6 +1,7 @@
 // @vitest-environment node
 
 import { describe, expect, it } from 'vitest';
+import { buildThemeCss } from './themeEngine';
 import { BUILTIN_THEMES } from './themes';
 
 /**
@@ -126,6 +127,51 @@ describe('theme palette harmony gate', () => {
           ).toBeGreaterThanOrEqual(min);
         }
       });
+    });
+  }
+});
+
+function renderedTokens(def: (typeof BUILTIN_THEMES)[number], accent: string | null) {
+  const css = buildThemeCss(def, accent);
+  return Object.fromEntries([...css.matchAll(/--([\w-]+): ([^;]*);/g)].map(([, key, value]) => [key, value]));
+}
+
+function over(color: string, background: string) {
+  const match = color.match(/^rgba\(([\d., ]+)\)$/);
+  const base = hexToRgb(background);
+  if (!match || !base) return color;
+  const [r, g, b, amount] = match[1].split(',').map(Number);
+  return '#' + [r, g, b].map((value, i) =>
+    Math.round(value * amount + [base.r, base.g, base.b][i] * (1 - amount))
+      .toString(16).padStart(2, '0')).join('');
+}
+
+describe('text contrast on actual surfaces', () => {
+  for (const theme of BUILTIN_THEMES) {
+    it(theme.id + ' keeps controls, body text and timestamps readable with custom accents', () => {
+      for (const accent of [null, '#fff', '#000', '#fff7aa', '#353850', '#838383', '#6633ff', '#008660']) {
+        const tokens = renderedTokens(theme, accent);
+        const check = (ink: string, bg: string) => {
+          expect(tokens[ink], ink).toBeDefined();
+          expect(contrastRatio(tokens[ink], bg), [ink, tokens[ink], 'on', bg, 'accent', accent].join(' '))
+            .toBeGreaterThanOrEqual(4.5);
+        };
+        for (const [role, token] of Object.entries({
+          accent: 'accent', danger: 'red', info: 'cyan', ok: 'green', warn: 'amber',
+        })) {
+          check('on-' + role, tokens[token]);
+          for (const layer of ['bg-base', 'bg-raised', 'bg-deep']) {
+            check(role + '-text', tokens[layer]);
+            check(role + '-text', over(tokens[role === 'accent' ? 'accent-soft' : token + '-bg'], tokens[layer]));
+          }
+        }
+        const user = over(tokens['accent-soft'], tokens['bg-base']);
+        for (const bg of [tokens['bg-base'], tokens['bg-raised'], tokens['bg-deep'], user]) {
+          for (const key of ['foreground', 'foreground-soft', 'foreground-muted', 'foreground-dim', 'info-text']) {
+            check(key, bg);
+          }
+        }
+      }
     });
   }
 });

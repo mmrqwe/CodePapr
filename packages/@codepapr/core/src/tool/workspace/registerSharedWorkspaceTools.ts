@@ -50,12 +50,8 @@ export function registerSharedToolDispatchers(options: SharedToolDispatcherOptio
   // ──── 文件系统 ────
   registry.register(findTool('read'), forward(registry, 'workspace_read_file'));
   registry.register(findTool('write'), forward(registry, 'workspace_write_file'));
-  registry.register(findTool('edit'), async (args, context) => {
-    return await registry.execute('workspace_apply_patch', args, context);
-  });
-  registry.register(findTool('patch'), async (args, context) => {
-    return await registry.execute('workspace_apply_diff', args, context);
-  });
+  registry.register(findTool('edit'), forward(registry, 'workspace_apply_patch'));
+  registry.register(findTool('patch'), forward(registry, 'workspace_apply_diff'));
   registry.register(findTool('grep'), async (args, context) => {
     const isRegexp = args.isRegexp === true;
     if (args.semantic === true) {
@@ -92,7 +88,7 @@ export function registerSharedToolDispatchers(options: SharedToolDispatcherOptio
   registry.register(findTool('lsp'), options.lspHandler ?? createDefaultLspHandler(registry));
 
   // ──── LSP 修改 ────
-  registry.register(findTool('lsp_edit'), async (args) => {
+  registry.register(findTool('lsp_edit'), async (args, context) => {
     const a = asString(args.action, 'action');
     const m: Record<string, string> = {
       rename: 'workspace_rename_symbol',
@@ -101,15 +97,13 @@ export function registerSharedToolDispatchers(options: SharedToolDispatcherOptio
     };
     const target = m[a];
     if (!target) throw unknownActionError('lsp_edit', a, Object.keys(m));
-    return await registry.execute(target, args);
+    return await registry.execute(target, args, context);
   });
 
   // ──── 诊断 ────
-  registry.register(findTool('diagnostics'), async (args) => {
-    if (args.project === true) {
-      return await registry.execute('workspace_project_diagnostics', args);
-    }
-    return await registry.execute('workspace_lsp_diagnostics', args);
+  registry.register(findTool('diagnostics'), async (args, context) => {
+    const target = args.project === true ? 'workspace_project_diagnostics' : 'workspace_lsp_diagnostics';
+    return await registry.execute(target, args, context);
   });
 
   // ──── Git ────
@@ -183,7 +177,7 @@ export function registerSharedToolDispatchers(options: SharedToolDispatcherOptio
 // ──── 默认 handlers ────
 
 function createDefaultGraphHandler(registry: ToolRegistry): ToolHandler {
-  return async (args) => {
+  return async (args, context) => {
     const a = asString(args.action, 'action');
     const m: Record<string, string> = {
       full: 'workspace_project_graph',
@@ -196,14 +190,14 @@ function createDefaultGraphHandler(registry: ToolRegistry): ToolHandler {
       smart_context: 'workspace_smart_context',
     };
     const target = m[a];
-    if (target) return await registry.execute(target, args);
+    if (target) return await registry.execute(target, args, context);
 
     throw new Error(`graph action "${a}" 需要平台 handler 支持（dead_code/circular_deps/type_hierarchy/suggest_refactors/test_impact/generate_tests）`);
   };
 }
 
 function createDefaultLspHandler(registry: ToolRegistry): ToolHandler {
-  return async (args) => {
+  return async (args, context) => {
     const a = asString(args.action, 'action');
     const m: Record<string, string> = {
       goToDefinition: 'workspace_symbol_definition',
@@ -219,7 +213,7 @@ function createDefaultLspHandler(registry: ToolRegistry): ToolHandler {
     const target = m[a];
     if (!target)
       throw unknownActionError('lsp', a, Object.keys(m));
-    return await registry.execute(target, args);
+    return await registry.execute(target, args, context);
   };
 }
 

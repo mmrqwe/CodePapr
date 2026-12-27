@@ -149,9 +149,8 @@ async fn search_with_python(
     .ok()?;
     let params = CallToolRequestParams::new("search")
         .with_arguments(object!({ "query": query, "max_results": count }));
-    let mut client = client.lock().await;
     let result = client.call_tool(params).await;
-    let _ = client.close_with_timeout(Duration::from_secs(2)).await;
+    super::connections::close(client, Duration::from_secs(2)).await;
     let result = result.ok()?;
     if result.is_error == Some(true) {
         return None;

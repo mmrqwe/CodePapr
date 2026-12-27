@@ -3,9 +3,14 @@
  */
 
 // Providers
-export { BaseLLMProvider, ProviderRequestError, setGlobalFetchFn, getGlobalFetchFn, mergeExtraHeaders } from './providers/ILLMProvider';
+export { allowsOpenAIProfileSampling, officialOpenAIThinkingOptions } from './providers/officialApi';
+export {
+  BaseLLMProvider, ProviderRequestError, setGlobalFetchFn, getGlobalFetchFn, mergeExtraHeaders,
+  DEFAULT_REQUEST_TIMEOUT_MS, defaultRequestRetryDelayMs, MAX_REQUEST_RETRY_DELAY_MS,
+} from './providers/ILLMProvider';
 export { isRequestBodyOverrideField, normalizeRequestBodyOverrides } from './providers/requestBodyOverrides';
 export type { ProviderConfig } from './providers/ILLMProvider';
+export { connectionAddress, connectionErrorText, type ConnectionProfile } from './providers/connectionPrivacy';
 export { DeepSeekProvider } from './providers/DeepSeekProvider';
 export { OpenAIProvider } from './providers/OpenAIProvider';
 export { OpenAIMediaProvider, OPENAI_MEDIA_MODELS } from './media/OpenAIMediaProvider';
@@ -18,7 +23,10 @@ export {
   isOpencodeGatewayBase,
   resolveOpencodeSessionId,
 } from './providers/opencodeGateway';
-export { ClaudeProvider, CLAUDE_ADAPTIVE_EFFORTS, usesClaudeAdaptiveThinking } from './providers/ClaudeProvider';
+export {
+  ClaudeProvider, CLAUDE_ADAPTIVE_EFFORTS, CLAUDE_THINKING_BUDGET_TOKENS,
+  claudeProfileOptions, usesClaudeAdaptiveThinking,
+} from './providers/ClaudeProvider';
 export { LocalProvider, DEFAULT_LOCAL_BASE_URL } from './providers/LocalProvider';
 export {
   ANTHROPIC_API_VERSION,

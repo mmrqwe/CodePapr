@@ -1,15 +1,15 @@
 use super::types::WriteFileChangeSummary;
 
-pub(crate) fn split_lines(content: &str) -> Vec<String> {
-    if content.is_empty() {
-        return Vec::new();
-    }
-
+/// 保留末尾换行对应的空行。借用原文，避免为每一行分配字符串。
+fn split_lines(content: &str) -> impl Iterator<Item = &str> {
     content
-        .replace("\r\n", "\n")
-        .split('\n')
-        .map(|line| line.to_string())
-        .collect()
+        .split_inclusive('\n')
+        .map(|line| {
+            line.strip_suffix("\r\n")
+                .or_else(|| line.strip_suffix('\n'))
+                .unwrap_or(line)
+        })
+        .chain(content.ends_with('\n').then_some(""))
 }
 
 pub(crate) fn compute_line_change_summary(
@@ -17,19 +17,29 @@ pub(crate) fn compute_line_change_summary(
     before: Option<&str>,
     after: &str,
 ) -> WriteFileChangeSummary {
-    let after_lines = split_lines(after);
-
-    if !existed_before {
+    let before = if existed_before {
+        before.unwrap_or("")
+    } else {
+        ""
+    };
+    if before.is_empty() || after.is_empty() || before == after {
+        let after_lines = split_lines(after).count();
+        let before_lines = if before == after {
+            after_lines
+        } else {
+            split_lines(before).count()
+        };
         return WriteFileChangeSummary {
-            kind: "created".to_string(),
-            added: after_lines.len(),
-            deleted: 0,
-            before_lines: 0,
-            after_lines: after_lines.len(),
+            kind: if existed_before { "updated" } else { "created" }.to_string(),
+            added: after_lines.saturating_sub(before_lines),
+            deleted: before_lines.saturating_sub(after_lines),
+            before_lines,
+            after_lines,
         };
     }
 
-    let before_lines = split_lines(before.unwrap_or(""));
+    let before_lines: Vec<_> = split_lines(before).collect();
+    let after_lines: Vec<_> = split_lines(after).collect();
     let (added, deleted) = compute_line_diff_counts(&before_lines, &after_lines);
 
     WriteFileChangeSummary {
@@ -45,9 +55,9 @@ pub(crate) fn compute_line_change_summary(
 /// 退化为 O(N+M) 的多重集近似统计。上限同时约束了最坏时间复杂度。
 const MYERS_EDIT_DISTANCE_CAP: isize = 4096;
 
-pub(crate) fn compute_line_diff_counts(
-    before_lines: &[String],
-    after_lines: &[String],
+fn compute_line_diff_counts<T: Eq + std::hash::Hash>(
+    before_lines: &[T],
+    after_lines: &[T],
 ) -> (usize, usize) {
     // 公共前缀/后缀对变更计数没有贡献，先剥离以显著缩小参与 diff 的中段
     // （典型小编辑场景下中段往往只剩几十行）。
@@ -88,11 +98,14 @@ pub(crate) fn compute_line_diff_counts(
 
 /// Myers 最小编辑距离（只保留单条 frontier，内存 O(N+M)）。
 /// 编辑距离超过 `cap` 时返回 None，由调用方决定退化策略。
-fn myers_edit_distance(before: &[String], after: &[String], cap: isize) -> Option<isize> {
+fn myers_edit_distance<T: Eq>(before: &[T], after: &[T], cap: isize) -> Option<isize> {
     let n = before.len() as isize;
     let m = after.len() as isize;
-    if n == 0 && m == 0 {
-        return Some(0);
+    if n == 0 || m == 0 {
+        return Some(n + m);
+    }
+    if (n - m).abs() > cap {
+        return None;
     }
     let max_d = (n + m).min(cap);
     let offset = (max_d + 1) as isize;
@@ -129,16 +142,16 @@ fn myers_edit_distance(before: &[String], after: &[String], cap: isize) -> Optio
 
 /// 多重集近似统计：O(N+M) 时间、O(N) 内存。移动的行会被计为未变更
 /// （与精确 diff 不同），仅在编辑距离超出上限的"几乎整体重写"场景使用。
-fn multiset_diff_counts(before: &[String], after: &[String]) -> (usize, usize) {
+fn multiset_diff_counts<T: Eq + std::hash::Hash>(before: &[T], after: &[T]) -> (usize, usize) {
     use std::collections::HashMap;
 
-    let mut remaining: HashMap<&str, isize> = HashMap::new();
+    let mut remaining: HashMap<&T, isize> = HashMap::new();
     for line in before {
-        *remaining.entry(line.as_str()).or_default() += 1;
+        *remaining.entry(line).or_default() += 1;
     }
     let mut added = 0usize;
     for line in after {
-        match remaining.get_mut(line.as_str()) {
+        match remaining.get_mut(line) {
             Some(count) if *count > 0 => *count -= 1,
             _ => added += 1,
         }
@@ -156,6 +169,26 @@ mod tests {
 
     fn lines(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn borrowed_lines_keep_crlf_blank_lines_and_unterminated_last_line() {
+        for content in ["", "\r", "\n", "a\n\n", "a\r\nb\nc\rd\r", "甲\r\n乙\n"] {
+            let normalized = content.replace("\r\n", "\n");
+            let expected = if content.is_empty() {
+                Vec::new()
+            } else {
+                normalized.split('\n').collect()
+            };
+            assert_eq!(split_lines(content).collect::<Vec<_>>(), expected);
+            let created = compute_line_change_summary(false, None, content);
+            assert_eq!((created.added, created.deleted), (expected.len(), 0));
+            let removed = compute_line_change_summary(true, Some(content), "");
+            assert_eq!((removed.added, removed.deleted), (0, expected.len()));
+            let unchanged = compute_line_change_summary(true, Some(content), &normalized);
+            assert_eq!((unchanged.added, unchanged.deleted), (0, 0));
+            assert_eq!(unchanged.after_lines, expected.len());
+        }
     }
 
     #[test]

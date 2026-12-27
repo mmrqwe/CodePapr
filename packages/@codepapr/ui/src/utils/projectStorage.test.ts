@@ -125,6 +125,39 @@ describe('projectStorage', () => {
     });
   });
 
+  it('drains possible Windows aliases but shares message revisions only for identical spellings', async () => {
+    const { enqueueProjectStateSave, waitForPendingProjectStateSave, captureMessageBatchBaseline,
+      rememberLoadedMessageBatch, saveMessageBatch } = await import('./projectStorage');
+    const platform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    try {
+      const path = 'C:\\项目 A\\Source';
+      const slash = 'c:/项目 A/Source/';
+      const other = 'C:/项目 A/source';
+      const saving = enqueueProjectStateSave(path, () => wait);
+      const loaded = vi.fn();
+      const reading = waitForPendingProjectStateSave(other).then(loaded);
+      await flushMicrotasks();
+      expect(loaded).not.toHaveBeenCalled();
+      release();
+      await Promise.all([saving, reading]);
+      const session = buildSnapshot([]).sessions[0];
+      rememberLoadedMessageBatch(path, session.id, [], 'known');
+      const original = captureMessageBatchBaseline(slash, session.id);
+      expect(original.revision).toBe('known');
+      expect(captureMessageBatchBaseline(other, session.id)).not.toBe(original);
+      invokeMock.mockResolvedValueOnce({ revision: 'saved' });
+      await saveMessageBatch(other, session, []);
+      expect(invokeMock).toHaveBeenCalledWith('save_message_batch', expect.objectContaining({ workspacePath: other }));
+      expect(original.revision).toBe('known');
+    } finally {
+      release();
+      Object.defineProperty(process, 'platform', { value: platform });
+    }
+  });
+
   it('omits role bindings from ordinary metadata, transcript, and compatibility saves', async () => {
     const { saveSession, saveMessageBatch, saveProjectState } = await import('./projectStorage');
     const workspace = '/tmp/role-isolated-saves';
@@ -192,6 +225,30 @@ describe('projectStorage', () => {
     expect(loaded.sessionMessages['session-1'][0].content).toBe('最新历史');
   });
 
+  it('waits for later saves on the same project and drains every workspace on exit', async () => {
+    const { saveProjectState, waitForAllProjectStateSaves, waitForPendingProjectStateSave } =
+      await import('./projectStorage');
+    deferStateWrites = true;
+    const first = saveProjectState('/a', buildSnapshot(['old']));
+    const completed: string[] = [];
+    const read = waitForPendingProjectStateSave('/a').then(() => completed.push('a'));
+    const exit = waitForAllProjectStateSaves().then(() => completed.push('all'));
+    const second = saveProjectState('/a', buildSnapshot(['new']));
+    const other = saveProjectState('/b', buildSnapshot(['other'])).catch(() => undefined);
+    await flushMicrotasks();
+    deferredStateWrites[0]!.resolve();
+    await first;
+    await flushMicrotasks();
+    expect(completed).toEqual([]);
+    expect(deferredStateWrites.map((write) => write.workspacePath)).toEqual(['/a', '/b', '/a']);
+    deferredStateWrites[2]!.resolve();
+    await Promise.all([second, read]);
+    expect(completed).toEqual(['a']);
+    deferredStateWrites[1]!.reject(new Error('disk full'));
+    await Promise.all([other, exit]);
+    expect(completed).toEqual(['a', 'all']);
+  });
+
   it('continues saving newer snapshots after an earlier write fails', async () => {
     const { saveProjectState } = await import('./projectStorage');
     deferStateWrites = true;
@@ -228,6 +285,20 @@ describe('projectStorage', () => {
 
     const loaded = await loadProjectState('/tmp/codepapr-test');
     expect(loaded.skillEnabledById).toEqual({ search: false });
+  });
+
+  it('writes changed session metadata once without re-saving messages or overwriting character bindings', async () => {
+    const { rememberLoadedMessageBatch, saveMessageBatch } = await import('./projectStorage');
+    const workspace = '/tmp/codepapr-session-metadata';
+    const session = buildSnapshot([]).sessions[0]!;
+    rememberLoadedMessageBatch(workspace, session.id, [], 'same', session);
+    const renamed = { ...session, name: 'renamed' };
+    invokeMock.mockResolvedValue(undefined);
+    await saveMessageBatch(workspace, renamed, []);
+    await saveMessageBatch(workspace, { ...renamed, activeCharacterId: 'character' }, []);
+    expect(invokeMock.mock.calls).toEqual([
+      ['save_session', { workspacePath: workspace, sessionJson: JSON.stringify(renamed) }],
+    ]);
   });
 
   it('keeps a CLI turn when unchanged or dirty desktop history uses an older revision', async () => {

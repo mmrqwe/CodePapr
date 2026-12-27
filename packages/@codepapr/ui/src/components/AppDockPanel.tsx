@@ -1,13 +1,15 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { useAppRuntimeStore, type AppInstance } from '../store/appRuntimeStore';
 import { useAgentStore } from '../store/agentStore';
-import { usePermissionStore } from '../papr/permissionStore';
+import { appCatalogRevision, appChangedSince, appWorkspaceSignal, queueAppOperation } from '../papr/appWorkspaceLifecycle';
 import { invoke } from '@tauri-apps/api/core';
 import { save } from '@tauri-apps/plugin-dialog';
-import { launchAppBackend } from '../tools/workspaceAppTools';
+import { launchAppBackend } from '../tools/appBackendLaunch';
 import { getTranslation } from '../utils/i18n';
 import type { Lang } from '../utils/i18n';
 import { isPluginApp } from '../papr/pluginSurface';
+import { deleteWorkspaceApp, stopAppBackendInQueue } from '../papr/appBackend';
+import { useAppBackendHealth } from '../papr/useAppBackendHealth';
 import { DangerConfirmDialog } from './DangerConfirmDialog';
 
 interface AppDockPanelProps {
@@ -30,13 +32,13 @@ export function AppDockPanel({ lang }: AppDockPanelProps) {
   const t = getTranslation(lang);
   const workspacePath = useAgentStore((state) => state.workspacePath);
   const apps = useAppRuntimeStore((state) => state.apps);
+  const openedAppId = useAppRuntimeStore((state) => state.openedAppId);
+  useAppBackendHealth(openedAppId ? null : apps);
   const openAppModal = useAppRuntimeStore((state) => state.openAppModal);
   const closeApp = useAppRuntimeStore((state) => state.closeApp);
   const pinPlugin = useAppRuntimeStore((state) => state.pinPlugin);
   const unpinPlugin = useAppRuntimeStore((state) => state.unpinPlugin);
   const pinnedPluginIds = useAppRuntimeStore((state) => state.pinnedPluginIds);
-  const setAppRunning = useAppRuntimeStore((state) => state.setAppRunning);
-  const setAppStopped = useAppRuntimeStore((state) => state.setAppStopped);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -46,20 +48,35 @@ export function AppDockPanel({ lang }: AppDockPanelProps) {
   const hasBackend = !!(selected?.command && selected?.port);
   const isRunning = hasBackend && !!selected?.pid && !!selected?.url;
 
+  // Starting the backend can outlive this panel. Only the original selection
+  // may reveal its window, even if another window has since opened and closed.
+  const openIntent = useRef(0);
+  useLayoutEffect(() => () => { openIntent.current++; }, [workspacePath, openedAppId]);
+
+  useEffect(() => {
+    setPendingDelete(null);
+    setSelectedId(null);
+    setBusy(false);
+    setError('');
+  }, [workspacePath]);
+
   const handleSelect = useCallback((appId: string) => {
+    if (selectedId !== appId) openIntent.current++;
     setError('');
     setSelectedId(appId);
-  }, []);
+  }, [selectedId]);
 
   const startBackendIfNeeded = useCallback(async (app: AppInstance): Promise<boolean> => {
     const needsBackend = !!(app.command && app.port);
     const running = needsBackend && !!app.pid && !!app.url;
     if (!needsBackend || running) return true;
     if (!app.command || app.port == null) return false;
+    const scope = appWorkspaceSignal();
+    const intent = openIntent.current;
     setBusy(true);
     setError('');
     try {
-      const { pid, url } = await launchAppBackend(
+      await launchAppBackend(
         {
           appId: app.appId,
           command: app.command,
@@ -69,55 +86,51 @@ export function AppDockPanel({ lang }: AppDockPanelProps) {
         },
         workspacePath,
       );
-      setAppRunning(app.appId, pid, url);
-      return true;
+      return !scope.aborted && intent === openIntent.current;
     } catch (e) {
-      setError((e as Error).message);
+      if (!scope.aborted && intent === openIntent.current) setError(e instanceof Error ? e.message : String(e));
       return false;
     } finally {
-      setBusy(false);
+      if (!scope.aborted) setBusy(false);
     }
-  }, [workspacePath, setAppRunning]);
+  }, [workspacePath]);
 
-  const handleDoubleClick = useCallback(async (app: AppInstance) => {
+  const open = useCallback(async (app: AppInstance) => {
+    if (busy) return;
     if (isPluginApp(app)) {
       if (pinnedPluginIds.includes(app.appId)) unpinPlugin(app.appId);
       else pinPlugin(app.appId);
       return;
     }
-    const ok = await startBackendIfNeeded(app);
-    if (!ok) return;
+    const revision = appCatalogRevision();
+    const lifetime = appWorkspaceSignal();
+    if (!await startBackendIfNeeded(app) || lifetime.aborted || appChangedSince(app.appId, revision)) return;
+    if (useAppRuntimeStore.getState().openedAppId) return;
     openAppModal(app.appId);
-  }, [startBackendIfNeeded, openAppModal, pinPlugin, unpinPlugin, pinnedPluginIds]);
+  }, [busy, startBackendIfNeeded, openAppModal, pinPlugin, unpinPlugin, pinnedPluginIds]);
 
   const handleStart = useCallback(async () => {
     if (!selected || !selected.command || !selected.port || isRunning) return;
     await startBackendIfNeeded(selected);
   }, [selected, isRunning, startBackendIfNeeded]);
 
-  const handleOpen = useCallback(async () => {
-    if (!selected) return;
-    if (isPluginApp(selected)) {
-      if (pinnedPluginIds.includes(selected.appId)) unpinPlugin(selected.appId);
-      else pinPlugin(selected.appId);
-      return;
-    }
-    const ok = await startBackendIfNeeded(selected);
-    if (!ok) return;
-    openAppModal(selected.appId);
-  }, [selected, startBackendIfNeeded, openAppModal, pinPlugin, unpinPlugin, pinnedPluginIds]);
-
   const handleStop = useCallback(async () => {
-    if (!selected || !selected.pid) return;
+    const pid = selected?.pid;
+    if (!selected || !pid) return;
+    const scope = appWorkspaceSignal();
     setBusy(true);
     try {
-      await invoke('stop_background_process', { pid: selected.pid, source: 'app-dock-stop' });
-    } catch {
-      // ignore
+      await queueAppOperation(selected.appId, async () => {
+        scope.throwIfAborted();
+        if (!useAppRuntimeStore.getState().apps.includes(selected)) return;
+        await stopAppBackendInQueue(selected, 'app-dock-stop', { lang });
+      });
+    } catch (e) {
+      if (!scope.aborted) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (!scope.aborted) setBusy(false);
     }
-    setAppStopped(selected.appId);
-    setBusy(false);
-  }, [selected, setAppStopped]);
+  }, [lang, selected]);
 
   const requestDelete = useCallback(() => {
     if (!selected || busy) return;
@@ -126,15 +139,17 @@ export function AppDockPanel({ lang }: AppDockPanelProps) {
 
   const handleDelete = useCallback(async () => {
     const target = pendingDelete;
-    if (!target) return;
+    if (!target || !useAppRuntimeStore.getState().apps.includes(target)) {
+      setPendingDelete(null);
+      return;
+    }
+    const scope = appWorkspaceSignal();
     setBusy(true);
     setError('');
-    if (target.pid) {
-      try { await invoke('stop_background_process', { pid: target.pid, source: 'app-dock-delete' }); } catch { /* ignore */ }
-    }
     try {
-      await invoke('papr_delete_app', { appId: target.appId });
+      await deleteWorkspaceApp(target, 'app-dock-delete');
     } catch (e) {
+      if (scope.aborted) return;
       // N13：删除失败必须可见，且绝不能从 UI 移除该 app——目录仍在磁盘上，
       // 移除只会在下次启动时被扫描回来（"假删除"）。
       const detail = e instanceof Error ? e.message : String(e);
@@ -149,9 +164,6 @@ export function AppDockPanel({ lang }: AppDockPanelProps) {
       setPendingDelete(null);
       return;
     }
-    // 目录已删除：unregister 失败只影响映射，app 本身已不可恢复，尽力而为。
-    try { await invoke('unregister_app_workspace', { appId: target.appId }); } catch { /* ignore */ }
-    usePermissionStore.getState().clearManifest(target.appId);
     if (selectedId === target.appId) setSelectedId(null);
     closeApp(target.appId);
     setPendingDelete(null);
@@ -168,6 +180,8 @@ export function AppDockPanel({ lang }: AppDockPanelProps) {
 
   const handleExport = useCallback(async () => {
     if (!selected) return;
+    const scope = appWorkspaceSignal();
+    const revision = appCatalogRevision();
     setBusy(true);
     setError('');
     try {
@@ -175,47 +189,25 @@ export function AppDockPanel({ lang }: AppDockPanelProps) {
         defaultPath: `${selected.appId}.zip`,
         filters: [{ name: 'Zip', extensions: ['zip'] }],
       });
-      if (!dest) return;
-      await invoke('papr_export_app', {
-        workspacePath,
-        appId: selected.appId,
-        destZip: dest,
+      if (!dest || scope.aborted) return;
+      await queueAppOperation(selected.appId, async () => {
+        if (scope.aborted) return;
+        const app = useAppRuntimeStore.getState().apps.find((item) => item.appId === selected.appId);
+        if (!app || app.scope !== selected.scope || app.filePath !== selected.filePath ||
+            appChangedSince(selected.appId, revision)) {
+          throw new Error(lang === 'en' ? 'The app changed. Select it again and retry.'
+            : lang === 'zh-TW' ? '應用已變更，請重新選取後再試。' : '应用已变更，请重新选择后再试。');
+        }
+        await invoke('papr_export_app', { workspacePath, appId: selected.appId, destZip: dest });
       });
     } catch (e) {
+      if (scope.aborted) return;
       const detail = e instanceof Error ? e.message : String(e);
       setError(`${t.appExportFailed}: ${detail}`);
     } finally {
-      setBusy(false);
+      if (!scope.aborted) setBusy(false);
     }
-  }, [selected, workspacePath, t.appExportFailed]);
-
-  useEffect(() => {
-    const runningApps = apps.filter((a) => a.pid && a.port);
-    if (runningApps.length === 0) return;
-    const timer = setInterval(async () => {
-      for (const app of runningApps) {
-        try {
-          // 进程存活是后端生死的直接证据；端口探测只是间接证据——
-          // check_port_available 只绑 IPv4 127.0.0.1，当后端监听在 IPv6（::）
-          // 时 IPv4 绑定会成功，误判「端口空闲」→ 错误 setAppStopped。
-          // 停后端不再关闭已打开的窗口：AppModal 会提示「后端已停止」并提供重启。
-          // 因此：只要进程还活着就绝不判停。
-          const alive: boolean = await invoke('background_process_alive', { pid: app.pid });
-          if (alive) continue;
-          const runtimePort = app.url ? Number(new URL(app.url).port) : app.port;
-          if (!runtimePort) {
-            useAppRuntimeStore.getState().setAppStopped(app.appId);
-            continue;
-          }
-          const available: boolean = await invoke('check_port_available', { port: runtimePort });
-          if (available) {
-            useAppRuntimeStore.getState().setAppStopped(app.appId);
-          }
-        } catch { /* ignore */ }
-      }
-    }, 15_000);
-    return () => clearInterval(timer);
-  }, [apps]);
+  }, [selected, workspacePath, t.appExportFailed, lang]);
 
   if (apps.length === 0) {
     return (
@@ -235,7 +227,7 @@ export function AppDockPanel({ lang }: AppDockPanelProps) {
     );
   }
 
-  const btnBase = 'rounded border px-3 py-1.5 text-[11px] font-medium transition-colors';
+  const btnBase = 'min-w-6 whitespace-nowrap rounded border px-1.5 py-1.5 text-[11px] font-medium transition-colors';
   const btnActive = (active: boolean) =>
     `${btnBase} ${
       active
@@ -267,9 +259,9 @@ export function AppDockPanel({ lang }: AppDockPanelProps) {
   return (
     <div className="flex h-full min-h-0 flex-col">
       {error && (
-        <div className="shrink-0 mx-3 mt-2 rounded border border-danger-bg bg-danger-bg px-2 py-1 text-[10px] text-danger">
+        <div role="alert" className="mx-3 mt-2 max-h-[40%] shrink-0 overflow-y-auto rounded border border-danger-bg bg-danger-bg px-2 py-1 text-[10px] text-danger [overflow-wrap:anywhere]">
           {error}
-          <button type="button" onClick={() => setError('')} className="ml-2 text-fg-muted hover:text-fg-soft">×</button>
+          <button type="button" aria-label={t.appModalClose} onClick={() => setError('')} className="ml-2 text-fg-muted hover:text-fg-soft">×</button>
         </div>
       )}
 
@@ -290,11 +282,15 @@ export function AppDockPanel({ lang }: AppDockPanelProps) {
               ? t.appDockRunning
               : t.appDockStopped;
           return (
-            <div
+            <button
+              type="button"
               key={app.appId}
+              aria-pressed={isSelected}
+              aria-label={appDisplayTitle(app, lang)}
+              aria-description={[statusLabel, plugin && t.appDockPluginBadge, app.scope === 'global' && t.appDockGlobal].filter(Boolean).join(' · ')}
               onClick={() => handleSelect(app.appId)}
-              onDoubleClick={() => handleDoubleClick(app)}
-              className={`flex cursor-pointer items-center gap-2 px-3 py-2 transition-colors ${
+              onDoubleClick={() => { void open(app); }}
+              className={`flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left transition-colors ${
                 isSelected
                   ? 'bg-accent-soft border-l-2 border-accent'
                   : 'hover:bg-base border-l-2 border-transparent'
@@ -318,10 +314,10 @@ export function AppDockPanel({ lang }: AppDockPanelProps) {
                 {app.icon && app.icon.trim().length > 0 ? app.icon.trim().slice(0, 2) : plugin ? '📌' : '🖥️'}
               </span>
               <span className="truncate text-xs text-fg">{appDisplayTitle(app, lang)}</span>
-              <div className="ml-auto flex items-center gap-1 shrink-0">
+              <span className="ml-auto flex shrink-0 items-center gap-1">
                 {app.scope === 'global' && (
                   <span className="rounded border border-info-bg bg-info-bg px-1 py-0.5 text-[9px] text-info">
-                    Global
+                    {t.appDockGlobal}
                   </span>
                 )}
                 {plugin && (
@@ -329,17 +325,17 @@ export function AppDockPanel({ lang }: AppDockPanelProps) {
                     {t.appDockPluginBadge}
                   </span>
                 )}
-              </div>
-            </div>
+              </span>
+            </button>
           );
         })}
       </div>
 
-      <div className="shrink-0 flex items-center gap-1.5 border-t border-line px-3 py-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-1 border-t border-line px-2 py-2">
         <button type="button" disabled={!canStart} onClick={handleStart} className={btnGreen(canStart)}>
           ▶ {t.appDockRun}
         </button>
-        <button type="button" disabled={!canOpen} onClick={() => { void handleOpen(); }} className={btnActive(canOpen)}>
+        <button type="button" disabled={!canOpen} onClick={() => { if (selected) void open(selected); }} className={btnActive(canOpen)}>
           {selectedIsPlugin ? (selectedPinned ? t.appDockUnpin : t.appDockPin) : t.appDockOpen}
         </button>
         <button type="button" disabled={!canStop} onClick={handleStop} className={btnAmber(canStop)}>

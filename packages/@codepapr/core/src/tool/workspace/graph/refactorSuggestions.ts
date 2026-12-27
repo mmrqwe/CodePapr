@@ -1,5 +1,6 @@
 import type { WorkspaceProjectGraphResult } from '../../projectGraph';
-import { getExtension } from './graphUtils';
+import { maskNonCode } from './codeMask';
+import { moveTarget, occupiedPaths } from './moveSymbol';
 import { isCallableSymbolKind, isTypeSymbolKind } from './graphSymbols';
 import { buildEdgeMaps, buildNodeMap } from './graphTraversal';
 import {
@@ -43,7 +44,7 @@ export function suggestRefactorings(
   fileContents?: Record<string, { content: string; bytes: number }>,
 ): RefactorSuggestionResult {
   const extractions = suggestMethodExtractions(graph, fileContents);
-  const moves = planSymbolMoves(graph);
+  const moves = planSymbolMoves(graph, occupiedPaths(graph, fileContents));
 
   return {
     extractions,
@@ -58,6 +59,8 @@ function suggestMethodExtractions(
 ): MethodExtractionSuggestion[] {
   const suggestions: MethodExtractionSuggestion[] = [];
   const edgeMap = buildEdgeMaps(graph);
+  let lastPath: string | undefined;
+  let lines: string[] = [];
 
   for (const node of graph.nodes) {
     if (node.kind !== 'symbol' || !node.symbol) continue;
@@ -67,13 +70,17 @@ function suggestMethodExtractions(
     if (!content) continue;
 
     const indentBased = isIndentationBasedLanguage(node.path, node.language);
+    if (node.path !== lastPath) {
+      lines = (indentBased ? content : maskNonCode(content, 'c-like')).split(/\r?\n/);
+      lastPath = node.path;
+    }
     const funcLines = indentBased
-      ? countFunctionLinesIndentBased(content, node.symbol.line)
-      : countFunctionLines(content, node.symbol.line);
+      ? countFunctionLinesIndentBased(lines, node.symbol.line)
+      : countFunctionLines(lines, node.symbol.line);
     const callCount = (edgeMap.outgoing.get(node.id) ?? []).filter((e) => e.kind === 'calls').length;
     const nestedDepth = indentBased
-      ? estimateNestingDepthIndentBased(content, node.symbol.line)
-      : estimateNestingDepth(content, node.symbol.line);
+      ? estimateNestingDepthIndentBased(lines, node.symbol.line)
+      : estimateNestingDepth(lines, node.symbol.line);
 
     let reason = '';
     if (funcLines > 40) {
@@ -102,6 +109,7 @@ function suggestMethodExtractions(
 
 function planSymbolMoves(
   graph: WorkspaceProjectGraphResult,
+  occupied: Set<string>,
 ): SymbolMovePlan[] {
   const plans: SymbolMovePlan[] = [];
   const nodeMap = buildNodeMap(graph);
@@ -133,14 +141,15 @@ function planSymbolMoves(
     }
 
     if (importers.length >= 2) {
-      const safeName = node.symbol.name.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
+      const target = moveTarget(node.path, node.symbol.name, occupied);
+      if (!target) continue;
       plans.push({
         symbolId: node.id,
         name: node.symbol.name,
         kind: node.symbol.kind,
         path: node.path,
         sourceLine: node.symbol.line,
-        newFileName: `${safeName}.${getExtension(node.path)}`,
+        newFileName: target.split('/').pop()!,
         importers,
         dependencies,
         reason: `被 ${importers.length} 个文件引用，建议独立为单独文件以提高模块化。`,

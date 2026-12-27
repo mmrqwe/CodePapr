@@ -271,6 +271,23 @@ export function clearConsumedImageData(messages: IMessage[]): IMessage[] {
 export const TOOL_RESULT_MISSING_PLACEHOLDER = '[tool result missing: interrupted before completion]';
 export const TOOL_RESULT_MISSING_ERROR = '工具执行中断，结果缺失';
 
+/** Tool IDs are scoped to one assistant response. Never dispatch an ambiguous
+ * batch. Old archives retain the original rows, projecting the first pair per ID. */
+export function uniqueToolCalls(calls: IToolCall[], source: 'response' | 'history'): IToolCall[] {
+  if (calls.length < 2) return calls;
+  const first = new Map<string, IToolCall>();
+  for (const call of calls) {
+    const previous = first.get(call.id);
+    if (!previous) {
+      first.set(call.id, call);
+    } else if (source === 'response' && (previous.name !== call.name ||
+      Serializer.stringify(previous.arguments) !== Serializer.stringify(call.arguments))) {
+      throw new Error('模型或网关在同一轮返回了重复的工具调用 ID，但工具名或参数不同。本轮工具均未执行，请重试或更换模型。');
+    }
+  }
+  return first.size === calls.length ? calls : [...first.values()];
+}
+
 /**
  * 保证每个 assistant `toolCalls` 消息后面紧跟每个 tool_call_id 的 tool 消息。
  *
@@ -282,42 +299,37 @@ export const TOOL_RESULT_MISSING_ERROR = '工具执行中断，结果缺失';
  * 保守修复（纯函数、确定性，只作用于请求副本，不写回 AppendOnlyLog）：
  *  - 在 assistant 消息之后、下一条 assistant 消息之前的区段里，按调用顺序
  *    收拢配对的 tool 消息；
- *  - 缺失的结果补失败占位；
+ *  - 缺失的结果补失败占位，未配对或重复的工具结果只保留在历史记录中；
  *  - 被打断的非 tool 消息（如工具图片 user 消息）原序移到本批 tool 消息之后。
  * 已经合法的历史原样返回（保持引用，不产生额外拷贝）。
  */
 export function normalizeToolCallRuns(messages: IMessage[]): IMessage[] {
-  const consumed = new Set<number>();
   const output: IMessage[] = [];
 
   for (let i = 0; i < messages.length; i += 1) {
-    if (consumed.has(i)) continue;
     const message = messages[i]!;
+    if (message.role === 'tool') continue; // 只随对应的 assistant 调用成组发出
     output.push(message);
     if (message.role !== 'assistant' || !message.toolCalls || message.toolCalls.length === 0) {
       continue;
     }
 
     const pending = new Set(message.toolCalls.map((call) => call.id));
-    const results = new Map<string, { message: IMessage; index: number }>();
-    for (let j = i + 1; j < messages.length; j += 1) {
-      if (consumed.has(j)) continue;
+    const calls = pending.size === message.toolCalls.length
+      ? message.toolCalls : uniqueToolCalls(message.toolCalls, 'history');
+    if (calls !== message.toolCalls) output[output.length - 1] = { ...message, toolCalls: calls };
+    const results = new Map<string, IMessage>();
+    for (let j = i + 1; j < messages.length && pending.size; j += 1) {
       const candidate = messages[j]!;
       if (candidate.role === 'assistant') break;
       const toolCallId = candidate.role === 'tool' ? candidate.toolResult?.toolCallId : undefined;
-      if (toolCallId && pending.has(toolCallId) && !results.has(toolCallId)) {
-        results.set(toolCallId, { message: candidate, index: j });
+      if (toolCallId && pending.delete(toolCallId)) {
+        results.set(toolCallId, candidate);
       }
     }
 
-    for (const call of message.toolCalls) {
-      const found = results.get(call.id);
-      if (found) {
-        output.push(found.message);
-        consumed.add(found.index);
-      } else {
-        output.push(buildMissingToolResult(call, message));
-      }
+    for (const call of calls) {
+      output.push(results.get(call.id) ?? buildMissingToolResult(call, message));
     }
   }
 

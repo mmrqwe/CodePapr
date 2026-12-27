@@ -44,6 +44,32 @@ describe('parseDecisionOptionCards', () => {
     expect(parsed.remainderContent).toBe('直接输出普通计划。');
   });
 
+  it('leaves documentation, quoted JSON and fenced examples alone', () => {
+    for (const example of [
+      'This is a data example: {"decisionCards":[{"question":"Proceed?","options":["Approve"]}]}',
+      '```md\n## Decision | Execute?\n1. Approve\n```',
+      '~~~md\n## Decision | Execute?\n1. Approve\n~~~',
+      '    ## Decision | Execute?\n    1. Approve',
+      '## Decision | Example only\n```\n1. Approve\n```',
+    ]) {
+      expect(parseDecisionOptionCards(example)).toEqual({ questions: [], remainderContent: example.trim() });
+    }
+  });
+
+  it('finds a real choice after a fenced code example and keeps the example intact', () => {
+    const sample = '````md\n```\n## Decision | Fake?\n1. Approve\n```\n````';
+    const result = parseDecisionOptionCards(sample + '\n\n## Decision | Real?\n1. A\n2. B');
+    expect(result.questions.map((q) => q.question)).toEqual(['Real?']);
+    expect(result.remainderContent).toBe(sample);
+  });
+
+  it('reads standalone JSON but never hides the rest of a plan', () => {
+    const json = '{"decisionCards":[{"question":"Pick one","options":["A","B"]}]}';
+    expect(parseDecisionOptionCards(json).questions[0]?.question).toBe('Pick one');
+    expect(parseDecisionOptionCards('Reference\n```json\n' + json + '\n```\nEnd').remainderContent)
+      .toContain('End');
+  });
+
   it('parses structured decisionCards json blocks', () => {
     const parsed = parseDecisionOptionCards(`\`\`\`json
 {
@@ -230,6 +256,28 @@ describe('isApprovalAnswer / approval semantics in question answers', () => {
     expect(isApprovalAnswer(['不批准'])).toBe(false);
     expect(isApprovalAnswer(["Don't approve"])).toBe(false);
     expect(isApprovalAnswer([])).toBe(false);
+  });
+
+  it.each([
+    'Disapprove', 'Unapproved', "Don’t proceed", 'Proceed with review only', 'Approve later?',
+    '批准后再执行', '等待批准', '暂缓执行计划', '無需批准', '不予批准實施', '批准实施，但先等我',
+  ])('does not turn a partial or ambiguous match into permission to act (%s)', (label) => {
+    expect(isApprovalAnswer([label])).toBe(false);
+  });
+
+  it('keeps a qualified or mixed answer in planning mode', () => {
+    const approve = { label: 'Approve' };
+    const question = { header: 'Plan', question: 'Ready?', options: [approve, { label: 'Wait' }] };
+    expect(isApprovalAnswer(['Approve', 'Wait'])).toBe(false);
+    for (const action of [
+      { question, selected: [approve], customText: 'Wait until I finish the review' },
+      { question: { ...question, multiple: true }, selected: [approve] },
+      { question, selected: question.options },
+    ]) {
+      const answer = buildQuestionAnswerAction({ ...action, lang: 'en' });
+      expect(answer.prompt).toContain('Do not start execution');
+      expect(answer.prompt).not.toContain('approval to execute');
+    }
   });
 
   it('turns an approval-style option into execution authorization (zh-CN)', () => {

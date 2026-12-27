@@ -1,5 +1,5 @@
 import type { ProjectGraphEdge, ProjectGraphNode, WorkspaceProjectGraphResult } from '../../projectGraph';
-import { clamp } from './graphUtils';
+import { clamp, normalizeGraphPath } from './graphUtils';
 import { graphSymbolNodes, normalizeText, toGraphSymbolMatch, type WorkspaceGraphSymbolMatch } from './graphSymbols';
 import { buildEdgeMaps, buildNodeMap } from './graphTraversal';
 
@@ -78,9 +78,10 @@ function resolveSeedNodeIds(
     return graph.nodes.some((node) => node.id === options.symbolId) ? [options.symbolId] : [];
   }
 
+  const path = options.relativePath && normalizeGraphPath(options.relativePath);
   if (options.symbolName) {
     const matches = graphSymbolNodes(graph).filter((node) => {
-      if (options.relativePath && node.path !== options.relativePath) {
+      if (path && node.path !== path) {
         return false;
       }
       const exactName = normalizeText(node.label) === normalizeText(options.symbolName);
@@ -90,9 +91,9 @@ function resolveSeedNodeIds(
     return matches.map((node) => node.id);
   }
 
-  if (options.relativePath) {
+  if (path) {
     return graph.nodes
-      .filter((node) => node.path === options.relativePath)
+      .filter((node) => node.path === path)
       .map((node) => node.id);
   }
 
@@ -128,19 +129,15 @@ function collectSubgraph(params: {
   maxNodes: number;
   maxEdges: number;
 }): WorkspaceDependencySubgraphResult {
-  const nodeById = new Map(params.graph.nodes.map((node) => [node.id, node] as const));
-  const edgeById = new Map(params.graph.edges.map((edge) => [edge.id, edge] as const));
+  const nodeById = buildNodeMap(params.graph);
   const adjacency = buildEdgeMaps(params.graph);
-  const queue = params.seedNodeIds.map((nodeId) => ({ nodeId, depth: 0 }));
-  const visited = new Set(params.seedNodeIds);
-  const selectedEdgeIds = new Set<string>();
-  let truncated = false;
+  const seedNodeIds = params.seedNodeIds.slice(0, params.maxNodes);
+  const queue = seedNodeIds.map((nodeId) => ({ nodeId, depth: 0 }));
+  const visited = new Set(seedNodeIds);
+  const selected = new Map<string, ProjectGraphEdge>();
+  let truncated = seedNodeIds.length < params.seedNodeIds.length;
 
-  while (queue.length > 0) {
-    const current = queue.shift();
-    if (!current) {
-      continue;
-    }
+  traversal: for (const current of queue) {
     if (current.depth >= params.depth) {
       continue;
     }
@@ -151,24 +148,21 @@ function collectSubgraph(params: {
 
     for (const edge of candidateEdges) {
       const nextNodeId = edge.from === current.nodeId ? edge.to : edge.from;
-      if (selectedEdgeIds.size >= params.maxEdges) {
+      if (selected.has(edge.id) || !nodeById.has(nextNodeId)) continue;
+      if (selected.size >= params.maxEdges) {
         truncated = true;
-        break;
+        break traversal;
       }
-      selectedEdgeIds.add(edge.id);
 
       if (!visited.has(nextNodeId)) {
         if (visited.size >= params.maxNodes) {
           truncated = true;
-          break;
+          continue;
         }
         visited.add(nextNodeId);
         queue.push({ nodeId: nextNodeId, depth: current.depth + 1 });
       }
-    }
-
-    if (truncated) {
-      break;
+      selected.set(edge.id, edge);
     }
   }
 
@@ -176,16 +170,13 @@ function collectSubgraph(params: {
     .map((nodeId) => nodeById.get(nodeId))
     .filter((node): node is ProjectGraphNode => Boolean(node))
     .sort((left, right) => left.id.localeCompare(right.id));
-  const edges = [...selectedEdgeIds]
-    .map((edgeId) => edgeById.get(edgeId))
-    .filter((edge): edge is ProjectGraphEdge => Boolean(edge))
-    .filter((edge) => visited.has(edge.from) && visited.has(edge.to))
+  const edges = [...selected.values()]
     .sort((left, right) => left.id.localeCompare(right.id));
   const summary = summarizeNodes(nodes);
 
   return {
     available: true,
-    seedNodeIds: params.seedNodeIds,
+    seedNodeIds,
     direction: params.direction,
     depth: params.depth,
     nodes,
@@ -292,14 +283,14 @@ export function findWorkspaceSymbolImplementations(
   const targetNodeIds = seedIds.filter((id) => nodeMap.get(id)?.kind === 'symbol');
   const targetNodeId = targetNodeIds[0];
 
-  if (!targetNodeId) {
+  if (!targetNodeId || targetNodeIds.length > 1) {
     return {
       available: false,
       target: null,
       implementations: [],
       total: 0,
       truncated: false,
-      message: '没有找到目标符号。',
+      message: targetNodeId ? '匹配到多个符号，请提供文件路径或 symbolId。' : '没有找到目标符号。',
     };
   }
 
@@ -315,10 +306,9 @@ export function findWorkspaceSymbolImplementations(
     };
   }
 
-  const targetIdSet = new Set(targetNodeIds);
   const implementationIdSet = new Set(
     graph.edges
-      .filter((edge) => (edge.kind === 'extends' || edge.kind === 'implements') && targetIdSet.has(edge.to))
+      .filter((edge) => (edge.kind === 'extends' || edge.kind === 'implements') && edge.to === targetNodeId)
       .map((edge) => edge.from)
   );
   const implementations = graph.nodes

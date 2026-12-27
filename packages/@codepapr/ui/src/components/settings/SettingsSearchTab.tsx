@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { FieldCard, FieldLabel, TextField } from '../forms';
 import type { SettingsTabProps } from './types';
+import { useConnectionCheck } from './useConnectionCheck';
 
 interface SearxngProbeResult {
   ok: boolean;
@@ -25,23 +26,13 @@ const SEARXNG_CATEGORIES = [
 
 export function SettingsSearchTab({ local, update, t }: SettingsTabProps) {
   const [showSearxngAdvanced, setShowSearxngAdvanced] = useState(false);
-  const [testingConnection, setTestingConnection] = useState(false);
-  const [probeResult, setProbeResult] = useState<SearxngProbeResult | null>(null);
-
-  const runConnectionTest = async () => {
-    setTestingConnection(true);
-    setProbeResult(null);
-    try {
-      const result = await invoke<SearxngProbeResult>('test_searxng_connection', {
-        baseUrl: local.searxngBaseUrl,
-      });
-      setProbeResult(result);
-    } catch (err) {
-      setProbeResult({ ok: false, latencyMs: 0, message: String(err), sampleResults: 0 });
-    } finally {
-      setTestingConnection(false);
-    }
-  };
+  const { check, pending, run } = useConnectionCheck(
+    local.searxngBaseUrl,
+    () => invoke<SearxngProbeResult>('test_searxng_connection', { baseUrl: local.searxngBaseUrl }),
+    t.connectionTimedOut,
+  );
+  const probeResult = check?.status === 'success' ? check.value
+    : check?.status === 'error' ? { ok: false, message: check.message } : undefined;
 
   const baseUrlCard = (
     <FieldCard padding="loose">
@@ -50,10 +41,7 @@ export function SettingsSearchTab({ local, update, t }: SettingsTabProps) {
         labelTight
         type="text"
         value={local.searxngBaseUrl}
-        onChange={(e) => {
-          update({ searxngBaseUrl: e.target.value });
-          setProbeResult(null);
-        }}
+        onChange={(e) => update({ searxngBaseUrl: e.target.value })}
         placeholder="http://localhost:8080"
         title={t.searxngBaseUrlLabel}
       />
@@ -61,14 +49,15 @@ export function SettingsSearchTab({ local, update, t }: SettingsTabProps) {
       <div className="mt-3 flex items-center gap-3">
         <button
           type="button"
-          onClick={runConnectionTest}
-          disabled={testingConnection}
-          className="rounded-xl border border-line px-4 py-2 text-xs font-medium text-fg-soft transition-colors hover:border-accent-soft hover:text-fg disabled:opacity-50"
+          onClick={run}
+          aria-disabled={pending}
+          aria-busy={pending}
+          className="rounded-xl border border-line px-4 py-2 text-xs font-medium text-fg-soft transition-colors hover:border-accent-soft hover:text-fg aria-disabled:opacity-50 disabled:opacity-50"
         >
-          {testingConnection ? t.searxngTesting : t.searxngTestConnection}
+          {pending ? t.searxngTesting : t.searxngTestConnection}
         </button>
         {probeResult && (
-          <span className={`text-xs ${probeResult.ok ? 'text-ok' : 'text-danger'}`}>
+          <span role={probeResult.ok ? 'status' : 'alert'} className={`min-w-0 text-xs [overflow-wrap:anywhere] ${probeResult.ok ? 'text-ok' : 'text-danger'}`}>
             {probeResult.message}
           </span>
         )}

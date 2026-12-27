@@ -460,6 +460,21 @@ describe('ModelProfile 与 Slot 角色分配机制', () => {
     expect(findProfileById(settings, 'profile-mentor')?.apiMode).toBe('deepseek');
   });
 
+  it('keeps sanitized legacy headers on their own profiles after an unrelated save and reload', () => {
+    const settings = normalizeSettings({
+      apiMode: 'custom', apiFormat: 'openai', baseURL: 'https://primary.invalid/v1', model: 'primary',
+      extraHeaders: { 'X-Primary': 'p', Host: 'ignored' },
+      mentorApiMode: 'custom', mentorApiFormat: 'claude', mentorBaseURL: 'https://mentor.invalid', mentorModel: 'mentor',
+      mentorExtraHeaders: { 'X-Mentor': 'm', Host: 'ignored' },
+    });
+    const loaded = normalizeSettings(JSON.parse(JSON.stringify({ ...settings, experimentalVoice: true })));
+    expect(loaded.extraHeaders).toEqual({ 'X-Primary': 'p' });
+    expect(loaded.mentorExtraHeaders).toEqual({ 'X-Mentor': 'm' });
+    expect(resolvePrimaryProfile(loaded).extraHeaders).toEqual(loaded.extraHeaders);
+    expect(resolveMentorProfile(loaded).extraHeaders).toEqual(loaded.mentorExtraHeaders);
+    expect(resolveFastProfile(loaded).extraHeaders).toBeUndefined();
+  });
+
   it('当指定的插槽 profileId 不存在时，自动优雅回退', () => {
     const customProfiles: ModelProfile[] = [
       {

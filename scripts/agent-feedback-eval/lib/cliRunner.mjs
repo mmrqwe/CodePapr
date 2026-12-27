@@ -157,7 +157,9 @@ export async function runCase({
     const killer = setTimeout(() => child.kill('SIGKILL'), timeoutMs + 60_000);
     child.on('close', (code) => { clearTimeout(killer); resolve(code ?? -1); });
   });
-  const events = readJsonl(eventsFile);
+  const events = readJsonl(eventsFile).filter((event) =>
+    event?.sessionId === sessionId || event?.type === 'parse-error'
+  );
   const after = {};
   for (const rel of Object.keys(files)) {
     const full = path.join(workspace, rel);

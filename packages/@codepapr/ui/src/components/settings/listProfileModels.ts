@@ -2,24 +2,31 @@ import {
   DEFAULT_LOCAL_BASE_URL,
   isListModelsError,
   listModels,
+  mergeExtraHeaders,
   type ListModelsAuth,
 } from '@codepapr/api';
 import { errorMessage } from '@codepapr/common';
 import { unwrapErrorBody } from '../../utils/errorEnvelope';
 import type { ModelProfile } from '../../store/agentStore';
+import { sanitizeExtraHeaders } from '../../store/internals/settingsNormalizer';
 import type { Translation } from './types';
+import { connectionErrorText } from './connectionPrivacy';
 
 export const DEFAULT_DEEPSEEK_BASE_URL = 'https://api.deepseek.com/v1';
 
-export type ProfileModelsSource = Pick<ModelProfile, 'apiMode' | 'apiFormat' | 'baseURL' | 'apiKey'>;
+export type ProfileModelsSource = Pick<ModelProfile, 'apiMode' | 'apiFormat' | 'baseURL' | 'apiKey' | 'extraHeaders'>
+  & { id?: string };
 
 export function profileModelsCacheKey(profile: ProfileModelsSource): string {
-  return [
+  return JSON.stringify([
+    profile.id,
     profile.apiMode,
     profile.apiFormat,
     resolveProfileModelsBaseURL(profile) ?? '',
     profile.apiKey.trim(),
-  ].join('\0');
+    Object.entries(mergeExtraHeaders({}, sanitizeExtraHeaders(profile.extraHeaders)))
+      .sort(([a], [b]) => a.localeCompare(b)),
+  ]);
 }
 
 export function listModelsAuthForProfile(profile: Pick<ProfileModelsSource, 'apiMode' | 'apiFormat'>): ListModelsAuth {
@@ -31,7 +38,8 @@ export function resolveProfileModelsBaseURL(
 ): string | null {
   const trimmed = profile.baseURL.trim().replace(/\/+$/, '');
   if (profile.apiMode === 'deepseek') {
-    return trimmed || DEFAULT_DEEPSEEK_BASE_URL;
+    // 和 buildProviderInstance 一样，官方模式不读取自定义网关的残留地址。
+    return DEFAULT_DEEPSEEK_BASE_URL;
   }
   if (profile.apiMode === 'local') {
     return trimmed || DEFAULT_LOCAL_BASE_URL;
@@ -60,13 +68,14 @@ export async function listModelsForProfile(
   return listModels({
     baseURL,
     apiKey: profile.apiKey,
+    extraHeaders: sanitizeExtraHeaders(profile.extraHeaders),
     auth: listModelsAuthForProfile(profile),
     signal: options?.signal,
     fetchFn: options?.fetchFn,
   });
 }
 
-export function formatListModelsError(err: unknown, t: Translation): string {
+export function formatListModelsError(err: unknown, t: Translation, profile?: ProfileModelsSource): string {
   if (err instanceof DOMException && err.name === 'AbortError') {
     return '';
   }
@@ -89,23 +98,23 @@ export function formatListModelsError(err: unknown, t: Translation): string {
       case 'network':
         return t.fetchModelsNetwork;
       default:
-        return formatFetchModelsDetail(t, err.message);
+        return formatFetchModelsDetail(t, err.message, profile);
     }
   }
-  return formatFetchModelsDetail(t, errorMessage(err));
+  return formatFetchModelsDetail(t, errorMessage(err), profile);
 }
 
 /** 未知类失败：错误体可能是 `HTTP NNN: {json}` 信封，先拆封再展示，不吐裸 JSON。 */
-function formatFetchModelsDetail(t: Translation, message: string): string {
+function formatFetchModelsDetail(t: Translation, message: string, profile?: ProfileModelsSource): string {
   const unwrapped = unwrapErrorBody(message);
   if (unwrapped.kind === 'json') {
     const label = unwrapped.label ? `${unwrapped.label}: ` : '';
-    return `${t.fetchModelsFailed}: ${label}${unwrapped.text}`.slice(0, 300);
+    return `${t.fetchModelsFailed}: ${connectionErrorText(label + unwrapped.text, profile)}`.slice(0, 300);
   }
   if (unwrapped.kind === 'html') {
     return `${t.fetchModelsFailed}: HTML error page`;
   }
-  return `${t.fetchModelsFailed}: ${message.slice(0, 300)}`;
+  return `${t.fetchModelsFailed}: ${connectionErrorText(message, profile).slice(0, 300)}`;
 }
 
 export function filterModelCatalog(ids: string[], query: string): string[] {

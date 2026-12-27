@@ -1,5 +1,11 @@
 import type { Lang } from '../utils/i18n';
-import type { PaprAppListing } from '../utils/marketAppTypes';
+import { APP_LOCK_WARNING, APP_REFRESH_WARNING, type PaprAppListing } from '../utils/marketAppTypes';
+
+function installationWarnings(warnings: string[], files: (count: number) => string, lock: string, refresh: string) {
+  const count = warnings.filter((warning) => warning !== APP_LOCK_WARNING && warning !== APP_REFRESH_WARNING).length;
+  return [count > 0 && files(count), warnings.includes(APP_LOCK_WARNING) && lock, warnings.includes(APP_REFRESH_WARNING) && refresh]
+    .filter(Boolean).join(' ');
+}
 
 export function copy(lang: Lang | undefined) {
   if (lang === 'en') {
@@ -42,22 +48,29 @@ export function copy(lang: Lang | undefined) {
       pinPlugin: 'Show / Pin',
       appInstalledSuccess: (title: string, scope: string) =>
         `${title} installed successfully (${scope === 'global' ? 'Global' : 'Project'})`,
-      partialInstallWarning: (count: number) =>
-        `Installed, but ${count} optional file(s) failed to download; the app may be missing resources.`,
+      partialInstallWarning: (warnings: string[]) => installationWarnings(
+        warnings, (count) => `Failed to download ${count} optional file(s).`,
+        'Could not save the installed version.', 'Reopen the project to refresh the app list.',
+      ),
       uninstallSuccess: (title: string) => `${title} uninstalled`,
       uninstallConfirm: (title: string, isPlugin?: boolean) =>
         isPlugin ? `Uninstall plugin "${title}"?` : `Uninstall "${title}"?`,
-      uninstallConfirmBody: 'This permanently removes its files and local data (including papr.db). This cannot be undone.',
+      uninstallConfirmBody: 'This permanently deletes this copy, including its data folder and db.sqlite database.',
       uninstallConfirmCancel: 'Cancel',
       uninstallConfirmAction: 'Uninstall',
-      uninstallKeepData: 'Keep app data (papr.db)',
-      uninstallKeepDataBody: 'Removes the app files but keeps its local data (db.sqlite) in the folder so a future reinstall can restore it.',
+      uninstallKeepData: 'Keep local data',
+      uninstallKeepDataBody: 'Reinstalling this copy restores its data folder and db.sqlite database.',
+      refresh: 'Refresh', clearSearch: 'Clear search', notDeclared: 'Not declared',
+      type: 'Type', position: 'Position', size: 'Default size', app: 'App', plugin: 'Plugin',
+      read: 'Read only', write: 'Read, write and execute', none: 'No access',
+      official: 'Official', uninstallError: 'Uninstall failed', current: 'Installed version',
+      copies: 'Manage copies', other: 'Install another copy',
       surfaceConfig: 'Surface & Window Layout',
       permissions: 'Permissions & Security',
       networkAccess: 'Network Access',
       workspaceAccess: 'Workspace Access',
       dataStorage: 'Data Storage',
-      storageDesc: 'Isolated per app and per project (SQLite papr.db)',
+      storageDesc: 'Isolated per app and per project (SQLite)',
       enabled: 'Direct fetch/API allowed',
       disabled: 'Disabled (Sandbox)',
     };
@@ -102,22 +115,29 @@ export function copy(lang: Lang | undefined) {
       pinPlugin: '顯示 / 置頂',
       appInstalledSuccess: (title: string, scope: string) =>
         `${title} 安裝成功 (${scope === 'global' ? '全域' : '專案'})`,
-      partialInstallWarning: (count: number) =>
-        `安裝完成，但有 ${count} 個可選檔案下載失敗，應用可能缺少部分資源。`,
+      partialInstallWarning: (warnings: string[]) => installationWarnings(
+        warnings, (count) => `有 ${count} 個可選檔案下載失敗。`,
+        '無法儲存已安裝的版本資訊。', '請重新開啟專案以更新應用清單。',
+      ),
       uninstallSuccess: (title: string) => `已卸載 ${title}`,
       uninstallConfirm: (title: string, isPlugin?: boolean) =>
         isPlugin ? `確定卸載外掛「${title}」？` : `確定卸載「${title}」？`,
-      uninstallConfirmBody: '將永久刪除其檔案與本地資料（含 papr.db）。此操作無法撤銷。',
+      uninstallConfirmBody: '將永久刪除此副本及其 data 資料夾和 db.sqlite 資料庫。此操作無法復原。',
       uninstallConfirmCancel: '取消',
       uninstallConfirmAction: '卸載',
-      uninstallKeepData: '保留本地數據（papr.db）',
-      uninstallKeepDataBody: '只刪除應用程式檔，本地數據（db.sqlite）留在原目錄，將來重裝可恢復。',
+      uninstallKeepData: '保留本機資料',
+      uninstallKeepDataBody: '保留 data 資料夾和 db.sqlite 資料庫，重新安裝此副本時即可恢復。',
+      refresh: '重新整理', clearSearch: '清除搜尋', notDeclared: '未聲明',
+      type: '類型', position: '位置', size: '預設尺寸', app: '應用程式', plugin: '外掛',
+      read: '唯讀', write: '讀取、寫入與執行', none: '無存取權',
+      official: '官方', uninstallError: '解除安裝失敗', current: '已安裝版本',
+      copies: '管理已安裝的副本', other: '安裝其他副本',
       surfaceConfig: '介面與佈局配置',
       permissions: '權限與安全性',
       networkAccess: '網路存取',
       workspaceAccess: '工作區檔案存取',
       dataStorage: '資料儲存',
-      storageDesc: '按應用、按專案隔離儲存 (SQLite papr.db)',
+      storageDesc: '按應用、按專案隔離儲存 (SQLite)',
       enabled: '允許直接網路連線/API',
       disabled: '已停用（沙箱防護）',
     };
@@ -161,22 +181,29 @@ export function copy(lang: Lang | undefined) {
     pinPlugin: '显示 / 置顶',
     appInstalledSuccess: (title: string, scope: string) =>
       `${title} 安装成功 (${scope === 'global' ? '全局' : '项目'})`,
-    partialInstallWarning: (count: number) =>
-      `安装完成，但有 ${count} 个可选文件下载失败，应用可能缺少部分资源。`,
+    partialInstallWarning: (warnings: string[]) => installationWarnings(
+      warnings, (count) => `有 ${count} 个可选文件下载失败。`,
+      '无法保存已安装的版本信息。', '请重新打开项目以刷新应用列表。',
+    ),
     uninstallSuccess: (title: string) => `已卸载 ${title}`,
     uninstallConfirm: (title: string, isPlugin?: boolean) =>
       isPlugin ? `确定卸载插件「${title}」？` : `确定卸载「${title}」？`,
-    uninstallConfirmBody: '将永久删除其文件和本地数据（含 papr.db）。此操作无法撤销。',
+    uninstallConfirmBody: '将永久删除此副本及其 data 目录和 db.sqlite 数据库。此操作无法撤销。',
     uninstallConfirmCancel: '取消',
     uninstallConfirmAction: '卸载',
-    uninstallKeepData: '保留本地数据（papr.db）',
-    uninstallKeepDataBody: '只删除应用文件，本地数据（db.sqlite）留在原目录，将来重装可恢复。',
+    uninstallKeepData: '保留本地数据',
+    uninstallKeepDataBody: '保留 data 目录和 db.sqlite 数据库，重新安装此副本时即可恢复。',
+    refresh: '刷新', clearSearch: '清空搜索', notDeclared: '未声明',
+    type: '类型', position: '位置', size: '默认尺寸', app: '应用', plugin: '插件',
+    read: '只读', write: '读写和执行', none: '无访问权限',
+    official: '官方', uninstallError: '卸载失败', current: '已安装版本',
+    copies: '管理已安装的副本', other: '安装其他副本',
     surfaceConfig: '界面与布局配置',
     permissions: '权限与安全性',
     networkAccess: '网络访问',
     workspaceAccess: '工作区文件访问',
     dataStorage: '数据存储',
-      storageDesc: '按应用、按项目隔离存储 (SQLite papr.db)',
+    storageDesc: '按应用、按项目隔离存储 (SQLite)',
     enabled: '允许直接网络请求/API',
     disabled: '已禁用（沙箱保护）',
   };
@@ -184,12 +211,12 @@ export function copy(lang: Lang | undefined) {
 
 export function listingTitle(listing: PaprAppListing, lang: Lang | undefined): string {
   if (lang === 'en' && listing.titleEn) return listing.titleEn;
-  return listing.title || listing.name;
+  return listing.title || listing.name || listing.id;
 }
 
 export function listingDescription(listing: PaprAppListing, lang: Lang | undefined): string {
   if (lang === 'en' && listing.descriptionEn) return listing.descriptionEn;
-  return listing.description;
+  return listing.description || '';
 }
 
 

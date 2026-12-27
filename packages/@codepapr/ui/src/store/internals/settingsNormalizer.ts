@@ -1,365 +1,21 @@
-import {
-  sanitizeMaxTokens,
-  DEFAULT_MAX_TOKENS,
-  DEEPSEEK_DEFAULT_MAX_TOKENS,
-  DEFAULT_MAX_CONTEXT_TOKENS,
-  normalizeRequestBodyOverrides,
-} from '@codepapr/api';
+import { sanitizeMaxTokens, DEFAULT_MAX_CONTEXT_TOKENS } from '@codepapr/api';
 import { normalizeMcpSettings } from '../../utils/mcpTypes';
+import { normalizeLang } from '../../utils/i18n';
 import { isBuiltinThemeId } from '../../theme/themes';
 import { resolveTheme, validateCustomTheme } from '../../theme/themeEngine';
 import type { CustomThemeRecord } from '../../theme/types';
 import { ACCENT_PATTERN } from '../../theme/types';
 import { DEFAULT_SETTINGS, normalizeCustomSystemPrompt } from './defaults';
-import type { ApiFormat, ApiMode, Lang, ModeConfig, ModelProfile, ProviderName, Settings, WorkspaceEntry } from './types';
+import type { ApiFormat, ApiMode, Lang, ModelProfile, ProviderName, Settings, WorkspaceEntry } from './types';
 import { normalizeLspDisabledFamilies } from '../../utils/lspFamilies';
-import type { ThinkingPayload } from '@codepapr/types';
 import { modelSupportsVision } from '../../utils/visionRouting';
 
-export function resolveThinkingPayload(
-  raw: unknown,
-  apiMode: ApiMode,
-): ThinkingPayload {
-  if (raw === 'reasoning' || raw === 'thinking' || raw === 'both') {
-    return raw;
-  }
-  return apiMode === 'deepseek' ? 'thinking' : 'reasoning';
-}
+import { buildSynthesizedProfiles, legacyModes, needsEndpointReview, resolveApiMode } from './legacyModelProfiles';
+import { normalizeModelProfiles, resolveThinkingPayload, sanitizeExtraHeaders } from './modelProfiles';
 
-/** 额外请求头清洗：仅保留非空字符串键值；剥离传输层保留头（凭证/Content-Type
- *  类，覆盖它们要么是错的要么是无效的）。
- *  x-opencode-* / User-Agent 不在存储保留之列：直连 opencode.ai 时内置头已
- *  存在，运行时合并天然不会覆盖；而经由自定义域名反代 OpenCode Go 网关时，
- *  用户恰恰需要手动携带这些头（域名门控识别不到）。 */
-const RESERVED_HEADER_NAMES = /^(authorization|proxy-authorization|content-type|content-length|host|connection)$/i;
+export { createDefaultProfile, isReservedHeaderName, resolveThinkingPayload, sanitizeExtraHeaders } from './modelProfiles';
 
-export function isReservedHeaderName(key: string): boolean {
-  return RESERVED_HEADER_NAMES.test(key.trim());
-}
-
-export function sanitizeExtraHeaders(input: unknown): Record<string, string> | undefined {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) {
-    return undefined;
-  }
-  const result: Record<string, string> = {};
-  for (const [rawKey, rawValue] of Object.entries(input as Record<string, unknown>)) {
-    const key = rawKey.trim();
-    const value = typeof rawValue === 'string' ? rawValue.trim() : '';
-    if (!key || !value || RESERVED_HEADER_NAMES.test(key)) {
-      continue;
-    }
-    result[key] = value;
-    if (Object.keys(result).length >= 20) {
-      break;
-    }
-  }
-  return Object.keys(result).length > 0 ? result : undefined;
-}
-
-function normalizeModelProfile(input: unknown, fallbackId: string): ModelProfile | null {
-  if (!input || typeof input !== 'object') {
-    return null;
-  }
-  const obj = input as Record<string, unknown>;
-  const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : fallbackId;
-  const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : 'Unnamed Profile';
-  const apiMode: ApiMode =
-    obj.apiMode === 'deepseek' || obj.apiMode === 'custom' || obj.apiMode === 'local'
-      ? obj.apiMode
-      : 'custom';
-  const apiFormat: ApiFormat =
-    obj.apiFormat === 'claude' ? 'claude' : obj.apiFormat === 'response' ? 'response' : 'openai';
-  const baseURL = typeof obj.baseURL === 'string' ? obj.baseURL.trim() : '';
-  const apiKey = typeof obj.apiKey === 'string' ? obj.apiKey.trim() : '';
-  const model = typeof obj.model === 'string' ? obj.model.trim() : '';
-  const maxTokens =
-    typeof obj.maxTokens === 'number' && Number.isFinite(obj.maxTokens)
-      ? Math.max(100, Math.floor(obj.maxTokens))
-      : (apiMode === 'deepseek' ? DEEPSEEK_DEFAULT_MAX_TOKENS : DEFAULT_MAX_TOKENS);
-  const maxContextTokens =
-    typeof obj.maxContextTokens === 'number' && Number.isFinite(obj.maxContextTokens)
-      ? Math.max(1000, Math.floor(obj.maxContextTokens))
-      : undefined;
-  const thinkingEnabled = typeof obj.thinkingEnabled === 'boolean' ? obj.thinkingEnabled : false;
-  const thinkingEffort = typeof obj.thinkingEffort === 'string' ? obj.thinkingEffort.trim() : '';
-  const thinkingBudgetTokens =
-    typeof obj.thinkingBudgetTokens === 'number' && Number.isFinite(obj.thinkingBudgetTokens)
-      ? Math.max(0, Math.floor(obj.thinkingBudgetTokens))
-      : 4096;
-  const thinkingPayload = resolveThinkingPayload(obj.thinkingPayload, apiMode);
-  const temperature =
-    typeof obj.temperature === 'number' && Number.isFinite(obj.temperature)
-      ? Math.max(0, Math.min(2, obj.temperature))
-      : undefined;
-  const topP =
-    typeof obj.topP === 'number' && Number.isFinite(obj.topP)
-      ? Math.max(0, Math.min(1, obj.topP))
-      : undefined;
-  const multimodalEnabled =
-    typeof obj.multimodalEnabled === 'boolean'
-      ? obj.multimodalEnabled
-      : undefined;
-  const extraHeaders = sanitizeExtraHeaders(obj.extraHeaders);
-  const requestBodyOverrides = normalizeRequestBodyOverrides(obj.requestBodyOverrides);
-
-  return {
-    id,
-    name,
-    apiMode,
-    apiFormat,
-    baseURL,
-    apiKey,
-    model,
-    maxTokens,
-    ...(maxContextTokens !== undefined ? { maxContextTokens } : {}),
-    thinkingEnabled,
-    thinkingEffort,
-    thinkingBudgetTokens,
-    thinkingPayload,
-    ...(temperature !== undefined ? { temperature } : {}),
-    ...(topP !== undefined ? { topP } : {}),
-    ...(multimodalEnabled !== undefined ? { multimodalEnabled } : {}),
-    ...(extraHeaders !== undefined ? { extraHeaders } : {}),
-    ...(requestBodyOverrides !== undefined ? { requestBodyOverrides } : {}),
-  };
-}
-
-export function createDefaultProfile(
-  name: string = '新建模型配置',
-  apiMode: ApiMode = 'custom'
-): ModelProfile {
-  const id = `profile-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  if (apiMode === 'deepseek') {
-    return {
-      id,
-      name: name || 'DeepSeek 官方',
-      apiMode: 'deepseek',
-      apiFormat: 'openai',
-      baseURL: '',
-      apiKey: '',
-      model: 'deepseek-v4-pro',
-      maxTokens: DEEPSEEK_DEFAULT_MAX_TOKENS,
-      maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
-      temperature: 0.7,
-      topP: 0.9,
-      multimodalEnabled: false,
-      thinkingEnabled: true,
-      thinkingEffort: 'max',
-      thinkingBudgetTokens: 4096,
-      thinkingPayload: 'thinking',
-    };
-  }
-  if (apiMode === 'local') {
-    return {
-      id,
-      name: name || '本地模型',
-      apiMode: 'local',
-      apiFormat: 'openai',
-      baseURL: 'http://127.0.0.1:8080/v1',
-      apiKey: '',
-      model: 'local-model',
-      maxTokens: DEFAULT_MAX_TOKENS,
-      maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
-      temperature: 0.7,
-      topP: 0.9,
-      multimodalEnabled: false,
-      thinkingEnabled: false,
-      thinkingEffort: '',
-      thinkingBudgetTokens: 0,
-      thinkingPayload: 'reasoning',
-    };
-  }
-  return {
-    id,
-    name: name || '自定义模型',
-    apiMode: 'custom',
-    apiFormat: 'openai',
-    baseURL: '',
-    apiKey: '',
-    model: 'gpt-4o',
-    maxTokens: DEFAULT_MAX_TOKENS,
-    maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
-    temperature: 0.7,
-    topP: 0.9,
-    multimodalEnabled: true,
-    thinkingEnabled: false,
-    thinkingEffort: '',
-    thinkingBudgetTokens: 4096,
-    thinkingPayload: 'reasoning',
-  };
-}
-
-function buildSynthesizedProfiles(
-  input: Partial<Settings>,
-  apiMode: ApiMode,
-  deepseek: ModeConfig,
-  custom: ModeConfig,
-  local: ModeConfig,
-  apiFormat: ApiFormat,
-  thinkingEnabled: boolean,
-  thinkingEffort: string,
-  thinkingBudgetTokens: number,
-  mentorModel: string,
-  mentorBaseURL: string,
-  mentorApiKey: string,
-  mentorApiFormat: ApiFormat,
-  mentorApiMode: ApiMode,
-  mentorMaxTokens: number,
-  mentorThinkingEnabled: boolean,
-  mentorThinkingEffort: string,
-  mentorThinkingBudgetTokens: number,
-): ModelProfile[] {
-  const profiles: ModelProfile[] = [
-    {
-      id: 'profile-deepseek',
-      name: 'DeepSeek 官方',
-      apiMode: 'deepseek',
-      apiFormat: 'openai',
-      baseURL: deepseek.baseURL,
-      apiKey: deepseek.apiKey,
-      model: deepseek.model || 'deepseek-v4-pro',
-      maxTokens: deepseek.maxTokens || DEEPSEEK_DEFAULT_MAX_TOKENS,
-      maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
-      temperature: 0.7,
-      topP: 0.9,
-      multimodalEnabled: false,
-      thinkingEnabled: apiMode === 'deepseek' ? thinkingEnabled : true,
-      thinkingEffort: apiMode === 'deepseek' ? thinkingEffort : 'max',
-      thinkingBudgetTokens: apiMode === 'deepseek' ? thinkingBudgetTokens : 4096,
-      thinkingPayload: 'thinking',
-    },
-    {
-      id: 'profile-deepseek-fast',
-      name: 'DeepSeek Flash (快速)',
-      apiMode: 'deepseek',
-      apiFormat: 'openai',
-      baseURL: deepseek.baseURL,
-      apiKey: deepseek.apiKey,
-      model: deepseek.fastModel || 'deepseek-flash',
-      maxTokens: deepseek.maxTokens || DEEPSEEK_DEFAULT_MAX_TOKENS,
-      maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
-      temperature: 0.7,
-      topP: 0.9,
-      multimodalEnabled: false,
-      thinkingEnabled: false,
-      thinkingEffort: '',
-      thinkingBudgetTokens: 0,
-      thinkingPayload: 'thinking',
-    },
-    {
-      id: 'profile-custom',
-      name: '自定义 API (Custom)',
-      apiMode: 'custom',
-      apiFormat,
-      baseURL: custom.baseURL,
-      apiKey: custom.apiKey,
-      model: custom.model || 'gpt-4o',
-      maxTokens: custom.maxTokens || DEFAULT_MAX_TOKENS,
-      maxContextTokens: typeof input.maxContextTokens === 'number' ? input.maxContextTokens : DEFAULT_MAX_CONTEXT_TOKENS,
-      temperature: typeof input.temperature === 'number' ? input.temperature : 0.7,
-      topP: typeof input.topP === 'number' ? input.topP : 0.9,
-      multimodalEnabled: typeof input.multimodalEnabled === 'boolean' ? input.multimodalEnabled : true,
-      thinkingEnabled: apiMode === 'custom' ? thinkingEnabled : false,
-      thinkingEffort: apiMode === 'custom' ? thinkingEffort : '',
-      thinkingBudgetTokens: apiMode === 'custom' ? thinkingBudgetTokens : 4096,
-      thinkingPayload: 'reasoning',
-    },
-    {
-      id: 'profile-local',
-      name: '本地模型 (Local)',
-      apiMode: 'local',
-      apiFormat: 'openai',
-      baseURL: local.baseURL || 'http://127.0.0.1:8080/v1',
-      apiKey: local.apiKey,
-      model: local.model || 'local-model',
-      maxTokens: local.maxTokens || DEFAULT_MAX_TOKENS,
-      maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
-      temperature: 0.7,
-      topP: 0.9,
-      multimodalEnabled: false,
-      thinkingEnabled: false,
-      thinkingEffort: '',
-      thinkingBudgetTokens: 0,
-      thinkingPayload: 'reasoning',
-    },
-  ];
-
-  if (mentorModel || mentorApiKey || mentorBaseURL) {
-    profiles.push({
-      id: 'profile-mentor',
-      name: '导师模型 (Mentor)',
-      apiMode: mentorApiMode,
-      apiFormat: mentorApiFormat,
-      baseURL: mentorBaseURL,
-      apiKey: mentorApiKey,
-      model: mentorModel || 'claude-sonnet-4-20250514',
-      maxTokens: mentorMaxTokens,
-      maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
-      temperature: 0.7,
-      topP: 0.9,
-      multimodalEnabled: true,
-      thinkingEnabled: mentorThinkingEnabled,
-      thinkingEffort: mentorThinkingEffort,
-      thinkingBudgetTokens: mentorThinkingBudgetTokens,
-      thinkingPayload: resolveThinkingPayload(undefined, 'custom'),
-    });
-  }
-
-  return profiles;
-}
-
-function normalizeModeConfig(
-  input: unknown,
-  defaults: ModeConfig,
-): ModeConfig {
-  if (input && typeof input === 'object') {
-    const obj = input as Record<string, unknown>;
-    return {
-      apiKey: typeof obj.apiKey === 'string' ? obj.apiKey : defaults.apiKey,
-      baseURL: typeof obj.baseURL === 'string' ? obj.baseURL : defaults.baseURL,
-      model: typeof obj.model === 'string' ? obj.model.trim() : defaults.model,
-      fastModel: typeof obj.fastModel === 'string' ? obj.fastModel.trim() : defaults.fastModel,
-      maxTokens: typeof obj.maxTokens === 'number' && Number.isFinite(obj.maxTokens) ? Math.floor(obj.maxTokens) : defaults.maxTokens,
-    };
-  }
-  return { ...defaults };
-}
-
-function migrateLegacySettings(
-  input: Partial<Settings>,
-  apiMode: ApiMode,
-  existingDeepseek?: ModeConfig,
-  existingCustom?: ModeConfig,
-  existingLocal?: ModeConfig,
-): { deepseek: ModeConfig; custom: ModeConfig; local: ModeConfig } {
-  const legacyModel = typeof input.model === 'string' ? input.model.trim() : '';
-  const legacyApiKey = typeof input.apiKey === 'string' ? input.apiKey : '';
-  const legacyBaseURL = typeof input.baseURL === 'string' ? input.baseURL : '';
-  const legacyFastModel = typeof input.fastModel === 'string' ? input.fastModel.trim() : '';
-  const legacyMaxTokens = typeof input.maxTokens === 'number' ? input.maxTokens : 0;
-
-  const deepseek = existingDeepseek ?? { ...DEFAULT_SETTINGS.deepseek };
-  const custom = existingCustom ?? { ...DEFAULT_SETTINGS.custom };
-  const local = existingLocal ?? { ...DEFAULT_SETTINGS.local };
-
-  // If per-mode configs already exist, no migration needed
-  if (existingDeepseek || existingCustom || existingLocal) {
-    return { deepseek, custom, local };
-  }
-
-  // Only migrate if legacy flat fields are present
-  if (!legacyModel && !legacyApiKey && !legacyBaseURL && !legacyFastModel && !legacyMaxTokens) {
-    return { deepseek, custom, local };
-  }
-
-  // Populate the active mode's config from legacy flat fields
-  const active = { apiKey: legacyApiKey, baseURL: legacyBaseURL, model: legacyModel || deepseek.model, fastModel: legacyFastModel || deepseek.fastModel, maxTokens: legacyMaxTokens || deepseek.maxTokens };
-  if (apiMode === 'deepseek') return { deepseek: active, custom, local };
-  if (apiMode === 'custom') return { deepseek, custom: active, local };
-  return { deepseek, custom, local: active };
-}
-
-function normalizeRecentWorkspaces(
+export function normalizeRecentWorkspaces(
   input: unknown,
 ): WorkspaceEntry[] {
   if (!Array.isArray(input)) {
@@ -405,11 +61,11 @@ function normalizeCustomThemes(input: unknown): Record<string, CustomThemeRecord
 
 export function normalizeSettings(
   input: Partial<Settings> & { theme?: string | null; goalMaxWallClockMs?: number } = {},
+  source: 'edit' | 'stored' = 'edit',
 ): Settings {
   // 废弃字段不进入输出对象，避免再次持久化。
   const { theme: __legacyTheme, goalMaxWallClockMs: __legacyGoalRuntime, ...cleanInput } = input;
-  const apiMode: ApiMode =
-    input.apiMode ?? (input.provider && input.provider !== 'deepseek' ? 'custom' : 'deepseek');
+  const apiMode = resolveApiMode(input);
   const apiFormat: ApiFormat =
     input.apiFormat === 'claude' || input.apiFormat === 'response' || input.apiFormat === 'openai'
       ? input.apiFormat
@@ -418,27 +74,8 @@ export function normalizeSettings(
       : input.provider === 'response'
       ? 'response'
       : 'openai';
-  const provider: ProviderName =
-    apiMode === 'deepseek' ? 'deepseek' : apiMode === 'local' ? 'openai' : apiFormat;
-
-  // Per-mode configs with migration
-  const migrated = migrateLegacySettings(
-    input,
-    apiMode,
-    input.deepseek ? normalizeModeConfig(input.deepseek, DEFAULT_SETTINGS.deepseek) : undefined,
-    input.custom ? normalizeModeConfig(input.custom, DEFAULT_SETTINGS.custom) : undefined,
-    input.local ? normalizeModeConfig(input.local, DEFAULT_SETTINGS.local) : undefined,
-  );
-  const deepseek = migrated.deepseek;
-  const custom = migrated.custom;
-  const local = migrated.local;
-
-  // Active mode config (source of truth for flat fields)
-  const activeConfig = apiMode === 'deepseek' ? deepseek : apiMode === 'custom' ? custom : local;
-  const model = activeConfig.model;
-  const fastModel = activeConfig.fastModel;
-  const apiKey = activeConfig.apiKey;
-  const baseURL = activeConfig.baseURL;
+  const migrated = legacyModes(input, apiMode);
+  const activeConfig = migrated[apiMode];
   const temperature =
     typeof input.temperature === 'number' && Number.isFinite(input.temperature)
       ? Math.max(0, Math.min(2, input.temperature))
@@ -486,10 +123,7 @@ export function normalizeSettings(
     input.agentToolProfile === 'minimal' || input.agentToolProfile === 'default'
       ? input.agentToolProfile
       : DEFAULT_SETTINGS.agentToolProfile;
-  const lang: Lang =
-    input.lang === 'zh-CN' || input.lang === 'zh-TW' || input.lang === 'en'
-      ? input.lang
-      : DEFAULT_SETTINGS.lang ?? 'zh-CN';
+  const lang: Lang = normalizeLang(input.lang);
   const maxToolRounds =
     typeof input.maxToolRounds === 'number' && Number.isFinite(input.maxToolRounds)
       ? Math.max(1, Math.floor(input.maxToolRounds))
@@ -790,131 +424,69 @@ export function normalizeSettings(
   const hasExplicitProfiles = Array.isArray(input.modelProfiles) && input.modelProfiles.length > 0;
   let modelProfiles: ModelProfile[];
   if (hasExplicitProfiles) {
-    const normalized: ModelProfile[] = [];
-    input.modelProfiles!.forEach((item, index) => {
-      const prof = normalizeModelProfile(item, `profile-${index + 1}`);
-      if (prof) normalized.push(prof);
-    });
-    modelProfiles = normalized.length > 0 ? normalized : DEFAULT_SETTINGS.modelProfiles;
+    const normalized = normalizeModelProfiles(input.modelProfiles!);
+    modelProfiles = normalized.length > 0 ? normalized : DEFAULT_SETTINGS.modelProfiles.map(profile => ({ ...profile }));
   } else {
-    modelProfiles = buildSynthesizedProfiles(
-      input,
-      apiMode,
-      deepseek,
-      custom,
-      local,
-      apiFormat,
-      thinkingEnabled,
-      thinkingEffort,
-      thinkingBudgetTokens,
-      typeof input.mentorModel === 'string' ? input.mentorModel.trim() : '',
-      typeof input.mentorBaseURL === 'string' ? input.mentorBaseURL.trim() : '',
-      typeof input.mentorApiKey === 'string' ? input.mentorApiKey.trim() : '',
-      mentorApiFormat,
-      mentorApiMode,
-      mentorMaxTokens,
-      mentorThinkingEnabled,
-      mentorThinkingEffort,
-      mentorThinkingBudgetTokens,
-    );
+    modelProfiles = buildSynthesizedProfiles(input, migrated, {
+      apiMode, apiFormat, thinkingEnabled, thinkingEffort, thinkingBudgetTokens,
+      maxContextTokens, temperature, topP, multimodalEnabled,
+    }, {
+      apiFormat: mentorApiFormat, apiMode: mentorApiMode, maxTokens: mentorMaxTokens,
+      thinkingEnabled: mentorThinkingEnabled, thinkingEffort: mentorThinkingEffort,
+      thinkingBudgetTokens: mentorThinkingBudgetTokens,
+    });
   }
 
-  // Slot ID resolution
-  let primaryProfileId =
-    typeof input.primaryProfileId === 'string' && input.primaryProfileId.trim()
-      ? input.primaryProfileId.trim()
-      : '';
-  if (!modelProfiles.some((p) => p.id === primaryProfileId)) {
-    const byMode = modelProfiles.find((p) => p.apiMode === apiMode);
-    primaryProfileId = byMode ? byMode.id : modelProfiles[0].id;
-  }
+  // A missing slot must never select a different account by name or list order.
+  const byId = (id?: string) => typeof id === 'string' && id.trim()
+    ? modelProfiles.find(profile => profile.id === id.trim())
+    : undefined;
+  const activePrimaryProfile = (hasExplicitProfiles ? byId(input.primaryProfileId) : undefined)
+    ?? modelProfiles.find(profile => profile.apiMode === apiMode) ?? modelProfiles[0];
+  const activeFastProfile = hasExplicitProfiles
+    ? byId(input.fastProfileId) ?? activePrimaryProfile
+    : byId('profile-fast') ?? (apiMode !== 'deepseek' && input.fastModelEnabled
+      ? activePrimaryProfile : byId('profile-deepseek-fast') ?? activePrimaryProfile);
+  const activeMentorProfile = hasExplicitProfiles
+    ? byId(input.mentorProfileId) ?? activePrimaryProfile
+    : byId('profile-mentor') ?? byId('profile-custom') ?? activePrimaryProfile;
+  const primaryProfileId = activePrimaryProfile.id;
+  const fastProfileId = activeFastProfile.id;
+  const mentorProfileId = activeMentorProfile.id;
+  const reviewEndpoint = !hasExplicitProfiles && needsEndpointReview(input, apiMode);
+  const hasDefaultFast = hasExplicitProfiles ? fastProfileId !== primaryProfileId : !!activeConfig.fastModel;
 
-  let fastProfileId =
-    typeof input.fastProfileId === 'string' && input.fastProfileId.trim()
-      ? input.fastProfileId.trim()
-      : '';
-  if (!modelProfiles.some((p) => p.id === fastProfileId)) {
-    const fastCandidate =
-      modelProfiles.find((p) => p.id === 'profile-deepseek-fast') ||
-      modelProfiles.find(
-        (p) =>
-          p.name.toLowerCase().includes('fast') ||
-          p.name.includes('快速') ||
-          p.model.toLowerCase().includes('flash')
-      ) ||
-      modelProfiles[0];
-    fastProfileId = fastCandidate ? fastCandidate.id : primaryProfileId;
-  }
-
-  let mentorProfileId =
-    typeof input.mentorProfileId === 'string' && input.mentorProfileId.trim()
-      ? input.mentorProfileId.trim()
-      : '';
-  if (!modelProfiles.some((p) => p.id === mentorProfileId)) {
-    const mentorCandidate =
-      modelProfiles.find((p) => p.id === 'profile-mentor') ||
-      modelProfiles.find(
-        (p) =>
-          p.name.toLowerCase().includes('mentor') ||
-          p.name.includes('导师') ||
-          p.name.includes('導師') ||
-          p.id === 'profile-custom'
-      ) ||
-      modelProfiles[0];
-    mentorProfileId = mentorCandidate ? mentorCandidate.id : primaryProfileId;
-  }
-
-  // Active profiles lookup
-  const activePrimaryProfile = modelProfiles.find((p) => p.id === primaryProfileId) || modelProfiles[0];
-  const activeFastProfile = modelProfiles.find((p) => p.id === fastProfileId) || activePrimaryProfile;
-  const activeMentorProfile = modelProfiles.find((p) => p.id === mentorProfileId) || activePrimaryProfile;
-
-  // 单一真相：有显式 profiles 时，modelProfiles 是唯一可写入口。per-mode 配置
-  // 与扁平字段全部由当前槽位 profile 派生，绝不反向写回 profile——否则
-  // 「模型配置池」里的编辑会在保存时被旧值（持久化的扁平字段/旧 per-mode 配置）
-  // 冲掉。无显式 profiles 的旧档走 buildSynthesizedProfiles 合成路径。
+  // Profiles own the persisted fields. Mirror the selected profile for older
+  // readers, even when a different profile of the same mode comes first.
   if (hasExplicitProfiles) {
-    const deepseekProfile = modelProfiles.find((p) => p.apiMode === 'deepseek');
-    if (deepseekProfile) {
-      deepseek.apiKey = deepseekProfile.apiKey;
-      deepseek.baseURL = deepseekProfile.baseURL;
-      deepseek.model = deepseekProfile.model;
-      if (activeFastProfile.apiMode === 'deepseek') {
-        deepseek.fastModel = activeFastProfile.model;
-      }
-    }
-    const customProfile = modelProfiles.find((p) => p.apiMode === 'custom');
-    if (customProfile) {
-      custom.apiKey = customProfile.apiKey;
-      custom.baseURL = customProfile.baseURL;
-      custom.model = customProfile.model;
-    }
-    const localProfile = modelProfiles.find((p) => p.apiMode === 'local');
-    if (localProfile) {
-      local.apiKey = localProfile.apiKey;
-      local.baseURL = localProfile.baseURL;
-      local.model = localProfile.model;
+    for (const mode of ['deepseek', 'custom', 'local'] as const) {
+      const profile = mode === activePrimaryProfile.apiMode
+        ? activePrimaryProfile : modelProfiles.find(item => item.apiMode === mode);
+      if (!profile) continue;
+      const { apiKey, baseURL, model, maxTokens } = profile;
+      migrated[mode] = {
+        apiKey, baseURL, model, maxTokens,
+        fastModel: activeFastProfile.apiMode === mode ? activeFastProfile.model : '',
+      };
     }
   }
 
-  const effectiveApiMode = hasExplicitProfiles ? activePrimaryProfile.apiMode : apiMode;
-  const effectiveApiFormat = hasExplicitProfiles ? activePrimaryProfile.apiFormat : apiFormat;
-  const effectiveProvider = hasExplicitProfiles ? resolveProviderName(activePrimaryProfile) : provider;
-  const effectiveModel = hasExplicitProfiles ? activePrimaryProfile.model : model;
+  const effectiveApiMode = activePrimaryProfile.apiMode;
+  const effectiveApiFormat = activePrimaryProfile.apiFormat;
+  const effectiveProvider = resolveProviderName(activePrimaryProfile);
+  const effectiveModel = activePrimaryProfile.model;
   const maxTokens = sanitizeMaxTokens(
     hasExplicitProfiles ? activePrimaryProfile.maxTokens : activeConfig.maxTokens,
     effectiveProvider,
   );
-  const effectiveFastModel = hasExplicitProfiles ? activeFastProfile.model : fastModel;
-  const effectiveApiKey = hasExplicitProfiles ? activePrimaryProfile.apiKey : apiKey;
-  const effectiveBaseURL = hasExplicitProfiles ? activePrimaryProfile.baseURL : baseURL;
+  const effectiveFastModel = activeFastProfile.model;
+  const effectiveApiKey = activePrimaryProfile.apiKey;
+  const effectiveBaseURL = activePrimaryProfile.baseURL;
   const effectiveFastApiMode = activeFastProfile.apiMode;
   const effectiveFastApiFormat = activeFastProfile.apiFormat;
   const effectiveFastApiKey = activeFastProfile.apiKey;
   const effectiveFastBaseURL = activeFastProfile.baseURL;
-  const effectiveExtraHeaders = hasExplicitProfiles
-    ? activePrimaryProfile.extraHeaders
-    : sanitizeExtraHeaders(input.extraHeaders);
+  const effectiveExtraHeaders = activePrimaryProfile.extraHeaders;
   const effectiveThinkingEnabled = hasExplicitProfiles
     ? (activePrimaryProfile.thinkingEnabled ?? false)
     : thinkingEnabled;
@@ -924,9 +496,7 @@ export function normalizeSettings(
   const effectiveThinkingBudgetTokens = hasExplicitProfiles
     ? (activePrimaryProfile.thinkingBudgetTokens ?? 4096)
     : thinkingBudgetTokens;
-  const effectiveThinkingPayload = hasExplicitProfiles
-    ? resolveThinkingPayload(activePrimaryProfile.thinkingPayload, activePrimaryProfile.apiMode)
-    : resolveThinkingPayload(undefined, effectiveApiMode);
+  const effectiveThinkingPayload = resolveThinkingPayload(activePrimaryProfile.thinkingPayload, effectiveApiMode);
 
   const effectiveMentorModel = hasExplicitProfiles
     ? activeMentorProfile.model
@@ -966,20 +536,12 @@ export function normalizeSettings(
     hasExplicitProfiles && activePrimaryProfile.topP !== undefined
       ? activePrimaryProfile.topP
       : topP;
-  if (
-    typeof input.maxContextTokens === 'number' &&
-    Number.isFinite(input.maxContextTokens)
-  ) {
-    const primaryIndex = modelProfiles.findIndex((p) => p.id === primaryProfileId);
-    if (primaryIndex >= 0) {
-      modelProfiles[primaryIndex] = {
-        ...modelProfiles[primaryIndex],
-        maxContextTokens,
-      };
-      activePrimaryProfile.maxContextTokens = maxContextTokens;
-    }
+  // The flat limit is editable. On disk it can lag behind a newly selected
+  // profile and should only fill in a missing value.
+  if (typeof input.maxContextTokens === 'number' && Number.isFinite(input.maxContextTokens) &&
+      (source !== 'stored' || activePrimaryProfile.maxContextTokens === undefined)) {
+    activePrimaryProfile.maxContextTokens = maxContextTokens;
   }
-
   const effectiveMaxContextTokens =
     hasExplicitProfiles && activePrimaryProfile.maxContextTokens !== undefined
       ? activePrimaryProfile.maxContextTokens
@@ -999,14 +561,11 @@ export function normalizeSettings(
     apiMode: effectiveApiMode,
     apiFormat: effectiveApiFormat,
     provider: effectiveProvider,
-    deepseek,
-    custom,
-    local,
+    ...migrated,
     model: effectiveModel,
-    fastModelEnabled:
-      typeof input.fastModelEnabled === 'boolean'
-        ? input.fastModelEnabled
-        : DEFAULT_SETTINGS.fastModelEnabled,
+    fastModelEnabled: !reviewEndpoint && (typeof input.fastModelEnabled === 'boolean'
+      ? input.fastModelEnabled
+      : DEFAULT_SETTINGS.fastModelEnabled && hasDefaultFast),
     fastModel: effectiveFastModel,
     fastApiMode: effectiveFastApiMode,
     fastApiFormat: effectiveFastApiFormat,
@@ -1070,9 +629,7 @@ export function normalizeSettings(
     mentorApiKey: effectiveMentorApiKey,
     mentorApiFormat: effectiveMentorApiFormat,
     mentorApiMode: effectiveMentorApiMode,
-    ...(effectiveMentorExtraHeaders !== undefined
-      ? { mentorExtraHeaders: effectiveMentorExtraHeaders }
-      : {}),
+    mentorExtraHeaders: effectiveMentorExtraHeaders,
     mentorMaxTokens: effectiveMentorMaxTokens,
     maxMentorConsultations,
     mentorThinkingEnabled: effectiveMentorThinkingEnabled,
@@ -1146,6 +703,23 @@ export function getProviderLabel(settings: Settings): string {
     return lang === 'en' ? 'Custom Responses API' : lang === 'zh-TW' ? '自定義 Responses API' : '自定义 Responses API 格式';
   }
   return lang === 'en' ? 'Custom Claude' : lang === 'zh-TW' ? '自定義 Claude' : '自定义 Claude 格式';
+}
+
+/** A flat context limit is an explicit edit only when it is present in the patch.
+ *  Carrying over the previous primary's limit would overwrite a newly selected profile. */
+export function normalizeSettingsUpdate(previous: Settings, partial: Partial<Settings>): Settings {
+  const next: Partial<Settings> = { ...previous, ...partial };
+  if (partial.modelProfiles) {
+    for (const mode of ['deepseek', 'custom', 'local'] as const) {
+      if (previous.modelProfiles.some(p => p.apiMode === mode) && !partial.modelProfiles.some(p => p.apiMode === mode)) {
+        next[mode] = DEFAULT_SETTINGS[mode];
+      }
+    }
+  }
+  if ((partial.modelProfiles || partial.primaryProfileId) && partial.maxContextTokens === undefined) {
+    delete next.maxContextTokens;
+  }
+  return normalizeSettings(next);
 }
 
 export function getSettingsError(settings: Settings): string | null {

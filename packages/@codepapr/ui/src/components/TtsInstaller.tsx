@@ -1,3 +1,4 @@
+import { preferredScrollBehavior } from '../utils/chatScroll';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
@@ -44,7 +45,7 @@ export function TtsInstaller({ onClose }: TtsInstallerProps) {
     if (scrollTimerRef.current !== null) return;
     scrollTimerRef.current = setTimeout(() => {
       scrollTimerRef.current = null;
-      logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      logEndRef.current?.scrollIntoView({ behavior: preferredScrollBehavior() });
     }, 150);
   }, [logs]);
 

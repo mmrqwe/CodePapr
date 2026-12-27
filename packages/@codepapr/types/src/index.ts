@@ -380,11 +380,15 @@ export interface IOutputTruncation {
 export type IChatStreamEvent =
   | { type: 'assistant-round-start'; round: number }
   | { type: 'request-context'; round: number; content: string; snapshot: IContextSnapshot }
+  /** 模型已返回、但回合在重试或完成事件前失败。累计用量替换旧快照，不生成消息。 */
+  | { type: 'request-usage'; cumulativeCacheStats: ICacheStatistics }
   | {
       type: 'assistant-round-complete';
       round: number;
       content: string;
       reasoningContent?: string;
+      /** 本次 chat 已完成请求的累计用量。仅在没有最终响应时补记，不能逐帧相加。 */
+      cumulativeCacheStats?: ICacheStatistics;
       /** 本轮 LLM 生成总耗时（含续写重试的请求，不含空完成退避等待），毫秒 */
       durationMs?: number;
       /** 本轮 assistant 带了 tool_calls，随后还会执行工具；UI 不得把回合标成已完成。 */
@@ -402,12 +406,18 @@ export type IChatStreamEvent =
    *  waitMs = 距上次真实输出（reasoning/content/tool-call delta）的时长。 */
   | { type: 'stream-wait'; waitMs: number }
   /** 请求尚未建立流（连接层失败）时的自动重试：尚无任何输出可作废，
-   *  消费方仅需更新状态提示。maxRetries 为来源上报的总尝试次数。 */
-  | { type: 'request-retry'; attempt: number; maxRetries?: number }
+   *  消费方仅需更新状态提示。maxRetries 为总尝试次数。delayMs 含限流要求的等待。 */
+  | { type: 'request-retry'; attempt: number; maxRetries?: number; delayMs?: number }
   /** Agent 层回合级重试：模型返回空完成（empty）或输出被 max_tokens 截断后
    *  自动续写（length-continue）。消费方仅需更新状态提示，不清空已有内容
    *  （length-continue 的已输出片段保留并继续拼接）。 */
-  | { type: 'round-retry'; reason: 'empty' | 'length-continue'; attempt: number }
+  | {
+      type: 'round-retry';
+      reason: 'empty' | 'length-continue';
+      attempt: number;
+      /** 同 assistant-round-complete，包含当前已计量的续写或空响应。 */
+      cumulativeCacheStats?: ICacheStatistics;
+    }
   | { type: 'tool-rounds-stopped'; reason: 'repetition' | 'limit'; rounds: number }
   | {
       type: 'tool-call-start';
@@ -619,6 +629,8 @@ export type GoalStrictness = 'strict' | 'normal' | 'loose';
 /** 完整的验证条件，多个子句 AND 在一起 */
 export interface GoalCondition {
   clauses: GoalConditionClause[];
+  /** User goal without flags or objective checks. Omitted for checks alone. */
+  goalText?: string;
   /** 原始输入文本 */
   rawText: string;
   /** 人类可读的条件描述 */

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { version } from '../package.json';
 import { OpenAIProvider } from '../src/providers/OpenAIProvider';
 import { ClaudeProvider } from '../src/providers/ClaudeProvider';
 import {
@@ -18,10 +19,25 @@ function jsonResponse(payload: unknown): Response {
 const OPENCODE_BASE = 'https://opencode.ai/zen/go/v1';
 
 describe('opencodeGateway helpers', () => {
+  it('tracks the package version in the client identifier', () => {
+    expect(CODEPAPR_OPENCODE_USER_AGENT).toBe(`codepapr/${version}`);
+  });
+
+  it.each([
+    'https://gateway.example.test/profiles/opencode.ai/v1',
+    'https://gateway.example.test/v1?service=opencode.ai',
+    'https://myopencode.ai/v1',
+    'https://opencode.ai.example.test/v1',
+    'opencode.ai/v1',
+  ])('does not attach conversation headers to unrelated or invalid endpoints (%s)', baseURL => {
+    expect(applyOpencodeGatewayHeaders({}, { baseURL, sessionId: 'session' })).toEqual({});
+  });
+
   it('detects opencode.ai gateway bases (zen and go)', () => {
     expect(isOpencodeGatewayBase(OPENCODE_BASE)).toBe(true);
     expect(isOpencodeGatewayBase('https://opencode.ai/zen/v1')).toBe(true);
     expect(isOpencodeGatewayBase('https://OpenCode.AI/zen/go/v1')).toBe(true);
+    expect(isOpencodeGatewayBase('https://gateway.OpenCode.AI:8443/v1')).toBe(true);
     expect(isOpencodeGatewayBase('https://api.openai.com/v1')).toBe(false);
     expect(isOpencodeGatewayBase(undefined)).toBe(false);
   });

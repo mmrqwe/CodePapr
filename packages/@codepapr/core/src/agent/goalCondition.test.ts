@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { parseSlashInput } from './slashCommand';
 import {
   parseGoalCondition,
   evaluateGoalCondition,
@@ -7,6 +8,31 @@ import {
 } from './goalCondition';
 
 describe('parseGoalCondition', () => {
+  it('保留聊天框内命令、参数和 match 的原始引号', () => {
+    const slash = parseSlashInput('/goal --strict 修复 | exec:run "file name" match:"\\d+ passed"')!;
+    const condition = parseGoalCondition(slash.args.join(' '));
+    expect(condition.clauses).toEqual([
+      { type: 'exec', command: 'run', args: ['file name'], matchPattern: '\\d+ passed' },
+    ]);
+  });
+
+  it('正则中的 | 不会把客观条件变成主观目标', () => {
+    const condition = parseGoalCondition('exec:run "a|b" match:"(pass|ok) && done"');
+    expect(condition.clauses).toEqual([
+      { type: 'exec', command: 'run', args: ['a|b'], matchPattern: '(pass|ok) && done' },
+    ]);
+  });
+
+  it('保留空参数与转义的 &&', () => {
+    const result = parseGoalCondition('exec:run "" \'\' x\\&&y && exec:echo ok');
+    expect(result.clauses[0].args).toEqual(['', '', 'x&&y']);
+    expect(result.clauses[1].command).toBe('echo');
+  });
+
+  it('在启动循环前报告无效的匹配正则', () => {
+    expect(() => parseGoalCondition('exec:run match:"["')).toThrow(GoalConditionParseError);
+  });
+
   it('解析简单的 exec 条件', () => {
     const result = parseGoalCondition('exec:npm test');
     expect(result.clauses).toHaveLength(1);
@@ -65,6 +91,13 @@ describe('parseGoalCondition', () => {
     expect(result.clauses[0].args).toEqual(['a&&b', 'f']);
     expect(result.clauses[1].command).toBe('npm');
     expect(result.clauses[1].args).toEqual(['test']);
+  });
+
+  it('保留用户原文中的验收字样，不从展示文本反推目标', () => {
+    const goal = '整理说明（验收: 字段原样保留）并改正示例';
+    expect(parseGoalCondition(goal).goalText).toBe(goal);
+    expect(parseGoalCondition(`--strict ${goal} | exec:npm test`).goalText).toBe(goal);
+    expect(parseGoalCondition('exec:npm test').goalText).toBeUndefined();
   });
 
   it('解析带自然语言目标和 | 分隔符', () => {

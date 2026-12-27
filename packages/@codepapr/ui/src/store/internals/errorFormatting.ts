@@ -1,19 +1,22 @@
-import { DEFAULT_STREAM_MAX_RETRIES, ProviderRequestError } from '@codepapr/api';
+import { ProviderRequestError } from '@codepapr/api';
 import { unwrapErrorBody } from '../../utils/errorEnvelope';
 import type { Lang } from './types';
 
-function formatNetworkInterruption(lang: Lang, retries = DEFAULT_STREAM_MAX_RETRIES): string {
+function formatNetworkInterruption(lang: Lang, attempts?: number): string {
+  const english = attempts ? ` The last request failed after ${attempts} ${attempts === 1 ? 'attempt' : 'attempts'}.` : '';
+  const chinese = attempts ? `最后一次请求尝试 ${attempts} 次后仍失败。` : '';
+  const traditional = attempts ? `最後一次請求嘗試 ${attempts} 次後仍失敗。` : '';
   return lang === 'en'
-    ? `Connection lost — still failing after ${retries} retries. Please check your network and try again.`
+    ? `Connection lost.${english} Please check your network and try again.`
     : lang === 'zh-TW'
-    ? `連線中斷，重試 ${retries} 次後仍失敗。請檢查網路後重試。`
-    : `连接中断，重试 ${retries} 次后仍失败。请检查网络后重试。`;
+    ? `連線中斷。${traditional}請檢查網路後重試。`
+    : `连接中断。${chinese}请检查网络后重试。`;
 }
 
 /** 无 HTTP 状态码的可重试错误 = 流中断 / 请求超时等网络层故障。
  *  429/5xx 带 status，走各自的文案。
  *  请求级重试耗尽（attempts 已设且无 status）同样归入网络层故障文案，
- *  用真实重试次数而不是硬编码常量。 */
+ *  attempts 包含第一次 HTTP 请求，与流重连次数无关。 */
 function isNetworkInterruption(error: ProviderRequestError): boolean {
   return (
     (error.retriable && error.status === undefined) ||
@@ -23,7 +26,29 @@ function isNetworkInterruption(error: ProviderRequestError): boolean {
 
 export function formatProviderError(error: ProviderRequestError, lang: Lang): string {
   if (isNetworkInterruption(error)) {
-    return formatNetworkInterruption(lang, error.attempts ?? DEFAULT_STREAM_MAX_RETRIES);
+    // Native fetch can reject the endpoint before any I/O. Worker errors
+    // carry the provider's sanitized message, but no native cause. Only a
+    // numeric port may be interpolated from it.
+    if (error.retriable === false) {
+      const blocked = /^The runtime blocks this API port(?: (\d{1,5}))?\. Check the port in the model settings\.$/.exec(error.message);
+      if (blocked) {
+        const port = blocked[1] ? ' ' + blocked[1] : '';
+        return lang === 'en'
+          ? `The runtime blocks API port${port}. Check the port in the model settings.`
+          : lang === 'zh-TW'
+          ? `執行環境封鎖了 API 連接埠${port}，請檢查模型設定中的連接埠。`
+          : `运行环境阻止了 API 端口${port}，请检查模型设置中的端口。`;
+      }
+      if (error.message === 'Invalid API address. Check the hostname and port.' ||
+          error.message === 'Invalid API address. Use an HTTP or HTTPS URL.') {
+        return lang === 'en'
+          ? 'Check the model API address. Use HTTP or HTTPS and verify the hostname and port.'
+          : lang === 'zh-TW'
+          ? '請檢查模型 API 位址，使用 HTTP 或 HTTPS，並確認主機名稱和連接埠。'
+          : '请检查模型 API 地址，使用 HTTP 或 HTTPS，并确认主机名和端口。';
+      }
+    }
+    return formatNetworkInterruption(lang, error.attempts);
   }
 
   const providerLabel = error.provider || 'LLM';
@@ -37,10 +62,10 @@ export function formatProviderError(error: ProviderRequestError, lang: Lang): st
 
   if (error.status === 429) {
     return lang === 'en'
-      ? `Error: ${providerLabel} request was rate limited (HTTP 429). Check concurrency, quota, or token limits. Detailed response has been printed to the console.${requestIdText}`
+      ? `Error: ${providerLabel} request was rate limited (HTTP 429). Check concurrency, quota, or token limits.${requestIdText}`
       : lang === 'zh-TW'
-      ? `錯誤：${providerLabel} 請求觸發了速率限制（HTTP 429）。請檢查並發、額度或 token 限制。詳細回應已輸出到控制台。${requestIdText}`
-      : `错误：${providerLabel} 请求触发了速率限制（HTTP 429）。请检查并发、额度或 token 限制。详细响应已输出到控制台。${requestIdText}`;
+      ? `錯誤：${providerLabel} 請求觸發了速率限制（HTTP 429）。請檢查並發、額度或 token 限制。${requestIdText}`
+      : `错误：${providerLabel} 请求触发了速率限制（HTTP 429）。请检查并发、额度或 token 限制。${requestIdText}`;
   }
 
   // 兜底分支：先拆错误体信封（JSON 取内层 message + 类型标签，HTML 归一句话），
@@ -56,10 +81,10 @@ export function formatProviderError(error: ProviderRequestError, lang: Lang): st
   } else if (unwrapped.kind === 'html') {
     detail =
       lang === 'en'
-        ? 'The server returned an HTML error page instead of a JSON response. Detailed response has been printed to the console.'
+        ? 'The server returned an HTML error page instead of a JSON response.'
         : lang === 'zh-TW'
-        ? '服務端返回的是 HTML 錯誤頁而非 JSON 回應。詳細回應已輸出到控制台。'
-        : '服务端返回的是 HTML 错误页而非 JSON 响应。详细响应已输出到控制台。';
+        ? '服務端返回的是 HTML 錯誤頁而非 JSON 回應。'
+        : '服务端返回的是 HTML 错误页而非 JSON 响应。';
   } else {
     detail = error.message;
   }
@@ -122,10 +147,10 @@ export function formatAgentError(error: unknown, lang: Lang): string {
     (error as Error & { name?: string }).name === 'ContextBudgetRejectedError'
   ) {
     return lang === 'en'
-      ? 'Context exceeds the configured limit even after emergency compaction. Reduce the task scope, clear older sessions, or increase maxContextTokens.'
+      ? 'The request exceeds the available context window. Shorten the input, remove attachments, or switch to a model with a larger context window.'
       : lang === 'zh-TW'
-        ? '上下文超出設定上限，緊急壓縮後仍超限。請縮小任務範圍、清空舊會話或調大 maxContextTokens。'
-        : '上下文超出设定上限，紧急压缩后仍超限。请缩小任务范围、清空旧会话或调大 maxContextTokens。';
+        ? '請求超出可用的上下文視窗。請縮短輸入、減少附件，或切換到上下文視窗更大的模型。'
+        : '请求超出可用的上下文窗口。请缩短输入、减少附件，或切换到上下文窗口更大的模型。';
   }
 
   const message = error instanceof Error ? error.message : String(error);

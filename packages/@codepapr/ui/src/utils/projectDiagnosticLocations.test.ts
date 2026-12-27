@@ -57,6 +57,30 @@ describe('projectDiagnosticLocations', () => {
     });
   });
 
+  it('ignores malformed diagnostic URIs and keeps later valid workspace paths usable', () => {
+    const locations = parseProjectDiagnosticLocations('/project', createStage({ stderr: [
+      'file:///project/bad%zz.py:2:4 error: invalid path',
+      'file:///outside/test.py:7:1 error: elsewhere',
+      '../outside.ts:1:1 error: elsewhere',
+      'file:///project/src/file%20%23name.py:2:6 error: syntax',
+    ].join('\n') }));
+    expect(locations).toEqual([expect.objectContaining({ path: 'src/file #name.py', line: 2, column: 6 })]);
+  });
+
+  it('handles Windows drive letters in ESLint headings without attributing the next file to the previous one', () => {
+    const locations = parseProjectDiagnosticLocations('C:\\Repo', createStage({ stdout: [
+      'src/first.ts',
+      '  3:2 error first issue',
+      'c:\\repo\\src\\second.ts',
+      '  5:1 warning second issue',
+      'D:\\external\\other.ts',
+      '  7:4 warning unrelated',
+    ].join('\n') }));
+    expect(locations.map(location => [location.path, location.line])).toEqual([
+      ['src/first.ts', 3], ['src/second.ts', 5],
+    ]);
+  });
+
   it('parses eslint stylish output', () => {
     const locations = parseProjectDiagnosticLocations(
       '/tmp/workspace',

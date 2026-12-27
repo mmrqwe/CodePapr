@@ -21,7 +21,7 @@ import { registerWorkspaceBrowserTools } from './workspaceBrowserTools';
 import { registerWorkspaceGraphLspTools } from './workspaceGraphLspTools';
 import { registerWorkspaceGitTools } from './workspaceGitTools';
 import { registerWorkspaceMiscTools } from './workspaceMiscTools';
-import type { WorkspaceToolContext } from './workspaceToolContext';
+import { createWorkspaceToolContext, type WorkspaceToolContext } from './workspaceToolContext';
 import { useAppRuntimeStore } from '../store/appRuntimeStore';
 import { usePermissionStore as usePaprPermissionStore } from '../papr/permissionStore';
 import { registerAppPoster, clearAppPosters, type AppChannelEnvelope } from '../papr/appChannelHub';
@@ -42,6 +42,18 @@ function stubContext(registry: ToolRegistry, options: RegisterWorkspaceToolsOpti
 }
 
 describe('registerWorkspaceTools (domain split)', () => {
+  it('scopes bash stop to this project and rejects a PID wider than the native type', async () => {
+    invokeMock.mockClear();
+    const tools = build();
+    await expect(tools.execute('bash', { action: 'stop', pid: 0x1_0000_0001 })).rejects.toThrow('pid');
+    expect(invokeMock).not.toHaveBeenCalled();
+    invokeMock.mockResolvedValueOnce({ pid: 123, stopped: true });
+    await tools.execute('bash', { action: 'stop', pid: 123 });
+    expect(invokeMock).toHaveBeenCalledWith('stop_background_process', expect.objectContaining({
+      pid: 123, workspacePath: '/tmp/ws',
+    }));
+  });
+
   it('registers without duplicate or unresolved tool definitions', () => {
     // ToolRegistry.register 对重复注册抛错、toolByName 对缺失定义抛错；
     // 能完整跑通即说明 8 个域注册器 + 合并分发器无重复、无遗漏定义。
@@ -402,6 +414,36 @@ describe('exec tools check command paths including the executable token', () => 
     ).rejects.toThrow(/拒绝访问/);
     const invoked = invokeMock.mock.calls.some(([command]) => command === 'run_workspace_command');
     expect(invoked).toBe(false);
+  });
+});
+
+describe('workspace App directory IPC', () => {
+  beforeEach(() => { invokeMock.mockClear(); });
+
+  it.each([
+    { mode: 'agent', delegated: false, include: false },
+    { mode: 'app', delegated: false, include: true },
+    { mode: 'agent', delegated: true, include: true },
+  ] as const)('passes includeCodepaprApps to list, grep and glob ($mode, delegated=$delegated)', async ({ mode, delegated, include }) => {
+    const registry = build({ mode });
+    const context = delegated ? { appAccess: { network: false, workspaceWrite: false, allowCodepaprApps: true } } : undefined;
+    invokeMock.mockResolvedValueOnce({ entries: [] });
+    await registry.execute('list', {}, context);
+    await registry.execute('grep', { query: 'app' }, context);
+    await registry.execute('glob', { query: '*.tsx' }, context);
+    for (const command of ['list_workspace_files', 'search_workspace_text', 'search_workspace_paths']) {
+      expect(invokeMock).toHaveBeenCalledWith(command, expect.objectContaining({ includeCodepaprApps: include }));
+    }
+  });
+
+  it.each(['agent', 'app'] as const)('uses the same IPC field for the host and project graph in %s mode', async (mode) => {
+    const ctx = createWorkspaceToolContext({ registry: new ToolRegistry(), workspacePath: '/tmp/ws', options: { mode } });
+    invokeMock.mockResolvedValueOnce({ entries: [] }).mockResolvedValueOnce({ entries: [] });
+    await ctx.getWorkspaceHost().listFiles({});
+    await ctx.buildIntelligenceProjectGraph({});
+    const listings = invokeMock.mock.calls.filter(([command]) => command === 'list_workspace_files');
+    expect(listings).toHaveLength(2);
+    for (const [, args] of listings) expect(args).toMatchObject({ includeCodepaprApps: mode === 'app' });
   });
 });
 
@@ -849,6 +891,8 @@ describe('app_render agent tools validation', () => {
 
   it('app_delete 先停止运行中的后端进程再删文件（工具定义承诺会停）', async () => {
     invokeMock.mockClear();
+    invokeMock.mockImplementation(async command =>
+      command === 'stop_background_process' ? { pid: 12345, stopped: true } : {});
     // 预置运行中的后端（store 有 pid）
     useAppRuntimeStore.setState((state) => ({
       ...state,
@@ -971,7 +1015,8 @@ describe('D-13 app_stop / app_list 运行态对账', () => {
 describe('app_start 后端启动工作目录', () => {
   beforeEach(() => {
     invokeMock.mockClear();
-    invokeMock.mockResolvedValue({});
+    invokeMock.mockImplementation(async (cmd) => cmd === 'papr_get_app_settings'
+      ? { defaultLocal: 'none', defaultNetwork: false, appOverrides: {} } : {});
     usePaprPermissionStore.getState().clearAll();
     useAppRuntimeStore.setState((state) => ({
       ...state,
@@ -994,6 +1039,7 @@ describe('app_start 后端启动工作目录', () => {
 
   it('以 app 目录为 workdir 启动后端（相对 args 才能解析；math-mentor 回归）', async () => {
     invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'papr_get_app_settings') return { defaultLocal: 'none', defaultNetwork: false, appOverrides: {} };
       if (command === 'install_app_npm_deps') return 'skipped';
       if (command === 'allocate_app_port') return typeof args?.preferred === 'number' ? args.preferred : 3456;
       if (command === 'start_app_background_command') {
@@ -1214,6 +1260,7 @@ describe('app_start 后端启动工作目录', () => {
 
   it('启动失败时把退出码与进程真实输出返回给 agent（自愈诊断证据）', async () => {
     invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'papr_get_app_settings') return { defaultLocal: 'none', defaultNetwork: false, appOverrides: {} };
       if (command === 'install_app_npm_deps') return 'skipped';
       if (command === 'allocate_app_port') return typeof args?.preferred === 'number' ? args.preferred : 3456;
       if (command === 'start_app_background_command') {

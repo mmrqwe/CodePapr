@@ -53,7 +53,9 @@ pub async fn run_start(port: Option<u16>, workspace: Option<String>) -> Result<(
     cmd.stdout(std::process::Stdio::inherit());
     cmd.stderr(std::process::Stdio::inherit());
 
-    let mut child = cmd.spawn()?;
-    child.wait().await?;
+    let status = cmd.status().await?;
+    if !status.success() {
+        return Err(format!("codepapr-server exited with {status}").into());
+    }
     Ok(())
 }

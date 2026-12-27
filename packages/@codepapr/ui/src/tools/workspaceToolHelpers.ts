@@ -5,6 +5,8 @@ import { type PreviewSession } from '../store/previewStore';
 import { type WorkspaceListEntry } from './workspaceToolUtils';
 
 export interface RegisterWorkspaceToolsOptions {
+  /** Effective character limit before a tool result is frozen into model history. */
+  graphOutputChars?: number;
   disableWebSearchTools?: boolean;
   multimodalEnabled?: boolean;
   /**
@@ -90,11 +92,6 @@ export function findSymbolByName(symbols: FileSymbolInfo[], name: string): FileS
       .filter((s) => s.name.toLowerCase().includes(lower))
       .sort((a, b) => a.name.length - b.name.length)[0]
   );
-}
-
-export function sliceLines(content: string, startLine: number, endLine: number): string {
-  const lines = content.split('\n');
-  return lines.slice(Math.max(0, startLine - 1), Math.min(lines.length, endLine)).join('\n');
 }
 
 export function formatOutline(symbols: FileSymbolInfo[]): string {
@@ -461,6 +458,8 @@ export interface BackgroundCommandResult {
   args: string[];
   pid: number | null;
   started: boolean;
+  /** 同一个宿主进程复用时仍返回最初的启动时间。 */
+  startedAt?: number;
   previewUrl?: string | null;
 }
 
@@ -471,6 +470,8 @@ export interface BackgroundProcessEntry {
   command: string;
   args: string[];
   workspacePath: string;
+  /** 宿主提供的应用规范目录，普通命令为 null，旧宿主可能省略。 */
+  appDir?: string | null;
   startedAt: number;
   previewUrl?: string | null;
   logTail: string;

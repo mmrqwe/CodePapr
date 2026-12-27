@@ -6,10 +6,9 @@ mod tests {
         scan_script_for_version_constraint, MAX_OUTPUT_BYTES,
     };
     use crate::shell::guard::find_unquoted_shell_version_constraint;
-    use crate::shell::session::{
-        close_shell_session, open_shell_session, read_shell_output, send_shell_command,
-        send_shell_input,
-    };
+    use crate::shell::session::{close_shell_session, open_shell_session, send_shell_input};
+    #[cfg(unix)]
+    use crate::shell::session::{read_shell_output, send_shell_command};
     use crate::test_helpers::TestWorkspace;
     use std::{fs, path::PathBuf, time::Duration};
 

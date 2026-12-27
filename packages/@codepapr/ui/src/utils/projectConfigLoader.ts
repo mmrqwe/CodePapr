@@ -25,6 +25,8 @@ import {
   type RevertAction,
   type SkillDefinition,
 } from '@codepapr/core';
+import { isMissingProjectFile, queueSkillOperation, readProjectFile } from './projectConfigFiles';
+import { isSkillPathSegment } from './skillsLock';
 
 /** 与 Tauri `invoke` 兼容的最小调用签名，便于测试注入。 */
 export type InvokeFn = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
@@ -159,6 +161,17 @@ async function readFileSafe(
   }
 }
 
+/** Preserve the host's spelling, including .MD on case-sensitive filesystems. */
+export function collectMarkdownFileNames(entries: readonly ListFilesEntry[]): string[] {
+  const names = new Set<string>();
+  for (const entry of entries) {
+    if ((entry.kind && entry.kind !== 'file') || entry.isDir) continue;
+    const name = entry.name ?? entry.path.split(/[\\/]/).at(-1) ?? '';
+    if (/^.+\.md$/i.test(name) && isSkillPathSegment(name)) names.add(name);
+  }
+  return [...names].sort((a, b) => a.localeCompare(b));
+}
+
 /** 列出某目录下的 markdown 文件名（仅文件名，含 .md），按字典序排序；目录不存在返回空数组。 */
 async function listMarkdownFileNames(
   invoke: InvokeFn,
@@ -176,18 +189,7 @@ async function listMarkdownFileNames(
     return [];
   }
 
-  const names: string[] = [];
-  for (const entry of result.entries) {
-    if (entry.kind && entry.kind !== 'file') {
-      continue;
-    }
-    const segments = entry.path.split(/[\\/]/);
-    const fileName = entry.name ?? segments[segments.length - 1] ?? '';
-    if (fileName.toLowerCase().endsWith('.md') && !fileName.includes('/')) {
-      names.push(fileName);
-    }
-  }
-  return [...new Set(names)].sort((a, b) => a.localeCompare(b));
+  return collectMarkdownFileNames(result.entries);
 }
 
 async function listSkillEntryRefs(
@@ -259,7 +261,7 @@ export async function ensureProjectAgentsFile(
     packageJsonText,
   });
 
-  const existing = await readFileSafe(invoke, workspacePath, PROJECT_AGENTS_FILE);
+  const existing = await readProjectFile(invoke, workspacePath, PROJECT_AGENTS_FILE);
   if (existing !== null && !existing.trim()) {
     return 'unchanged';
   }
@@ -272,6 +274,7 @@ export async function ensureProjectAgentsFile(
     workspacePath,
     relativePath: PROJECT_AGENTS_FILE,
     content: next,
+    expectedOriginal: { content: existing },
   });
   return existing === null ? 'created' : 'updated';
 }
@@ -349,22 +352,35 @@ export async function ensureDefaultSearchSkill(
   workspacePath: string,
   lang?: string
 ): Promise<boolean> {
-  try {
-    await invoke('list_workspace_files', {
+  return queueSkillOperation(workspacePath, async () => {
+    try {
+      await invoke('list_workspace_files', {
+        workspacePath,
+        relativePath: SKILLS_DIR,
+        maxDepth: 1,
+      });
+      return false;
+    } catch (error) {
+      if (!isMissingProjectFile(error)) throw error;
+    }
+    await invoke('write_text_file', {
       workspacePath,
-      relativePath: SKILLS_DIR,
-      maxDepth: 1,
+      relativePath: `${SKILLS_DIR}/${DEFAULT_SEARCH_SKILL_NAME}/SKILL.md`,
+      content: getDefaultSearchSkillTemplate(lang),
+      expectedOriginal: { content: null },
     });
-    return false;
-  } catch {
-    // 目录不存在 → 走初始引导
-  }
-  await invoke('write_text_file', {
-    workspacePath,
-    relativePath: `${SKILLS_DIR}/${DEFAULT_SEARCH_SKILL_NAME}/SKILL.md`,
-    content: getDefaultSearchSkillTemplate(lang),
+    return true;
   });
-  return true;
+}
+
+/** The slash name has no extension. Prefer .md when more than one file matches. */
+async function listCommandFiles(invoke: InvokeFn, workspacePath: string): Promise<Map<string, string>> {
+  const files = new Map<string, string>();
+  for (const file of await listMarkdownFileNames(invoke, workspacePath, COMMANDS_DIR)) {
+    const name = file.slice(0, -3);
+    if (SAFE_NAME.test(name) && (!files.has(name) || file.endsWith('.md'))) files.set(name, file);
+  }
+  return files;
 }
 
 /** 列出所有可用聊天命令定义（用于 /help）。 */
@@ -372,10 +388,11 @@ export async function listCommandDefinitions(
   invoke: InvokeFn,
   workspacePath: string
 ): Promise<CommandDefinition[]> {
-  const names = await listCommandNames(invoke, workspacePath);
-  const definitions = await Promise.all(
-    names.map(async (name) => loadCommandDefinition(invoke, workspacePath, name))
-  );
+  const files = await listCommandFiles(invoke, workspacePath);
+  const definitions = await Promise.all([...files].map(async ([name, file]) => {
+    const content = await readFileSafe(invoke, workspacePath, `${COMMANDS_DIR}/${file}`);
+    return content === null ? null : parseCommandMarkdown(name, content);
+  }));
   return definitions.filter((definition): definition is CommandDefinition => definition !== null);
 }
 
@@ -384,8 +401,7 @@ export async function listCommandNames(
   invoke: InvokeFn,
   workspacePath: string
 ): Promise<string[]> {
-  const fileNames = await listMarkdownFileNames(invoke, workspacePath, COMMANDS_DIR);
-  return fileNames.map((fileName) => fileName.replace(/\.md$/i, ''));
+  return [...(await listCommandFiles(invoke, workspacePath)).keys()];
 }
 
 /** 按名称加载单个聊天命令定义；不存在或名称非法时返回 null。 */
@@ -397,11 +413,19 @@ export async function loadCommandDefinition(
   if (!SAFE_NAME.test(name)) {
     return null;
   }
-  const content = await readFileSafe(invoke, workspacePath, `${COMMANDS_DIR}/${name}.md`);
-  if (content === null) {
-    return null;
+  try {
+    const file = await invoke<ReadFileResult>('read_text_file', {
+      workspacePath,
+      relativePath: `${COMMANDS_DIR}/${name}.md`,
+    });
+    return parseCommandMarkdown(name, file.content);
+  } catch (error) {
+    if (!isMissingProjectFile(error)) return null;
   }
-  return parseCommandMarkdown(name, content);
+  const file = (await listCommandFiles(invoke, workspacePath)).get(name);
+  if (!file || file.endsWith('.md')) return null;
+  const content = await readFileSafe(invoke, workspacePath, `${COMMANDS_DIR}/${file}`);
+  return content === null ? null : parseCommandMarkdown(name, content);
 }
 
 /** 读取相对工作区文件（用于命令模板 @path 内联）。 */
@@ -442,20 +466,14 @@ export async function applyRevertAction(
   invoke: InvokeFn,
   workspacePath: string,
   action: RevertAction,
+  expectedContent: string | null,
   onWorkspaceMutated?: (paths: string[]) => void
 ): Promise<void> {
+  const target = { workspacePath, relativePath: action.path, expectedOriginal: { content: expectedContent } };
   if (action.content === null) {
-    await invoke('delete_workspace_file', {
-      workspacePath,
-      relativePath: action.path,
-    });
-    onWorkspaceMutated?.([action.path]);
-    return;
+    if (expectedContent === null || !await invoke<boolean>('delete_workspace_file', target)) return;
+  } else {
+    await invoke('write_text_file', { ...target, content: action.content });
   }
-  await invoke('write_text_file', {
-    workspacePath,
-    relativePath: action.path,
-    content: action.content,
-  });
   onWorkspaceMutated?.([action.path]);
 }

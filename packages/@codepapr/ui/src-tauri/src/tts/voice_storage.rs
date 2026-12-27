@@ -8,9 +8,13 @@ use serde_json::{json, Value};
 
 use super::sanitize_character_id;
 
+mod cleanup;
+pub(super) use cleanup::{prune, Cleanup};
+
 struct VoiceStorageEntry {
     path: PathBuf,
     size: u64,
+    newest: Option<SystemTime>,
     directory: bool,
     retired_at: Option<i64>,
 }
@@ -28,55 +32,10 @@ pub(super) fn summary(
         .iter()
         .filter(|entry| entry.retired_at.is_some())
         .fold(0_u64, |sum, entry| sum.saturating_add(entry.size));
-    Ok(json!({ "totalBytes": total, "orphanBytes": orphan, "revision": roster.revision }))
-}
-
-pub(super) fn prune(
-    directory: &Path,
-    roster: &CharacterVoiceRoster,
-    protected_ids: &[String],
-    only_id: Option<&str>,
-) -> Result<Value, String> {
-    let target = only_id
-        .map(sanitize_character_id)
-        .transpose()?
-        .map(str::to_ascii_lowercase);
-    if target
-        .as_ref()
-        .is_some_and(|id| !roster.retired_at.contains_key(id) || roster.active_ids.contains(id))
-    {
-        return Err("character-library-conflict".into());
-    }
-    let entries = scan(directory, roster, protected_ids, target.as_deref(), false)?;
-    let mut removed = 0_u64;
-    let mut freed = 0_u64;
-    for entry in entries {
-        let Some(retired_at) = entry.retired_at else {
-            continue;
-        };
-        let Ok(metadata) = fs::symlink_metadata(&entry.path) else {
-            continue;
-        };
-        if is_link(&metadata) || metadata.is_dir() != entry.directory {
-            continue;
-        }
-        let Some(tree) = checked_tree(&entry.path, &metadata)? else {
-            continue;
-        };
-        if !predates_retirement(tree.newest, retired_at) {
-            continue;
-        }
-        let result = if entry.directory {
-            fs::remove_dir_all(&entry.path)
-        } else {
-            fs::remove_file(&entry.path)
-        };
-        if result.is_ok() {
-            removed += 1;
-            freed = freed.saturating_add(tree.bytes);
-        }
-    }
-    Ok(json!({ "deletedFiles": removed, "freedBytes": freed }))
+    Ok(json!({
+        "totalBytes": total, "orphanBytes": orphan, "revision": roster.revision,
+        "storageState": cleanup::storage_state(&entries),
+    }))
 }
 
 fn scan(
@@ -120,6 +79,7 @@ fn scan(
         entries.push(VoiceStorageEntry {
             path,
             size: tree.bytes,
+            newest: tree.newest,
             directory,
             retired_at,
         });
@@ -127,7 +87,7 @@ fn scan(
     Ok(entries)
 }
 
-fn voice_root(path: &Path) -> Result<Option<PathBuf>, String> {
+pub(super) fn voice_root(path: &Path) -> Result<Option<PathBuf>, String> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -152,7 +112,7 @@ fn read_directory(path: &Path) -> Result<fs::ReadDir, String> {
     fs::read_dir(path).map_err(|err| format!("Cannot read voice storage: {err}"))
 }
 
-fn is_link(metadata: &Metadata) -> bool {
+pub(super) fn is_link(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -308,7 +268,15 @@ mod tests {
         let info = summary(root, &roster, &["protected".into()]).unwrap();
         assert_eq!(info["orphanBytes"], 3);
         assert_eq!(info["revision"], 8);
-        let deleted = prune(root, &roster, &["protected".into()], None).unwrap();
+        let deleted = prune(
+            root,
+            &roster,
+            &["protected".into()],
+            Cleanup::Orphans {
+                expected_state: info["storageState"].as_str().unwrap(),
+            },
+        )
+        .unwrap();
         assert_eq!(deleted["deletedFiles"], 3);
         for name in [
             "gone_ref.wav",
@@ -325,13 +293,87 @@ mod tests {
     }
 
     #[test]
+    fn manual_cleanup_rejects_a_changed_set_before_removing_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let roster = roster(&["left", "right", "new"]);
+        fs::write(root.join("left_ref.wav"), b"left").unwrap();
+        fs::write(root.join("right_ref.wav"), b"right").unwrap();
+        let state = summary(root, &roster, &[]).unwrap();
+        fs::rename(root.join("right_ref.wav"), root.join("new_ref.wav")).unwrap();
+        let changed = summary(root, &roster, &[]).unwrap();
+        assert_eq!(state["orphanBytes"], changed["orphanBytes"]);
+        assert_ne!(state["storageState"], changed["storageState"]);
+        let stale = Cleanup::Orphans {
+            expected_state: state["storageState"].as_str().unwrap(),
+        };
+        assert_eq!(
+            prune(root, &roster, &[], stale).unwrap_err(),
+            "voice-storage-changed"
+        );
+        assert!(root.join("left_ref.wav").exists());
+        assert!(root.join("new_ref.wav").exists());
+        fs::write(root.join("live_ref.wav"), b"protected").unwrap();
+        let current = Cleanup::Orphans {
+            expected_state: changed["storageState"].as_str().unwrap(),
+        };
+        let result = prune(root, &roster, &[], current).unwrap();
+        assert_eq!(result["deletedFiles"], 2);
+        assert_eq!(result["failedEntries"], 0);
+        assert!(root.join("live_ref.wav").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn manual_cleanup_reports_locked_files_and_allows_a_fresh_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let roster = roster(&["one", "two"]);
+        let file = root.join("one_ref.wav");
+        fs::write(&file, b"locked").unwrap();
+        fs::write(root.join("two_ref.wav"), b"other").unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&file)
+            .unwrap();
+        let clean = || {
+            let info = summary(root, &roster, &[]).unwrap();
+            prune(
+                root,
+                &roster,
+                &[],
+                Cleanup::Orphans {
+                    expected_state: info["storageState"].as_str().unwrap(),
+                },
+            )
+            .unwrap()
+        };
+        let first = clean();
+        assert_eq!(first["failedEntries"], 1);
+        assert_eq!(first["deletedFiles"], 1);
+        assert_eq!(first["freedBytes"], 5);
+        assert!(file.exists());
+        drop(lock);
+        assert_eq!(clean()["freedBytes"], 6);
+        assert!(!file.exists());
+    }
+
+    #[test]
     fn targeted_cleanup_rejects_revived_and_unknown_ids() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("LIVE_ref.wav");
         fs::write(&file, b"a").unwrap();
         for id in ["LIVE", "unknown"] {
             assert_eq!(
-                prune(directory.path(), &roster(&["live"]), &[], Some(id)).unwrap_err(),
+                prune(
+                    directory.path(),
+                    &roster(&["live"]),
+                    &[],
+                    Cleanup::DeletedCharacter(id)
+                )
+                .unwrap_err(),
                 "character-library-conflict"
             );
         }
@@ -346,7 +388,13 @@ mod tests {
         let mut roster = roster(&["gone"]);
         roster.retired_at.insert("gone".into(), 1);
         assert_eq!(
-            prune(directory.path(), &roster, &[], None).unwrap()["deletedFiles"],
+            prune(
+                directory.path(),
+                &roster,
+                &[],
+                Cleanup::DeletedCharacter("gone")
+            )
+            .unwrap()["deletedFiles"],
             0
         );
         assert!(file.is_file());

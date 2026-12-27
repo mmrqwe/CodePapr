@@ -140,3 +140,6 @@ const APP_STATE_DIRS: &[&str] = &[".CodePapr", ".ProjectGraph", ".scratch"];
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod text_tests;

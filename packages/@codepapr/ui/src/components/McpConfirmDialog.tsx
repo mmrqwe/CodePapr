@@ -78,14 +78,14 @@ export function McpConfirmDialog() {
         <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">
           <button
             type="button"
-            onClick={() => respondToConfirm(false)}
+            onClick={() => respondToConfirm(false, pendingConfirm.requestId)}
             className="rounded-lg border border-line bg-transparent px-3.5 py-1.5 text-xs font-medium text-fg-muted transition-colors hover:border-danger-bg hover:text-danger"
           >
             {c.deny}
           </button>
           <button
             type="button"
-            onClick={() => respondToConfirm(true)}
+            onClick={() => respondToConfirm(true, pendingConfirm.requestId)}
             className="rounded-lg bg-accent-soft border border-accent-soft px-3.5 py-1.5 text-xs font-medium text-accent-text transition-colors hover:bg-accent-soft hover:border-accent-soft"
           >
             {c.allow}

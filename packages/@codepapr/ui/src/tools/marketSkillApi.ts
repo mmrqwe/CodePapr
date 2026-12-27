@@ -1,63 +1,30 @@
 import type { SkillMarketListing } from '../utils/marketSkillTypes';
 import { cacheGet, cacheSet, cacheRemove } from '../utils/cacheStorage';
+import { isSkillPathSegment } from '../utils/skillsLock';
+import { AGENTUSE_REPO, fetchSkillData } from './marketSkillFetch';
 
-const AGENTUSE_REPO = 'zerone-agent/agent-use-skills';
 const INTROS_PATH = 'awesome-skills/introductions/en';
-const FETCH_TIMEOUT_MS = 60_000;
+const LISTING_CONCURRENCY = 8;
 
 interface GitHubFileEntry {
   name: string;
-  path: string;
-  sha: string;
-  size: number;
-  url: string;
-  html_url: string;
-  git_url: string;
   download_url: string | null;
   type: string;
 }
 
-async function fetchWithTimeout(url: string, init?: RequestInit): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function fetchJson<T>(url: string): Promise<T> {
-  const response = await fetchWithTimeout(url, {
-    headers: { Accept: 'application/json' },
-  });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-  }
-  return response.json() as Promise<T>;
-}
-
-async function fetchText(url: string): Promise<string> {
-  const response = await fetchWithTimeout(url, {
-    headers: { Accept: 'text/plain' },
-  });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-  }
-  return response.text();
-}
-
 function parseMarkdownIntro(markdown: string, filename: string): SkillMarketListing | null {
-  const id = filename.replace(/\.md$/, '');
+  const id = filename.replace(/\.md$/i, '');
   const lines = markdown.split('\n');
 
   let title = '';
   let description = '';
   let sourceRepo = '';
+  let explicitRepo = false;
   let websiteUrl = '';
   const tags: string[] = [];
   const features: string[] = [];
   let verified = false;
+  let pending = false;
   let inFeatures = false;
 
   for (let i = 0; i < lines.length; i++) {
@@ -73,20 +40,23 @@ function parseMarkdownIntro(markdown: string, filename: string): SkillMarketList
       continue;
     }
 
-    if (line.startsWith('## Tags')) {
-      for (let j = i + 1; j < Math.min(i + 4, lines.length); j++) {
-        const tagLine = lines[j]?.trim();
+    if (/^## Tags\b/i.test(line)) {
+      // 只认标签区的状态字段。正文里的示例和介绍不能将 Pending 升级为 Verified。
+      let started = false;
+      for (let j = i + 1; j < lines.length; j++) {
+        const tagLine = lines[j].trim();
+        if (tagLine.startsWith('#') || (!tagLine && started)) break;
         if (!tagLine) continue;
-        if (tagLine.startsWith('#')) break;
+        started = true;
         for (const part of tagLine.split('|')) {
-          const cleaned = part.replace(/[|*]/g, '').replace(/[^\x20-\x7E\u4e00-\u9fff]+/g, '').trim();
-          const skipWords = ['tag', 'verified', 'pending', 'verification', '✅', '🔍'];
-          if (cleaned && !skipWords.some(w => cleaned.toLowerCase().includes(w))) {
-            tags.push(cleaned.toLowerCase());
-          }
+          const label = part.replace(/\*/g, '').trim();
+          if (/^✅\s*Verified$/i.test(label)) verified = true;
+          if (/^(?:🔍\s*)?Pending(?: Verification)?$/i.test(label)) pending = true;
+          const cleaned = label.replace(/[^\x20-\x7E\u4e00-\u9fff]+/g, '').trim().toLowerCase();
+          if (!cleaned || /^(?:tags?|verified|pending(?: verification)?|verification|:?-+:?)$/.test(cleaned)) continue;
+          if (!tags.includes(cleaned)) tags.push(cleaned);
         }
-        if (tagLine.includes('✅ Verified')) verified = true;
-        if (tagLine.includes('🔍 Pending') || tagLine.includes('Pending Verification')) verified = false;
+        i = j;
       }
       continue;
     }
@@ -117,10 +87,13 @@ function parseMarkdownIntro(markdown: string, filename: string): SkillMarketList
       features.push(line.replace(/^\d+\.\s+/, '').trim());
     }
 
-    if (line.includes('github.com/') && !line.includes('agent-use-skills')) {
-      const match = line.match(/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/);
-      if (match) {
+    // 仓库字段优先于正文中的依赖、示例链接。不要用后面的任意 URL 替换安装来源。
+    const sourceField = /^(?:[-*]\s*)*\[?(?:source|repository|github)(?: repository)?\s*[:*\]]/i.test(line);
+    if (!explicitRepo && (!sourceRepo || sourceField)) {
+      const match = line.match(/https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/i);
+      if (match && (sourceField || match[1].toLowerCase() !== AGENTUSE_REPO)) {
         sourceRepo = `https://github.com/${match[1]}`;
+        explicitRepo = sourceField;
       }
     }
 
@@ -145,7 +118,7 @@ function parseMarkdownIntro(markdown: string, filename: string): SkillMarketList
     title,
     description: description || `${title} - AI agent skill available on AgentUse Market.`,
     tags,
-    verified: verified || markdown.includes('✅ Verified'),
+    verified: verified && !pending,
     sourceRepo: sourceRepo || `https://github.com/${AGENTUSE_REPO}`,
     websiteUrl,
     features,
@@ -153,43 +126,65 @@ function parseMarkdownIntro(markdown: string, filename: string): SkillMarketList
   };
 }
 
-const LISTINGS_CACHE_KEY = 'codepapr.skillmarket.listings';
+const LISTINGS_CACHE_KEY = 'codepapr.skillmarket.listings.v2';
+interface Catalog {
+  listings: SkillMarketListing[];
+  unavailable: number;
+}
+let inFlight: Promise<Catalog> | undefined;
 
-export async function fetchSkillListings(options?: { forceRefresh?: boolean }): Promise<SkillMarketListing[]> {
-  if (!options?.forceRefresh) {
-    const cached = await cacheGet<SkillMarketListing[]>(LISTINGS_CACHE_KEY);
-    if (cached) return cached;
-  } else {
+function validListing(item: SkillMarketListing): boolean {
+  return !!item && typeof item.id === 'string' && isSkillPathSegment(item.id) &&
+    item.name === item.id && typeof item.title === 'string' && typeof item.description === 'string' &&
+    typeof item.verified === 'boolean' && typeof item.isPlugin === 'boolean' &&
+    Array.isArray(item.tags) && item.tags.every(tag => typeof tag === 'string') &&
+    Array.isArray(item.features) && item.features.every(feature => typeof feature === 'string') &&
+    typeof item.sourceRepo === 'string' && /^https:\/\/github\.com\//.test(item.sourceRepo) &&
+    typeof item.websiteUrl === 'string' && (!item.websiteUrl || /^https?:\/\//.test(item.websiteUrl));
+}
+
+export async function fetchSkillListings(options?: {
+  forceRefresh?: boolean;
+  onPartial?: (count: number) => void;
+}): Promise<SkillMarketListing[]> {
+  inFlight ??= loadCatalog(options?.forceRefresh).finally(() => { inFlight = undefined; });
+  const { listings, unavailable } = await inFlight;
+  if (unavailable) options?.onPartial?.(unavailable);
+  return listings;
+}
+
+async function loadCatalog(forceRefresh = false): Promise<Catalog> {
+  if (forceRefresh) {
     await cacheRemove(LISTINGS_CACHE_KEY);
+  } else {
+    const cached = await cacheGet<SkillMarketListing[]>(LISTINGS_CACHE_KEY);
+    if (Array.isArray(cached) && cached.length && cached.every(validListing)) return { listings: cached, unavailable: 0 };
   }
 
   const apiUrl = `https://api.github.com/repos/${AGENTUSE_REPO}/contents/${INTROS_PATH}`;
-  const entries = await fetchJson<GitHubFileEntry[]>(apiUrl);
-  const mdFiles = entries.filter((e) => e.name.endsWith('.md'));
-
+  const entries = await fetchSkillData<GitHubFileEntry[]>(apiUrl, 'json');
+  const files = entries.filter(entry => entry.type === 'file' && /\.md$/i.test(entry.name));
+  const queue = files.values();
   const listings: SkillMarketListing[] = [];
-  const fetchPromises = mdFiles.map(async (entry) => {
-    try {
-      if (!entry.download_url) return;
-      const content = await fetchText(entry.download_url);
-      const listing = parseMarkdownIntro(content, entry.name);
-      if (listing) {
+  let failure: unknown;
+  const worker = async () => {
+    for (const entry of queue) {
+      try {
+        if (!entry.download_url || !isSkillPathSegment(entry.name)) throw new Error(entry.name);
+        const content = await fetchSkillData<string>(entry.download_url, 'text');
+        const listing = parseMarkdownIntro(content, entry.name);
+        if (!listing || !validListing(listing)) throw new Error(entry.name);
         listings.push(listing);
+      } catch (error) {
+        failure ??= error;
       }
-    } catch {
-      // skip failed fetches
     }
-  });
-
-  await Promise.all(fetchPromises);
-
-  const sorted = listings.sort((a, b) => {
-    if (a.verified !== b.verified) return a.verified ? -1 : 1;
-    return a.title.localeCompare(b.title);
-  });
-
-  await cacheSet(LISTINGS_CACHE_KEY, sorted, 5 * 60 * 1000);
-  return sorted;
+  };
+  await Promise.all(Array.from({ length: Math.min(files.length, LISTING_CONCURRENCY) }, worker));
+  if (!listings.length && failure) throw failure;
+  listings.sort((a, b) => Number(b.verified) - Number(a.verified) || a.title.localeCompare(b.title));
+  if (listings.length && !failure) await cacheSet(LISTINGS_CACHE_KEY, listings, 5 * 60 * 1000);
+  return { listings, unavailable: files.length - listings.length };
 }
 
 export function listSkillTags(listings: SkillMarketListing[]): string[] {
@@ -215,12 +210,13 @@ export function searchSkills(
   const q = query.toLowerCase().trim();
   const tagNeedle = tag?.trim().toLowerCase() ?? '';
   return listings.filter((item) => {
-    if (tagNeedle && !item.tags.some((t) => t.toLowerCase() === tagNeedle)) {
+    if (tagNeedle && !item.tags.some((t) => t.trim().toLowerCase() === tagNeedle)) {
       return false;
     }
     if (!q) return true;
     return (
       item.title.toLowerCase().includes(q) ||
+      item.name.toLowerCase().includes(q) ||
       item.description.toLowerCase().includes(q) ||
       item.tags.some((t) => t.toLowerCase().includes(q))
     );

@@ -35,7 +35,7 @@ export { ToolRegistry, FilteringToolRegistry } from './tool/ToolRegistry';
 export type { ToolHandler } from './tool/ToolRegistry';
 export { EditHistory } from './tool/editHistory';
 export type { EditRecord, RevertAction } from './tool/editHistory';
-export { applySearchReplaceDiff, applySearchReplacePatch, locateSearchOccurrences, SearchReplaceDiffError } from './tool/searchReplaceDiff';
+export { applySearchReplaceDiff, applySearchReplacePatch, locateSearchOccurrences, summarizeSearchOccurrences, SearchReplaceDiffError } from './tool/searchReplaceDiff';
 export type { SearchOccurrenceLocation } from './tool/searchReplaceDiff';
 export {
   truncateToolOutput,
@@ -78,7 +78,8 @@ export type {
   ApplySearchReplaceDiffResult,
   ApplySearchReplacePatchPlan,
 } from './tool/searchReplaceDiff';
-export { buildWorkspaceProjectGraph, enrichProjectGraphEdges, extractStructuralSymbols, stripGraphNoise } from './tool/projectGraph';
+export { maskGraphNonCode } from './tool/workspace/graph/codeMask';
+export { buildWorkspaceProjectGraph, enrichProjectGraphEdges, extractStructuralSymbols, projectGraphToolResult, stripGraphNoise } from './tool/projectGraph';
 export type {
   BuildWorkspaceProjectGraphParams,
   ProjectGraphEdge,
@@ -115,6 +116,7 @@ export type {
   WorkspaceHostReadTextFileOptions,
   WorkspaceHostReadTextFileResult,
   WorkspaceHostRunCommandOptions,
+  WorkspaceBatchWrite,
   WorkspaceHostWriteTextFileOptions,
   WorkspaceHostWriteTextFileResult,
   WorkspaceLanguageServiceHost,
@@ -191,6 +193,7 @@ export type {
   SemanticDiffResult,
   GeneratedTest,
   TestGenerationResult,
+  TestGenerationOptions,
   ExtractMethodPlan,
   MoveSymbolEdits,
   InlineVariablePlan,
@@ -307,6 +310,7 @@ export type {
   InRoundFold,
 } from './agent/compactionEngine';
 export { createHeadlessCompaction } from './agent/headlessCompaction';
+export { prepareCompactionSource, renderCompactionBody } from './agent/compactionBudget';
 export type { HeadlessCompactionParams } from './agent/headlessCompaction';
 export {
   TODO_TOOL_NAME,

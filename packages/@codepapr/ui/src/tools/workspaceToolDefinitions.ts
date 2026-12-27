@@ -514,13 +514,13 @@ name: 'web_download_file',
   {
     name: 'browser_close_preview',
     description:
-      '关闭当前应用内预览页。默认会一并停止它绑定的后台进程；如果 stopLinkedProcess=false，则只关闭预览不停止服务。',
+      '关闭当前工作区的应用内预览页。默认同时停止预览绑定的普通后台进程。应用后端需用 app_stop 停止。',
     parameters: {
       type: 'object',
       properties: {
         stopLinkedProcess: {
           type: 'boolean',
-          description: '是否同时停止已绑定的后台进程，默认 true。',
+          description: '是否同时停止预览绑定的普通后台进程，默认 true。',
         },
       },
     },
@@ -791,13 +791,13 @@ name: 'web_download_file',
   {
     name: 'browser_close_page',
     description:
-      '关闭当前可交互浏览页会话，并关闭应用内预览。若 stopLinkedProcess=true，则会一并停止当前预览绑定的后台进程。',
+      '关闭当前工作区的可交互浏览页和应用内预览。应用后端需用 app_stop 停止。',
     parameters: {
       type: 'object',
       properties: {
         stopLinkedProcess: {
           type: 'boolean',
-          description: '是否同时停止当前预览绑定的后台进程，默认 false。',
+          description: '是否同时停止预览绑定的普通后台进程，默认 false。',
         },
       },
     },

@@ -30,6 +30,19 @@ describe('fileTree', () => {
     expect(collectAncestorDirectories('README.md')).toEqual([]);
   });
 
+  it('orders numbers naturally and coalesces overlapping child listings regardless of input order', () => {
+    const tree = buildFileTree([
+      { path: 'file2', name: 'file2', isDir: false, bytes: 10 },
+      { path: '目录/a22', name: 'a22', isDir: false, bytes: 2 },
+      { path: 'file10', name: 'file10', isDir: false, bytes: 1 },
+      { path: '目录/A3', name: 'A3', isDir: false, bytes: 3 },
+      { path: '目录', name: '目录', isDir: true, bytes: 0 },
+      { path: '目录/A3', name: 'A3', isDir: false, bytes: 9 },
+    ]);
+    expect(tree.map(node => node.name)).toEqual(['目录', 'file2', 'file10']);
+    expect(tree[0].children.map(node => [node.name, node.bytes])).toEqual([['A3', 9], ['a22', 2]]);
+  });
+
   it('collects sorted directory paths and compares path sets', () => {
     const directories = collectDirectoryPaths([
       { path: 'src/components', name: 'components', isDir: true, bytes: 0 },

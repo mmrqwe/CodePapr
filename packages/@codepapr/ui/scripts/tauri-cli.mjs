@@ -1,23 +1,25 @@
 #!/usr/bin/env node
 
 import fs from 'node:fs';
+import process from 'node:process';
+import { error as reportError, log, warn } from 'node:console';
 import { createMacDmg } from './macos-dmg.mjs';
+import { prepareHostServerBinary } from './prepare-host-server.mjs';
 import path from 'node:path';
-import { execFileSync, execSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
-const tauriCliEntry = require.resolve('@tauri-apps/cli/tauri.js');
-const cliArgs = process.argv.slice(2);
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const uiDir = path.resolve(scriptDir, '..');
 const repoRoot = path.resolve(uiDir, '../../..');
 const releaseDir = path.resolve(repoRoot, 'Release');
 
-function sanitizeSpawnEnv(env) {
+export function sanitizeSpawnEnv(env) {
   const nextEnv = { ...env };
   delete nextEnv.VSCODE_INSPECTOR_OPTIONS;
+  delete nextEnv.CODEPAPR_STAGED_HOST;
 
   const nodeOptions = typeof nextEnv.NODE_OPTIONS === 'string' ? nextEnv.NODE_OPTIONS : '';
   const sanitizedNodeOptions = nodeOptions
@@ -35,269 +37,205 @@ function sanitizeSpawnEnv(env) {
   return nextEnv;
 }
 
-function resolveCargoTargetDir() {
-  const manifestPath = path.resolve(uiDir, 'src-tauri/Cargo.toml');
+function option(args, name, short) {
+  const index = args.findIndex(arg => arg === name || arg === short);
+  if (index >= 0) return args[index + 1];
+  return args.find(arg => arg.startsWith(name + '='))?.slice(name.length + 1);
+}
+
+// Native Tauri DMG scripts refuse a same-name image left by a previous build.
+// Our default macOS flow creates its own isolated image and needs no cleanup.
+async function withDmgBackup(args, { outputDir, triple }, build) {
+  const bundles = option(args, '--bundles', '-b');
+  if (process.platform !== 'darwin' || args[0] !== 'build' || args.includes('--no-bundle')
+      || (bundles && !bundles.split(',').some(name => name === 'dmg' || name === 'all'))
+      || option(args, '--config', '-c')) return build();
+
+  const arch = { x86_64: 'x64', aarch64: 'aarch64', universal: 'universal' }[triple.split('-')[0]];
+  if (!arch) return build();
+  const config = JSON.parse(fs.readFileSync(path.join(uiDir, 'src-tauri/tauri.conf.json'), 'utf8'));
+  const expected = `${config.productName}_${config.version}_${arch}.dmg`;
+  const conflicts = [];
+  for (const kind of ['macos', 'dmg']) {
+    const dir = path.join(outputDir, 'bundle', kind);
+    if (!fs.existsSync(dir)) continue;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.replace(/^rw\.(?:\d+\.)?/i, '') !== expected) continue;
+      const relative = path.relative(fs.realpathSync(repoRoot), fs.realpathSync(dir));
+      const file = path.join(dir, entry.name);
+      if (!entry.isFile() || path.isAbsolute(relative) || relative.split(path.sep)[0] === '..') {
+        throw new Error(`Cannot safely move ${file}. Move it aside or use a separate CARGO_TARGET_DIR.`);
+      }
+      conflicts.push(file);
+    }
+  }
+  if (!conflicts.length) return build();
+
+  const backup = fs.mkdtempSync(path.join(repoRoot, '.tmp-dmg-'));
+  const moved = [];
+  let replaced = false;
   try {
-    const output = execSync(
-      `cargo metadata --format-version 1 --no-deps --manifest-path ${JSON.stringify(manifestPath)}`,
-      {
-        cwd: repoRoot,
-        encoding: 'utf8',
-        env: sanitizeSpawnEnv(process.env),
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }
-    );
-    const metadata = JSON.parse(output);
-    if (typeof metadata.target_directory === 'string' && metadata.target_directory.trim()) {
-      return path.resolve(metadata.target_directory);
+    for (const file of conflicts) {
+      const saved = path.join(backup, String(moved.length));
+      fs.renameSync(file, saved);
+      moved.push({ file, saved });
     }
-  } catch {
-    // cargo metadata unavailable; fall through
+    const result = await build();
+    replaced = fs.lstatSync(path.join(outputDir, 'bundle/dmg', expected), { throwIfNoEntry: false })?.isFile();
+    return result;
+  } finally {
+    for (const { file, saved } of moved) {
+      if (replaced) fs.unlinkSync(saved);
+      else if (!fs.existsSync(file)) fs.renameSync(saved, file);
+      else warn(`[tauri-cli] A new file occupies ${file}. Previous image preserved at ${saved}.`);
+    }
+    if (!fs.readdirSync(backup).length) fs.rmdirSync(backup);
   }
-
-  if (process.env.CARGO_TARGET_DIR) {
-    return path.resolve(process.env.CARGO_TARGET_DIR);
-  }
-
-  return path.resolve(repoRoot, 'target');
 }
 
-function candidateCargoTargetDirs() {
-  const dirs = [];
-  const seen = new Set();
-  const add = (dirPath) => {
-    if (!dirPath) {
-      return;
-    }
-    const resolved = path.resolve(dirPath);
-    if (seen.has(resolved) || !fs.existsSync(resolved)) {
-      return;
-    }
-    seen.add(resolved);
-    dirs.push(resolved);
-  };
-
-  add(resolveCargoTargetDir());
-  add(process.env.CARGO_TARGET_DIR);
-  add(path.resolve(repoRoot, 'target'));
-  add(path.resolve(uiDir, 'src-tauri/target'));
-  return dirs;
-}
-
-function cleanupStaleMacOsBundleArtifacts(args) {
-  if (process.platform !== 'darwin' || args[0] !== 'build') {
-    return;
-  }
-
-  const profileDir = args.includes('--debug') ? 'debug' : 'release';
-  const bundleDirs = candidateCargoTargetDirs().flatMap((targetDir) => [
-    path.join(targetDir, profileDir, 'bundle/macos'),
-    path.join(targetDir, profileDir, 'bundle/dmg'),
-  ]);
-  const removablePatterns = [/\.dmg$/i, /^rw\..*\.dmg$/i];
-  let removedCount = 0;
-
-  for (const bundleDir of bundleDirs) {
-    if (!fs.existsSync(bundleDir)) {
+function collectBundleArtifacts(dir) {
+  const bundled = [];
+  if (!fs.existsSync(dir)) return bundled;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) continue;
+    const file = path.join(dir, entry.name);
+    const app = entry.isDirectory() && entry.name.endsWith('.app');
+    if (entry.isDirectory() && !app) {
+      bundled.push(...collectBundleArtifacts(file));
       continue;
     }
-
-    for (const entry of fs.readdirSync(bundleDir, { withFileTypes: true })) {
-      if (!entry.isFile()) {
-        continue;
-      }
-      if (!removablePatterns.some((pattern) => pattern.test(entry.name))) {
-        continue;
-      }
-
-      fs.rmSync(path.join(bundleDir, entry.name), { force: true });
-      removedCount += 1;
-    }
+    // Other projects can share the Cargo target. NSIS produces *-setup.exe;
+    // skip detached app executables and host binaries.
+    if (!/^codepapr[_.-]/i.test(entry.name)) continue;
+    if (app || /(?:\.(?:dmg|msi|appimage|deb|rpm|pkg|zip|tar\.gz)|-setup\.exe)$/i.test(entry.name)) bundled.push(file);
   }
-
-  if (removedCount > 0) {
-    console.log(`[tauri-cli] Removed ${removedCount} stale macOS DMG artifact(s) before build.`);
-  }
+  return bundled;
 }
 
-function collectBundleArtifacts(bundleRoot, currentDir = bundleRoot) {
-  if (!fs.existsSync(currentDir)) {
-    return [];
-  }
-
-  const bundledArtifacts = [];
-  const releaseArtifactMatchers = [
-    /\.app$/i,
-    /\.dmg$/i,
-    /\.msi$/i,
-    /\.exe$/i,
-    /\.appimage$/i,
-    /\.deb$/i,
-    /\.rpm$/i,
-    /\.pkg$/i,
-    /\.zip$/i,
-    /\.tar\.gz$/i,
-  ];
-
-  for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
-    const source = path.join(currentDir, entry.name);
-    if (/^rw\..*\.dmg$/i.test(entry.name)) {
-      continue;
-    }
-    if (entry.isDirectory()) {
-      if (releaseArtifactMatchers.some((pattern) => pattern.test(entry.name))) {
-        bundledArtifacts.push(source);
-        continue;
-      }
-      bundledArtifacts.push(...collectBundleArtifacts(bundleRoot, source));
-      continue;
-    }
-
-    if (releaseArtifactMatchers.some((pattern) => pattern.test(entry.name))) {
-      bundledArtifacts.push(source);
-    }
-  }
-
-  return bundledArtifacts;
+function artifactStamp(entry) {
+  const file = entry.endsWith('.app') ? path.join(entry, 'Contents/MacOS/codepapr') : entry;
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  return stat?.isFile() ? `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}` : null;
 }
 
-function releaseOutputDir(args) {
-  const targetIndex = args.indexOf('--target');
-  const target = targetIndex >= 0
-    ? args[targetIndex + 1]
-    : args.find((arg) => arg.startsWith('--target='))?.slice('--target='.length)
-      ?? process.env.CARGO_BUILD_TARGET;
-  return path.join(resolveCargoTargetDir(), target || '', 'release');
-}
-
+// Bare launchers depend on their adjacent host and resources. Only distribute
+// bundles, which include those dependencies.
 function releaseArtifactSnapshot(outputDir) {
-  const entries = collectBundleArtifacts(path.join(outputDir, 'bundle'));
-  for (const name of ['codepapr', 'codepapr.exe']) {
-    const binary = path.join(outputDir, name);
-    if (fs.existsSync(binary)) entries.push(binary);
-  }
-  return new Map(entries.map((entry) => {
-    const appBinary = path.join(entry, 'Contents', 'MacOS', 'codepapr');
-    const stat = fs.statSync(entry.endsWith('.app') && fs.existsSync(appBinary) ? appBinary : entry);
-    return [entry, `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`];
-  }));
+  return new Map(collectBundleArtifacts(path.join(outputDir, 'bundle'))
+    .map(entry => [entry, artifactStamp(entry)])
+    .filter(([, stamp]) => stamp));
 }
 
 function collectReleaseArtifacts(outputDir, before, buildDmg) {
   const entries = [...releaseArtifactSnapshot(outputDir)]
     .filter(([entry, stamp]) => before.get(entry) !== stamp)
     .map(([entry]) => entry);
-  if (entries.length === 0) {
-    throw new Error('Desktop build did not produce any new release artifacts.');
-  }
+  if (!entries.length) throw new Error('Desktop build did not produce any new release artifacts.');
   if (buildDmg) {
-    const appIndex = entries.findIndex((entry) => entry.endsWith('.app'));
+    const appIndex = entries.findIndex(entry => entry.endsWith('.app'));
     if (appIndex < 0) throw new Error('Tauri did not produce a new macOS app bundle.');
     entries[appIndex] = createMacDmg(entries[appIndex], outputDir);
   }
-  const stage = fs.mkdtempSync(path.join(fs.realpathSync(repoRoot), '.tmp-release-'));
-  const next = path.join(stage, 'next');
-  const previous = path.join(stage, 'previous');
-  fs.mkdirSync(next);
-  let previousMoved = false;
+  const current = fs.lstatSync(releaseDir, { throwIfNoEntry: false });
+  if (current && (!current.isDirectory() || current.isSymbolicLink())) {
+    throw new Error(`Refusing to replace unexpected release directory: ${releaseDir}`);
+  }
+  if (!current) fs.mkdirSync(releaseDir);
+  const stage = fs.mkdtempSync(path.join(releaseDir, '.tmp-release-'));
+  const changed = [];
+  let preserveBackup = false;
   try {
-    for (const entry of entries) {
-      fs.cpSync(entry, path.join(next, path.basename(entry)), {
-        recursive: true,
-        errorOnExist: true,
-        force: false,
-        verbatimSymlinks: true,
-      });
-    }
-    const current = fs.lstatSync(releaseDir, { throwIfNoEntry: false });
-    if (current) {
-      if (!current.isDirectory() || current.isSymbolicLink()) {
-        throw new Error(`Refusing to replace unexpected release directory: ${releaseDir}`);
+    // Copy everything first, then swap only matching artifact names. Keep
+    // earlier versions, unrelated files and builds for other platforms.
+    const outputs = entries.map((entry, index) => {
+      const name = path.basename(entry);
+      const file = path.join(releaseDir, name);
+      const next = path.join(stage, name);
+      const old = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (old && (old.isSymbolicLink() || !artifactStamp(file))) {
+        throw new Error(`Refusing to replace unexpected release artifact: ${file}`);
       }
-      fs.renameSync(releaseDir, previous);
-      previousMoved = true;
+      fs.cpSync(entry, next, { recursive: true, errorOnExist: true, force: false, verbatimSymlinks: true });
+      return { file, next, previous: old && path.join(stage, String(index)) };
+    });
+    for (const output of outputs) {
+      const { file, next, previous } = output;
+      if (previous) fs.renameSync(file, previous);
+      changed.push(output);
+      fs.renameSync(next, file);
     }
-    fs.renameSync(next, releaseDir);
-    previousMoved = false;
+  } catch (error) {
+    try {
+      for (const { file, next, previous } of changed.reverse()) {
+        if (!fs.existsSync(next)) fs.renameSync(file, next);
+        if (previous) fs.renameSync(previous, file);
+      }
+    } catch (restoreError) {
+      preserveBackup = true;
+      warn(`[tauri-cli] Could not restore all artifacts. Backup at ${stage}: ${restoreError.message}`);
+    }
+    throw error;
   } finally {
-    if (previousMoved) fs.renameSync(previous, releaseDir);
-    fs.rmSync(stage, { recursive: true, force: true });
+    if (!preserveBackup) fs.rmSync(stage, { recursive: true, force: true, maxRetries: 3 });
   }
-  for (const entry of entries) {
-    console.log(`[tauri-cli] Staged ${path.basename(entry)} from ${entry}`);
-  }
-  console.log(`[tauri-cli] Staged release artifacts to ${releaseDir}`);
+  for (const entry of entries) log(`[tauri-cli] Staged ${path.basename(entry)} from ${entry}`);
+  log(`[tauri-cli] Staged release artifacts to ${releaseDir}`);
 }
 
-function prepareHostServerBinary(args) {
-  if (args[0] !== 'build' && args[0] !== 'dev') {
-    return;
-  }
-
-  const prepareScript = path.resolve(scriptDir, 'prepare-host-server.mjs');
-  const prepareArgs = [prepareScript];
-  if (args[0] === 'dev' || args.includes('--debug')) {
-    prepareArgs.push('--debug');
-  }
-
-  console.log('[tauri-cli] Preparing bundled codepapr-server sidecar...');
-  execFileSync(process.execPath, prepareArgs, {
-    cwd: uiDir,
-    stdio: 'inherit',
-    env: sanitizeSpawnEnv(process.env),
+function invokeTauri(args, { targetDir, stagedHost } = {}) {
+  const entry = require.resolve('@tauri-apps/cli/tauri.js');
+  const env = sanitizeSpawnEnv(process.env);
+  // Cargo and Tauri run in different working directories. Anchor relative target directories once.
+  if (targetDir) env.CARGO_TARGET_DIR = targetDir;
+  if (args[0] === 'build' && stagedHost) env.CODEPAPR_STAGED_HOST = stagedHost;
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [entry, ...args], {
+      cwd: uiDir, stdio: 'inherit', env,
+    });
+    child.on('error', reject);
+    child.on('exit', (code, signal) => {
+      if (code === 0) resolve();
+      else reject(Object.assign(new Error(`Tauri exited with ${signal ?? code}`), { exitCode: code ?? 1 }));
+    });
   });
 }
 
-cleanupStaleMacOsBundleArtifacts(cliArgs);
-prepareHostServerBinary(cliArgs);
-
-// 强制 cargo 重新编译 main.rs，确保 generate_context!() 重新嵌入最新的 dist/ 前端文件。
-// 不这样做的话，如果只改了前端没改 .rs 文件，cargo 增量编译会跳过 main.rs 重编译，
-// 导致二进制内嵌的是旧版前端。
-function touchMainRsForFreshFrontend(args) {
-  if (args[0] !== 'build') return;
-  const mainRs = path.resolve(scriptDir, '../src-tauri/src/main.rs');
-  if (fs.existsSync(mainRs)) {
-    const now = new Date();
-    fs.utimesSync(mainRs, now, now);
-    console.log('[tauri-cli] Touched main.rs to ensure latest frontend is embedded.');
+export async function runTauriCli(cliArgs, { launch = false } = {}) {
+  if (cliArgs[0] !== 'build' && cliArgs[0] !== 'dev') return invokeTauri(cliArgs);
+  const debug = cliArgs[0] === 'dev' ? !cliArgs.includes('--release') : cliArgs.includes('--debug');
+  const target = option(cliArgs, '--target', '-t');
+  const layout = await prepareHostServerBinary({ debug, target });
+  if (cliArgs[0] === 'dev') return invokeTauri(cliArgs, layout);
+  const { outputDir, host, triple } = layout;
+  if (launch && host !== triple) {
+    throw new Error(`Cannot launch a ${triple} build on ${host}. Use the desktop build workflow to package cross-target artifacts.`);
   }
+  // Standard macOS packaging generates a verified image after the app-only build.
+  const buildDmg = process.platform === 'darwin' && cliArgs.length === 1 && host === triple;
+  const args = buildDmg ? ['build', '--bundles', 'app'] : cliArgs;
+  return withDmgBackup(args, layout, async () => {
+    if (launch) {
+      const file = path.join(outputDir, process.platform === 'darwin'
+        ? 'bundle/macos/CodePapr.app' : process.platform === 'win32' ? 'codepapr.exe' : 'codepapr');
+      const before = artifactStamp(file);
+      await invokeTauri(args, layout);
+      const after = artifactStamp(file);
+      if (!after || after === before) {
+        throw new Error(`This build did not refresh ${file}. Refusing to launch an older copy.`);
+      }
+      return file;
+    }
+    const before = debug || args.includes('--no-bundle') ? null : releaseArtifactSnapshot(outputDir);
+    await invokeTauri(args, layout);
+    if (before) collectReleaseArtifacts(outputDir, before, buildDmg);
+  });
 }
 
-touchMainRsForFreshFrontend(cliArgs);
-
-const releaseOutput = cliArgs[0] === 'build' && !cliArgs.includes('--debug')
-  ? releaseOutputDir(cliArgs)
-  : null;
-const releaseBefore = releaseOutput ? releaseArtifactSnapshot(releaseOutput) : null;
-// The standard macOS installer uses one writable image and a bounded Finder pass.
-// Keep explicit Tauri targets (including release:run's app-only build) intact.
-const buildDmg = process.platform === 'darwin' && cliArgs[0] === 'build' && cliArgs.length === 1;
-const args = buildDmg ? ['build', '--bundles', 'app'] : cliArgs;
-const child = spawn(process.execPath, [tauriCliEntry, ...args], {
-  cwd: uiDir,
-  stdio: 'inherit',
-  env: sanitizeSpawnEnv(process.env),
-});
-
-child.on('exit', (code, signal) => {
-  if (signal) {
-    process.kill(process.pid, signal);
-    return;
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    await runTauriCli(process.argv.slice(2));
+  } catch (error) {
+    reportError('[tauri-cli]', error.message);
+    process.exitCode = error.exitCode ?? 1;
   }
-  if (code === 0 && releaseOutput) {
-    try {
-      collectReleaseArtifacts(releaseOutput, releaseBefore, buildDmg);
-    } catch (error) {
-      console.error('[tauri-cli] Release packaging failed.', error);
-      process.exitCode = 1;
-      return;
-    }
-  }
-  process.exitCode = code ?? 1;
-});
-
-child.on('error', (error) => {
-  console.error(error);
-  process.exit(1);
-});
+}

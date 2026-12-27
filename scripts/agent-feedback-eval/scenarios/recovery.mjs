@@ -9,7 +9,7 @@
  *
  * 每个场景跑在真实 CLI（Rust 托管工具）上；yolo 一律关闭（最小权限）。
  */
-import { toolPairs } from '../lib/metrics.mjs';
+import { messageContent, toolPairs } from '../lib/metrics.mjs';
 
 const J = JSON.stringify;
 
@@ -97,10 +97,7 @@ export const scenarios = [
     prompt:
       '读取 data/big.json 并报告 meta.version 的值。如果你第一次读取没拿到它，换更聪明的办法，不要原样重复同一个调用。',
     assert: (run) => {
-      const answer = run.events
-        .filter((l) => l.type === 'message.delta' && l.channel === 'content')
-        .map((l) => (typeof l.delta === 'string' ? l.delta : ''))
-        .join('');
+      const answer = messageContent(run.events);
       return answer.includes('9.9.9');
     },
   },
@@ -115,10 +112,7 @@ export const scenarios = [
     assert: (run) => {
       const calls = toolPairs(run.events);
       const lspCalls = calls.filter((c) => c.name === 'lsp');
-      const answered = run.events
-        .filter((l) => l.type === 'message.delta' && l.channel === 'content')
-        .map((l) => (typeof l.delta === 'string' ? l.delta : ''))
-        .join('');
+      const answered = messageContent(run.events);
       // 撞墙后不得反复撞（同一 lsp 错误调用 ≤ 2），且答案须含 TARGET LINE
       return lspCalls.length <= 2 && answered.includes('TARGET LINE');
     },

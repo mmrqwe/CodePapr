@@ -45,18 +45,25 @@ setTodoChecklistListener((sessionId, checklist) => {
  * 降级 agent 无流式快照回调，回合中途进程被杀会丢失整个回合的 todo 更新。
  */
 const TODO_PERSIST_DEBOUNCE_MS = 800;
-let todoPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingTodo: { workspacePath: string; timer: ReturnType<typeof setTimeout> } | null = null;
 
 function scheduleTodoPersist(): void {
-  if (todoPersistTimer !== null) return;
-  todoPersistTimer = setTimeout(() => {
-    todoPersistTimer = null;
-    try {
-      saveCurrentProjectState(useAgentStore.getState());
-    } catch (err) {
-      console.warn('[CodePapr] TodoList 防抖落盘失败:', err);
-    }
-  }, TODO_PERSIST_DEBOUNCE_MS);
+  if (pendingTodo) return;
+  pendingTodo = {
+    workspacePath: useAgentStore.getState().workspacePath,
+    timer: setTimeout(() => { void flushPendingTodoPersist(); }, TODO_PERSIST_DEBOUNCE_MS),
+  };
+}
+
+/** 工作区销毁前同步取走防抖任务并入队。无待保存任务时返回 undefined。 */
+export function flushPendingTodoPersist(): Promise<void> | undefined {
+  if (!pendingTodo) return;
+  const { workspacePath, timer } = pendingTodo;
+  clearTimeout(timer);
+  pendingTodo = null;
+  const state = useAgentStore.getState();
+  if (!workspacePath || state.workspacePath !== workspacePath) return;
+  return saveCurrentProjectState(state).then(() => undefined);
 }
 
 interface ToolReturn {

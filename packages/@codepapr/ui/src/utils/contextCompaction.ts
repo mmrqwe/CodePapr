@@ -1,10 +1,11 @@
 import type { CompactionTrigger, IImageContent, IMessage } from '@codepapr/types';
-import type { SkeletonEntry } from '@codepapr/core';
+import type { LogWireMeta, SkeletonEntry } from '@codepapr/core';
 import { sortedStringify } from '@codepapr/common';
 import {
   stripInternalFields,
   redactTranscriptOutputString,
   applyHistoryToolSummaries,
+  normalizeToolCallRuns,
   describeLogWireMeta,
   measureLogWireFootprint,
   TOOL_SUMMARY_METADATA_KEY,
@@ -17,6 +18,8 @@ import type { UIToolInvocation } from '../store/internals/types';
 /** 与请求侧 normalizeToolCallRuns / RequestBuilder 共用同一份常量，
  *  保证 live 与 rebuild 生成的占位字节一致。 */
 export { TOOL_RESULT_MISSING_PLACEHOLDER, TOOL_RESULT_MISSING_ERROR };
+/** Legacy snapshots use this marker when a tool was still running at save time. */
+export const UNFINISHED_TOOL_ERROR = '未完成的工具调用';
 
 export interface ContextCheckpointSections {
   userGoal: string[];
@@ -75,6 +78,8 @@ export interface ContextCheckpointPayload {
   summaryBlock?: string;
   /** v4：轮内折叠的活动行文本。 */
   activityText?: string;
+  /** Offset into summary, present only when the user row was folded into this turn. */
+  taskLineStart?: number;
 }
 
 export interface ContextMessageLike {
@@ -210,14 +215,37 @@ export function getLatestCheckpoint(messages: readonly ContextMessageLike[]): Ch
   return null;
 }
 
+/** A pre-surface archive can hold an embedded summary. A worker summary with
+ * an ID and no assigned generation is provisional until a surface selects it. */
+export function legacyContextMessages<T extends Pick<ContextMessageLike, 'id' | 'contextCheckpoint'>>(
+  archive: readonly T[],
+  valid?: (row: T) => boolean,
+): T[] {
+  for (let index = archive.length - 1; index >= 0; index--) {
+    const marker = archive[index];
+    const payload = marker.contextCheckpoint;
+    if (!payload || (payload.compactionId && payload.generation == null) || (valid && !valid(marker))) continue;
+    const anchor = payload.retainedTailStartMessageId;
+    const start = anchor ? archive.findIndex((row, i) => i > index && row.id === anchor) : -1;
+    const tail = archive.slice(start >= 0 ? start : index + 1);
+    return [marker, ...tail.filter((row) => !row.contextCheckpoint)];
+  }
+  return archive.filter((row) => !row.contextCheckpoint);
+}
+
+/** Shared by the wire compiler and the persisted model view. Bootstrap text is
+ * counted on the wire but excluded separately from persisted history. */
+export function isConversationMessage(message: ContextMessageLike): boolean {
+  if (message.contextCheckpoint || message.metadata?.contextCheckpoint === true) return false;
+  if (message.synthetic) return message.role === 'assistant' && message.carryForwardInContext === true;
+  if (message.hidden) return false;
+  return message.role === 'user' || message.role === 'assistant'
+    || (message.role === 'tool' && !!message.toolResult);
+}
+
 export function toCoreTailMessages(messages: readonly ContextMessageLike[]): IMessage[] {
   return messages
-    .filter(
-      (message) =>
-        (message.role === 'user' || message.role === 'assistant'
-          || (message.role === 'tool' && !!message.toolResult && !message.hidden)) &&
-        (!message.synthetic || (message.role === 'assistant' && message.carryForwardInContext === true))
-    )
+    .filter(isConversationMessage)
     .flatMap((message): IMessage[] => {
       if (message.role === 'tool') {
         // Named CLI sessions persist model-native tool results as separate rows.
@@ -239,12 +267,18 @@ export function toCoreTailMessages(messages: readonly ContextMessageLike[]): IMe
           ...(typeof message.durationMs === 'number' ? { durationMs: message.durationMs } : {}),
         };
         const toolMsgs: IMessage[] = message.toolInvocations.map((ti) => {
+          // Progress is display-only. A stopped call may have an empty string
+          // after persistence or a partial output, neither is its final result.
+          const contextContent = ti.contextContent;
+          const interrupted = contextContent == null && (ti.status === 'running' || ti.status === 'cancelled' ||
+            (ti.status === 'error' && ti.error === UNFINISHED_TOOL_ERROR));
           // 存量转录可能嵌着修复前的 __images base64：重建进模型前 redact
           // 成路径引用，避免每回合把几 MB 的乱码文本当工具结果重发。
-          const cleanedOutput =
+          const cleanedOutput = interrupted ? TOOL_RESULT_MISSING_PLACEHOLDER : contextContent ?? (
             typeof ti.output === 'string'
               ? redactTranscriptOutputString(ti.output)
-              : stripInternalFields(ti.output);
+              : stripInternalFields(ti.output)
+          );
           // Prefer contextContent: the byte-exact content appended to the live
           // log (already truncated + sortedStringify'd). Falling back to
           // sortedStringify(cleanedOutput) only matches the live path for
@@ -257,9 +291,7 @@ export function toCoreTailMessages(messages: readonly ContextMessageLike[]): IMe
           // a non-string content would fail AppendOnlyLog.loadFromSnapshot
           // validation on restore. Fall back to the same placeholder
           // repairOrphanedToolCalls inserts so rebuilt history stays valid.
-          const content =
-            ti.contextContent ??
-            (typeof fallbackContent === 'string' ? fallbackContent : TOOL_RESULT_MISSING_PLACEHOLDER);
+          const content = typeof fallbackContent === 'string' ? fallbackContent : TOOL_RESULT_MISSING_PLACEHOLDER;
           return {
             id: `${message.id}-tool-${ti.id}`,
             role: 'tool' as const,
@@ -273,7 +305,7 @@ export function toCoreTailMessages(messages: readonly ContextMessageLike[]): IMe
             },
             // Carry the frozen history summary so applyHistoryToolSummaries
             // rewrites rebuilt requests byte-identically to the live path.
-            ...(ti.contextSummary
+            ...(!interrupted && ti.contextSummary
               ? { metadata: { [TOOL_SUMMARY_METADATA_KEY]: ti.contextSummary } }
               : {}),
             ...(typeof ti.durationMs === 'number' ? { durationMs: ti.durationMs } : {}),
@@ -323,9 +355,11 @@ export function toCoreTailMessages(messages: readonly ContextMessageLike[]): IMe
 export function measureWireTokens(
   messages: readonly (IMessage | ContextMessageLike)[]
 ): number {
-  const footprint = measureLogWireFootprint(
-    messages.map((m) => describeLogWireMeta(m as IMessage))
-  );
+  return measureWireMetaTokens(messages.map((m) => describeLogWireMeta(m as IMessage)));
+}
+
+export function measureWireMetaTokens(metadata: readonly LogWireMeta[]): number {
+  const footprint = measureLogWireFootprint(metadata);
   return Math.ceil(footprint.wireBytes / 4) + footprint.imageTokens;
 }
 
@@ -467,6 +501,40 @@ export function renderContextCheckpointContent(
   return digest ? `${body}\n\n${copy.todoDigestHeading}：\n${digest}` : body;
 }
 
+/** A live log contains only the rendered checkpoint. Recognize our own wrappers
+ * across language changes and keep unknown/legacy text intact. */
+export function checkpointBodyFromLog(content: string): string {
+  for (const lang of ['zh-CN', 'zh-TW', 'en'] as const) {
+    const plain = renderContextCheckpointContent('', lang);
+    if (content.startsWith(plain)) return content.slice(plain.length);
+    const copy = getContextCopy(lang);
+    const active = `${copy.checkpointPreambleWithTodos}\n\n${copy.summaryHeading}：\n`;
+    if (content.startsWith(active)) {
+      const end = content.lastIndexOf(`\n\n${copy.todoDigestHeading}：\n`);
+      if (end >= active.length) return content.slice(active.length, end);
+    }
+  }
+  return content;
+}
+
+/** Checkpoints use the user role so that provider requests never start with
+ * an assistant message. Both sizing and replay use this same message shape. */
+export function toCoreCheckpointMessage(
+  id: string,
+  timestamp: number,
+  payload: Pick<ContextCheckpointPayload, 'renderedContent' | 'generatedAt' | 'modelName' | 'taskLineStart'>,
+): IMessage {
+  return {
+    id, timestamp, role: 'user', content: payload.renderedContent,
+    metadata: {
+      contextCheckpoint: true,
+      generatedAt: payload.generatedAt,
+      modelName: payload.modelName,
+      ...(payload.taskLineStart !== undefined && { taskLineStart: payload.taskLineStart }),
+    },
+  };
+}
+
 export function buildEffectiveContextMessages(
   messages: readonly ContextMessageLike[]
 ): IMessage[] {
@@ -479,25 +547,9 @@ export function buildEffectiveContextMessages(
     result = tailMessages;
   } else {
     result = [
-      {
-        id: checkpoint.message.id,
-        // Emitted as a user turn (not assistant) so the rebuilt context never
-        // starts with — or stacks consecutive — assistant messages, which some
-        // providers reject. Detection is payload-based (contextCheckpoint), and
-        // the checkpoint is not processed by toCoreTailMessages, so the retained
-        // tail logic is unaffected.
-        role: 'user',
-        content: checkpoint.payload.renderedContent,
-        timestamp: checkpoint.message.timestamp,
-        metadata: {
-          contextCheckpoint: true,
-          generatedAt: checkpoint.payload.generatedAt,
-          modelName: checkpoint.payload.modelName,
-        },
-      },
+      toCoreCheckpointMessage(checkpoint.message.id, checkpoint.message.timestamp, checkpoint.payload),
+      ...tailMessages,
     ];
-
-    result.push(...tailMessages);
   }
 
   // v4：prune 层已删除——工具结果只存在于逐字 tail 内（更早的已被骨架折叠），
@@ -515,39 +567,7 @@ export function buildEffectiveContextMessages(
  * this is a defensive no-op except after an interrupted run.
  */
 export function repairOrphanedToolCalls(messages: IMessage[]): IMessage[] {
-  const resolvedIds = new Set<string>();
-  for (const msg of messages) {
-    if (msg.role === 'tool' && msg.toolResult) {
-      resolvedIds.add(msg.toolResult.toolCallId);
-    }
-  }
-
-  const repaired: IMessage[] = [];
-  for (const msg of messages) {
-    repaired.push(msg);
-    if (msg.role !== 'assistant' || !msg.toolCalls || msg.toolCalls.length === 0) {
-      continue;
-    }
-    for (const call of msg.toolCalls) {
-      if (resolvedIds.has(call.id)) {
-        continue;
-      }
-      repaired.push({
-        id: `${msg.id}-tool-${call.id}-repaired`,
-        role: 'tool',
-        content: TOOL_RESULT_MISSING_PLACEHOLDER,
-        timestamp: msg.timestamp,
-        toolResult: {
-          toolCallId: call.id,
-          success: false,
-          result: TOOL_RESULT_MISSING_PLACEHOLDER,
-          error: TOOL_RESULT_MISSING_ERROR,
-        },
-      });
-    }
-  }
-
-  return repaired;
+  return normalizeToolCallRuns(messages);
 }
 
 /**
@@ -566,20 +586,11 @@ export function insertCheckpointAtRetainedBoundary<T>(
 
 export function buildContextCompactionTranscript(messages: readonly IMessage[]): string {
   const toolCallMap = new Map<string, { name: string; args: string }>();
-  for (const msg of messages) {
-    if (msg.role === 'assistant' && msg.toolCalls) {
-      for (const tc of msg.toolCalls) {
-        toolCallMap.set(tc.id, {
-          name: tc.name,
-          args: JSON.stringify(tc.arguments).slice(0, 200),
-        });
-      }
-    }
-  }
 
   return messages
     .map((message, index) => {
       const prefix = `${index + 1}. ${message.role.toUpperCase()}`;
+      if (message.role === 'assistant') toolCallMap.clear();
 
       if (message.role === 'tool' && message.toolResult) {
         const callInfo = toolCallMap.get(message.toolResult.toolCallId);
@@ -592,7 +603,11 @@ export function buildContextCompactionTranscript(messages: readonly IMessage[]):
 
       if (message.role === 'assistant' && message.toolCalls && message.toolCalls.length > 0) {
         const tools = message.toolCalls
-          .map((tc) => `${tc.name}(${JSON.stringify(tc.arguments).slice(0, 100)})`)
+          .map((tc) => {
+            const args = JSON.stringify(tc.arguments);
+            toolCallMap.set(tc.id, { name: tc.name, args: args.slice(0, 200) });
+            return `${tc.name}(${args.slice(0, 100)})`;
+          })
           .join(', ');
         const content = truncateLine(message.content ?? '', 640);
         return content

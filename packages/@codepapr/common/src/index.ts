@@ -16,8 +16,8 @@ export function errorMessage(err: unknown): string {
 /**
  * SHA256 hash utility
  */
-export function sha256(data: string): string {
-  return bytesToHex(hashSha256(utf8ToBytes(data)));
+export function sha256(data: string | Uint8Array): string {
+  return bytesToHex(hashSha256(typeof data === 'string' ? utf8ToBytes(data) : data));
 }
 
 /**

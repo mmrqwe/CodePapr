@@ -54,6 +54,7 @@ export class GoalConditionParseError extends Error {
 function tokenizeCommand(line: string): { command: string; args: string[] } {
   const tokens: string[] = [];
   let current = '';
+  let started = false;
   let quote: 'single' | 'double' | null = null;
   let i = 0;
 
@@ -92,6 +93,15 @@ function tokenizeCommand(line: string): { command: string; args: string[] } {
     }
 
     // 无引号状态
+    if (/\s/.test(ch)) {
+      if (started) tokens.push(current);
+      current = '';
+      started = false;
+      i++;
+      continue;
+    }
+
+    started = true;
     if (ch === '\\') {
       const next = line[i + 1];
       if (next !== undefined) {
@@ -116,20 +126,11 @@ function tokenizeCommand(line: string): { command: string; args: string[] } {
       continue;
     }
 
-    if (/\s/.test(ch)) {
-      if (current) {
-        tokens.push(current);
-        current = '';
-      }
-      i++;
-      continue;
-    }
-
     current += ch;
     i++;
   }
 
-  if (current) {
+  if (started) {
     tokens.push(current);
   }
 
@@ -171,6 +172,10 @@ function splitTopLevelClauses(text: string): string[] {
       continue;
     }
 
+    if (ch === '\\' && i + 1 < text.length) {
+      current += ch + text[++i];
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       quote = ch;
       current += ch;
@@ -238,6 +243,12 @@ function parseClause(clauseStr: string): GoalConditionClause {
     args,
   };
   if (matchPattern) {
+    // 及时报告错误，避免每轮重新执行永远无法匹配的验证命令。
+    try {
+      new RegExp(matchPattern);
+    } catch {
+      throw new GoalConditionParseError('match 中的正则表达式无效');
+    }
     clause.matchPattern = matchPattern;
   }
   return clause;
@@ -320,10 +331,8 @@ export function parseGoalCondition(input: string): GoalCondition {
   let goalText = '';
   let conditionText = rest;
 
-  // pipeIndex >= 0 覆盖 rest 以 | 开头的边界情况（如 "/goal | exec:npm test"）：
-  // 旧实现用 > 0，index 0 时跳过拆分，前导 | 残留在 conditionText 中，
-  // 报出费解的「条件必须以 exec: 开头」。
-  const pipeIndex = rest.indexOf('|');
+  // 已进入 exec 子句后，| 属于参数或匹配正则，不再是自然语言分隔符。
+  const pipeIndex = rest.startsWith('exec:') ? -1 : rest.indexOf('|');
   if (pipeIndex >= 0) {
     goalText = rest.slice(0, pipeIndex).trim();
     conditionText = rest.slice(pipeIndex + 1).trim();
@@ -345,6 +354,7 @@ export function parseGoalCondition(input: string): GoalCondition {
     return {
       clauses: [],
       rawText,
+      goalText: fullGoalText,
       humanReadable: fullGoalText,
       strictness,
       planFirst,
@@ -361,6 +371,7 @@ export function parseGoalCondition(input: string): GoalCondition {
   return {
     clauses,
     rawText,
+    ...(goalText && { goalText }),
     humanReadable: goalText
       ? `${goalText}（验收: ${humanReadable}）`
       : humanReadable,

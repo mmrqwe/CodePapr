@@ -1,11 +1,12 @@
-import type { IContextSnapshot, IImageContent, ISubagentToolInvocation, QuestionData, RequestBodyOverrides, ThinkingPayload } from '@codepapr/types';
+import type { ProjectSaveBaseline } from './projectSaveBaseline';
+import type { IContextSnapshot, IImageContent, ISubagentToolInvocation, QuestionData, RequestBodyOverrides, ThinkingPayload, TodoListContext } from '@codepapr/types';
 import type { WorkMode } from '../../utils/agentPrompts';
 import type { TaskModelRoute } from '../../utils/modelRouting';
 import type { ContextCheckpointPayload } from '../../utils/contextCompaction';
 import type { ContextCheckpointPayloadV3 } from '../../utils/contextCheckpointState';
 import type { ProjectMemoryScope } from '../../utils/memoryGate';
 import type { McpSettings } from '../../utils/mcpTypes';
-import type { AgentDefinition, AgentToolProfile, EditHistory, SkillDefinition } from '@codepapr/core';
+import type { AgentDefinition, AgentToolProfile, SkillDefinition } from '@codepapr/core';
 import type { CacheValidator, RequestBuilder } from '@codepapr/api';
 import type { AgentRuntimeHandle } from '../../agent/WorkerBackedAgent';
 import type { ProjectDiagnosticsReport } from '../../utils/projectDiagnostics';
@@ -198,6 +199,8 @@ export interface Settings {
 /** 压缩管线（checkpoint/剪枝）所需的最小 settings 子集：主线程传完整
  *  Settings、worker 传 WorkerAgentSettings，两者结构上均满足。 */
 export interface CompactionSettings {
+  /** Runtime only. The summarizer may use a different profile from this chat. */
+  compactorMaxContextTokens?: number;
   apiMode: ApiMode;
   apiFormat: ApiFormat;
   apiKey: string;
@@ -236,6 +239,8 @@ export interface SessionMeta {
   activeCharacterId?: string | null;
   /** Millis since epoch when archived. Missing/null means the session is active. */
   archivedAt?: number | null;
+  /** Token read with the archive listing. A restore and re-archive changes it. */
+  archivedRevision?: string;
 }
 
 export interface ImagePreview extends IImageContent {
@@ -258,11 +263,20 @@ export interface AttachedFileMeta {
 }
 
 /** 每会话输入框状态（运行时记忆，不持久化）：模式、草稿、待发送附件。 */
-export interface SessionInputState {
+export interface SessionDraft {
   mode: WorkMode;
   draft: string;
   images: ImagePreview[];
   files: TextFileAttachment[];
+}
+
+export type QuestionChoice = { indices: number[]; text: string };
+
+export interface SessionInputState extends SessionDraft {
+  /** Unsaved planning answers belong to the question, not to a composer draft. */
+  questionDraft?: { messageId: string; choices: Record<number, QuestionChoice> };
+  /** Preserve unsent input separately when switching drafts after a rejection or reset. */
+  unsent?: SessionDraft[];
 }
 
 /** 同会话排队消息（运行时，不持久化）：当前回合结束后自动作为下一回合发送。
@@ -275,11 +289,16 @@ export interface QueuedTurnMessage {
   mode: WorkMode;
   images?: IImageContent[];
   attachedFiles?: AttachedFileMeta[];
+  /** Only the live queue keeps the user's exact input for editing. */
+  original?: SessionDraft;
+  paused?: boolean;
   createdAt: number;
 }
 
 /** 单会话排队上限：防止无界内存增长（图片 data URL 体积不小）。 */
 export const MAX_QUEUED_TURNS = 20;
+/** Shared by all sessions in the open project, before submission. */
+export const MAX_QUEUED_PAYLOAD_MIB = 256;
 
 export interface UIToolInvocation {
   id: string;
@@ -370,6 +389,14 @@ export interface ConversationStats {
   runtimeMs?: number;
 }
 
+/** Only apply the exact snapshot and session the user confirmed. */
+export interface ConversationResetPreview {
+  sessionId: string;
+  targetSha: string | null;
+  workspaceState?: string;
+  messagesOnly?: boolean;
+}
+
 export type ResetToMessageResult =
   | {
       ok: true;
@@ -377,22 +404,30 @@ export type ResetToMessageResult =
       codeReset: 'git' | 'none';
       filesChanged: number;
       messagesRemoved: number;
+      unsaved?: boolean;
+      reopenedQuestion?: boolean;
       restoredInput: string;
       restoredImages?: IImageContent[];
     }
   | {
       ok: false;
-      reason: 'message-not-found' | 'git-failed' | 'turn-running';
+      reason: 'message-not-found' | 'git-failed' | 'turn-running' | 'preview-changed';
       error?: string;
     };
 
 /** N8：最近一次对话重置/代码回退的撤销信息（重置时备份，撤销时回放）。 */
 export interface PendingRestoreUndo {
   workspacePath: string;
+  /** Only the files from before an interrupted restore, with no conversation tail. */
+  interrupted?: true;
+  /** 重置前的清单。用户已开始新清单时不覆盖。 */
+  todoList?: TodoListContext;
   /** 被重置的会话；null 表示纯文件回退（无对话影响）。 */
   sessionId: string | null;
   /** 被截掉的尾部消息（撤销时按 id 去重后追加回会话）。 */
   truncatedMessages: UIMessage[];
+  /** A reset to a Plan reply reopened the preceding decision. */
+  answeredQuestionId?: string;
   /** 被移除的 checkpoint 锚点（撤销时恢复，保证后续 resetToMessage 可用）。 */
   removedCheckpoints: Record<string, { sha: string; sessionId: string }>;
   /** 重置是否执行了文件回滚（true 时撤销需先 restore_undo）。 */
@@ -404,6 +439,7 @@ export interface PendingRestoreUndo {
 
 export interface UndoConversationResetResult {
   ok: boolean;
+  unsaved?: boolean;
   message?: string;
 }
 
@@ -414,6 +450,9 @@ export interface AgentState {
   /** N8：待撤销的对话重置栈（见 PendingRestoreUndo）。栈顶（最后一个元素）
    *  是最近一次重置；支持连续多次重置逐级撤销。撤销/放弃只作用于栈顶。 */
   _pendingRestoreUndos: PendingRestoreUndo[];
+  _saveBaseline: ProjectSaveBaseline;
+  /** 文件恢复与对话历史更新期间，阻止再次重置、撤销或发送并发回合。 */
+  _restoringConversation: boolean;
   sessions: SessionMeta[];
   /** Workspace-scoped archived sessions, loaded on demand (Settings). Not a settings field. */
   archivedSessions: SessionMeta[];
@@ -436,6 +475,8 @@ export interface AgentState {
   projectGraphPhase: null | { phase: string; current: number; total: number };
   showSettings: boolean;
   settingsLoaded: boolean;
+  /** Startup (including a retried startup) can expose settings before project history. */
+  _restoringInitialProject: boolean;
   /**
    * 设置是否成功从磁盘加载过。加载失败时内存中是默认设置，
    * 此时禁止任何自动回写（否则会用默认值覆盖磁盘上的真实配置，
@@ -457,9 +498,10 @@ export interface AgentState {
   /** App 模式 `papr.agent.run` 专用 Worker，与聊天 `_agent` 隔离。 */
   _appAgent: AgentRuntimeHandle | null;
   _sessionInputState: Record<string, SessionInputState>;
+  /** Keep pending input bound across the automatic move from no project to the default project. */
+  _scratchOrigin: number | null;
   _requestBuilder: RequestBuilder;
   _cacheValidator: CacheValidator;
-  _editHistory: EditHistory;
   _projectRulesSection: string;
   _skillDefinitions: SkillDefinition[];
   _agentDefinitions: AgentDefinition[];
@@ -488,25 +530,25 @@ export interface AgentState {
   /** LRU order (most recently used first) of sessions whose messages may live
    *  in the in-memory cache. Runtime-only; rebuilt on workspace open. */
   _sessionLru: string[];
-  /** Pending request to bring a message into view in the chat pane. The chat
-   *  panel renders history in batches, so jumping to an unloaded message first
-   *  widens the render window. `seq` re-triggers repeated requests for the same
-   *  message. Runtime-only. */
-  _pendingChatJump: { messageId: string; seq: number } | null;
+  /** Scope each runtime-only jump to its original session, even when history
+   *  is still loading. A new object signals a repeated jump to the same id. */
+  _pendingChatJump: { messageId: string; workspacePath: string; sessionId: string | null } | null;
   /** Pending request to open a workspace file from settings / overlays. */
-  _pendingSelectPath: string | null;
+  _pendingSelectLocation: { workspacePath: string; path: string; line?: number } | null;
 }
 
 export interface AgentActions {
-  loadSettings: () => Promise<void>;
+  loadSettings: (options?: { restoreWorkspace?: boolean; signal?: AbortSignal }) => Promise<void>;
   setSettings: (
     s: Partial<Settings>,
     options?: { preserveAgent?: boolean },
   ) => void;
+  /** Commit an explicit user edit only after storage confirms the write. */
+  saveSettingsDraft: (partial: Partial<Settings>) => Promise<void>;
   setWorkspacePath: (path: string) => void;
   closeWorkspace: () => void;
-  openWorkspace: (path: string) => Promise<void>;
-  ensureDefaultWorkspace: () => Promise<string | null>;
+  openWorkspace: (path: string, options?: { signal?: AbortSignal; scratchSessionId?: string | null }) => Promise<void>;
+  ensureDefaultWorkspace: (options?: { restoreLastSession?: boolean }) => Promise<string | null>;
   noteWorkspaceMutation: (
     paths?: string[],
     options?: { scheduleDiagnostics?: boolean; autoRepair?: boolean },
@@ -519,7 +561,7 @@ export interface AgentActions {
   newSession: () => void;
   selectSession: (id: string) => void;
   archiveSession: (id: string) => void;
-  loadArchivedSessions: () => Promise<void>;
+  loadArchivedSessions: () => Promise<boolean>;
   restoreArchivedSession: (id: string) => Promise<void>;
   deleteArchivedSession: (id: string) => void;
   deleteSession: (id: string) => void;
@@ -532,20 +574,23 @@ export interface AgentActions {
   ) => Promise<boolean>;
   cancelMessage: () => void;
   /** 将消息排入指定会话的待发送队列（当前回合结束后自动 drain）。队列满
-   *  （MAX_QUEUED_TURNS）返回 false，调用方据此提示且不草稿。 */
+   *  或达到项目待发内容总量上限时返回 false，调用方据此提示并保留草稿。 */
   queueMessage: (
     sessionId: string,
     taskText: string,
     displayText: string,
     mode: WorkMode,
     images?: IImageContent[],
-    attachedFiles?: AttachedFileMeta[]
+    attachedFiles?: AttachedFileMeta[],
+    original?: SessionDraft
   ) => boolean;
+  setQueuePaused: (sessionId: string, paused: boolean) => void;
   removeQueuedMessage: (queuedId: string) => void;
   clearQueuedMessages: (sessionId: string) => void;
   clearMessages: () => void;
-  resetToMessage: (messageId: string) => Promise<ResetToMessageResult>;
-  undoConversationReset: () => Promise<UndoConversationResetResult>;
+  resetToMessage: (messageId: string, preview?: ConversationResetPreview) => Promise<ResetToMessageResult>;
+  undoConversationReset: (preview?: { entry: PendingRestoreUndo; workspaceState?: string; messagesOnly?: boolean }) => Promise<UndoConversationResetResult>;
+  rememberFileRecovery: (workspacePath: string, sha: string) => void;
   dismissRestoreUndo: () => void;
   /** N16：重试加载当前会话的消息（会话历史加载失败后的 UI 恢复入口）。 */
   retryLoadSessionMessages: () => Promise<boolean>;
@@ -558,7 +603,7 @@ export interface AgentActions {
   /** Ask the chat pane to scroll a message into view (expanding the render
    *  window when the message is not loaded yet). */
   requestChatScrollToMessage: (messageId: string) => void;
-  requestSelectWorkspaceFile: (path: string) => void;
+  requestSelectWorkspaceFile: (path: string, line?: number) => void;
   /** 确保存在可用 Agent（App Agent 依赖聊天 Agent 的 Worker）。用户从未发过
    *  消息时按需创建，供 papr://agent.run 使用；并发调用共享同一次创建。 */
   ensureAgentForApp: () => Promise<AgentRuntimeHandle>;

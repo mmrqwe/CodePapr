@@ -3,7 +3,7 @@
  * One shot: no chat ping, no retries. Callers type the model name if listing is unsupported.
  */
 
-import { getGlobalFetchFn } from './ILLMProvider';
+import { getGlobalFetchFn, mergeExtraHeaders, providerEndpoint } from './ILLMProvider';
 
 export const LIST_MODELS_TIMEOUT_MS = 15_000;
 export const ANTHROPIC_API_VERSION = '2023-06-01';
@@ -110,12 +110,13 @@ export async function listModels(options: {
   baseURL: string;
   apiKey?: string;
   auth?: ListModelsAuth;
+  extraHeaders?: Record<string, string>;
   fetchFn?: typeof globalThis.fetch;
   signal?: AbortSignal;
   timeoutMs?: number;
 }): Promise<string[]> {
-  const baseURL = options.baseURL.trim().replace(/\/+$/, '');
-  if (!baseURL) {
+  const baseURL = options.baseURL.trim();
+  if (!baseURL || /^\/+$/u.test(baseURL)) {
     throw new ListModelsError('invalid', 'API base URL is required');
   }
 
@@ -123,7 +124,7 @@ export async function listModels(options: {
     throw options.signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
   }
 
-  const url = `${baseURL.replace(/\/(?:responses|models)$/, '')}/models`;
+  const url = providerEndpoint(baseURL, 'models');
   const fetchFn = options.fetchFn ?? getGlobalFetchFn();
   const timeoutMs = options.timeoutMs ?? LIST_MODELS_TIMEOUT_MS;
   const controller = new AbortController();
@@ -132,17 +133,20 @@ export async function listModels(options: {
   options.signal?.addEventListener('abort', onAbort, { once: true });
 
   try {
+    const headers = buildHeaders(options.auth ?? 'bearer', options.apiKey ?? '');
     const response = await fetchFn(url, {
       method: 'GET',
-      headers: buildHeaders(options.auth ?? 'bearer', options.apiKey ?? ''),
+      headers: mergeExtraHeaders(headers, options.extraHeaders),
+      // 自定义鉴权头不应随重定向转发到其他网关。Tauri HTTP 使用 maxRedirections。
+      ...(options.extraHeaders || options.apiKey?.trim() ? { redirect: 'error', maxRedirections: 0 } : {}),
       signal: controller.signal,
     });
 
-    if (response.status === 401 || response.status === 403) {
+    if (controller.signal.aborted || [401, 403, 404].includes(response.status)) {
+      void response.body?.cancel().catch(() => undefined);
+      if (controller.signal.aborted) throw new DOMException('Request was aborted', 'AbortError');
+      if (response.status === 404) throw new ListModelsError('not_found', 'Model list endpoint not found', 404);
       throw new ListModelsError('unauthorized', 'API key rejected', response.status);
-    }
-    if (response.status === 404) {
-      throw new ListModelsError('not_found', 'Model list endpoint not found', 404);
     }
     if (!response.ok) {
       const body = truncateBody(await response.text().catch((err) => {
@@ -164,6 +168,7 @@ export async function listModels(options: {
       throw new ListModelsError('invalid', 'Response was not JSON');
     }
 
+    if (controller.signal.aborted) throw new DOMException('Request was aborted', 'AbortError');
     const ids = parseModelCatalog(parsed);
     if (ids.length === 0) {
       throw new ListModelsError('empty', 'Model list was empty');

@@ -262,6 +262,17 @@ export function findSafeSplitPoint(text: string): number {
       case '】':
         if (cnBracket > 0) cnBracket--;
         break;
+      case '.': {
+        // A standalone dot at the end of a network frame might still be part
+        // of a file name, version or abbreviation. Wait for the next word.
+        if (allBalanced() && next === ' ' && /[A-Z]/.test(text[i + 2] ?? '')) {
+          const prefix = text.slice(Math.max(0, i - 12), i);
+          if (!/\b(?:[A-Za-z]|Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|Fig|No|vs|etc|\d+)$/i.test(prefix)) {
+            lastSafe = i + 1;
+          }
+        }
+        break;
+      }
       case '。':
       case '！':
       case '？':

@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
 import type { ModelProfile } from '../../store/agentStore';
-import { createDefaultProfile, resolveProviderName, resolveThinkingPayload } from '../../store/internals/settingsNormalizer';
-import { buildProviderForProfile } from '../../store/internals/providerFactory';
-import { TextField } from '../forms';
+import { createDefaultProfile } from '../../store/internals/settingsNormalizer';
+import { IntegerSettingField } from './IntegerSettingField';
 import { ConnectionTestButton } from './ConnectionTestButton';
+import { connectionAddress } from './connectionPrivacy';
 import { ProfileEditorModal } from './ProfileEditorModal';
-import { runConnectionTest } from './testConnection';
+import { profileDisplayName } from './profileDisplayName';
+import { testProfileConnection } from './testConnection';
 import type { SettingsTabProps } from './types';
 
 export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabProps) {
@@ -25,7 +26,7 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
 
   const handleCreateProfile = () => {
     const newProf = createDefaultProfile(
-      currentLang === 'en' ? 'New Model Profile' : '新建模型配置',
+      t.newProfileModalTitle,
       'custom'
     );
     setEditingProfile(newProf);
@@ -40,7 +41,7 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
     const cloned: ModelProfile = {
       ...prof,
       id: `profile-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      name: `${prof.name}${copySuffix}`,
+      name: `${profileDisplayName(prof, currentLang)}${copySuffix}`,
     };
     const nextProfiles = [...profiles, cloned];
     update({ modelProfiles: nextProfiles });
@@ -52,28 +53,30 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
       return;
     }
     if (profiles.length <= 1) {
-      alert(currentLang === 'en' ? 'At least one model profile must be retained.' : '至少需要保留一个模型配置。');
+      alert(currentLang === 'en' ? 'Keep at least one model profile.'
+        : currentLang === 'zh-TW' ? '至少需要保留一個模型配置。' : '至少需要保留一个模型配置。');
       return;
     }
-    if (!confirm(t.deleteProfileConfirm)) {
-      return;
-    }
+    const fast = local.fastProfileId === prof.id;
+    const mentor = local.mentorProfileId === prof.id;
+    const active = [
+      fast && local.fastModelEnabled && t.fastModelSlot,
+      mentor && local.mentorEnabled && t.mentorModelSlot,
+    ].filter(Boolean).join(currentLang === 'en' ? ' and ' : '、');
+    const message = currentLang === 'en'
+      ? `This will turn off ${active}. You can select a different profile in Settings.`
+      : currentLang === 'zh-TW'
+        ? `刪除後會關閉${active}。你可以選擇其他配置後重新啟用。`
+        : `删除后会关闭${active}。你可以选择其他配置后重新启用。`;
+    if (!confirm(active ? t.deleteProfileConfirm + '\n' + message : t.deleteProfileConfirm)) return;
 
-    const nextProfiles = profiles.filter((p) => p.id !== prof.id);
-    const nextSlots: {
-      modelProfiles: ModelProfile[];
-      fastProfileId?: string;
-      mentorProfileId?: string;
-    } = { modelProfiles: nextProfiles };
-
-    if (local.fastProfileId === prof.id) {
-      nextSlots.fastProfileId = nextProfiles[0].id;
-    }
-    if (local.mentorProfileId === prof.id) {
-      nextSlots.mentorProfileId = nextProfiles[0].id;
-    }
-
-    update(nextSlots);
+    // Removing a shared profile must not start sending future requests
+    // to another account just because it happens to be first in the list.
+    update({
+      modelProfiles: profiles.filter(item => item.id !== prof.id),
+      ...(fast && { fastModelEnabled: false, fastProfileId: primaryProfile.id }),
+      ...(mentor && { mentorEnabled: false, mentorProfileId: primaryProfile.id }),
+    });
   };
 
   const handleSaveProfile = (saved: ModelProfile) => {
@@ -88,62 +91,99 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
     setEditingProfile(null);
   };
 
-  const runTestForProfile = async (prof: ModelProfile) => {
-    if (!prof.model.trim()) {
-      throw new Error(
-        currentLang === 'en'
-          ? 'Please fill in the model name first'
-          : currentLang === 'zh-TW'
-          ? '請先填寫模型名稱'
-          : '请先填写模型名称'
-      );
-    }
-    if (prof.apiMode === 'custom' && !prof.baseURL.trim()) {
-      throw new Error(
-        currentLang === 'en'
-          ? 'Please fill in the API address first'
-          : currentLang === 'zh-TW'
-          ? '請先填寫 API 地址'
-          : '请先填写 API 地址'
-      );
-    }
-    if (prof.apiMode !== 'local' && !prof.apiKey.trim()) {
-      throw new Error(
-        currentLang === 'en'
-          ? 'Please fill in the API Key first'
-          : currentLang === 'zh-TW'
-          ? '請先填寫 API Key'
-          : '请先填写 API Key'
-      );
-    }
-
-    const provider = buildProviderForProfile(prof, local.streamIdleTimeoutMs);
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 30000);
-    try {
-      await runConnectionTest(provider, {
-        model: prof.model.trim(),
-        providerName: resolveProviderName(prof),
-        thinkingEnabled: prof.thinkingEnabled ?? false,
-        reasoningEffort: prof.thinkingEffort ?? '',
-        thinkingBudgetTokens: prof.thinkingBudgetTokens ?? 4096,
-        thinkingPayload: resolveThinkingPayload(prof.thinkingPayload, prof.apiMode),
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timeoutId);
-    }
+  const testLabels = {
+    idle: t.testProfileConnection, connecting: t.llmTestConnecting,
+    success: t.llmTestSuccess, failedPrefix: t.llmTestFailed, timeout: t.connectionTimedOut,
   };
+  const connectionButton = (profile: ModelProfile, targetName: string) => (
+    <ConnectionTestButton
+      target={profile}
+      targetName={targetName}
+      labels={testLabels}
+      onTest={signal => testProfileConnection(profile, currentLang, signal, local.streamIdleTimeoutMs)}
+    />
+  );
+
+  const roleActions = (profile: ModelProfile, label: string) => (
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
+      <button type="button" onClick={() => handleEditProfile(profile)}
+        aria-label={`${label} · ${t.editProfile}`}
+        className="rounded-xl border border-line bg-base px-3 py-2 text-xs font-medium text-fg hover:border-accent hover:text-accent-text">
+        {t.editProfile}
+      </button>
+      {connectionButton(profile, label)}
+    </div>
+  );
 
   const getProfileBadge = (p: ModelProfile) => {
-    if (p.apiMode === 'deepseek') return 'DeepSeek 官方';
-    if (p.apiMode === 'local') return currentLang === 'en' ? 'Local' : '本地模型';
+    if (p.apiMode === 'deepseek') return t.deepseekOfficial;
+    if (p.apiMode === 'local') return currentLang === 'en' ? 'Local Model' : '本地模型';
     if (p.apiFormat === 'response') return 'Responses API';
     return p.apiFormat === 'claude' ? 'Claude' : 'OpenAI';
   };
 
+  const noModel = currentLang === 'en' ? 'No model set' : currentLang === 'zh-TW' ? '尚未設定模型' : '未设置模型';
+  const names = profiles.map(profile => profileDisplayName(profile, currentLang) || t.unnamedProfile);
+  const counts = new Map<string, number>();
+  for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+  const labels = names.map((name, i) => counts.get(name) === 1 ? name : name + ' #' + (i + 1));
+  const roles = new Set([t.primaryModelSlot, t.fastModelSlot, t.mentorModelSlot]);
+  const profileOptions = profiles.map((profile, i) => {
+    const name = labels[i];
+    const provider = getProfileBadge(profile);
+    const details = name === provider ? '' : provider + ' · ';
+    return <option key={profile.id} value={profile.id}>{name} ({details}{profile.model || noModel})</option>;
+  });
+
+  const profileChoice = (
+    key: 'primaryProfileId' | 'fastProfileId' | 'mentorProfileId',
+    profile: ModelProfile | undefined,
+    label: string
+  ) => {
+    const primary = key === 'primaryProfileId';
+    const surface = primary ? 'bg-base' : 'bg-raised';
+    const color = primary ? 'text-accent-text' : key === 'fastProfileId' ? 'text-warn' : 'text-info';
+    return (
+      <div className="grid min-w-0 gap-3 md:grid-cols-2">
+        <select
+          aria-label={label}
+          value={local[key] || profile?.id}
+          onChange={event => update({ [key]: event.target.value })}
+          className={`w-full min-w-0 cursor-pointer rounded-xl border border-line ${surface} px-3.5 py-2.5 text-sm font-medium text-fg focus:border-accent focus:outline-none`}
+        >
+          {profileOptions}
+        </select>
+        {profile && (
+          <div className={`flex min-w-0 flex-wrap items-center gap-2 rounded-xl border border-line ${surface} px-3 py-2 text-xs text-fg-muted [overflow-wrap:anywhere]`}>
+            <span className={`font-mono font-semibold ${color}`}>{profile.model || noModel}</span>
+            <span>·</span>
+            <span>{getProfileBadge(profile)}</span>
+            {profile.multimodalEnabled && (
+              <>
+                <span>·</span>
+                <span className="text-accent-text font-medium">🖼️ {t.profileVision}</span>
+              </>
+            )}
+            {!!profile.maxContextTokens && (
+              <>
+                <span>·</span>
+                <span>{Math.round(profile.maxContextTokens / 1000)}k {currentLang === 'en' ? 'Context' : '上下文'}</span>
+              </>
+            )}
+            {primary && profile.thinkingEnabled && (
+              <>
+                <span>·</span>
+                <span className="text-ok">🧠 {currentLang === 'en' ? 'Thinking' : '思考模式'}</span>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
-    <div className="space-y-7">
+    <div className="grid grid-cols-1 gap-7">
       {/* 1. 角色模型指定 (Role Slots) */}
       <div className="space-y-4">
         <div>
@@ -152,8 +192,10 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
           </h3>
           <p className="text-xs text-fg-muted mt-1">
             {currentLang === 'en'
-              ? 'Assign configured profiles to primary, fast, and mentor roles. Edit profile parameters in the model pool below.'
-              : '将配置好的模型分配给主模型、快速模型与导师模型角色；模型参数在下方「模型配置池」中编辑。'}
+              ? 'Choose a profile for each role. Editing a shared profile updates every role that uses it.'
+              : currentLang === 'zh-TW'
+                ? '為每個角色選擇配置。編輯共用配置會同步更新所有使用它的角色。'
+                : '为每个角色选择配置。编辑同一份配置会同步更新所有使用它的角色。'}
           </p>
         </div>
 
@@ -162,7 +204,7 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
           <div className="rounded-2xl border border-accent-soft/40 bg-accent-soft/5 p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-accent text-xs font-bold text-white shadow-sm">
+                <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-accent text-xs font-bold text-on-accent shadow-sm">
                   ★
                 </span>
                 <div>
@@ -175,60 +217,10 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
                 </div>
               </div>
 
-              {primaryProfile && (
-                <ConnectionTestButton
-                  labels={{
-                    idle: t.testProfileConnection,
-                    connecting: t.llmTestConnecting,
-                    success: t.llmTestSuccess,
-                    failedPrefix: t.llmTestFailed,
-                  }}
-                  onTest={() => runTestForProfile(primaryProfile)}
-                />
-              )}
+              {primaryProfile && roleActions(primaryProfile, t.primaryModelSlot)}
             </div>
 
-            <div className="grid gap-3 sm:grid-cols-[1fr_auto]">
-              <select
-                value={local.primaryProfileId || primaryProfile?.id}
-                onChange={(e) => update({ primaryProfileId: e.target.value })}
-                className="w-full cursor-pointer rounded-xl border border-line bg-base px-3.5 py-2.5 text-sm font-medium text-fg focus:border-accent focus:outline-none"
-              >
-                {profiles.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} ({getProfileBadge(p)} · {p.model || '未设模型'})
-                  </option>
-                ))}
-              </select>
-
-              {primaryProfile && (
-                <div className="flex flex-wrap items-center gap-2 text-xs text-fg-muted bg-base px-3 py-2 rounded-xl border border-line">
-                  <span className="font-mono text-accent-text font-semibold">
-                    {primaryProfile.model || '未设模型'}
-                  </span>
-                  <span>·</span>
-                  <span>{getProfileBadge(primaryProfile)}</span>
-                  {primaryProfile.multimodalEnabled && (
-                    <>
-                      <span>·</span>
-                      <span className="text-accent font-medium">🖼️ {currentLang === 'en' ? 'Vision' : '多模态'}</span>
-                    </>
-                  )}
-                  {primaryProfile.maxContextTokens && (
-                    <>
-                      <span>·</span>
-                      <span>{Math.round(primaryProfile.maxContextTokens / 1000)}k {currentLang === 'en' ? 'Context' : '上下文'}</span>
-                    </>
-                  )}
-                  {primaryProfile.thinkingEnabled && (
-                    <>
-                      <span>·</span>
-                      <span className="text-ok">🧠 {currentLang === 'en' ? 'Thinking' : '思考模式'}</span>
-                    </>
-                  )}
-                </div>
-              )}
-            </div>
+            {profileChoice('primaryProfileId', primaryProfile, t.primaryModelSlot)}
           </div>
 
           {/* 快速模型插槽 (Fast Model) */}
@@ -248,70 +240,25 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
                 </div>
               </div>
 
-              <div className="flex items-center gap-3">
+              <div className="flex min-w-0 flex-wrap items-center gap-3">
                 <label className="flex cursor-pointer items-center gap-2">
                   <input
                     type="checkbox"
                     checked={local.fastModelEnabled}
+                    aria-label={t.fastModel}
                     onChange={(e) => update({ fastModelEnabled: e.target.checked })}
                     className="h-4 w-4 cursor-pointer rounded border-line-strong bg-base accent-accent"
                   />
                   <span className="text-xs font-medium text-fg">
-                    {local.fastModelEnabled ? (currentLang === 'en' ? 'Enabled' : '已启用') : (currentLang === 'en' ? 'Disabled' : '已关闭')}
+                    {local.fastModelEnabled ? t.profileEnabled : t.profileDisabled}
                   </span>
                 </label>
 
-                {local.fastModelEnabled && fastProfile && (
-                  <ConnectionTestButton
-                    labels={{
-                      idle: t.testProfileConnection,
-                      connecting: t.llmTestConnecting,
-                      success: t.llmTestSuccess,
-                      failedPrefix: t.llmTestFailed,
-                    }}
-                    onTest={() => runTestForProfile(fastProfile)}
-                  />
-                )}
+                {local.fastModelEnabled && fastProfile && roleActions(fastProfile, t.fastModelSlot)}
               </div>
             </div>
 
-            {local.fastModelEnabled && (
-              <div className="grid gap-3 sm:grid-cols-[1fr_auto] pt-1">
-                <select
-                  value={local.fastProfileId || fastProfile?.id}
-                  onChange={(e) => update({ fastProfileId: e.target.value })}
-                  className="w-full cursor-pointer rounded-xl border border-line bg-raised px-3.5 py-2.5 text-sm font-medium text-fg focus:border-accent focus:outline-none"
-                >
-                  {profiles.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({getProfileBadge(p)} · {p.model || '未设模型'})
-                    </option>
-                  ))}
-                </select>
-
-                {fastProfile && (
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-fg-muted bg-raised px-3 py-2 rounded-xl border border-line">
-                    <span className="font-mono text-warn font-semibold">
-                      {fastProfile.model || '未设模型'}
-                    </span>
-                    <span>·</span>
-                    <span>{getProfileBadge(fastProfile)}</span>
-                    {fastProfile.multimodalEnabled && (
-                      <>
-                        <span>·</span>
-                        <span className="text-accent font-medium">🖼️ {currentLang === 'en' ? 'Vision' : '多模态'}</span>
-                      </>
-                    )}
-                    {fastProfile.maxContextTokens && (
-                      <>
-                        <span>·</span>
-                        <span>{Math.round(fastProfile.maxContextTokens / 1000)}k {currentLang === 'en' ? 'Context' : '上下文'}</span>
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
+            {local.fastModelEnabled && profileChoice('fastProfileId', fastProfile, t.fastModelSlot)}
           </div>
 
           {/* 导师模型插槽 (Mentor Model) */}
@@ -331,70 +278,25 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
                 </div>
               </div>
 
-              <div className="flex items-center gap-3">
+              <div className="flex min-w-0 flex-wrap items-center gap-3">
                 <label className="flex cursor-pointer items-center gap-2">
                   <input
                     type="checkbox"
                     checked={local.mentorEnabled}
+                    aria-label={t.mentorEnabled}
                     onChange={(e) => update({ mentorEnabled: e.target.checked })}
                     className="h-4 w-4 cursor-pointer rounded border-line-strong bg-base accent-accent"
                   />
                   <span className="text-xs font-medium text-fg">
-                    {local.mentorEnabled ? (currentLang === 'en' ? 'Enabled' : '已启用') : (currentLang === 'en' ? 'Disabled' : '已关闭')}
+                    {local.mentorEnabled ? t.profileEnabled : t.profileDisabled}
                   </span>
                 </label>
 
-                {local.mentorEnabled && mentorProfile && (
-                  <ConnectionTestButton
-                    labels={{
-                      idle: t.testProfileConnection,
-                      connecting: t.llmTestConnecting,
-                      success: t.llmTestSuccess,
-                      failedPrefix: t.llmTestFailed,
-                    }}
-                    onTest={() => runTestForProfile(mentorProfile)}
-                  />
-                )}
+                {local.mentorEnabled && mentorProfile && roleActions(mentorProfile, t.mentorModelSlot)}
               </div>
             </div>
 
-            {local.mentorEnabled && (
-              <div className="grid gap-3 sm:grid-cols-[1fr_auto] pt-1">
-                <select
-                  value={local.mentorProfileId || mentorProfile?.id}
-                  onChange={(e) => update({ mentorProfileId: e.target.value })}
-                  className="w-full cursor-pointer rounded-xl border border-line bg-raised px-3.5 py-2.5 text-sm font-medium text-fg focus:border-accent focus:outline-none"
-                >
-                  {profiles.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({getProfileBadge(p)} · {p.model || '未设模型'})
-                    </option>
-                  ))}
-                </select>
-
-                {mentorProfile && (
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-fg-muted bg-raised px-3 py-2 rounded-xl border border-line">
-                    <span className="font-mono text-info font-semibold">
-                      {mentorProfile.model || '未设模型'}
-                    </span>
-                    <span>·</span>
-                    <span>{getProfileBadge(mentorProfile)}</span>
-                    {mentorProfile.multimodalEnabled && (
-                      <>
-                        <span>·</span>
-                        <span className="text-accent font-medium">🖼️ {currentLang === 'en' ? 'Vision' : '多模态'}</span>
-                      </>
-                    )}
-                    {mentorProfile.maxContextTokens && (
-                      <>
-                        <span>·</span>
-                        <span>{Math.round(mentorProfile.maxContextTokens / 1000)}k {currentLang === 'en' ? 'Context' : '上下文'}</span>
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
+            {local.mentorEnabled && profileChoice('mentorProfileId', mentorProfile, t.mentorModelSlot)}
           </div>
         </div>
       </div>
@@ -413,23 +315,26 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
           <button
             type="button"
             onClick={handleCreateProfile}
-            className="flex items-center gap-1.5 rounded-xl bg-accent px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:opacity-90 transition-opacity"
+            className="flex items-center gap-1.5 rounded-xl bg-accent px-3.5 py-2 text-xs font-semibold text-on-accent shadow-sm hover:opacity-90 transition-opacity"
           >
             <span>+</span>
             <span>{t.addProfile}</span>
           </button>
         </div>
 
-        <div className="grid gap-3 sm:grid-cols-2">
-          {profiles.map((prof) => {
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          {profiles.map((prof, i) => {
+            const name = labels[i];
+            const testLabel = roles.has(name) ? name + ' · ' + (prof.model || noModel) : name;
             const isPrimary = local.primaryProfileId === prof.id;
             const isFast = local.fastModelEnabled && local.fastProfileId === prof.id;
             const isMentor = local.mentorEnabled && local.mentorProfileId === prof.id;
 
+            const address = prof.baseURL && connectionAddress(prof.baseURL);
             const maskedKey = prof.apiKey
-              ? `${prof.apiKey.slice(0, 3)}••••${prof.apiKey.slice(-4)}`
+              ? prof.apiKey.length < 12 ? '••••' : `${prof.apiKey.slice(0, 3)}••••${prof.apiKey.slice(-4)}`
               : prof.apiMode === 'local'
-              ? (currentLang === 'en' ? 'No key required' : '无需 Key')
+              ? t.profileKeyOptional
               : (currentLang === 'en' ? 'No key' : '未填 Key');
 
             return (
@@ -445,14 +350,14 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-semibold text-sm text-fg truncate">
-                        {prof.name || t.unnamedProfile}
+                        {name}
                       </span>
                       <span className="rounded-md border border-line bg-raised px-2 py-0.5 text-[10px] text-fg-muted font-mono">
                         {getProfileBadge(prof)}
                       </span>
                     </div>
                     <div className="font-mono text-xs text-accent-text mt-1 truncate">
-                      {prof.model || (currentLang === 'en' ? 'No model set' : '未设置模型')}
+                      {prof.model || noModel}
                     </div>
                   </div>
 
@@ -477,9 +382,9 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
                 </div>
 
                 <div className="text-xs text-fg-muted space-y-1">
-                  {prof.baseURL && (
-                    <div className="truncate" title={prof.baseURL}>
-                      URL: <span className="font-mono">{prof.baseURL}</span>
+                  {address && (
+                    <div className="truncate" title={address}>
+                      URL: <span className="font-mono">{address}</span>
                     </div>
                   )}
                   <div>
@@ -490,7 +395,7 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-fg-muted">
                   {prof.multimodalEnabled && (
                     <span className="rounded bg-accent/10 px-1.5 py-0.5 text-accent font-medium">
-                      🖼️ {currentLang === 'en' ? 'Vision' : '多模态'}
+                      🖼️ {t.profileVision}
                     </span>
                   )}
                   {prof.maxContextTokens && (
@@ -511,21 +416,14 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
                 </div>
 
                 {/* Card Actions */}
-                <div className="flex items-center justify-between border-t border-line/60 pt-2.5">
-                  <ConnectionTestButton
-                    labels={{
-                      idle: t.testProfileConnection,
-                      connecting: t.llmTestConnecting,
-                      success: t.llmTestSuccess,
-                      failedPrefix: t.llmTestFailed,
-                    }}
-                    onTest={() => runTestForProfile(prof)}
-                  />
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/60 pt-2.5">
+                  {connectionButton(prof, testLabel)}
 
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
                       onClick={() => handleEditProfile(prof)}
+                      aria-label={`${t.editProfile} · ${name}`}
                       className="rounded-lg px-2.5 py-1 text-xs text-fg-muted hover:bg-raised hover:text-fg transition-colors"
                       title={t.editProfile}
                     >
@@ -534,6 +432,7 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
                     <button
                       type="button"
                       onClick={() => handleDuplicateProfile(prof)}
+                      aria-label={`${t.duplicateProfile} · ${name}`}
                       className="rounded-lg px-2.5 py-1 text-xs text-fg-muted hover:bg-raised hover:text-fg transition-colors"
                       title={t.duplicateProfile}
                     >
@@ -543,6 +442,7 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
                       type="button"
                       disabled={isPrimary || profiles.length <= 1}
                       onClick={() => handleDeleteProfile(prof)}
+                      aria-label={`${t.deleteProfile} · ${name}`}
                       className="rounded-lg px-2 py-1 text-xs text-danger hover:bg-danger-bg disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
                       title={t.deleteProfile}
                     >
@@ -560,30 +460,17 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
       <div className="space-y-4 border-t border-line pt-6">
         <div>
           <h3 className="text-sm font-bold uppercase tracking-wider text-fg">
-            {currentLang === 'en' ? 'Execution Control' : '执行控制参数'}
+            {t.profileExecutionTitle}
           </h3>
           <p className="text-xs text-fg-muted mt-1">
-            {currentLang === 'en'
-              ? 'Temperature, Top P, Vision, and Context limits are configured per model profile.'
-              : '温度、Top P、多模态识图与上下文上限均在具体模型配置中独立设置。'}
+            {t.profileExecutionHint}
           </p>
         </div>
 
         <div className="max-w-md">
-          <TextField
-            label={t.maxToolRounds}
-            type="number"
-            min="1"
-            max="5000"
-            step="50"
-            value={local.maxToolRounds}
-            onChange={(e) => {
-              const parsed = parseInt(e.target.value, 10);
-              update({
-                maxToolRounds: Number.isFinite(parsed) ? parsed : local.maxToolRounds,
-              });
-            }}
-            title={t.maxToolRounds}
+          <IntegerSettingField
+            label={t.maxToolRounds} min={1} value={local.maxToolRounds}
+            change={maxToolRounds => update({ maxToolRounds })}
           />
         </div>
       </div>
@@ -592,6 +479,7 @@ export function SettingsLlmTab({ local, update, t, currentLang }: SettingsTabPro
       {editingProfile && (
         <ProfileEditorModal
           profile={editingProfile}
+          creating={!profiles.some(item => item.id === editingProfile.id)}
           isOpen={true}
           onSave={handleSaveProfile}
           onClose={() => setEditingProfile(null)}

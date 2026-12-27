@@ -1,28 +1,27 @@
 import { invoke } from '@tauri-apps/api/core';
 import { asString } from '@codepapr/core';
 import { APP_REFERENCE } from './appReference';
+import { launchAppBackend } from './appBackendLaunch';
+import { deleteWorkspaceApp, hasAppBackendExited, stopAppBackendInQueue } from '../papr/appBackend';
 import { toolByName } from './workspaceToolDefinitions';
-import {
-  type BackgroundProcessExitInfo,
-  type ReadFileResult,
-} from './workspaceToolHelpers';
+import type { ReadFileResult } from './workspaceToolHelpers';
 import { useAppRuntimeStore } from '../store/appRuntimeStore';
-import { usePermissionStore as usePaprPermissionStore } from '../papr/permissionStore';
-import type { PaprAppSettings, PaprManifest } from '@codepapr/types';
+import {
+  appCatalogRevision, appChangedSince, appWorkspaceSignal, queueAppOperation,
+  appProcessScope, registerAppWorkspace,
+} from '../papr/appWorkspaceLifecycle';
+import type { PaprManifest } from '@codepapr/types';
 import {
   LOCAL_ORDER,
   accessMeetsTool,
   legacyLevelToAccess,
-  resolveEffectiveAccess,
   type PaprAccess,
   type PaprLocalAccess,
 } from '../papr/levelGrants';
-import { normalizeWorkspaceId } from '../papr/projectRecordScope';
 import { isPluginApp, parsePaprKind, parsePluginSurfaceArg, pluginIsEnabled, readAppManifest, resolvePaprEntryFile, shouldRevealOnPublish } from '../papr/pluginSurface';
 import { postAppEvent } from '../papr/appChannelHub';
-import { findPreviewProcessForPort, processPreviewUrl } from '../utils/loopbackPreview';
-import { pushDebugLog } from '../store/debugLogStore';
-import { platformSandboxWarning } from '../utils/platformSandbox';
+import { findPreviewProcessForPort, loopbackPort, processPreviewUrl, type PreviewProcess } from '../utils/loopbackPreview';
+import type { DiscoveredApp } from '../papr/discoveredApps';
 import { type WorkspaceToolContext } from './workspaceToolContext';
 
 /** app_render 禁止携带的写文件/清单字段：这些必须用 write/edit/patch 落盘。 */
@@ -253,45 +252,30 @@ export async function resolveAppManifest(
   appId: string,
   workspacePath: string,
 ): Promise<{ manifest: PaprManifest; scope: 'global' | 'workspace' } | null> {
-  // 磁盘原文优先：store 里的 manifestJson 可能陈旧（会话中用户改了盘）或残缺
-  // （旧版本 Rust scan 曾剥离 inbox 字段）——manifest.json 才是唯一事实源。
-  if (workspacePath) {
-    const wsManifestRaw = await readAppTextFile(workspacePath, `.CodePapr/apps/${appId}/manifest.json`);
-    if (wsManifestRaw) {
-      try {
-        return { manifest: JSON.parse(wsManifestRaw) as PaprManifest, scope: 'workspace' };
-      } catch {
-        /* ignore */
-      }
-    }
+  // 只接受磁盘原文或当前扫描。旧页面的缓存可能是已删除/被覆盖的同名副本。
+  const path = `.CodePapr/apps/${appId}/manifest.json`;
+  let raw = workspacePath ? await readAppTextFile(workspacePath, path) : null;
+  let scope: 'global' | 'workspace' = 'workspace';
+  if (raw === null) {
+    const scanned = await invoke<DiscoveredApp[]>('scan_workspace_apps', { workspacePath }).catch(() => null);
+    const match = Array.isArray(scanned) && scanned.find((app) => app.app_id === appId);
+    if (!match || !match.manifest_json) return null;
+    raw = match.manifest_json;
+    scope = match.scope ?? 'workspace';
   }
   try {
-    const scanned = await invoke<Array<{ app_id: string; manifest_json: string | null; scope?: 'workspace' | 'global' }>>(
-      'scan_workspace_apps',
-      { workspacePath: workspacePath || '' },
-    );
-    const match = scanned.find((d) => d.app_id === appId);
-    if (match?.manifest_json) {
-      return { manifest: JSON.parse(match.manifest_json) as PaprManifest, scope: match.scope ?? 'workspace' };
-    }
-  } catch {
-    /* best-effort */
-  }
-  const inStore = useAppRuntimeStore.getState().apps.find((a) => a.appId === appId);
-  if (inStore?.manifestJson) {
-    try {
-      return { manifest: JSON.parse(inStore.manifestJson) as PaprManifest, scope: inStore.scope ?? 'workspace' };
-    } catch {
-      /* ignore */
-    }
-  }
-  return null;
+    const manifest = JSON.parse(raw) as PaprManifest;
+    if (manifest && typeof manifest === 'object' && !Array.isArray(manifest)) return { manifest, scope };
+  } catch { /* report the same actionable path as non-object JSON */ }
+  throw new Error(`${path} 不是合法 JSON 对象，请修复 manifest 后再试。`);
 }
 
 export function registerWorkspaceAppTools(ctx: WorkspaceToolContext): void {
   const { registry, workspace } = ctx;
 
-  registry.register(toolByName('app_render'), async (args: Record<string, unknown>) => {
+  registry.register(toolByName('app_render'), async (args: Record<string, unknown>, context) => {
+    const scope = appWorkspaceSignal();
+    const reading = appCatalogRevision();
     const writeKeys = APP_RENDER_WRITE_ARG_KEYS.filter((key) => {
       const value = args[key];
       return value !== undefined && value !== null;
@@ -309,30 +293,15 @@ export function registerWorkspaceAppTools(ctx: WorkspaceToolContext): void {
       );
     }
 
-    let appDir = `.CodePapr/apps/${rawAppId}`;
-    const manifestPath = `${appDir}/manifest.json`;
-    let manifestRaw = await readAppTextFile(workspace(), manifestPath);
-    let appScope: 'workspace' | 'global' = 'workspace';
-    if (!manifestRaw) {
-      const resolved = await resolveAppManifest(rawAppId, workspace());
-      if (!resolved) {
-        throw new Error(
-          `找不到 ${manifestPath}。请先用 write 写入 manifest.json 和入口 HTML（如 index.html），再调用 app_render({ appId: "${rawAppId}" })。`,
-        );
-      }
-      manifestRaw = JSON.stringify(resolved.manifest);
-      appScope = resolved.scope;
-      appDir = appScope === 'global' ? `~/.codepapr/apps/${rawAppId}` : appDir;
-    }
-
-    let manifest: PaprManifest;
-    try {
-      manifest = JSON.parse(manifestRaw) as PaprManifest;
-    } catch {
+    const manifestPath = `.CodePapr/apps/${rawAppId}/manifest.json`;
+    const resolved = await resolveAppManifest(rawAppId, workspace());
+    if (!resolved) {
       throw new Error(
-        `${manifestPath} 不是合法 JSON。请用 write/edit 修好后再调用 app_render({ appId: "${rawAppId}" })。`,
+        `找不到 ${manifestPath}。请先用 write 写入 manifest.json 和入口 HTML（如 index.html），再调用 app_render({ appId: "${rawAppId}" })。`,
       );
     }
+    const { manifest, scope: appScope } = resolved;
+    const appDir = appScope === 'global' ? `~/.codepapr/apps/${rawAppId}` : `.CodePapr/apps/${rawAppId}`;
 
     const title = typeof manifest.name === 'string' ? manifest.name.trim() : '';
     if (title.length === 0) {
@@ -401,11 +370,13 @@ export function registerWorkspaceAppTools(ctx: WorkspaceToolContext): void {
       entryHtml = diskHtml;
     }
 
-    await invoke('register_app_workspace', {
+    const registered = await registerAppWorkspace({
       appId: rawAppId,
       workspacePath: workspace(),
       manifestJson: JSON.stringify(manifest),
-    });
+    }, () => !scope.aborted && !context?.signal?.aborted && !appChangedSince(rawAppId, reading));
+    if (!registered) throw new DOMException('App registration cancelled', 'AbortError');
+    scope.throwIfAborted();
 
     useAppRuntimeStore.getState().mountApp({
       appId: rawAppId,
@@ -467,7 +438,7 @@ export function registerWorkspaceAppTools(ctx: WorkspaceToolContext): void {
       properties: { guide: { type: 'string', enum: Object.keys(APP_REFERENCE) } },
     },
   } : list;
-  registry.register(definition, async (args: Record<string, unknown>) => {
+  registry.register(definition, async (args: Record<string, unknown>, context) => {
     if (args.guide !== undefined) {
       const { guide } = args;
       if (!appMode || (guide !== 'sdk' && guide !== 'backend' && guide !== 'examples')) {
@@ -475,33 +446,53 @@ export function registerWorkspaceAppTools(ctx: WorkspaceToolContext): void {
       }
       return APP_REFERENCE[guide];
     }
+    const owner = appWorkspaceSignal();
+    const workspacePath = workspace();
+    const checkScope = () => {
+      owner.throwIfAborted();
+      context?.signal?.throwIfAborted();
+    };
+    checkScope();
     const storeApps = useAppRuntimeStore.getState().apps;
     const storeIds = new Set(storeApps.map((a) => a.appId));
 
-    let diskApps: Array<{ app_id: string; title: string; command?: string; port?: number; manifest_json?: string | null }> = [];
+    let diskApps: DiscoveredApp[] = [];
+    const directories = new Map<string, string>();
     try {
-      const discovered = await invoke<Array<{ app_id: string; title: string; command?: string; port?: number; manifest_json?: string | null }>>('scan_workspace_apps', { workspacePath: workspace() });
+      const discovered = await invoke<DiscoveredApp[]>('scan_workspace_apps', { workspacePath });
+      for (const app of discovered) {
+        if (app.appDir) directories.set(app.app_id, app.appDir);
+      }
       diskApps = discovered.filter((d) => !storeIds.has(d.app_id));
     } catch { /* best-effort */ }
 
+    checkScope();
     // Ground truth for running backends: the Rust process registry (survives
     // webview reloads). D-13: match via loopbackPreview (localhost/127.0.0.1/::1
     // 与大小写容错)——旧实现用 `http://localhost:<port>/` 字符串相等比对，
     // 后端登记的 preview_url 常是 127.0.0.1，app_list 因此漏判 running。
-    interface PreviewProc { pid: number; previewUrl?: string; preview_url?: string }
-    let procs: PreviewProc[] = [];
+    let procs: PreviewProcess[] | undefined;
     try {
-      procs = await invoke<PreviewProc[]>('list_background_processes', { workspacePath: workspace() });
+      const result = await invoke<PreviewProcess[]>('list_background_processes', appProcessScope(workspacePath));
+      if (Array.isArray(result)) procs = result;
     } catch { /* best-effort */ }
-    const urlForPort = (port?: number | null): string | null => (port ? `http://localhost:${port}/` : null);
-    const liveUrlForPort = (port?: number | null): string | null => {
-      const proc = findPreviewProcessForPort(procs, port ?? null);
-      return proc ? processPreviewUrl(proc) ?? urlForPort(port) : null;
+    checkScope();
+    const liveUrl = (port?: number | null, appDir?: string): string | null => {
+      if (!procs) return null;
+      const proc = findPreviewProcessForPort(procs, port, appDir);
+      return proc ? processPreviewUrl(proc) ?? null : null;
     };
 
+    function address(preferred: number | null | undefined, url: string | null) {
+      const port = loopbackPort(url) ?? preferred ?? null;
+      return { url, port, ...(preferred && port !== preferred ? { preferredPort: preferred } : {}) };
+    }
+
     const fromStore = storeApps.map((app) => {
-      const regUrl = liveUrlForPort(app.port);
-      const regRunning = regUrl !== null;
+      const appDir = app.appDir ?? directories.get(app.appId);
+      const url = procs
+        ? liveUrl(app.port, appDir)
+        : (app.pid && app.url) || null;
       const plugin = isPluginApp(app);
       const chrome = useAppRuntimeStore.getState().pluginChrome[app.appId];
       return {
@@ -509,16 +500,15 @@ export function registerWorkspaceAppTools(ctx: WorkspaceToolContext): void {
         title: app.title,
         kind: plugin ? 'plugin' : 'app',
         hasBackend: !!(app.command && app.port),
-        isRunning: !!(app.pid && app.url) || regRunning,
+        isRunning: !!url,
         pinned: useAppRuntimeStore.getState().pinnedPluginIds.includes(app.appId),
         enabled: plugin ? pluginIsEnabled(readAppManifest(app), chrome) : undefined,
-        port: app.port ?? null,
-        url: app.url ?? (regRunning ? regUrl : null),
+        ...address(app.port, url),
         inbox: summarizeManifestInbox(readAppManifest(app)),
       };
     });
     const fromDisk = diskApps.map((d) => {
-      const regUrl = liveUrlForPort(d.port);
+      const regUrl = liveUrl(d.port, d.appDir);
       const regRunning = regUrl !== null;
       const diskManifest = readAppManifest({ manifestJson: d.manifest_json ?? undefined });
       const plugin = diskManifest?.kind === 'plugin';
@@ -530,31 +520,41 @@ export function registerWorkspaceAppTools(ctx: WorkspaceToolContext): void {
         isRunning: regRunning,
         pinned: false,
         enabled: plugin ? pluginIsEnabled(diskManifest, undefined) : undefined,
-        port: d.port ?? null,
-        url: regRunning ? regUrl : null,
+        ...address(d.port, regUrl),
         inbox: summarizeManifestInbox(diskManifest),
       };
     });
     return [...fromStore, ...fromDisk];
   });
 
-  registry.register(toolByName('app_start'), async (args: Record<string, unknown>) => {
+  registry.register(toolByName('app_start'), async (args: Record<string, unknown>, context) => {
     const appId = asString(args.appId, 'appId');
     const store = useAppRuntimeStore.getState();
     const app = store.apps.find((a) => a.appId === appId);
     if (!app) throw new Error(`应用 '${appId}' 不存在`);
     if (!app.command || !app.port) throw new Error(`应用 '${appId}' 没有后端服务`);
-    if (app.pid) throw new Error(`应用 '${appId}' 后端已在运行 (pid: ${app.pid})`);
+    if (app.pid) {
+      // The dock may have been closed when the previous process exited.
+      const scope = appWorkspaceSignal();
+      const exited = await hasAppBackendExited(app);
+      scope.throwIfAborted();
+      context?.signal?.throwIfAborted();
+      if (!useAppRuntimeStore.getState().apps.includes(app)) throw new Error('应用后端已变更，请重新选择');
+      if (!exited) throw new Error(`应用 '${appId}' 后端已在运行 (pid: ${app.pid})`);
+      store.setAppStopped(appId);
+    }
 
     const { pid, url } = await launchAppBackend(
       { appId, command: app.command, args: app.args ?? [], port: app.port, manifestJson: app.manifestJson },
       workspace(),
+      context?.signal,
     );
-    useAppRuntimeStore.getState().setAppRunning(appId, pid, url);
     return { appId, pid, url, started: true };
   });
 
-  registry.register(toolByName('app_stop'), async (args: Record<string, unknown>) => {
+  registry.register(toolByName('app_stop'), async (args: Record<string, unknown>, context) => {
+    const scope = appWorkspaceSignal();
+    const before = appCatalogRevision();
     const appId = asString(args.appId, 'appId');
     const store = useAppRuntimeStore.getState();
     const app = store.apps.find((a) => a.appId === appId);
@@ -564,27 +564,38 @@ export function registerWorkspaceAppTools(ctx: WorkspaceToolContext): void {
     // 进程仍在 Rust 注册表里活着时，按 manifest.port 找回 pid 再停，
     // 不再误报「未在运行」。
     let pid = app.pid ?? null;
+    const workspacePath = workspace();
+    let processScope = app.processScope ?? appProcessScope(workspacePath);
     if (!pid && app.port) {
       try {
-        interface PreviewProc { pid: number; previewUrl?: string; preview_url?: string }
-        const procs = await invoke<PreviewProc[]>('list_background_processes', {
-          workspacePath: workspace(),
-        });
-        pid = findPreviewProcessForPort(procs, app.port)?.pid ?? null;
+        const procs = await invoke<PreviewProcess[]>('list_background_processes', appProcessScope(workspacePath));
+        let appDir = app.appDir;
+        if (!appDir && procs.some((proc) => proc.appDir)) {
+          // app_render 直接挂载的应用尚未扫描过目录。
+          const discovered = await invoke<DiscoveredApp[]>('scan_workspace_apps', { workspacePath });
+          appDir = discovered.find((item) => item.app_id === appId)?.appDir;
+        }
+        const found = findPreviewProcessForPort(procs, app.port, appDir);
+        pid = found?.pid ?? null;
+        processScope = appProcessScope(workspacePath, found?.startedAt);
       } catch {
         /* best-effort */
       }
     }
     if (!pid) throw new Error(`应用 '${appId}' 后端未在运行`);
 
-    let killFailed = false;
-    try { await invoke('stop_background_process', { pid, source: 'app_stop-tool' }); } catch { killFailed = true; }
-    try { await invoke('unregister_app_backend_port', { appId }); } catch { /* best-effort */ }
-    useAppRuntimeStore.getState().setAppStopped(appId);
-    return { appId, stopped: true, pid, ...(killFailed ? { warning: '进程停止命令失败，后端进程可能仍在运行并占用端口。' } : {}) };
+    const targetPid = pid;
+    await queueAppOperation(appId, async () => {
+      scope.throwIfAborted();
+      context?.signal?.throwIfAborted();
+      if (appChangedSince(appId, before)) throw new Error('应用已变更，请重新选择');
+      await stopAppBackendInQueue(app, 'app_stop-tool', { pid: targetPid, processScope });
+    });
+    scope.throwIfAborted();
+    return { appId, stopped: true, pid };
   });
 
-  registry.register(toolByName('app_delete'), async (args: Record<string, unknown>) => {
+  registry.register(toolByName('app_delete'), async (args: Record<string, unknown>, context) => {
     const appId = asString(args.appId, 'appId');
     const store = useAppRuntimeStore.getState();
     const app = store.apps.find((a) => a.appId === appId);
@@ -593,17 +604,14 @@ export function registerWorkspaceAppTools(ctx: WorkspaceToolContext): void {
     // 工具定义承诺「会同时停止后端进程」：必须显式先停，不能只删文件——
     // 旧实现依赖 papr_delete_app 按 manifest.port 快照停进程，manifest 无
     // port/加载失败时后端进程变孤儿继续占端口，store 清空后再也看不到。
-    if (app.pid) {
-      try { await invoke('stop_background_process', { pid: app.pid, source: 'app_delete-tool' }); } catch { /* best-effort */ }
-    }
-    try { await invoke('papr_delete_app', { appId }); } catch { /* best-effort */ }
-    try { await invoke('unregister_app_workspace', { appId }); } catch { /* best-effort */ }
-    usePaprPermissionStore.getState().clearManifest(appId);
+    await deleteWorkspaceApp(app, 'app_delete-tool', context?.signal);
     useAppRuntimeStore.getState().closeApp(appId);
     return { appId, deleted: true };
   });
 
-  registry.register(toolByName('app_publish'), async (args: Record<string, unknown>) => {
+  registry.register(toolByName('app_publish'), async (args: Record<string, unknown>, context) => {
+    const scope = appWorkspaceSignal();
+    const reading = appCatalogRevision();
     const rawAppId = asString(args.appId, 'appId');
     if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(rawAppId)) {
       throw new Error(
@@ -626,22 +634,13 @@ export function registerWorkspaceAppTools(ctx: WorkspaceToolContext): void {
 
     // 目标应用必须已存在（磁盘 manifest 为准，与 app_render 同一事实源）
     const manifestPath = `.CodePapr/apps/${rawAppId}/manifest.json`;
-    let manifestRaw = await readAppTextFile(workspace(), manifestPath);
-    if (!manifestRaw) {
-      const resolved = await resolveAppManifest(rawAppId, workspace());
-      if (!resolved) {
-        throw new Error(
-          `找不到 ${manifestPath}。app_publish 只推送给已存在的应用——先在 App 模式用 write 写好 manifest.json 与页面并 app_render({ appId: "${rawAppId}" })。`,
-        );
-      }
-      manifestRaw = JSON.stringify(resolved.manifest);
+    const resolved = await resolveAppManifest(rawAppId, workspace());
+    if (!resolved) {
+      throw new Error(
+        `找不到 ${manifestPath}。app_publish 只推送给已存在的应用——先在 App 模式用 write 写好 manifest.json 与页面并 app_render({ appId: "${rawAppId}" })。`,
+      );
     }
-    let manifest: PaprManifest;
-    try {
-      manifest = JSON.parse(manifestRaw) as PaprManifest;
-    } catch {
-      throw new Error(`${manifestPath} 不是合法 JSON，请修复 manifest 后再推送。`);
-    }
+    const { manifest } = resolved;
 
     // 启用态提示：已停用的插件仍允许落库（保留下次启用时回放历史的能力，见既有契约），
     // 但在结果里回一个 disabledTarget 标记 + 明确 warning，让模型知道「当前无人消费」，
@@ -669,11 +668,15 @@ export function registerWorkspaceAppTools(ctx: WorkspaceToolContext): void {
 
     // 数据面：Rust 原子追加（进程锁 + BEGIN IMMEDIATE，并发不丢事件）。
     // app db 随 workspace 打开已注册（App.tsx 扫描恢复），无需先 app_render。
-    const { seq, ts } = await invoke<{ seq: number; ts: number }>('papr_inbox_append', {
-      appId: rawAppId,
-      channel,
-      payload: args.payload,
+    const { seq, ts } = await queueAppOperation(rawAppId, async () => {
+      scope.throwIfAborted();
+      context?.signal?.throwIfAborted();
+      if (appChangedSince(rawAppId, reading)) throw new Error('应用已变更，请重新选择');
+      return invoke<{ seq: number; ts: number }>('papr_inbox_append', {
+        appId: rawAppId, channel, payload: args.payload,
+      });
     });
+    scope.throwIfAborted();
 
     // 通知面：已挂载则实时送达（SDK papr.events.on）；未挂载则落库 + 进入
     // appChannelHub 短队列，应用随后挂载（含下面 reveal-on-publish 自动打开）
@@ -715,327 +718,4 @@ export function registerWorkspaceAppTools(ctx: WorkspaceToolContext): void {
 
 }
 
-export interface AppLaunchTarget {
-  appId: string;
-  command: string;
-  args: string[];
-  port: number;
-  manifestJson?: string;
-}
-
-/** 后端 app 启动核心路径：manifest 两轴沙箱 + 依赖安装 + 端口分配 + spawn + 轮询等待监听 +
- * 失败时捕获进程输出。app_start 工具与应用面板 ▶ 按钮都走这里——
- * 保证无论从哪启动，沙箱权限、校验与诊断行为完全一致。 */
-export async function launchAppBackend(
-  app: AppLaunchTarget,
-  workspacePath: string,
-): Promise<{ pid: number; url: string }> {
-  // 后端沙箱按生效档（manifest ∩ 用户设置）构建：设置收窄后新启动的进程必须跟着收窄。
-  const appAccess = await resolveLaunchAccess(app.appId, app.manifestJson, workspacePath);
-  if (appAccess.local !== 'read' && appAccess.local !== 'write') {
-    throw new Error(`应用 '${app.appId}' 的 local 访问为 ${appAccess.local}，不允许启动后端服务`);
-  }
-  // C-5：非 macOS 平台两轴沙箱不生效，收窄档只是纸面承诺——向 UI 推告警。
-  const sandboxWarning = platformSandboxWarning({
-    network: appAccess.network,
-    local: appAccess.local,
-  });
-  if (sandboxWarning) pushDebugLog('app', `[${app.appId}] ${sandboxWarning}`);
-
-  try {
-    // 离线档（network:false）禁止 npm 拉包：Rust 侧 node_modules 缺失时直接报错，
-    // 已装则跳过——声明完全离线的本地后端 app 不再被静默放行联网。
-    await invoke<string>('install_app_npm_deps', {
-      workspacePath,
-      appId: app.appId,
-      allowNetwork: appAccess.network,
-    });
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new Error(`应用 '${app.appId}' 安装依赖失败：${detail}`);
-  }
-
-  const preferred = app.port;
-  let port = preferred;
-  try {
-    port = await invoke<number>('allocate_app_port', { preferred });
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new Error(`应用 '${app.appId}' 无法分配端口 ${preferred}：${detail}`);
-  }
-
-  const url = `http://127.0.0.1:${port}/`;
-  // cwd 必须是 app 目录：manifest args 里的相对脚本（如 "server.js"）相对
-  // 该目录解析。用工作区根当 cwd 时 node 会「Cannot find module」秒退，
-  // 表现为端口轮询全 refused 的启动失败（math-mentor 事故）。
-  // 走 start_app_background_command：由服务端 resolve_app_dir 按 appId 解析目录，
-  // global 应用（~/.codepapr/apps/<id>）不再被硬编码成 <ws>/.CodePapr/apps 而启动失败。
-  const result = await invoke<{ pid: number }>('start_app_background_command', {
-    workspacePath,
-    appId: app.appId,
-    command: app.command,
-    args: app.args,
-    previewUrl: url,
-    sandbox: {
-      network: appAccess.network,
-      workspaceWrite: appAccess.local === 'write',
-      allowBind: true,
-    },
-    env: {
-      PORT: String(port),
-      HOST: '127.0.0.1',
-    },
-  });
-
-  // 轮询等待端口被监听：冷启动（尤其刚跑完 npm install）可能超过固定短等待，
-  // 过早判失败会误杀正在启动的进程（随后它又绑上端口，变成 store 追踪不到的孤儿）。
-  const PORT_POLL_INTERVAL_MS = 250;
-  const PORT_POLL_TIMEOUT_MS = 20_000;
-  const deadline = Date.now() + PORT_POLL_TIMEOUT_MS;
-  const startedAt = Date.now();
-  const pollTrace: string[] = [];
-  let portTaken = false;
-  let portOwnedByUs = false;
-  let pollError = '';
-  try {
-    for (;;) {
-      await new Promise((r) => setTimeout(r, PORT_POLL_INTERVAL_MS));
-      // 结构化探测：v4/v6 各自 connect 是否成功（有监听即视为被占用）。
-      // 旧实现靠 !detail.includes('conn') 子串解析诊断文本判状态——文本里出现
-      // "conn"（如 err:ConnectionRefused 之外的措辞）就会翻转判定，改用
-      // 结构化布尔字段彻底消除对文案的依赖。
-      const probe = await invoke<{ v4: boolean; v6: boolean }>('check_port_available_structured', {
-        port,
-      });
-      const available = !probe.v4 && !probe.v6;
-      let detail = 'n/a';
-      try {
-        detail = await invoke<string>('check_port_available_detail', { port });
-      } catch { /* detail 缺失不致命 */ }
-      pollTrace.push(`+${Date.now() - startedAt}ms:${detail}`);
-      if (!available) {
-        portTaken = true;
-        // TOCTOU 修复：端口被监听 ≠ 我们 spawn 的进程在监听。外部进程在
-        // 预检之后抢占端口时，旧实现照样判「启动成功」并返回死进程 pid。
-        // 归属按进程组判定（后端经 sandbox-exec 包装时，注册 pid 是包装进程，
-        // 真正监听的是组内 node，二者 pid 不等但 pgid 相同）。拿不到 lsof
-        // （容器/CI）时退化为仅存活检查。
-        try {
-          portOwnedByUs = await invoke<boolean>('check_port_owned_by', {
-            port,
-            pid: result.pid,
-          });
-        } catch {
-          portOwnedByUs = true;
-        }
-        break;
-      }
-      if (Date.now() >= deadline) break;
-    }
-  } catch (err) {
-    // 探测命令异常（如命令未注册）绝不能把进程留在"活着但无人认领"的中间态：
-    // 记录错误并走统一失败分支清理，保证"要么成功接管、要么清理干净"。
-    pollError = err instanceof Error ? err.message : String(err);
-    pollTrace.push(`+${Date.now() - startedAt}ms:ERROR(${pollError})`);
-  }
-  if (!portTaken || !portOwnedByUs) {
-    // 先取进程勘验信息再停掉它：spawn 秒退的真实原因（如 sandbox-exec
-    // 找不到 node、脚本语法错误）只存在于捕获的输出，不捞出来就死无对证。
-    // 旧实现用 list_background_processes——它内部先跑 cleanup，死亡条目连同
-    // log_tail 已被移除，秒退进程永远取不到输出。exit_info 对已退出进程返回
-    // 归档的退出码 + 回收前捕获的输出，agent 凭真实报错自行修复应用。
-    const exitInfo = await fetchProcessExitInfo(result.pid);
-    // Kill the spawned child so a slow-starting server does not become an
-    // orphan that later grabs the port untracked by the store.
-    try { await invoke('stop_background_process', { pid: result.pid, source: 'app_start-failure' }); } catch { /* best-effort */ }
-    try { await invoke('log_ui_event', { workspacePath, message: `app_start-failure ${app.appId} port=${port} pid=${result.pid} ownedByUs=${portOwnedByUs} polls=[${pollTrace.join(' ')}]` }); } catch { /* best-effort */ }
-    const detail = formatExitDetail(exitInfo);
-    const reason = !portTaken
-      ? (pollError ? `端口探测失败（${pollError}）` : `进程未能监听端口${formatExitStatus(exitInfo)}`)
-      : '端口监听者不是本次启动的进程（可能被外部进程抢占）';
-    throw new Error(
-      `应用 '${app.appId}' 后端启动失败：${reason}。请根据进程输出定位问题（常见：args 脚本路径错误、依赖缺失、语法错误、端口占用），修复后用 app_start 重新启动。${detail}`,
-    );
-  }
-
-  // network: false 时，通配监听（node listen(port) 的 `*`）和非回环地址一样拒绝。
-  // 声明了 network 的应用仍只警告 `*`，具体的非回环地址继续拒绝。
-  // 拿不到 lsof（容器/CI）时跳过。
-  let bindHosts: string[] = [];
-  try {
-    bindHosts = await invoke<string[]>('check_port_bind_address', { port });
-  } catch {
-    bindHosts = [];
-  }
-  const wildcardHosts = bindHosts.filter((host) => isWildcardBindHost(host));
-  const nonLoopbackHosts = bindHosts.filter((host) => !isLoopbackBindHost(host) && !isWildcardBindHost(host));
-  if (!appAccess.network && (wildcardHosts.length > 0 || nonLoopbackHosts.length > 0)) {
-    const exposed = [...wildcardHosts, ...nonLoopbackHosts];
-    const exitInfo = await fetchProcessExitInfo(result.pid);
-    try { await invoke('stop_background_process', { pid: result.pid, source: 'app_start-loopback-failure' }); } catch { /* best-effort */ }
-    try {
-      await invoke('log_ui_event', {
-        workspacePath,
-        message: `app_start-failure ${app.appId} port=${port} pid=${result.pid} reason=offline-non-loopback hosts=[${exposed.join(',')}]`,
-      });
-    } catch { /* best-effort */ }
-    const detail = formatExitDetail(exitInfo);
-    throw new Error(
-      `应用 '${app.appId}' 声明了 network: false，但后端监听在 ${exposed.join(', ')}。` +
-      `通配地址会从局域网访问到。请把服务绑到 127.0.0.1 或 ::1。${detail}`,
-    );
-  }
-  if (wildcardHosts.length > 0) {
-    try {
-      await invoke('log_ui_event', {
-        workspacePath,
-        message: `app_start-warn ${app.appId} port=${port} pid=${result.pid} binds-wildcard（双栈通配，回环可达；如需局域网不可达请显式绑定 127.0.0.1/::1）`,
-      });
-    } catch { /* best-effort */ }
-  }
-  if (nonLoopbackHosts.length > 0) {
-    const exitInfo = await fetchProcessExitInfo(result.pid);
-    try { await invoke('stop_background_process', { pid: result.pid, source: 'app_start-loopback-failure' }); } catch { /* best-effort */ }
-    try {
-      await invoke('log_ui_event', {
-        workspacePath,
-        message: `app_start-failure ${app.appId} port=${port} pid=${result.pid} reason=non-loopback-bind hosts=[${nonLoopbackHosts.join(',')}]`,
-      });
-    } catch { /* best-effort */ }
-    const detail = formatExitDetail(exitInfo);
-    throw new Error(
-      `应用 '${app.appId}' 后端监听在非回环地址（${nonLoopbackHosts.join(', ')}），` +
-      `服务会暴露到局域网。请在 command/args 中配置服务只监听 localhost/127.0.0.1。${detail}`
-    );
-  }
-
-  try {
-    await invoke('register_app_backend_port', { appId: app.appId, port });
-  } catch { /* 协议注入回落到 manifest.port */ }
-
-  return { pid: result.pid, url };
-}
-
-/** 进程勘验信息：存活进程返回实时输出；已退出进程返回归档的退出码 + 回收前
- * 捕获的输出（cleanup 移除条目时归档）。取不到不致命，返回 null。 */
-async function fetchProcessExitInfo(pid: number): Promise<BackgroundProcessExitInfo | null> {
-  try {
-    return await invoke<BackgroundProcessExitInfo | null>('background_process_exit_info', { pid });
-  } catch {
-    return null;
-  }
-}
-
-/** 退出状态描述：exit=1 / signal=9；无信息时为空串。 */
-function formatExitStatus(exitInfo: BackgroundProcessExitInfo | null): string {
-  if (!exitInfo) return '';
-  if (exitInfo.exitCode != null) return `（exit=${exitInfo.exitCode}）`;
-  if (exitInfo.signal != null) return `（signal=${exitInfo.signal}）`;
-  return '';
-}
-
-function formatExitDetail(exitInfo: BackgroundProcessExitInfo | null): string {
-  const spawnLog = exitInfo?.logTail?.trim() ?? '';
-  return spawnLog ? `\n进程输出：\n${spawnLog}` : '';
-}
-
-/** Node `listen(port)` 的双栈通配。`0.0.0.0` / `::` 走非回环分支，始终拒绝。 */
-function isWildcardBindHost(host: string): boolean {
-  return host === '*';
-}
-
-/** #60：监听地址回环判定（与 Rust app_runtime::is_loopback_bind 对齐）。 */
-function isLoopbackBindHost(host: string): boolean {
-  return host === 'localhost' || host === '::1' || host === '127.0.0.1' || host.startsWith('127.');
-}
-
-/** 从 manifest JSON 解析两轴访问（供 app_start 等校验沙箱档）。 */
-function accessFromManifestJson(manifestJson: string | null | undefined): PaprManifest | null {
-  if (!manifestJson) return null;
-  try {
-    return JSON.parse(manifestJson) as PaprManifest;
-  } catch {
-    return null;
-  }
-}
-
-/** 启动后端用的生效访问：manifest 声明 ∩ 用户设置覆盖（覆盖只能收窄）。
- *  override 按当前工作区命名空间查找（C-2）。 */
-async function resolveLaunchAccess(
-  appId: string,
-  manifestJson: string | null | undefined,
-  workspacePath: string,
-): Promise<PaprAccess> {
-  const manifest = accessFromManifestJson(manifestJson);
-  let settings: PaprAppSettings | null = usePaprPermissionStore.getState().appSettings;
-  if (!settings) {
-    try {
-      const loaded = await invoke<PaprAppSettings>('papr_get_app_settings');
-      if (loaded && typeof loaded.defaultLocal === 'string') {
-        settings = loaded;
-        usePaprPermissionStore.getState().setAppSettings(loaded);
-      }
-    } catch {
-      settings = null;
-    }
-  }
-  return resolveEffectiveAccess(manifest, settings, appId, normalizeWorkspaceId(workspacePath));
-}
-
-/** 设置变更后：对生效档（local/network）发生变化的运行中后端停掉再拉起，
- *  让 sandbox-exec 与新权限一致。local 收到 none 时只停不启（后端至少要 read）。 */
-export async function syncRunningBackendsToAccess(
-  prev: PaprAppSettings | null,
-  next: PaprAppSettings,
-  workspacePath: string,
-): Promise<{ restarted: string[]; stoppedOnly: string[] }> {
-  const restarted: string[] = [];
-  const stoppedOnly: string[] = [];
-  if (!workspacePath) return { restarted, stoppedOnly };
-
-  const running = useAppRuntimeStore.getState().apps.filter(
-    (app) => app.pid && app.command && app.port,
-  );
-  for (const app of running) {
-    if (!app.command || app.port == null) continue;
-    const command = app.command;
-    const port = app.port;
-    const manifest = accessFromManifestJson(app.manifestJson);
-    const workspaceKey = normalizeWorkspaceId(workspacePath);
-    const before = resolveEffectiveAccess(manifest, prev, app.appId, workspaceKey);
-    const after = resolveEffectiveAccess(manifest, next, app.appId, workspaceKey);
-    if (before.local === after.local && before.network === after.network) continue;
-
-    try {
-      await invoke('stop_background_process', {
-        pid: app.pid,
-        source: 'app-permission-settings',
-      });
-    } catch {
-      /* best-effort */
-    }
-    useAppRuntimeStore.getState().setAppStopped(app.appId);
-
-    if (after.local !== 'read' && after.local !== 'write') {
-      stoppedOnly.push(app.appId);
-      continue;
-    }
-    try {
-      const { pid, url } = await launchAppBackend(
-        {
-          appId: app.appId,
-          command,
-          args: app.args ?? [],
-          port,
-          manifestJson: app.manifestJson,
-        },
-        workspacePath,
-      );
-      useAppRuntimeStore.getState().setAppRunning(app.appId, pid, url);
-      restarted.push(app.appId);
-    } catch {
-      stoppedOnly.push(app.appId);
-    }
-  }
-  return { restarted, stoppedOnly };
-}
+export { launchAppBackend, syncRunningBackendsToAccess, type AppLaunchTarget } from './appBackendLaunch';

@@ -11,15 +11,20 @@ import {
   IToolCall,
 } from '@codepapr/types';
 import { Logger, sortedStringify } from '@codepapr/common';
-import { BaseLLMProvider, ProviderConfig, ProviderRequestError } from './ILLMProvider';
+import { BaseLLMProvider, ProviderConfig, ProviderRequestError, providerEndpoint } from './ILLMProvider';
+import { checkCompletion, mergeFinishReason } from './completionStatus';
 import {
-  isRetriableStreamErrorType,
+  throwIfChatError,
   readSseStream,
-  safeParseToolArguments,
+  finalizeStreamingToolCalls,
+  type StreamingToolCallState,
   sanitizeToolCallArguments,
-  StreamIdleTimeoutError,
+  parseSseChunk,
+  rejectBrokenToolBatch,
+  rethrowStreamError,
   withStreamIdleRetry,
 } from './streaming';
+import { streamTextEvents } from './streamUnicode';
 import { buildClaudeImageContent, ClaudeContentPart } from './imageContent';
 import { DEFAULT_MAX_TOKENS } from '../tokenLimits';
 import { readTokenCount } from '../response/tokenCount';
@@ -95,7 +100,9 @@ interface ClaudeStreamChunk {
   message?: {
     id?: string;
     usage?: ClaudeResponse['usage'];
+    stop_reason?: string;
   };
+  stop_reason?: string;
   content_block?: {
     type: 'text' | 'tool_use';
     text?: string;
@@ -115,15 +122,10 @@ interface ClaudeStreamChunk {
    *  / overloaded_error 等）。旧实现完全没处理——确定性错误被当成「流干净结束但
    *  无终止信号」抛可重试错误，叠加流层无限重连永久卡死。 */
   error?: {
+    code?: string;
     type: string;
     message: string;
   };
-}
-
-interface ClaudeStreamingToolState {
-  id: string;
-  name: string;
-  argumentsText: string;
 }
 
 function getClaudeSystemPrompt(request: IChatRequest): string {
@@ -235,11 +237,10 @@ function normalizeStopReason(stopReason: string | null | undefined): string {
   return stopReason === 'max_tokens' ? 'length' : stopReason ?? 'end_turn';
 }
 
-function buildAdaptiveThinkingOptions(request: IChatRequest, model: string) {
+function buildAdaptiveThinkingOptions(request: IChatRequest, model: string, efforts: readonly string[]) {
   if (request.thinking?.type === 'enabled') {
     const effort = request.thinking.reasoningEffort?.trim().toLowerCase();
-    const supportsEffort = effort && CLAUDE_ADAPTIVE_EFFORTS.includes(effort) &&
-      !(effort === 'xhigh' && model.startsWith('claude-mythos-preview'));
+    const supportsEffort = effort && efforts.includes(effort);
     return {
       thinking: { type: 'adaptive', display: 'summarized' },
       ...(supportsEffort && { output_config: { effort } }),
@@ -260,6 +261,23 @@ export const CLAUDE_ADAPTIVE_EFFORTS: readonly string[] = [
   'low', 'medium', 'high', 'xhigh', 'max',
 ];
 
+/** Shared by the editor and wire format. A relay may use an official model name. */
+export function claudeProfileOptions(
+  baseURL: string | undefined, model: string, thinkingEnabled: boolean, maxTokens = DEFAULT_MAX_TOKENS,
+) {
+  const official = isOfficialApiHost(baseURL, 'api.anthropic.com');
+  const adaptive = official && usesClaudeAdaptiveThinking(model);
+  const efforts = adaptive && /^claude-mythos-preview/i.test(model.trim())
+    ? CLAUDE_ADAPTIVE_EFFORTS.filter(effort => effort !== 'xhigh')
+    : CLAUDE_ADAPTIVE_EFFORTS;
+  const budget = thinkingEnabled && !adaptive && maxTokens > CLAUDE_THINKING_MIN_BUDGET_TOKENS
+    ? { min: CLAUDE_THINKING_MIN_BUDGET_TOKENS, max: maxTokens - 1 }
+    : undefined;
+  const sampling = !official ? (thinkingEnabled ? 'fixed-temperature' : 'both')
+    : adaptive ? 'omit' : budget ? 'manual' : 'single';
+  return { efforts: adaptive ? efforts : undefined, budget, sampling } as const;
+}
+
 export class ClaudeProvider extends BaseLLMProvider {
   name = 'claude';
   models = [
@@ -269,14 +287,12 @@ export class ClaudeProvider extends BaseLLMProvider {
   ];
 
   private readonly opencodeSessionId: string;
-  private readonly usesOfficialApi: boolean;
 
   constructor(config: ProviderConfig) {
     super({
       ...config,
       baseURL: config.baseURL ?? 'https://api.anthropic.com/v1',
     });
-    this.usesOfficialApi = isOfficialApiHost(this.config.baseURL, 'api.anthropic.com');
     this.opencodeSessionId = resolveOpencodeSessionId(config.sessionId);
   }
 
@@ -301,7 +317,7 @@ export class ClaudeProvider extends BaseLLMProvider {
     onEvent: (event: IChatStreamEvent) => void,
     signal?: AbortSignal
   ): Promise<IChatResponse> {
-    const url = `${this.config.baseURL}/messages`;
+    const url = providerEndpoint(this.config.baseURL, 'messages');
     const payload = this.buildPayload(request, true);
     const body = this.applyRequestBodyOverrides(payload);
 
@@ -318,39 +334,24 @@ export class ClaudeProvider extends BaseLLMProvider {
           method: 'POST',
           headers: this.requestHeaders(),
           body: sortedStringify(body),
-        }, signal, (attempt, maxRetries, err) => {
-          onEvent({
-            type: 'request-retry',
-            attempt,
-            maxRetries,
-          });
-          log.warn('LLM request failed, retrying', {
-            model: payload.model,
-            attempt,
-            maxRetries,
-            error: err.message,
-          });
-        });
+        }, signal, this.requestRetryEvents(onEvent));
 
+        const textEvents = streamTextEvents(this.name, onEvent);
         let responseId = '';
         let content = '';
         let finishReason = 'end_turn';
         let usage: ClaudeResponse['usage'];
         let sawTermination = false;
-        const toolCallStates: ClaudeStreamingToolState[] = [];
+        const toolCallStates: StreamingToolCallState[] = [];
+        let currentToolIndex = 0;
 
         try {
           await readSseStream(response, (payloadLine) => {
             // 进度协议：只有真实输出（text/tool-args delta、tool_use 块）才返回
             // true；心跳/usage/message_start 等元数据不续命空闲超时。
             let progress = false;
-            let chunk: ClaudeStreamChunk;
-            try {
-              chunk = JSON.parse(payloadLine) as ClaudeStreamChunk;
-            } catch {
-              log.warn('SSE chunk parse failed, skipping', { payloadLine: payloadLine.slice(0, 200) });
-              return false;
-            }
+            const chunk = parseSseChunk<ClaudeStreamChunk>(this.name, payloadLine, toolCallStates.length > 0);
+            if (!chunk) return false;
             // message_start 携带 input/cache token，message_delta 只携带
             // output_tokens：整体替换会丢掉 input/cache 统计，必须按字段合并。
             const chunkUsage = chunk.usage ?? chunk.message?.usage;
@@ -358,18 +359,11 @@ export class ClaudeProvider extends BaseLLMProvider {
               usage = normalizeClaudeUsage(chunkUsage, usage);
             }
 
-            // error 事件 = 确定性 API 错误（鉴权/配置/上下文超限），不是网络
-            // 断流：立即抛出并正确分类 retriable。overloaded/rate_limit 之外
-            // 的类型一律不重试，避免「欠费/配置错误 → 无限重连」。
-            if (chunk.type === 'error') {
-              const errorType = chunk.error?.type ?? '';
-              const errorMessage = chunk.error?.message ?? '未知错误';
-              log.error(`${this.name} stream error event`, { errorType, errorMessage });
-              throw new ProviderRequestError({
-                provider: this.name,
-                message: `Claude API error (${errorType}): ${errorMessage}`,
-                retriable: isRetriableStreamErrorType(errorType),
-              });
+            throwIfChatError(this.name, chunk, this.config);
+            const stop = chunk.delta?.stop_reason ?? chunk.message?.stop_reason ?? chunk.stop_reason;
+            if (stop) {
+              finishReason = mergeFinishReason(finishReason, normalizeStopReason(stop)) ?? finishReason;
+              sawTermination = true;
             }
 
             if (chunk.type === 'message_start') {
@@ -380,13 +374,20 @@ export class ClaudeProvider extends BaseLLMProvider {
             // message_stop 是正常结束信号。
             if (chunk.type === 'message_stop') {
               sawTermination = true;
-              return false;
+              return 'done';
             }
 
+            if (chunk.type === 'content_block_start' && chunk.content_block?.type === 'text' && chunk.content_block.text) {
+              content += chunk.content_block.text;
+              textEvents.emit({ type: 'content-delta', delta: chunk.content_block.text });
+              return true;
+            }
             if (chunk.type === 'content_block_start' && chunk.content_block?.type === 'tool_use') {
-              const index = chunk.index ?? 0;
+              const index = chunk.index ?? toolCallStates.length;
+              if (toolCallStates[index]) rejectBrokenToolBatch(this.name);
+              currentToolIndex = index;
               toolCallStates[index] = {
-                id: chunk.content_block.id ?? `tool-call-${index}`,
+                id: chunk.content_block.id?.trim() || `tool-call-${index}`,
                 name: chunk.content_block.name ?? '',
                 argumentsText:
                   chunk.content_block.input &&
@@ -400,13 +401,13 @@ export class ClaudeProvider extends BaseLLMProvider {
             if (chunk.type === 'content_block_delta') {
               if (chunk.delta?.type === 'text_delta' && chunk.delta.text) {
                 content += chunk.delta.text;
-                onEvent({ type: 'content-delta', delta: chunk.delta.text });
+                textEvents.emit({ type: 'content-delta', delta: chunk.delta.text });
                 progress = true;
                 return progress;
               }
 
               if (chunk.delta?.type === 'input_json_delta') {
-                const index = chunk.index ?? 0;
+                const index = chunk.index ?? currentToolIndex;
                 const current = toolCallStates[index] ?? {
                   id: `tool-call-${index}`,
                   name: '',
@@ -421,13 +422,6 @@ export class ClaudeProvider extends BaseLLMProvider {
               return progress;
             }
 
-            if (chunk.type === 'message_delta') {
-              if (chunk.delta?.stop_reason) {
-                finishReason = normalizeStopReason(chunk.delta.stop_reason);
-                sawTermination = true;
-              }
-            }
-
             return progress;
           }, signal, {
             idleTimeoutMs: this.config.idleTimeoutMs,
@@ -435,32 +429,12 @@ export class ClaudeProvider extends BaseLLMProvider {
             onWait: (waitMs) => onEvent({ type: 'stream-wait', waitMs }),
           });
         } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') {
-            throw err;
-          }
-          if (err instanceof StreamIdleTimeoutError) {
-            throw err;
-          }
-          // 流内 error 事件（#6）已分类的 ProviderRequestError 必须原样穿透：
-          // 旧实现会把任何非超时错误包成 retriable=true 的「流中断」，确定性
-          // 错误被流层无限重连。
-          if (err instanceof ProviderRequestError) {
-            throw err;
-          }
-          // Mid-stream body breaks (connection reset / truncated body — surfaced
-          // by reqwest as "error decoding response body") are retriable at the
-          // stream level; a `stream-restart` event lets consumers drop partial
-          // output of the dead attempt.
-          throw new ProviderRequestError({
-            provider: this.name,
-            message: `Stream interrupted: ${err instanceof Error ? err.message : String(err)}`,
-            retriable: true,
-          });
+          rethrowStreamError(this.name, err, this.config);
         }
 
         // 流干净地结束但没有任何终止信号（message_stop / stop_reason）：
         // 典型是中转/网关把响应截断后直接关闭连接。此时内容不完整，绝不能当
-        // 正常完成处理——抛可重试错误走流层无限重连。
+        // 正常完成处理，按流层预算重连。
         if (!sawTermination) {
           throw new ProviderRequestError({
             provider: this.name,
@@ -469,6 +443,8 @@ export class ClaudeProvider extends BaseLLMProvider {
           });
         }
 
+        textEvents.finish();
+        checkCompletion(this.name, finishReason, content, toolCallStates.length > 0);
         return {
           id: responseId,
           choices: [
@@ -476,20 +452,7 @@ export class ClaudeProvider extends BaseLLMProvider {
               message: {
                 role: 'assistant',
                 content,
-                toolCalls:
-                  toolCallStates.length > 0
-                    ? toolCallStates
-                        .filter(
-                          (
-                            toolCall
-                          ): toolCall is ClaudeStreamingToolState => !!toolCall
-                        )
-                        .map((toolCall) => ({
-                          id: toolCall.id,
-                          name: toolCall.name,
-                          arguments: safeParseToolArguments(toolCall.argumentsText),
-                        }))
-                    : undefined,
+                toolCalls: finishReason === 'length' ? undefined : finalizeStreamingToolCalls(toolCallStates, this.name),
               },
               finishReason,
               ...(finishReason === 'length' ? {
@@ -500,24 +463,12 @@ export class ClaudeProvider extends BaseLLMProvider {
           usage: normalizeClaudeUsage(usage),
         };
       },
-      {
-        signal,
-        maxRetries: this.config.streamMaxRetries,
-        retryDelayMs: this.config.streamRetryDelayMs,
-        onRetry: (attempt, err, maxRetries) => {
-          onEvent({ type: 'stream-restart', attempt, maxRetries });
-          log.warn('LLM stream interrupted, retrying', {
-            model: payload.model,
-            attempt,
-            error: err.message,
-          });
-        },
-      }
+      this.streamRetryOptions(onEvent, signal)
     );
   }
 
   async chat(request: IChatRequest, signal?: AbortSignal): Promise<IChatResponse> {
-    const url = `${this.config.baseURL}/messages`;
+    const url = providerEndpoint(this.config.baseURL, 'messages');
     const payload = this.buildPayload(request);
 
     log.info('LLM request started', {
@@ -526,33 +477,12 @@ export class ClaudeProvider extends BaseLLMProvider {
       stream: false,
     });
 
-    // 非流式 body 读取必须保持在超时/取消保护之下（见 fetchWithRetry 注释）。
-    const protection: { release: () => void } = { release: () => undefined };
-    const response = await this.fetchWithRetry(url, {
+    const data = await this.fetchJson<ClaudeResponse>(url, {
       method: 'POST',
       headers: this.requestHeaders(),
       body: sortedStringify(this.applyRequestBodyOverrides(payload)),
-    }, signal, undefined, protection);
-
-    let data: ClaudeResponse;
-    try {
-      data = (await response.json()) as ClaudeResponse;
-    } catch (err) {
-      // 超时/取消中止 body 读取时产生 AbortError：原样上抛，不得误归为
-      // 「响应不是合法 JSON」。
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        throw err;
-      }
-      // 200 但非 JSON 正文（代理 HTML 错误页等）：转成带 provider 上下文的
-      // 错误，而不是裸 SyntaxError。
-      throw new ProviderRequestError({
-        provider: this.name,
-        message: `响应不是合法 JSON: ${(err as Error).message}`,
-        retriable: false,
-      });
-    } finally {
-      protection.release();
-    }
+    }, signal);
+    throwIfChatError(this.name, data, this.config);
     log.info('LLM request completed', {
       model: payload.model,
       stream: false,
@@ -567,24 +497,23 @@ export class ClaudeProvider extends BaseLLMProvider {
     const systemPrompt = getClaudeSystemPrompt(request);
     const applyPromptCache = shouldApplyPromptCache(request);
     const model = request.model.trim().toLowerCase();
-    const usesAdaptiveThinking = this.usesOfficialApi && usesClaudeAdaptiveThinking(model);
     const maxTokens = request.maxTokens ?? DEFAULT_MAX_TOKENS;
-    const thinkingEnabled = request.thinking?.type === 'enabled';
-    const manualThinking = !usesAdaptiveThinking && thinkingEnabled &&
-      maxTokens > CLAUDE_THINKING_MIN_BUDGET_TOKENS;
+    const { efforts, budget, sampling: mode } = claudeProfileOptions(
+      this.config.baseURL, model, request.thinking?.type === 'enabled', maxTokens,
+    );
 
     let sampling: { temperature?: number; top_p?: number } = {};
-    if (!this.usesOfficialApi) {
+    if (mode === 'both' || mode === 'fixed-temperature') {
       sampling = {
-        temperature: thinkingEnabled ? 1 : request.temperature ?? 0.7,
+        temperature: mode === 'fixed-temperature' ? 1 : request.temperature ?? 0.7,
         top_p: request.topP ?? 0.9,
       };
-    } else if (!usesAdaptiveThinking) {
-      if (manualThinking) {
-        if (request.topP !== undefined && request.topP >= 0.95 && request.topP <= 1) {
-          sampling.top_p = request.topP;
-        }
-      } else if (request.temperature === undefined && request.topP !== undefined) {
+    } else if (mode === 'manual') {
+      if (request.topP !== undefined && request.topP >= 0.95 && request.topP <= 1) {
+        sampling.top_p = request.topP;
+      }
+    } else if (mode === 'single') {
+      if (request.temperature === undefined && request.topP !== undefined) {
         sampling.top_p = request.topP;
       } else {
         sampling.temperature = request.temperature ?? 0.7;
@@ -618,17 +547,17 @@ export class ClaudeProvider extends BaseLLMProvider {
             }),
           })),
         }),
-      ...(usesAdaptiveThinking && buildAdaptiveThinkingOptions(request, model)),
+      ...(efforts && buildAdaptiveThinkingOptions(request, model, efforts)),
       // Manual thinking requires 1024 <= budget_tokens < max_tokens.
-      ...(manualThinking && {
+      ...(budget && {
         thinking: {
           type: 'enabled' as const,
           budget_tokens: Math.min(
             Math.max(
               request.thinking?.budgetTokens ?? CLAUDE_THINKING_BUDGET_TOKENS,
-              CLAUDE_THINKING_MIN_BUDGET_TOKENS
+              budget.min
             ),
-            maxTokens - 1
+            budget.max
           ),
         },
       }),
@@ -660,6 +589,8 @@ export class ClaudeProvider extends BaseLLMProvider {
         } as IToolCall;
       });
 
+    const finishReason = normalizeStopReason(data.stop_reason);
+    checkCompletion(this.name, finishReason, content, toolCalls.length > 0);
     return {
       id: data.id,
       choices: [
@@ -667,9 +598,9 @@ export class ClaudeProvider extends BaseLLMProvider {
           message: {
             role: 'assistant' as const,
             content,
-            toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+            toolCalls: toolCalls.length > 0 && finishReason !== 'length' ? toolCalls : undefined,
           },
-          finishReason: normalizeStopReason(data.stop_reason),
+          finishReason,
         },
       ],
       usage: normalizeClaudeUsage(data.usage),

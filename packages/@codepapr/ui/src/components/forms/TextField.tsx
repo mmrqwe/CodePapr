@@ -1,8 +1,8 @@
-import type { InputHTMLAttributes, ReactNode } from 'react';
+import { useId, type InputHTMLAttributes, type ReactNode } from 'react';
 import { FieldLabel } from './FieldLabel';
 
 const INPUT_CLASS =
-  'w-full rounded-xl border border-line bg-base px-4 py-3 text-sm text-fg placeholder-slate-700 focus:border-accent-soft focus:outline-none';
+  'w-full rounded-xl border border-line bg-base px-4 py-3 text-sm text-fg placeholder:text-fg-muted focus:border-accent-soft focus:outline-none';
 
 export interface TextFieldProps extends InputHTMLAttributes<HTMLInputElement> {
   label: ReactNode;
@@ -23,19 +23,24 @@ export function TextField({
   labelTight = false,
   className = '',
   title,
+  id,
   children,
   ...rest
 }: TextFieldProps) {
+  const generated = useId();
+  const controlId = id ?? generated;
   return (
     <div>
-      <FieldLabel hint={labelTitle} tight={labelTight}>{label}</FieldLabel>
+      <FieldLabel htmlFor={controlId} hint={labelTitle} tight={labelTight}>{label}</FieldLabel>
       <input
         className={`${INPUT_CLASS} ${className}`}
         title={labelTitle ?? title}
+        id={controlId}
+        aria-describedby={hint ? generated + '-hint' : undefined}
         {...rest}
       />
       {children}
-      {hint && <p className="mt-1 text-[10px] leading-relaxed text-fg-dim">{hint}</p>}
+      {hint && <p id={generated + '-hint'} className="mt-1 text-[10px] leading-relaxed text-fg-dim">{hint}</p>}
     </div>
   );
 }

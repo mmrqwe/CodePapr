@@ -45,7 +45,6 @@ test('an avatar decode only updates the draft and selection that requested it', 
     return { name, mimeType: 'image/png', buffer: Buffer.from(dataUrl.split(',')[1], 'base64') };
   };
   const waitForDecode = (name: string) => page.waitForFunction((fileName) => {
-    // @ts-expect-error injected by tauriMock
     return window.__CODEPAPR_E2E__.listHandlers().includes('finish_' + fileName);
   }, name);
   const finishDecode = async (name: string) => {
@@ -118,23 +117,28 @@ test('voice cleanup refreshes a stale preview before removing files', async ({ p
   await configureVoiceTest(page);
   await page.goto('/');
   await page.evaluate(() => {
-    // @ts-expect-error injected by tauriMock
     const mock = window.__CODEPAPR_E2E__;
     let revision = 41;
     let orphanBytes = 2048;
-    mock.setHandler('tts_voice_storage_summary', ({ protectedCharacterIds }: { protectedCharacterIds: string[] }) => {
+    let resume!: () => void;
+    const holdRefresh = new Promise<void>(resolve => { resume = resolve; });
+    mock.setHandler('resume_voice_preview', () => resume());
+    mock.setHandler('tts_voice_storage_summary', async ({ protectedCharacterIds }: { protectedCharacterIds: string[] }) => {
       if (protectedCharacterIds.join() !== 'voice-qa') throw new Error('Missing draft protection');
-      return { totalBytes: 4096, orphanBytes, revision };
+      if (orphanBytes === 1024) await holdRefresh;
+      return { totalBytes: 4096, orphanBytes, revision, storageState: 'scan-' + orphanBytes };
     });
-    mock.setHandler('tts_prune_voice_storage', ({ expectedRevision, protectedCharacterIds }: {
+    mock.setHandler('tts_prune_voice_storage', ({ expectedRevision, expectedStorageState, protectedCharacterIds }: {
       expectedRevision: number;
+      expectedStorageState: string;
       protectedCharacterIds: string[];
     }) => {
       if (protectedCharacterIds.join() !== 'voice-qa') throw new Error('Missing draft protection');
       if (expectedRevision !== revision) throw new Error('character-library-conflict');
+      if (expectedStorageState !== 'scan-' + orphanBytes) throw new Error('Missing storage check');
       const freedBytes = orphanBytes;
       orphanBytes = 0;
-      return { deletedFiles: 1, freedBytes };
+      return { deletedFiles: 1, freedBytes, failedEntries: 0 };
     });
     mock.setHandler('advance_voice_revision', () => {
       revision += 1;
@@ -145,16 +149,30 @@ test('voice cleanup refreshes a stale preview before removing files', async ({ p
   await page.getByRole('button', { name: 'Voice', exact: true }).click();
   const clean = page.getByRole('button', { name: 'Clean orphan files' });
   await expect(clean).toBeVisible();
+  const dialog = page.getByRole('dialog', { name: 'Clean orphan files' });
+  const remove = dialog.getByRole('button', { name: 'Delete files' });
+  await clean.click();
+  await expect(dialog).toBeFocused();
+  await expect(dialog).toContainText('2 KB');
+  await page.keyboard.press('Escape');
+  await expect(dialog).not.toBeVisible();
+  await expect(clean).toBeFocused();
+  await expect(page.getByText(/account for 2 KB/)).toBeVisible();
+
+  await clean.press('Enter');
   await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('advance_voice_revision'));
+  await remove.click();
+  await expect(page.getByText(/The character library or voice files changed.*Nothing was deleted/)).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Voice storage' })).toBeFocused();
+  await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('resume_voice_preview'));
+  await expect(page.getByText(/account for 1 KB/)).toBeVisible();
+  await expect(clean).toBeFocused();
 
-  page.once('dialog', (dialog) => dialog.accept());
-  await clean.click();
-  await expect(page.getByText(/Voice storage cleanup failed.*character-library-conflict/)).toBeVisible();
-  await expect(clean).toBeEnabled();
-
-  page.once('dialog', (dialog) => dialog.accept());
-  await clean.click();
-  await expect(page.getByText('Removed 1 files, freed 1 KB.')).toBeVisible();
+  await clean.press('Enter');
+  await expect(dialog).toContainText('1 KB');
+  await remove.press('Enter');
+  await expect(page.getByText('Removed 1 item and freed 1 KB.')).toBeVisible();
   await expect(page.getByText(/no orphaned files to clean/)).toBeVisible();
   await expect(clean).toHaveCount(0);
+  await expect(page.getByRole('group', { name: 'Voice storage' })).toBeFocused();
 });

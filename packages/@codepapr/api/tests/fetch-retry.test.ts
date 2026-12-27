@@ -70,6 +70,63 @@ function hangingBodyResponse(signal?: AbortSignal): Response {
 }
 
 describe('fetchWithRetry 重试语义', () => {
+  it.each([
+    ['bad port', /port 2049/i],
+    ['unknown scheme', /http.*https/i],
+  ] as const)('reports the fetch configuration error %s immediately without exposing the URL', async (cause, message) => {
+    const onRequestRetry = vi.fn();
+    const fetchFn = vi.fn().mockRejectedValue(new TypeError('fetch failed', { cause: new Error(cause) }));
+    const provider = makeProvider({ fetchFn, onRequestRetry });
+    const error = await provider.callFetch('https://private.invalid:2049/v1?token=secret', {}).catch(err => err);
+    expect(error).toBeInstanceOf(ProviderRequestError);
+    expect(error).toMatchObject({ attempts: 1, retriable: false, message: expect.stringMatching(message) });
+    expect(error.message).not.toMatch(/private|secret/);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(onRequestRetry).not.toHaveBeenCalled();
+  });
+
+  it('does not expose an invalid endpoint copied into an exception by the runtime', async () => {
+    const provider = makeProvider({ fetchFn: fetch });
+    const error = await provider.callFetch('http://private.invalid:77777/v1?token=secret', {}).catch(err => err);
+    expect(error).toMatchObject({ attempts: 1, retriable: false, message: expect.stringMatching(/invalid api/i) });
+    expect(error.message).not.toMatch(/private|secret/);
+  });
+
+  it('leaves transport failures eligible for retry', async () => {
+    const fetchFn = vi.fn().mockRejectedValueOnce(new TypeError('fetch failed', { cause: new Error('ECONNRESET') }))
+      .mockResolvedValueOnce(new Response('ok'));
+    const response = await makeProvider({ fetchFn }).callFetch('https://a.invalid:8080/v1', {});
+    expect(await response.text()).toBe('ok');
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('retains native string rejections after the retry budget is exhausted', async () => {
+    const fetchFn = vi.fn<typeof fetch>().mockRejectedValue('transport closed');
+    const provider = makeProvider({ fetchFn, maxRetries: 2 });
+    await expect(provider.callFetch('http://x', {})).rejects.toMatchObject({
+      retriable: true, message: expect.stringContaining('transport closed'),
+    });
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('honors cancellation even when a native transport returns a late success', async () => {
+    const controller = new AbortController();
+    const fetchFn = vi.fn<typeof fetch>().mockImplementation(async () => {
+      controller.abort();
+      return new Response('late result');
+    });
+    const provider = makeProvider({ fetchFn, maxRetries: 2 });
+    await expect(provider.callFetch('http://x', {}, controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchFn).toHaveBeenCalledOnce();
+  });
+
+  it('sends the initial request once when retries are disabled', async () => {
+    const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(new Response('ok'));
+    const provider = makeProvider({ fetchFn, maxRetries: 0 });
+    await expect(provider.callFetch('http://x', {})).resolves.toMatchObject({ ok: true });
+    expect(fetchFn).toHaveBeenCalledOnce();
+  });
+
   it('P1-10: 4xx（非 429）立即失败，不重试', async () => {
     const fetchMock = vi.fn().mockImplementation(() => statusResponse(401));
     const provider = makeProvider({ fetchFn: fetchMock as unknown as typeof fetch, maxRetries: 3 });
@@ -239,7 +296,7 @@ describe('fetchWithRetry 重试语义', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('默认 6 次重试，连接层失败耗尽后带 attempts 字段；错误仍标记 retriable 供流层无限重连', async () => {
+  it('默认尝试 6 次，连接层失败耗尽后仍标记为瞬时错误并带 attempts 字段', async () => {
     const fetchMock = vi.fn().mockImplementation(() => {
       throw new Error('error sending request for url (https://opencode.ai/zen/go/v1/chat/completions)');
     });
@@ -249,8 +306,7 @@ describe('fetchWithRetry 重试语义', () => {
       ProviderRequestError;
     expect(fetchMock).toHaveBeenCalledTimes(DEFAULT_REQUEST_MAX_RETRIES);
     expect(err).toBeInstanceOf(ProviderRequestError);
-    // 耗尽连接层重试只说明这波故障持续，不代表永久失败：标记 retriable 让
-    // 流层（withStreamIdleRetry）继续无限重连，网络波动不终止回合。
+    // 错误仍可手动重试。流层根据 attempts 判断 HTTP 预算是否已用尽。
     expect(err.retriable).toBe(true);
     expect(err.attempts).toBe(DEFAULT_REQUEST_MAX_RETRIES);
     expect(err.maxRetries).toBe(DEFAULT_REQUEST_MAX_RETRIES);

@@ -1,5 +1,4 @@
 import { invoke } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { ToolRegistry } from '@codepapr/core';
 import type { IImageContent, IToolDefinition } from '@codepapr/types';
 import {
@@ -21,65 +20,13 @@ import {
 import { cacheGet, cacheSet, cacheRemove } from '../utils/cacheStorage';
 import { persistChatImage } from '../utils/chatImageStore';
 
-export interface McpConfirmRequest {
-  requestId: string;
-  serverId: string;
-  serverName: string;
-  toolName: string;
-  arguments: Record<string, unknown>;
-}
-
-export type McpConfirmHandler = (request: McpConfirmRequest) => Promise<boolean>;
-
-let confirmHandler: McpConfirmHandler | null = null;
-let confirmUnlisten: UnlistenFn | null = null;
-let confirmInitPromise: Promise<void> | null = null;
-
-export function setMcpConfirmHandler(handler: McpConfirmHandler | null): void {
-  confirmHandler = handler;
-}
-
-export async function initMcpConfirmListener(): Promise<void> {
-  if (confirmUnlisten) return;
-  // 并发调用共享同一个在途注册：React StrictMode 双挂载时，cleanup 的
-  // dispose 先于 listen 完成执行（no-op），第二次 init 若再发起 listen
-  // 会留下两个监听器、事件被重复回复。共享 promise 保证只注册一次。
-  if (!confirmInitPromise) {
-    confirmInitPromise = (async () => {
-      const unlisten = await listen<McpConfirmRequest>('mcp-confirm-request', async (event) => {
-        const request = event.payload;
-        let approved = false;
-        if (confirmHandler) {
-          try {
-            approved = await confirmHandler(request);
-          } catch {
-            approved = false;
-          }
-        }
-        // Rust 端 120s 超时后会移除 pending 条目，迟到/重复回复会报
-        // "No pending confirmation"——吞掉该拒绝，避免未处理拒绝。
-        try {
-          await invoke('mcp_confirm_response', { requestId: request.requestId, approved });
-        } catch {
-          // confirmation already resolved (timeout or duplicate response)
-        }
-      });
-      confirmUnlisten = unlisten;
-    })().catch((error) => {
-      console.warn('[CodePapr] MCP 确认监听注册失败:', error);
-    }).finally(() => {
-      confirmInitPromise = null;
-    });
-  }
-  await confirmInitPromise;
-}
-
-export function disposeMcpConfirmListener(): void {
-  if (confirmUnlisten) {
-    confirmUnlisten();
-    confirmUnlisten = null;
-  }
-}
+export {
+  disposeMcpConfirmListener,
+  initMcpConfirmListener,
+  setMcpConfirmHandler,
+  type McpConfirmHandler,
+  type McpConfirmRequest,
+} from './mcpConfirmListener';
 
 interface NativeMcpServerConfig {
   id: string;
@@ -121,6 +68,18 @@ interface McpToolCacheEntry {
 const MCP_TOOL_CACHE_KEY = 'codepapr.mcp.toolCache.v1';
 const MCP_TOOL_NAME_MAP_KEY = 'codepapr.mcp.toolNameMap.v1';
 let memoryToolCache: McpToolCacheEntry | null = null;
+let cacheRevision = 0;
+let readPublishedSettings: (() => McpSettings) | undefined;
+
+/** 旧回合可以继续聊天，但不能用它持有的旧凭据重新发布已撤销的连接。 */
+export function setMcpSettingsResolver(read: () => McpSettings): void {
+  readPublishedSettings = read;
+}
+
+function isPublished(settings: McpSettings): boolean {
+  const current = readPublishedSettings?.();
+  return !current || current === settings || JSON.stringify(current) === JSON.stringify(settings);
+}
 
 /** Bidirectional mapping: displayName -> { serverId, toolName }.
  *  Persisted to cacheStorage so it survives page refresh. */
@@ -129,8 +88,10 @@ let toolNameMapLoaded = false;
 
 async function ensureToolNameMapLoaded(): Promise<void> {
   if (toolNameMapLoaded) return;
+  const revision = cacheRevision;
   toolNameMapLoaded = true;
   const stored = await cacheGet<Array<[string, { serverId: string; toolName: string }]>>(MCP_TOOL_NAME_MAP_KEY);
+  if (revision !== cacheRevision) return;
   if (Array.isArray(stored)) {
     for (const [key, value] of stored) {
       if (!toolNameMap.has(key)) {
@@ -191,9 +152,12 @@ async function readPersistedToolCache(): Promise<McpToolCacheEntry | null> {
   if (memoryToolCache && !isCacheExpired(memoryToolCache)) {
     return memoryToolCache;
   }
+  const revision = cacheRevision;
   const cached = await cacheGet<McpToolCacheEntry>(MCP_TOOL_CACHE_KEY);
-  if (!cached || typeof cached.cacheKey !== 'string' || !Array.isArray(cached.tools)) return null;
-  if (isCacheExpired(cached)) {
+  if (!cached || revision !== cacheRevision) return null;
+  // 老版本 cacheKey 直接包含 MCP 连接参数。读到时清理，网络不可用时也不保留。
+  if (!/^[a-f0-9]{64}$/.test(cached.cacheKey) || !Array.isArray(cached.tools) ||
+      !Array.isArray(cached.errors) || !Number.isFinite(cached.expiresAt) || isCacheExpired(cached)) {
     await cacheRemove(MCP_TOOL_CACHE_KEY);
     return null;
   }
@@ -207,6 +171,7 @@ async function writeStoredToolCache(entry: McpToolCacheEntry): Promise<void> {
 }
 
 export async function clearMcpToolDefinitionCache(): Promise<void> {
+  cacheRevision++;
   memoryToolCache = null;
   toolNameMap.clear();
   toolNameMapLoaded = false;
@@ -226,13 +191,15 @@ function hydrateToolNameMapFromTools(tools: McpToolInfo[]): void {
 }
 
 async function listMcpTools(settings: McpSettings, refresh = false): Promise<McpListToolsResult> {
-  if (!settings.enabled || !settings.exposeTools) {
-    return { tools: [], errors: [] };
-  }
+  const revision = cacheRevision;
+  const current = () => revision === cacheRevision && isPublished(settings);
+  const empty = { tools: [], errors: [] };
+  if (!settings.enabled || !settings.exposeTools || !current()) return empty;
 
   const cacheKey = createMcpSettingsCacheKey(settings);
   if (!refresh) {
     const cached = await readPersistedToolCache();
+    if (!current()) return empty;
     if (cached?.cacheKey === cacheKey) {
       hydrateToolNameMapFromTools(cached.tools);
       try {
@@ -240,7 +207,7 @@ async function listMcpTools(settings: McpSettings, refresh = false): Promise<Mcp
       } catch {
         // best-effort
       }
-      return { tools: cached.tools, errors: cached.errors };
+      return current() ? { tools: cached.tools, errors: cached.errors } : empty;
     }
   }
 
@@ -248,8 +215,13 @@ async function listMcpTools(settings: McpSettings, refresh = false): Promise<Mcp
     settings: toNativeSettings(settings),
     refresh,
   });
-  const now = Date.now();
-  await writeStoredToolCache({ cacheKey, tools: result.tools, errors: result.errors, updatedAt: now, expiresAt: now + MCP_TOOL_CACHE_TTL_MS });
+  if (!current()) return empty;
+  // 失败消息可能包含连接信息，且不完整的结果不应覆盖上一次有效目录。
+  if (!result.errors.length) {
+    const now = Date.now();
+    await writeStoredToolCache({ cacheKey, tools: result.tools, errors: [], updatedAt: now, expiresAt: now + MCP_TOOL_CACHE_TTL_MS });
+    if (!current()) return empty;
+  }
   hydrateToolNameMapFromTools(result.tools);
   return result;
 }
@@ -260,8 +232,25 @@ export async function listMcpServerStatus(settings: McpSettings): Promise<McpSer
   });
 }
 
+export async function syncMcpSettings(settings: McpSettings): Promise<void> {
+  await invoke('mcp_update_settings', { settings: toNativeSettings(settings) });
+  await clearMcpToolDefinitionCache();
+}
+
+/** 使用独立连接检查所选草稿，不向运行时发送其他服务的配置或改写工具缓存。 */
+export async function previewMcpDraft(settings: McpSettings, serverId: string): Promise<McpListToolsResult> {
+  const server = settings.servers.find(item => item.id === serverId);
+  if (!server?.enabled) throw new Error('MCP server is disabled');
+  return invoke<McpListToolsResult>('mcp_preview_draft', {
+    serverId,
+    settings: toNativeSettings({ ...settings, servers: [server] }),
+  });
+}
+
 export async function disconnectAllMcpServers(): Promise<number> {
-  return await invoke<number>('mcp_disconnect_all');
+  const count = await invoke<number>('mcp_disconnect_all');
+  await clearMcpToolDefinitionCache();
+  return count;
 }
 
 export async function mcpHealthCheck(): Promise<string[]> {
@@ -337,27 +326,20 @@ export async function testMcpServer(settings: McpSettings, serverId: string): Pr
 }
 
 export async function disconnectMcpServer(settings: McpSettings, serverId: string): Promise<number> {
-  await invalidateServerToolCache(serverId);
-  return await invoke<number>('mcp_disconnect_server', {
+  const count = await invoke<number>('mcp_disconnect_server', {
     settings: toNativeSettings(settings),
     serverId,
   });
+  await invalidateServerToolCache(serverId);
+  return count;
 }
 
 async function invalidateServerToolCache(serverId: string): Promise<void> {
-  const cached = await readPersistedToolCache();
-  if (!cached) return;
-  const remainingTools = cached.tools.filter((t) => t.serverId !== serverId);
-  const remainingErrors = cached.errors.filter((e) => e.serverId !== serverId);
-  if (remainingTools.length === cached.tools.length && remainingErrors.length === cached.errors.length) return;
-  const now = Date.now();
-  await writeStoredToolCache({
-    cacheKey: cached.cacheKey,
-    tools: remainingTools,
-    errors: remainingErrors,
-    updatedAt: now,
-    expiresAt: cached.expiresAt,
-  });
+  // 缓存键覆盖整个配置，删减服务器后不能继续按完整配置命中。
+  cacheRevision++;
+  memoryToolCache = null;
+  await cacheRemove(MCP_TOOL_CACHE_KEY);
+  await ensureToolNameMapLoaded();
   for (const [displayName, mapping] of toolNameMap) {
     if (mapping.serverId === serverId) {
       toolNameMap.delete(displayName);
@@ -386,43 +368,45 @@ async function resolveOriginalToolName(displayName: string): Promise<{ serverId:
   throw new Error(`MCP tool mapping missing for '${displayName}'. Refresh MCP tools and retry.`);
 }
 
-function extractMcpImages(result: unknown): IImageContent[] {
-  if (!result || typeof result !== 'object') return [];
-  const content = (result as { content?: unknown[] }).content;
-  if (!Array.isArray(content)) return [];
+function extractMcpImages(result: unknown): { result: unknown; images: IImageContent[] } {
   const images: IImageContent[] = [];
-  for (const item of content) {
-    if (item && typeof item === 'object') {
-      const itemRecord = item as Record<string, unknown>;
-      if (itemRecord.type === 'image') {
-        const data = typeof itemRecord.data === 'string' ? itemRecord.data : '';
-        const mediaType =
-          typeof itemRecord.mimeType === 'string'
-            ? itemRecord.mimeType
-            : typeof itemRecord.mediaType === 'string'
-              ? itemRecord.mediaType
-              : 'image/png';
-        if (data) {
-          images.push({ mediaType, data });
-        }
-      }
-    }
-  }
-  return images;
+  if (!result || typeof result !== 'object') return { result, images };
+  const content = (result as { content?: unknown[] }).content;
+  if (!Array.isArray(content)) return { result, images };
+  // __images 已携带本轮所需原图。保留原顺序和元数据，避免工具正文再次存储 base64。
+  const stripped = content.map((item: unknown) => {
+    if (!item || typeof item !== 'object') return item;
+    const record = item as Record<string, unknown>;
+    if (record.type !== 'image' || typeof record.data !== 'string' || !record.data) return item;
+    const { data, ...metadata } = record;
+    const mediaType = typeof record.mimeType === 'string' ? record.mimeType
+      : typeof record.mediaType === 'string' ? record.mediaType : 'image/png';
+    images.push({ mediaType, data });
+    return metadata;
+  });
+  return { result: { ...result, content: stripped }, images };
 }
 
 async function callMcpTool(
   settings: McpSettings,
   displayName: string,
   args: Record<string, unknown>,
-  workspacePath?: string
+  workspacePath?: string,
+  signal?: AbortSignal,
 ): Promise<McpCallToolResult & { __images?: IImageContent[] }> {
+  const ensureCurrent = () => {
+    signal?.throwIfAborted();
+    if (!isPublished(settings)) throw new Error('MCP settings changed. Retry with the current settings.');
+  };
+  ensureCurrent();
   const resolved = await resolveOriginalToolName(displayName);
+  ensureCurrent();
   if (!resolved) {
     throw new Error(`Invalid MCP tool name: ${displayName}`);
   }
 
   await validateToolArguments(displayName, args);
+  ensureCurrent();
 
   const raw = await invoke<McpCallToolResult>('mcp_call_tool', {
     serverId: resolved.serverId,
@@ -431,7 +415,8 @@ async function callMcpTool(
     settings: toNativeSettings(settings),
   });
 
-  const images = extractMcpImages(raw.result);
+  signal?.throwIfAborted();
+  const { result, images } = extractMcpImages(raw.result);
   if (images.length > 0) {
     // MCP 生成类图片没有源文件可引用：落盘 .CodePapr/chat-images/ 换得
     // path（persistChatImage 保留 data 供当轮视觉；转录持久化时 data 由
@@ -441,6 +426,7 @@ async function callMcpTool(
       : images;
     return {
       ...raw,
+      result,
       __images: persisted,
     };
   }
@@ -507,7 +493,7 @@ export function registerMcpTools(
   toolMappings?: Array<{ serverId: string; toolName: string; displayName: string }>,
   workspacePath?: string
 ): void {
-  if (!settings.enabled || !settings.exposeTools) return;
+  if (!settings.enabled || !settings.exposeTools || !isPublished(settings)) return;
 
   const activeServerIds = new Set(settings.servers.filter((s) => s.enabled).map((s) => s.id));
   for (const [displayName, mapping] of toolNameMap) {
@@ -527,8 +513,8 @@ export function registerMcpTools(
 
   for (const definition of definitions) {
     try {
-      registry.register(definition, async (args) => {
-        return await callMcpTool(settings, definition.name, args, workspacePath);
+      registry.register(definition, async (args, context) => {
+        return await callMcpTool(settings, definition.name, args, workspacePath, context?.signal);
       });
     } catch {
       // 单个工具注册失败（如重名）不能中断整批注册——旧实现直接抛出，

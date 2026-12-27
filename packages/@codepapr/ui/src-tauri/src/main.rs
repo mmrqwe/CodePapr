@@ -14,8 +14,12 @@ mod file_export;
 mod host;
 mod papr_runtime;
 mod power;
+mod quit;
 mod tts;
+#[cfg(not(test))]
 mod vault;
+#[cfg(all(test, windows, feature = "custom-protocol"))]
+mod native_smoke;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -24,14 +28,19 @@ use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuild
 use tauri::Manager;
 #[allow(unused_imports)]
 use tauri_plugin_dialog::DialogExt;
-use tauri::Emitter;
-
-use codepapr_core::db::{FAST_KEY_ACCOUNT, MENTOR_KEY_ACCOUNT, PRIMARY_KEY_ACCOUNT};
-use crate::vault::migrate_from_keyring;
+#[cfg(all(test, windows, feature = "custom-protocol"))]
+use tauri::Listener;
 
 const DISABLE_CONTEXT_MENU_INIT_SCRIPT: &str = "";
 
 fn main() {
+    desktop_builder()
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(handle_run_event);
+}
+
+fn desktop_builder() -> tauri::Builder<tauri::Wry> {
     tauri::Builder::default()
         .manage(desktop_use::DesktopUseState::default())
         .plugin(tauri_plugin_dialog::init())
@@ -39,18 +48,16 @@ fn main() {
         .plugin(tauri_plugin_prevent_default::Builder::new()
             .with_flags(tauri_plugin_prevent_default::Flags::CONTEXT_MENU)
             .build())
-        .plugin(
-            tauri_plugin_stronghold::Builder::new(|_password| {
-                vec![0u8; 32]
-            })
-            .build(),
-        )
         .register_uri_scheme_protocol("codepapr-app", app_runtime::handle_app_protocol)
         .setup(|app| {
-            let migrated = migrate_from_keyring(&[PRIMARY_KEY_ACCOUNT, MENTOR_KEY_ACCOUNT, FAST_KEY_ACCOUNT])
-                .unwrap_or(0);
-            if migrated > 0 {
-                eprintln!("[CodePapr] 从系统钥匙串迁移了 {migrated} 个密钥到 Stronghold");
+            #[cfg(not(test))]
+            {
+                use codepapr_core::db::{FAST_KEY_ACCOUNT, MENTOR_KEY_ACCOUNT, PRIMARY_KEY_ACCOUNT};
+                let migrated = vault::migrate_from_keyring(&[PRIMARY_KEY_ACCOUNT, MENTOR_KEY_ACCOUNT, FAST_KEY_ACCOUNT])
+                    .unwrap_or(0);
+                if migrated > 0 {
+                    eprintln!("[CodePapr] 从系统钥匙串迁移了 {migrated} 个密钥到 Stronghold");
+                }
             }
 
             let handle = app.handle().clone();
@@ -141,6 +148,7 @@ fn main() {
             commands::mcp_list_status,
             commands::mcp_disconnect_all,
             commands::mcp_test_server,
+            commands::mcp_preview_draft,
             commands::mcp_preview_server,
             commands::mcp_disconnect_server,
             commands::mcp_confirm_response,
@@ -202,6 +210,7 @@ fn main() {
             commands::save_chat_image,
             commands::load_chat_images,
             asset_scope::grant_workspace_asset_scope,
+            asset_scope::same_workspace_paths,
             commands::run_workspace_command,
             commands::run_workspace_shell_command,
             commands::cancel_running_command,
@@ -224,9 +233,11 @@ fn main() {
             commands::git_commit,
             commands::git_branch_list,
             commands::git_branch_checkout,
+            commands::git_restore_files_plan,
             commands::git_restore_files,
             commands::enqueue_workspace_task,
             commands::poll_workspace_task,
+            commands::cancel_workspace_task,
             commands::start_workspace_background_command,
             commands::start_workspace_shell_background_command,
             commands::start_app_background_command,
@@ -283,6 +294,8 @@ fn main() {
             commands::lsp_close_document,
             commands::lsp_request,
             commands::lsp_get_diagnostics,
+            commands::lsp_request_document,
+            commands::lsp_workspace_diagnostics,
             commands::lsp_stop_server,
             commands::lsp_batch_symbols,
             commands::lsp_batch_enrich,
@@ -382,69 +395,33 @@ fn main() {
                     return;
                 }
                 api.prevent_close();
-                request_quit_after_settings_flush(window.app_handle());
+                quit::request(window.app_handle());
             }
         })
-        .build(tauri::generate_context!())
-        .expect("error while building tauri application")
-        .run(|handle, event| {
-            match event {
-                tauri::RunEvent::Exit => {
-                    codepapr_core::shared::enter_fast_child_reap();
-                    run_shutdown_cleanup();
-                    let _ = handle;
-                }
-                tauri::RunEvent::WindowEvent {
-                    label,
-                    event: tauri::WindowEvent::Destroyed,
-                    ..
-                } if label == "main" => {
-                    handle.exit(0);
-                }
-                _ => {}
-            }
-        });
 }
 
-fn request_quit_after_settings_flush(app: &tauri::AppHandle) {
-    static EXITING: AtomicBool = AtomicBool::new(false);
-    if EXITING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    const FLUSH_BUDGET: std::time::Duration = std::time::Duration::from_millis(2000);
-    let _ = app.emit("codepapr:flush-settings", ());
-    let before = host::call_blocking("db/settingsSaveState", serde_json::json!({}))
-        .ok()
-        .unwrap_or(serde_json::json!({}));
-    let requests_before = before.get("requests").and_then(|v| v.as_u64()).unwrap_or(0);
-    let epoch_before = before.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
-    let deadline = std::time::Instant::now() + FLUSH_BUDGET;
-    let probe_until = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    let mut saw_request = false;
-    while std::time::Instant::now() < probe_until {
-        let state = host::call_blocking("db/settingsSaveState", serde_json::json!({}))
-            .ok()
-            .unwrap_or(serde_json::json!({}));
-        let requests = state.get("requests").and_then(|v| v.as_u64()).unwrap_or(0);
-        if requests > requests_before {
-            saw_request = true;
-            break;
+fn handle_run_event(handle: &tauri::AppHandle, event: tauri::RunEvent) {
+    match event {
+        // Native menu quit (e.g. Cmd+Q) can bypass WindowEvent::CloseRequested.
+        tauri::RunEvent::ExitRequested { api, code: None, .. }
+            if handle.get_webview_window("main").is_some() =>
+        {
+            api.prevent_exit();
+            quit::request(handle);
         }
-        std::thread::sleep(std::time::Duration::from_millis(40));
-    }
-    if saw_request {
-        while std::time::Instant::now() < deadline {
-            let state = host::call_blocking("db/settingsSaveState", serde_json::json!({}))
-                .ok()
-                .unwrap_or(serde_json::json!({}));
-            let epoch = state.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
-            if epoch > epoch_before {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(40));
+        tauri::RunEvent::Exit => {
+            codepapr_core::shared::enter_fast_child_reap();
+            run_shutdown_cleanup();
         }
+        tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::Destroyed,
+            ..
+        } if label == "main" => {
+            handle.exit(0);
+        }
+        _ => {}
     }
-    app.exit(0);
 }
 
 fn run_shutdown_cleanup() {
@@ -452,9 +429,7 @@ fn run_shutdown_cleanup() {
     if DONE.swap(true, Ordering::SeqCst) {
         return;
     }
-    if let Some(host) = host::global() {
-        host.shutdown();
-    }
+    host::shutdown();
     tts::tts_server_stop_internal();
     tts::finetune::cancel();
     tts::installer::cancel();
@@ -462,6 +437,3 @@ fn run_shutdown_cleanup() {
     embedded_browser::close_all_sessions();
     power::release_all();
 }
-
-#[cfg(test)]
-mod tests {}

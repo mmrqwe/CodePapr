@@ -11,6 +11,7 @@ import {
   buildStageAllGitCommandArgs,
   buildStageGitFileCommandArgs,
   buildSyntheticUntrackedGitDiff,
+  fileDiffCounts,
   buildUnstageAllGitCommandPlans,
   buildUnstageGitFileCommandPlans,
   canOpenGitFileWorkspaceVersion,
@@ -249,6 +250,26 @@ describe('listAllChangedGitFiles & describeGitChange (方案 A: 单一改动列�
 });
 
 describe('buildGitDiffContentPlan', () => {
+  it.each([
+    [' ', '?', '??', 'empty', 'workspace'],
+    ['A', ' ', 'A', 'empty', 'workspace'],
+    ['A', 'M', 'A', 'empty', 'workspace'],
+    ['D', ' ', 'D', 'git', 'empty'],
+    ['D', '?', 'M', 'git', 'workspace'],
+    ['A', 'D', 'D', 'empty', 'empty'],
+    ['R', 'M', 'R', 'git', 'workspace'],
+  ])('compares HEAD and disk for native Git status "%s%s"', (indexStatus, worktreeStatus, code, before, after) => {
+    const path = 'src/current.ts';
+    const originalPath = indexStatus === 'R' ? 'src/previous.ts' : undefined;
+    const file = { path, originalPath, indexStatus, worktreeStatus, isUntracked: worktreeStatus === '?' };
+    expect(describeGitChange(file).code).toBe(code);
+    expect(canOpenGitFileWorkspaceVersion(file, 'unstaged')).toBe(after === 'workspace');
+    expect(buildGitDiffContentPlan(buildGitFileSelection(file, 'unstaged'))).toEqual({
+      original: { kind: before, path: originalPath ?? path, ...(before === 'git' ? { revision: 'HEAD' } : {}) },
+      modified: { kind: after, path },
+    });
+  });
+
   it('maps staged additions to empty-vs-index diff sources', () => {
     expect(
       buildGitDiffContentPlan(
@@ -312,6 +333,31 @@ describe('buildGitDiffContentPlan', () => {
 });
 
 describe('buildSyntheticUntrackedGitDiff', () => {
+  it.each([
+    ['', 0],
+    ['a\n', 1],
+    ['a\n\n', 2],
+    ['a\r\nb\r\n', 2],
+    ['a\nb', 2],
+    ['\n', 1],
+  ] as const)('counts Git lines in %j', (input, expected) => {
+    const summary = buildSyntheticUntrackedGitDiff('new.txt', input);
+    expect(fileDiffCounts(summary)?.additions).toBe(expected);
+    expect(summarizeGitDiff(summary.diff).additions).toBe(expected);
+    expect(summary.diff.includes('\\ No newline at end of file')).toBe(input.length > 0 && !input.endsWith('\n'));
+  });
+
+  it('distinguishes a shortened preview from an incomplete source read', () => {
+    const short = buildSyntheticUntrackedGitDiff('test.txt', 'a\nb\nc\n', 2);
+    expect(fileDiffCounts(short)).toEqual({ additions: 3, deletions: 0, hunks: undefined });
+    expect(short.diff).not.toContain('+...');
+    expect(fileDiffCounts({ ...short, lineCounts: undefined })).toBeNull();
+    const partial = buildSyntheticUntrackedGitDiff('test.txt', 'a\nb', 2, true);
+    expect(fileDiffCounts(partial)).toBeNull();
+    expect(partial.stat).toBe('');
+    expect(partial.truncated).toBe(true);
+  });
+
   it('creates a readable synthetic diff for untracked files', () => {
     const summary = buildSyntheticUntrackedGitDiff('src/new.ts', 'const answer = 42;\nconsole.log(answer);', 1);
 
@@ -324,6 +370,11 @@ describe('buildSyntheticUntrackedGitDiff', () => {
 });
 
 describe('buildGitDiffClipboardText', () => {
+  it('preserves meaningful whitespace in the final patch line', () => {
+    const summary = { ...buildSyntheticUntrackedGitDiff('new.txt', 'a\n'), stat: '', diff: '+added   \n' };
+    expect(buildGitDiffClipboardText(summary)).toBe('+added   \n');
+  });
+
   it('combines stat and diff into a single clipboard payload', () => {
     expect(
       buildGitDiffClipboardText({
@@ -355,6 +406,11 @@ describe('buildGitDiffClipboardText', () => {
 });
 
 describe('summarizeGitDiff', () => {
+  it('treats triple plus or minus signs within a hunk as edited lines', () => {
+    const text = '--- a/s.txt\n+++ b/s.txt\n@@ -1,1 +1,1 @@\n---counter\n+++counter\n';
+    expect(summarizeGitDiff(text)).toMatchObject({ additions: 1, deletions: 1 });
+  });
+
   it('counts changed lines and hunks from a unified patch', () => {
     expect(
       summarizeGitDiff([

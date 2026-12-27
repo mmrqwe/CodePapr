@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { addTierUsage, type UsageByTier } from './agentUsage';
 import {
   accumulateCacheStats,
   buildAgentCompletionSummary,
@@ -488,6 +489,20 @@ describe('shouldAppendAgentCompletionSummary', () => {
 });
 
 describe('accumulateCacheStats', () => {
+  it('aggregates repeated subagents and verification once on their actual slots', () => {
+    const byTier: UsageByTier = {};
+    const first = { cacheCreationTokens: 3, cacheReadTokens: 5, newInputTokens: 7, outputTokens: 9, calls: 1 };
+    addTierUsage(byTier, 'fast', { ...first, promptCacheHitTokens: 5 });
+    addTierUsage(byTier, 'primary', first);
+    addTierUsage(byTier, 'fast', { ...first, cacheReadTokens: 15, promptCacheHitTokens: 15 });
+    addTierUsage(byTier, 'mentor', undefined);
+    expect(byTier).toEqual({
+      primary: first,
+      fast: { cacheCreationTokens: 6, cacheReadTokens: 20, newInputTokens: 14, outputTokens: 18, calls: 2,
+        promptCacheHitTokens: 20, cacheHitRate: 0.5 },
+    });
+  });
+
   it('merges token counts across auto-continued agent passes', () => {
     const merged = accumulateCacheStats(
       {

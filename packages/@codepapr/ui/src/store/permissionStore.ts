@@ -28,15 +28,16 @@ interface ExternalAccessPolicyPayload {
   allowedFiles: string[];
 }
 
-interface PendingExternalRequest {
-  request: ExternalAccessRequest;
+interface PermissionWaiter {
+  signal?: AbortSignal;
   resolve: (value: ExternalAccessResponse) => void;
   reject: (reason: unknown) => void;
+}
+
+interface PendingExternalRequest {
+  request: ExternalAccessRequest;
   responding: boolean;
-  /** 该请求绑定了工具执行的 AbortSignal：取消时由 signal 的 abort 监听器
-   *  按请求精确回收，跨运行的全局取消（cancelSession/cancelAppAgent）不得
-   *  连带拒绝它——只有无绑定的请求才走全局取消兜底。 */
-  trackedBySignal: boolean;
+  waiters: Set<PermissionWaiter>;
 }
 
 function normalizePathDots(p: string): string {
@@ -82,6 +83,16 @@ export function getDirname(p: string): string {
   return normalized.slice(0, lastSlash);
 }
 
+/** A file grant must never implicitly authorize a complete volume or network share. */
+export function externalGrantDirectory(request: ExternalAccessRequest): string | null {
+  if (request.operation === 'list' || request.operation === 'execute') return request.path;
+  const dir = getDirname(request.path);
+  // getDirname strips the final slash, including on drive roots such as C:/.
+  const isRoot = dir === '/' || /^(?:\/\/\?\/)?[a-z]:$/i.test(dir) ||
+    /^\/\/(?:\?\/UNC\/)?[^/]+\/[^/]+$/i.test(dir);
+  return isRoot ? null : dir;
+}
+
 export function isAbsolutePath(p: string): boolean {
   const normalized = p.replace(/\\/g, '/');
   return normalized.startsWith('/') || /^[A-Za-z]:\//.test(normalized);
@@ -105,6 +116,7 @@ interface PermissionStoreState {
   respondToExternalAccess: (
     approved: boolean,
     scope: 'directory' | 'file',
+    requestId?: string,
   ) => Promise<void>;
   requestDangerousCommand: (
     command: string,
@@ -142,25 +154,13 @@ export function cancelExternalAccessRequests(
   reason: unknown = new DOMException('权限请求已取消', 'AbortError'),
   options?: { onlyUntracked?: boolean },
 ): void {
-  const removed: PendingExternalRequest[] = [];
-  if (options?.onlyUntracked) {
-    const kept: PendingExternalRequest[] = [];
-    for (const entry of pendingQueue.splice(0)) {
-      if (entry.trackedBySignal) {
-        kept.push(entry);
-      } else {
-        removed.push(entry);
-      }
+  for (const entry of [...pendingQueue]) {
+    for (const waiter of entry.waiters) {
+      if (options?.onlyUntracked && waiter.signal) continue;
+      entry.waiters.delete(waiter);
+      waiter.reject(reason);
     }
-    pendingQueue.push(...kept);
-  } else {
-    removed.push(...pendingQueue.splice(0));
-  }
-  if (removed.length === 0) return;
-  usePermissionStore.setState({ pendingRequest: currentPendingRequest() });
-  if (pendingQueue.length === 0) publishPermissionWait(false);
-  for (const entry of removed) {
-    entry.reject(reason);
+    if (entry.waiters.size === 0) removePrompt(entry);
   }
 }
 
@@ -174,8 +174,57 @@ function currentPendingRequest(): ExternalAccessRequest | null {
   return pendingQueue[0]?.request ?? null;
 }
 
-function syncPending(set: (state: Partial<PermissionStoreState>) => void): void {
-  set({ pendingRequest: currentPendingRequest() });
+function removePrompt(entry: PendingExternalRequest): boolean {
+  const index = pendingQueue.indexOf(entry);
+  if (index < 0) return false;
+  pendingQueue.splice(index, 1);
+  if (index === 0) usePermissionStore.setState({ pendingRequest: currentPendingRequest() });
+  if (!pendingQueue.length) publishPermissionWait(false);
+  return true;
+}
+
+/** Identical path requests may share a decision, but each tool owns its cancellation. */
+function requestDecision(
+  request: Omit<ExternalAccessRequest, 'id'>,
+  signal?: AbortSignal,
+): Promise<ExternalAccessResponse> {
+  const abortReason = () => signal?.reason instanceof Error
+    ? signal.reason : new DOMException('权限请求已取消', 'AbortError');
+  if (signal?.aborted) return Promise.reject(abortReason());
+
+  const existing = request.kind === 'dangerousCommand' ? undefined : pendingQueue.find(({ request: other }) =>
+    other.kind !== 'dangerousCommand' && other.path === request.path && other.operation === request.operation &&
+    other.workspacePath === request.workspacePath && other.allowFile === request.allowFile,
+  );
+  const entry = existing ?? {
+    request: { ...request, id: createId() },
+    responding: false,
+    waiters: new Set<PermissionWaiter>(),
+  };
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      entry.waiters.delete(waiter);
+      waiter.reject(abortReason());
+      if (!entry.waiters.size) removePrompt(entry);
+    };
+    const waiter: PermissionWaiter = {
+      signal,
+      resolve: (result) => {
+        signal?.removeEventListener('abort', abort);
+        resolve(result);
+      },
+      reject: (reason) => {
+        signal?.removeEventListener('abort', abort);
+        reject(reason);
+      },
+    };
+    entry.waiters.add(waiter);
+    signal?.addEventListener('abort', abort, { once: true });
+    if (!existing && pendingQueue.push(entry) === 1) {
+      usePermissionStore.setState({ pendingRequest: entry.request });
+      publishPermissionWait(true);
+    }
+  });
 }
 
 function applyPolicy(
@@ -216,184 +265,49 @@ export const usePermissionStore = create<PermissionStoreState>((set, get) => ({
     applyPolicy(set, policy);
   },
 
-  requestExternalAccess: (
-    rawPath: string,
-    operation: ExternalAccessRequest['operation'],
-    workspacePath?: string,
-    allowFile = true,
-    signal?: AbortSignal,
-  ) => {
-    const abortReason = () =>
-      signal?.reason instanceof Error
-        ? signal.reason
-        : new DOMException('权限请求已取消', 'AbortError');
-    const normalized = normalizePathDots(rawPath);
-    const existing = pendingQueue.find(
-      (entry) =>
-        entry.request.kind !== 'dangerousCommand' &&
-        entry.request.path === normalized &&
-        entry.request.operation === operation,
-    );
-    if (existing) {
-      return new Promise<ExternalAccessResponse>((resolve, reject) => {
-        const originalResolve = existing.resolve;
-        const originalReject = existing.reject;
-        existing.resolve = (value) => {
-          originalResolve(value);
-          resolve(value);
-        };
-        existing.reject = (reason) => {
-          originalReject(reason);
-          reject(reason);
-        };
-        // 并入已有请求的调用方：自己的 signal abort 只拒绝自己的 promise，
-        // 不得影响队列条目（它还服务其它执行）。
-        if (signal) {
-          if (signal.aborted) {
-            reject(abortReason());
-            return;
-          }
-          signal.addEventListener('abort', () => reject(abortReason()), { once: true });
-        }
-      });
-    }
+  requestExternalAccess: (rawPath, operation, workspacePath, allowFile = true, signal) =>
+    requestDecision({
+      path: normalizePathDots(rawPath), operation, allowFile,
+      ...(workspacePath ? { workspacePath } : {}),
+    }, signal),
 
-    return new Promise<ExternalAccessResponse>((resolve, reject) => {
-      const wasEmpty = pendingQueue.length === 0;
-      const entry: PendingExternalRequest = {
-        request: {
-          id: createId(),
-          path: normalized,
-          operation,
-          ...(workspacePath ? { workspacePath } : {}),
-          allowFile,
-        },
-        resolve,
-        reject,
-        responding: false,
-        trackedBySignal: signal !== undefined,
-      };
-      pendingQueue.push(entry);
-      if (signal) {
-        if (signal.aborted) {
-          pendingQueue.pop();
-          reject(abortReason());
-          return;
-        }
-        // 工具执行被取消（会话取消 / app-agent 取消 / 工具超时）时按请求
-        // 精确回收：移出队列并拒绝，不影响其它执行的排队请求。
-        signal.addEventListener(
-          'abort',
-          () => {
-            const index = pendingQueue.indexOf(entry);
-            if (index === -1) return;
-            pendingQueue.splice(index, 1);
-            syncPending(set);
-            if (pendingQueue.length === 0) publishPermissionWait(false);
-            reject(abortReason());
-          },
-          { once: true },
-        );
-      }
-      syncPending(set);
-      if (wasEmpty) publishPermissionWait(true);
-    });
+  requestDangerousCommand: async (command, reason, workspacePath, signal) => {
+    const result = await requestDecision({
+      path: command, operation: 'execute', kind: 'dangerousCommand',
+      command, reason, allowFile: false,
+      ...(workspacePath ? { workspacePath } : {}),
+    }, signal);
+    return result.approved;
   },
 
-  requestDangerousCommand: (command, reason, workspacePath, signal) => {
-    const abortReason = () =>
-      signal?.reason instanceof Error
-        ? signal.reason
-        : new DOMException('权限请求已取消', 'AbortError');
-    return new Promise<boolean>((resolve, reject) => {
-      const wasEmpty = pendingQueue.length === 0;
-      const entry: PendingExternalRequest = {
-        request: {
-          id: createId(),
-          path: command,
-          operation: 'execute',
-          kind: 'dangerousCommand',
-          command,
-          reason,
-          allowFile: false,
-          ...(workspacePath ? { workspacePath } : {}),
-        },
-        // 高危命令确认是一次性的：对外复用 respond 通道，但只暴露批准与否。
-        resolve: (value) => resolve(value.approved),
-        reject,
-        responding: false,
-        trackedBySignal: signal !== undefined,
-      };
-      pendingQueue.push(entry);
-      if (signal) {
-        if (signal.aborted) {
-          pendingQueue.pop();
-          reject(abortReason());
-          return;
-        }
-        signal.addEventListener(
-          'abort',
-          () => {
-            const index = pendingQueue.indexOf(entry);
-            if (index === -1) return;
-            pendingQueue.splice(index, 1);
-            syncPending(set);
-            if (pendingQueue.length === 0) publishPermissionWait(false);
-            reject(abortReason());
-          },
-          { once: true },
-        );
-      }
-      syncPending(set);
-      if (wasEmpty) publishPermissionWait(true);
-    });
-  },
-
-  respondToExternalAccess: async (approved, scope) => {
+  respondToExternalAccess: async (approved, scope, requestId) => {
     const entry = pendingQueue[0];
-    if (!entry || entry.responding) return;
+    if (!entry || entry.responding || (requestId !== undefined && requestId !== entry.request.id)) return;
     entry.responding = true;
+    let grantScope = scope;
 
     try {
       // dangerousCommand 的一次性确认绝不落盘持久授权（grant 仅外部路径）。
       if (approved && entry.request.kind !== 'dangerousCommand') {
-        let grantScope: 'directory' | 'file' = scope;
-        let grantPath: string;
-        if (
-          scope === 'directory' &&
-          (entry.request.operation === 'list' || entry.request.operation === 'execute')
-        ) {
-          grantPath = entry.request.path;
-        } else if (scope === 'directory') {
-          const dir = getDirname(entry.request.path);
-          if (dir === '/') {
-            // 根目录直属文件：「允许此文件夹」等价于授予整个文件系统根，
-            // 一次点击的授权面过大，降级为仅授予该文件本身。
-            grantScope = 'file';
-            grantPath = entry.request.path;
-          } else {
-            grantPath = dir;
-          }
-        } else {
-          grantPath = entry.request.path;
-        }
+        const directory = scope === 'directory' ? externalGrantDirectory(entry.request) : null;
+        grantScope = directory === null ? 'file' : 'directory';
         const policy = await invoke<ExternalAccessPolicyPayload>('grant_external_access', {
           workspacePath: entry.request.workspacePath,
-          rawPath: grantPath,
+          rawPath: directory ?? entry.request.path,
           scope: grantScope,
         });
+        // Cancellation may have removed this request during the IPC call.
+        if (pendingQueue[0] !== entry) return;
         applyPolicy(set, policy);
       }
-
-      pendingQueue.shift();
-      syncPending(set);
-      if (pendingQueue.length === 0) publishPermissionWait(false);
-      entry.resolve({ approved, scope });
     } catch (error) {
-      pendingQueue.shift();
-      syncPending(set);
-      if (pendingQueue.length === 0) publishPermissionWait(false);
-      entry.reject(error);
+      if (removePrompt(entry)) {
+        for (const waiter of entry.waiters) waiter.reject(error);
+      }
+      return;
+    }
+    if (removePrompt(entry)) {
+      for (const waiter of entry.waiters) waiter.resolve({ approved, scope: grantScope });
     }
   },
 

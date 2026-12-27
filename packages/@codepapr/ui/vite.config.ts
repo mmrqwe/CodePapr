@@ -1,19 +1,32 @@
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
-import { sharedCoverageConfig, sharedTestExclude } from '../../../vitest.shared';
+import { sharedCoverageConfig, sharedTestExclude } from '../../../vitest.shared.ts';
+import { workspaceSources } from '../../../scripts/workspace-sources.mjs';
 
 const tauriDebugRaw = process.env.TAURI_ENV_DEBUG ?? process.env.TAURI_DEBUG;
 const isTauriDebug = tauriDebugRaw === 'true' || tauriDebugRaw === '1';
 
-export default defineConfig(async () => ({
+export default defineConfig(({ command }) => ({
   plugins: [react()],
+  resolve: { alias: command === 'serve' ? workspaceSources : {} },
+  // 预扫描懒加载的编辑器动作，避免第一次打开文件时 Vite 重新打包并刷新整页。
+  optimizeDeps: {
+    include: [
+      'monaco-editor/esm/vs/editor/editor.api',
+      'monaco-editor/esm/vs/editor/contrib/find/browser/findController',
+      'monaco-editor/esm/vs/editor/contrib/gotoSymbol/browser/goToCommands',
+      'monaco-editor/esm/vs/editor/contrib/gotoSymbol/browser/link/goToDefinitionAtPosition',
+      'monaco-editor/esm/vs/editor/contrib/hover/browser/hoverContribution',
+    ],
+  },
   clearScreen: false,
   server: {
-    port: 1420,
+    port: 24121,
     strictPort: true,
-    watch: {
-      ignored: ['**/src-tauri/**'],
-    },
+    // Tests drive a fixed session. A hot reload can close a dialog or reset a
+    // mock runtime halfway through a browser interaction.
+    hmr: process.env.CODEPAPR_E2E_NO_HMR === '1' ? false : undefined,
+    watch: process.env.CODEPAPR_E2E_NO_HMR === '1' ? null : { ignored: ['**/src-tauri/**'] },
   },
   envPrefix: ['VITE_', 'TAURI_'],
   build: {
@@ -25,22 +38,8 @@ export default defineConfig(async () => ({
     minify: isTauriDebug ? false : 'esbuild',
     sourcemap: isTauriDebug,
     chunkSizeWarningLimit: 4096,
-    rollupOptions: {
-      output: {
-        manualChunks(id) {
-          if (id.includes('monaco-editor')) {
-            return 'monaco-editor';
-          }
-          if (id.includes('/node_modules/typescript/')) {
-            return 'workspace-project-map-typescript';
-          }
-          if (id.includes('node_modules')) {
-            return 'vendor';
-          }
-          return undefined;
-        },
-      },
-    },
+    // Automatic splitting keeps shared preload helpers out of lazy Monaco,
+    // TypeScript and graph modules. A forced vendor chunk pulls them into boot.
   },
   test: {
     exclude: [...sharedTestExclude],

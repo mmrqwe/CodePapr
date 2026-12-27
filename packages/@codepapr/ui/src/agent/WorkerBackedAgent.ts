@@ -1,32 +1,17 @@
-import {
-  AppendOnlyLog,
-  ToolRegistry,
-  FilteringToolRegistry,
-  allowToolForReadOnlyMode,
-  readOnlyModeBlockMessage,
-  isReadOnlyMode,
-  applyMinimalToolProfile,
-  Serializer,
-  type EditHistory,
-  type PromptMode,
-} from '@codepapr/core';
+import { AppendOnlyLog, type EditHistory } from '@codepapr/core';
 import type { IAgentResponse, IChatRequest, IChatStreamEvent, IImageContent, IMessage, IToolDefinition } from '@codepapr/types';
 import { OpenAIProvider, ClaudeProvider, ProviderRequestError, getGlobalFetchFn } from '@codepapr/api';
 import { createId } from '../utils/createId';
+import type { MeteredChatEvent } from '../utils/agentUsage';
 import {
   isPermissionWaitActive,
   subscribePermissionWait,
 } from '../store/permissionStore';
-import { registerWorkspaceTools, type WorkspaceMutationListener } from '../tools/workspaceTools';
-import { registerMediaTool } from '../tools/mediaTools';
+import type { WorkspaceMutationListener } from '../tools/workspaceTools';
 import type { MediaProvider } from '@codepapr/api';
-
-import { registerMcpTools } from '../tools/mcpTools';
-import { registerTodoListTools } from '../tools/todoListTool';
 import { getTodoListContext } from '../tools/todoListRegistry';
-import { mcpSearchHidesNativeWeb } from '../utils/mcpTypes';
 import {
-  resolveAppAgentIdleTimeoutMs,
+  createAppAgentIdleWindow,
   type AgentWorkerChatPayload,
   type AgentWorkerToMainMessage,
   type MainToAgentWorkerMessage,
@@ -42,18 +27,13 @@ import {
   pushSubagentStep,
   completeSubagentProgress,
   finalizeSubagentRunsForRequest,
-  finalizeSubagentRunsForSession,
 } from '../utils/subagentProgress';
 import type { AgentRuntimeTransport } from './agentRuntimeHost';
 import { WorkerTransport } from './workerTransport';
+import { createAgentStreamBuffer } from './agentStreamBuffer';
+import { appRequestContext } from './appAgentContext';
 
-import { resolveWorkerMultimodalEnabled } from '../store/internals/providerFactory';
-
-interface PendingToolCall {
-  toolCallId: string;
-  toolName: string;
-  argumentsKey: string;
-}
+import { PendingToolCalls, WorkerToolBridge, type ToolExecutionContext } from './workerToolBridge';
 
 export interface ToolProgressStreamEvent {
   type: 'tool-call-progress';
@@ -64,38 +44,16 @@ export interface ToolProgressStreamEvent {
   output?: string;
 }
 
-export type AgentRuntimeStreamEvent = IChatStreamEvent | ToolProgressStreamEvent;
-
-interface ToolExecutionContext {
-  toolCallId?: string;
-  onProgress?: (event: ToolProgressStreamEvent) => void;
-  /** 取消通道：cancel-tool-request / 会话取消 / agent 销毁时 abort。bash 等
-   *  长耗时工具必须监听并停止执行，否则取消后仍在后台跑完。 */
-  signal?: AbortSignal;
-  /** app agent 专属：该 app 的两轴访问档（bash 沙箱构建用） */
-  appAccess?: { network: boolean; workspaceWrite: boolean; allowCodepaprApps?: boolean };
-  /** PR5（ADR-009 第11条）：本回合 canonical user message id（recall anchor）。 */
-  userMessageId?: string;
-}
-
-type WorkerToolExecutor = (
-  toolName: string,
-  args: Record<string, unknown>,
-  context: ToolExecutionContext
-) => Promise<unknown>;
+export type AgentRuntimeStreamEvent = MeteredChatEvent | ToolProgressStreamEvent;
 
 interface PendingWorkerRequest {
-  pendingToolCalls: PendingToolCall[];
-  streamListener?: (event: AgentRuntimeStreamEvent) => void;
+  pendingToolCalls: PendingToolCalls;
   resolve: (value: IAgentResponse) => void;
   reject: (error: Error) => void;
-  bufferedContentDelta: string;
-  bufferedReasoningDelta: string;
-  flushTimerId: ReturnType<typeof setTimeout> | null;
+  stream?: ReturnType<typeof createAgentStreamBuffer>;
 }
 
 const STREAM_DELTA_FLUSH_INTERVAL_MS = 240;
-const MAX_BUFFERED_STREAM_DELTA_CHARS = 4096;
 const STREAM_SNAPSHOT_INTERVAL_MS = 2000;
 // Heartbeat: while requests are in flight, ping the worker periodically. A
 // silently dead worker (e.g. killed by WebKit on display sleep) never fires
@@ -113,9 +71,9 @@ const MAX_WORKER_DIAGNOSTICS = 20;
 // 否则被硬 terminate。固定 2s 会误杀"慢但健康"的 worker——大上下文同步
 // （全量日志 clone + getByteLength 逐条哈希）会阻塞 worker 事件循环数秒，
 // cancel-session 处理与 ACK 都排在其后。10s 覆盖同步开销；
-// 期间 worker 每响应一条消息（含心跳 pong）就重新武装整个窗口，
-// 只有彻底无响应的 worker 才会被终止。
+// 只有被取消请求自身的进度才能延长等待，最长 30 秒。
 const CANCEL_ACK_GRACE_MS = 10_000;
+const MAX_CANCEL_WAIT_MS = 30_000;
 
 /** Error thrown when the agent worker crashes (OOM, uncaught exception, etc.).
  *  The `chat()` promise rejects with this so the store's catch block can
@@ -142,6 +100,7 @@ export class AgentDestroyedError extends Error {
 }
 
 export interface AgentRuntimeHandle {
+  readonly chatTier?: WorkerAgentRuntimeConfig['chatTier'];
   chat(
     userInput: string,
     onStreamEvent?: (event: AgentRuntimeStreamEvent) => void,
@@ -203,7 +162,7 @@ export interface WorkerBackedAgentConfig {
   /** Whether `read_image` is visible to this agent (native vision or fast offload). */
   exposeReadImage?: boolean;
   /** Convert `__images` tool results when the running model cannot see them. */
-  transformToolResult?: (result: unknown) => Promise<unknown>;
+  transformToolResult?: (result: unknown, context: ToolExecutionContext) => Promise<unknown>;
   /** PR1（ADR-005）：worker 产出 mid-loop 压缩提交数据后，由主线程 Store
    *  校验并单事务持久化 surface/compaction 记录。 */
   onMidLoopCompactionCommit?: (commit: MidLoopCompactionCommit) => Promise<void> | void;
@@ -211,92 +170,26 @@ export interface WorkerBackedAgentConfig {
   transport?: AgentRuntimeTransport;
 }
 
-function stableStringify(value: unknown): string {
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => stableStringify(item)).join(',')}]`;
-  }
-
-  const entries = Object.entries(value as Record<string, unknown>).sort(([left], [right]) =>
-    left.localeCompare(right)
-  );
-  return `{${entries.map(([key, nested]) => `${JSON.stringify(key)}:${stableStringify(nested)}`).join(',')}}`;
-}
-
-function createWorkerToolExecutor(config: WorkerBackedAgentConfig): {
-  toolDefinitions: IToolDefinition[];
-  execute: WorkerToolExecutor;
-} {
-  const mode: PromptMode = config.runtime.mode ?? 'agent';
-  const registry = isReadOnlyMode(mode)
-    ? new FilteringToolRegistry(allowToolForReadOnlyMode, readOnlyModeBlockMessage)
-    : new ToolRegistry();
-  registerWorkspaceTools(
-    registry,
-    config.workspacePath,
-    config.runtime.editHistory,
-    config.runtime.onWorkspaceMutated,
-    {
-      disableWebSearchTools: mcpSearchHidesNativeWeb(config.settings.mcp, config.settings.agentToolProfile),
-      multimodalEnabled: config.exposeReadImage ?? resolveWorkerMultimodalEnabled(config.settings, config.model),
-      mode,
-      sessionId: config.sessionId,
-    },
-  );
-
-  registerMediaTool(registry, config.workspacePath, mode, config.mediaProvider);
-
-  // TodoList 工具：handler 改主线程的 store，由 Worker 通过 tool-request 桥回执行
-  // 极简工具面：todo/MCP 不在 allowlist，不注册（worker 收到的
-  // toolDefinitions 同步缺位，幻觉调用在 worker 侧报 unknown tool）。
-  const minimalSurface = config.settings.agentToolProfile === 'minimal';
-  if (!minimalSurface) {
-    registerTodoListTools(registry, config.sessionId);
-
-    registerMcpTools(registry, config.settings.mcp, config.runtime.mcpToolDefinitions ?? [], config.runtime.mcpToolMappings, config.workspacePath);
-  }
-
-  // mode 过滤（hideFromLlm / FilteringToolRegistry）之上叠加 profile → mode ∩ profile。
-  applyMinimalToolProfile(registry, config.settings.agentToolProfile);
-
-  // Send only the LLM-visible tools to the worker. getAll() would also include
-  // hideFromLlm/softHideFromLlm tools (e.g. read_image when multimodal is off,
-  // graph, deprecated aliases); the worker re-registers everything it receives
-  // as normal tools, so any hidden tool sent over would leak back into the main
-  // agent's getLlmTools() prefix. Subagents still reach graph via the worker's
-  // re-registration + getAll()/whitelist selection.
-  const definitions = [...registry.getLlmTools()];
-
-  return {
-    toolDefinitions: definitions,
-    execute: async (toolName, args, context) => {
-      const result = await registry.execute(toolName, args, context ? { ...context } : undefined);
-      return config.transformToolResult ? config.transformToolResult(result) : result;
-    },
+/** A failed UI consumer must not prevent a completed turn from settling. */
+function protectStreamListener<T>(listener?: (event: T) => void) {
+  if (!listener) return undefined;
+  let warned = false;
+  return (event: T) => {
+    try {
+      listener(event);
+    } catch {
+      if (!warned) console.warn('[AgentWorker] Stream listener failed');
+      warned = true;
+    }
   };
 }
 
-function reconstructWorkerError(message: {
-  error: string;
-  errorName?: string;
-  errorDetails?: {
-    provider?: string;
-    status?: number;
-    requestId?: string;
-    responseBody?: string;
-    retriable?: boolean;
-  };
-}): Error {
+function reconstructWorkerError(message: Extract<AgentWorkerToMainMessage, { type: 'error' }>): Error {
   if (message.errorName === 'ProviderRequestError' && message.errorDetails) {
     return new ProviderRequestError({
+      ...message.errorDetails,
       provider: message.errorDetails.provider ?? 'unknown',
       message: message.error,
-      status: message.errorDetails.status,
-      requestId: message.errorDetails.requestId,
-      responseBody: message.errorDetails.responseBody,
-      retriable: message.errorDetails.retriable,
     });
   }
   const error = new Error(message.error);
@@ -316,6 +209,7 @@ function toWorkerRuntimePayload(
   runtime: WorkerBackedAgentConfig['runtime']
 ): WorkerAgentRuntimeConfig {
   return {
+    chatTier: runtime.chatTier,
     rulesSection: runtime.rulesSection,
     customPrompt: runtime.customPrompt,
     memorySection: runtime.memorySection,
@@ -327,33 +221,26 @@ function toWorkerRuntimePayload(
 }
 
 export class WorkerBackedAgent implements AgentRuntimeHandle {
+  get chatTier() { return this.config.runtime.chatTier; }
+
   private readonly transport: AgentRuntimeTransport;
   private readonly logStore: AppendOnlyLog;
   private readonly toolDefinitions: IToolDefinition[];
-  private readonly toolExecutor: WorkerToolExecutor;
+  private readonly tools: WorkerToolBridge;
   private readonly pendingRequests = new Map<string, PendingWorkerRequest>();
   private readonly appAgentRequests = new Map<string, {
     resolve: (result: AppAgentResult) => void;
     reject: (error: Error) => void;
+    idleWindow: ReturnType<typeof createAppAgentIdleWindow>;
     timeoutTimer: ReturnType<typeof setTimeout> | null;
-    onStream?: (event: IChatStreamEvent) => void;
-    bufferedContentDelta: string;
-    bufferedReasoningDelta: string;
-    flushTimerId: ReturnType<typeof setTimeout> | null;
+    stream?: ReturnType<typeof createAgentStreamBuffer>;
   }>();
   private readonly pendingFetchControllers = new Map<string, AbortController>();
-  /** Worker 发起、正在主线程执行的工具：key = toolRequestId（`${requestId}:${n}`）。
-   *  cancel-tool-request / 会话取消 / agent 销毁时 abort 其 controller，
-   *  使工具实现（bash 等）收到 signal 后停止执行——否则工具会在取消后
-   *  继续在后台跑完并滞后落地副作用。 */
-  private readonly inflightToolExecutions = new Map<string, {
-    requestId: string;
-    controller: AbortController;
-  }>();
   private unsubscribePermissionWait: (() => void) | null = null;
   private permissionWaitActive = false;
   private activeRequestId: string | null = null;
   private cancelTimer: ReturnType<typeof setTimeout> | null = null;
+  private cancelRequestId: string | null = null;
   /** 取消请求发起时刻：重武装宽限窗的硬上限基准（见 handleWorkerMessage）。 */
   private cancelRequestedAt: number | null = null;
   private crashed = false;
@@ -382,10 +269,6 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
   // Fresh per WorkerBackedAgent instance, so a recreated worker always starts
   // with a full sync.
   private readonly workerSyncedLength = new Map<string, number>();
-  /** Must match the worker's withIdleTimeout window for the same run, so a
-    *  run is never killed on one side while the other still considers it
-    *  active. Derived from the tool IPC timeout (resolveAppAgentIdleTimeoutMs). */
-  private readonly appAgentIdleTimeoutMs: number;
   /** 已被 store 替换（detach）：在飞的 app-agent 请求全部结束后自我销毁。 */
   private detached = false;
   private destroyed = false;
@@ -393,24 +276,15 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
   constructor(private readonly config: WorkerBackedAgentConfig) {
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     activeInstance = this;
-    this.appAgentIdleTimeoutMs = resolveAppAgentIdleTimeoutMs(config.settings.toolIpcTimeoutMs);
     this.logStore = new AppendOnlyLog(config.sessionId);
-    if (config.initialMessages.length > 0) {
-      this.logStore.loadFromSnapshot({
-        messages: config.initialMessages,
-        lastMessageIndex: config.initialMessages.length - 1,
-        // Serializer.getByteLength (sorted-key JSON) matches the byte accounting
-        // loadFromSnapshot validates against (see createLog in the worker).
-        totalBytes: config.initialMessages.reduce(
-          (sum, message) => sum + Serializer.getByteLength(message),
-          0
-        ),
-      });
-    }
+    if (config.initialMessages.length) this.logStore.replaceMessages(config.initialMessages);
 
-    const toolBridge = createWorkerToolExecutor(config);
-    this.toolDefinitions = toolBridge.toolDefinitions;
-    this.toolExecutor = toolBridge.execute;
+    this.tools = new WorkerToolBridge(
+      config,
+      payload => this.postToWorker({ type: 'tool-response', payload }),
+      requestId => this.armAppAgentIdleTimer(requestId),
+    );
+    this.toolDefinitions = this.tools.definitions;
     this.transport = config.transport ?? new WorkerTransport();
     this.unsubscribePermissionWait = subscribePermissionWait((waiting) => {
       this.permissionWaitActive = waiting;
@@ -427,6 +301,7 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
       }
       this.postToWorker({ type: 'permission-wait', waiting } satisfies MainToAgentWorkerMessage);
     });
+    this.transport.setRequestOwner?.(this.ownsRequest);
     this.transport.addMessageListener(this.handleRuntimeMessage);
     this.transport.addErrorListener((error) => {
       this.handleCrash(
@@ -504,6 +379,8 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
       if (this.lastPingAt > this.lastPongAt && now - this.lastPongAt > timeout) {
         this.handleCrash(
           `Agent worker unresponsive (no heartbeat for ${Math.round(timeout / 1000)}s)`,
+          undefined,
+          !this.permissionWaitActive,
         );
         return;
       }
@@ -560,8 +437,8 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
     if (this.crashed || this.destroyed) return;
     try {
       this.transport.post(message, transfer);
-    } catch {
-      // runtime may already be terminated
+    } catch (error) {
+      this.handleCrash('Failed to post to agent runtime', String(error));
     }
   }
 
@@ -603,18 +480,41 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
     requestId: string,
     pending: PendingWorkerRequest,
   ): void {
-    this.clearCancelTimer();
+    if (this.cancelRequestId === requestId) return;
+    this.cancelRequestId = requestId;
+    this.cancelRequestedAt = Date.now();
     this.clearSnapshotTimer();
 
-    this.abortInflightTools(requestId);
+    this.tools.abort(requestId);
 
     this.postToWorker({
       type: 'cancel-session',
       requestId,
     } satisfies MainToAgentWorkerMessage);
 
-    this.cancelRequestedAt = Date.now();
+    if (this.crashed || !this.pendingRequests.has(requestId)) return;
     this.scheduleCancelTermination(requestId, pending, CANCEL_ACK_GRACE_MS);
+  }
+
+  private releaseChatRequest(requestId: string, pending: PendingWorkerRequest) {
+    this.clearCancelTimer(requestId);
+    this.pendingRequests.delete(requestId);
+    if (this.activeRequestId === requestId) {
+      this.clearSnapshotTimer();
+      this.activeRequestId = null;
+    }
+    this.tools.abort(requestId);
+    finalizeSubagentRunsForRequest(requestId);
+    pending.stream?.finish();
+  }
+
+  private settleCancelled(requestId: string): void {
+    const pending = this.pendingRequests.get(requestId);
+    if (!pending) return;
+    this.releaseChatRequest(requestId, pending);
+    // Keep the log coordinate. The next sync checks its prefix and trims
+    // any partial tail left by this turn in the worker cache.
+    pending.reject(new DOMException('Session was cancelled', 'AbortError'));
   }
 
   /** 硬终止兜底：worker 未在宽限窗口内回 ACK（卡死/已死）时 terminate。 */
@@ -624,23 +524,8 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
     graceMs: number
   ): void {
     this.cancelTimer = setTimeout(() => {
-      // Worker did not acknowledge the cancel in time — it is stuck or dead.
-      // Record the cause so the store can drop this agent and the next crash
-      // report explains why.
-      if (!this.crashed) {
-        this.crashed = true;
-        this.crashInfo = {
-          message: `Agent worker did not acknowledge cancel within ${Math.round(graceMs / 1000)}s (terminated)`,
-        };
-        this.clearHeartbeat();
-      }
-      this.transport.terminate({ kill: true });
-      // 强杀后 cancel ACK/complete 帧永不到达：兜底清掉该回合的子代理进度。
-      finalizeSubagentRunsForRequest(requestId);
-      pending.reject(new DOMException('Agent was terminated', 'AbortError'));
-      this.pendingRequests.delete(requestId);
-      this.activeRequestId = null;
-      this.cancelTimer = null;
+      if (this.pendingRequests.get(requestId) !== pending || this.cancelRequestId !== requestId) return;
+      this.handleCrash('Agent worker did not acknowledge cancel (terminated)');
     }, graceMs);
   }
 
@@ -656,7 +541,7 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
   }
 
   hasInflightToolExecutions(): boolean {
-    if (this.inflightToolExecutions.size > 0) {
+    if (this.tools.busy) {
       return true;
     }
     // Agent 已发出 tool-call-start、但 tool-request 尚未跨桥（或仍在主线程
@@ -664,7 +549,7 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
     // 看门狗会在解冻竞态里把活着回合误判为静默并取消。条目随 tool-call-end
     // 移除，chat resolve/reject 时 pending 整体删除，不会无限期膨胀。
     for (const pending of this.pendingRequests.values()) {
-      if (pending.pendingToolCalls.length > 0) {
+      if (pending.pendingToolCalls.size > 0) {
         return true;
       }
     }
@@ -688,17 +573,21 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
     if (this.destroyed) return;
     // The sidecar survives a detach. Send cancellation before closing this
     // transport, using only requests owned by this agent.
-    for (const requestId of this.pendingRequests.keys()) {
-      this.postToWorker({ type: 'cancel-session', requestId });
-    }
-    for (const requestId of this.appAgentRequests.keys()) {
-      this.postToWorker({ type: 'cancel-app-agent', requestId });
-    }
     this.destroyed = true;
+    try {
+      for (const requestId of this.pendingRequests.keys()) {
+        this.transport.post({ type: 'cancel-session', requestId });
+      }
+      for (const requestId of this.appAgentRequests.keys()) {
+        this.transport.post({ type: 'cancel-app-agent', requestId });
+      }
+    } catch {
+      // A closed transport cannot turn an intentional destroy into a retry.
+    }
     this.clearCancelTimer();
     this.clearHeartbeat();
     this.clearSnapshotTimer();
-    this.abortInflightTools();
+    this.tools.abort();
     this.abortAllPendingFetches();
     this.unsubscribePermissionWait?.();
     this.unsubscribePermissionWait = null;
@@ -706,10 +595,8 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
     // 销毁是用户主动中断，立即结束调用方等待，并阻止崩溃恢复自动重跑。
     const destroyError = new AgentDestroyedError('Agent was destroyed');
     for (const [requestId, pending] of this.pendingRequests) {
-      this.flushDeltas(pending);
+      this.releaseChatRequest(requestId, pending);
       pending.reject(destroyError);
-      this.pendingRequests.delete(requestId);
-      finalizeSubagentRunsForRequest(requestId);
     }
     this.activeRequestId = null;
     this.crashed = true;
@@ -743,6 +630,8 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
         this.crashInfo?.detail,
       );
     }
+    // Drop a cancelled turn before its late result can rewrite the new log.
+    if (this.cancelRequestId) this.settleCancelled(this.cancelRequestId);
     const requestId = createId();
     this.activeRequestId = requestId;
 
@@ -770,6 +659,7 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
     const payload: AgentWorkerChatPayload = {
       requestId,
       sessionId,
+      requestContext: 'snapshot',
       workspacePath: this.config.workspacePath,
       messages: chatMessages,
       ...(incrementalSync ? { incrementalSync } : {}),
@@ -787,14 +677,12 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
     };
 
     const response = await new Promise<IAgentResponse>((resolve, reject) => {
+      const streamListener = protectStreamListener(onStreamEvent);
       this.pendingRequests.set(requestId, {
-        pendingToolCalls: [],
-        streamListener: onStreamEvent,
+        pendingToolCalls: new PendingToolCalls(),
+        stream: streamListener && createAgentStreamBuffer(streamListener, STREAM_DELTA_FLUSH_INTERVAL_MS),
         resolve,
         reject,
-        bufferedContentDelta: '',
-        bufferedReasoningDelta: '',
-        flushTimerId: null,
       });
       this.postToWorker({ type: 'chat', payload } satisfies MainToAgentWorkerMessage);
     });
@@ -814,21 +702,28 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
       );
     }
 
+    if (this.ownsRequest(requestId)) throw new Error('App agent request is already active');
+    const aliases = this.tools.appAliases(payload.tools);
+    const context = this.transport.kind === 'sidecar' || aliases.length ? appRequestContext({
+      settings: this.config.settings, workspacePath: this.config.workspacePath,
+      runtime: this.config.runtime, toolDefinitions: this.toolDefinitions.concat(aliases),
+    }, payload) : undefined;
+
     const result = await new Promise<AppAgentResult>((resolve, reject) => {
+      const listener = protectStreamListener(onStream);
       this.appAgentRequests.set(requestId, {
         resolve,
         reject,
+        idleWindow: createAppAgentIdleWindow(this.config.settings.toolIpcTimeoutMs),
         timeoutTimer: null,
-        onStream,
-        bufferedContentDelta: '',
-        bufferedReasoningDelta: '',
-        flushTimerId: null,
+        stream: listener && createAgentStreamBuffer(listener, STREAM_DELTA_FLUSH_INTERVAL_MS),
       });
       this.armAppAgentIdleTimer(requestId);
 
       this.postToWorker({
         type: 'run-app-agent',
         requestId,
+        ...(context ? { context } : {}),
         // D-10：旧实现在此填 payload.mode（'Sidecar 文件闸门用'），但
         // handleRunAppAgent 恒以 mode:'agent' 构建系统提示、从不读取——空转
         // 字段已删。若将来闸门要感知 app 上下文，重新设计字段语义再接线。
@@ -839,82 +734,61 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
     return result;
   }
 
-  private armAppAgentIdleTimer(requestId: string): void {
+  private armAppAgentIdleTimer(requestId: string, event?: IChatStreamEvent): void {
     const entry = this.appAgentRequests.get(requestId);
     if (!entry) return;
+    const idleTimeoutMs = entry.idleWindow(event);
     if (entry.timeoutTimer !== null) clearTimeout(entry.timeoutTimer);
     if (this.permissionWaitActive) {
       entry.timeoutTimer = null;
       return;
     }
-    const idleTimeoutMs = this.appAgentIdleTimeoutMs;
     entry.timeoutTimer = setTimeout(() => {
-      entry.timeoutTimer = null;
-      // 必须同时取消 worker 侧的执行：旧实现只 reject 主线程 promise，worker
-      // 会继续烧 token 跑完无人监听的 app agent（其 abort 控制器也滞留）。
-      try {
-        this.postToWorker({
-          type: 'cancel-app-agent',
-          requestId,
-        } satisfies MainToAgentWorkerMessage);
-      } catch {
-        // runtime 可能已终止
-      }
-      this.flushAppAgentDeltas(entry);
-      this.appAgentRequests.delete(requestId);
-      entry.reject(new Error(
+      if (this.appAgentRequests.get(requestId) !== entry) return;
+      this.stopAppRequest(requestId, new Error(
         `App agent request timed out (no activity for ${idleTimeoutMs / 1000}s)`,
       ));
-      this.maybeCleanupDetached();
     }, idleTimeoutMs);
   }
 
   cancelAppAgent(requestId: string): void {
-    const entry = this.appAgentRequests.get(requestId);
+    this.stopAppRequest(requestId, new DOMException('App agent was cancelled', 'AbortError'));
+  }
+
+  private stopAppRequest(requestId: string, error: Error): void {
+    const entry = this.releaseAppRequest(requestId, true);
     if (!entry) return;
-    this.abortInflightTools(requestId);
-    this.postToWorker({ type: 'cancel-app-agent', requestId });
-    this.flushAppAgentDeltas(entry);
-    if (entry.timeoutTimer !== null) clearTimeout(entry.timeoutTimer);
-    this.appAgentRequests.delete(requestId);
-    entry.reject(new DOMException('App agent was cancelled', 'AbortError'));
+    entry.reject(error);
     this.maybeCleanupDetached();
   }
 
-  /** 主线程工具执行及其权限询问随所属请求一起取消。 */
-  private abortInflightTools(requestId?: string): void {
-    for (const [toolRequestId, execution] of this.inflightToolExecutions) {
-      if (requestId !== undefined && execution.requestId !== requestId) continue;
-      try {
-        execution.controller.abort();
-      } catch {
-        // already aborted
-      }
-      this.inflightToolExecutions.delete(toolRequestId);
-    }
+  private releaseAppRequest(requestId: string, cancel = false) {
+    const entry = this.appAgentRequests.get(requestId);
+    if (!entry) return;
+    // Settle ownership before a listener can synchronously cancel or restart.
+    this.appAgentRequests.delete(requestId);
+    if (entry.timeoutTimer !== null) clearTimeout(entry.timeoutTimer);
+    this.tools.abort(requestId);
+    if (cancel) this.postToWorker({ type: 'cancel-app-agent', requestId });
+    finalizeSubagentRunsForRequest(requestId);
+    entry.stream?.finish();
+    return entry;
   }
 
+  private readonly ownsRequest = (id: string): boolean =>
+    this.pendingRequests.has(id) || this.appAgentRequests.has(id);
+
   private cancelAllAppAgents(): void {
-    this.abortInflightTools();
-    for (const [reqId] of this.appAgentRequests) {
-      this.postToWorker({
-        type: 'cancel-app-agent',
-        requestId: reqId,
-      } satisfies MainToAgentWorkerMessage);
-    }
-    this.rejectAllAppAgentRequests(new DOMException('Session was cancelled', 'AbortError'));
+    for (const requestId of [...this.appAgentRequests.keys()]) this.cancelAppAgent(requestId);
   }
 
   private rejectAllAppAgentRequests(error: Error): void {
-    for (const [, entry] of this.appAgentRequests) {
-      if (entry.timeoutTimer !== null) clearTimeout(entry.timeoutTimer);
-      entry.reject(error);
-    }
-    this.appAgentRequests.clear();
+    for (const requestId of [...this.appAgentRequests.keys()]) this.releaseAppRequest(requestId)?.reject(error);
     this.maybeCleanupDetached();
   }
 
   private readonly handleRuntimeMessage = (message: AgentWorkerToMainMessage) => {
+    if (this.destroyed || this.crashed) return;
     // harness/* 出站帧仅存在于 CLI headless 路径（Rust 侧消费），桌面/
     // worker/sidecar 交互永远不会产生；防御性忽略。
     if (
@@ -927,28 +801,28 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
       return;
     }
 
-    // 取消 ACK 等待期间 worker 仍在响应（任何消息都算活着）：重新武装
-    // 终止宽限窗口。大上下文同步会阻塞事件循环，worker 只是"慢"而非死。
-    // 两个限制防止无限拖延：
-    // 1. pong 不算"活着"——心跳每 5s 一次，若它能无限重武装 10s 窗口，
-    //    「能回 ping 但永不处理 cancel-session」的卡死 worker 永远不会被
-    //    terminate（只能等 330s 的 store 级看门狗，慢 30 倍）。真正的事件循环
-    //    阻塞连 pong 也发不出；能发 pong 却不 ACK cancel 的 worker 应当被终止。
-    // 2. 硬上限：自取消发起起最多等待 MAX_CANCEL_WAIT_MS，之后无论 worker
-    //    多"活跃"都强制终止。
-    const MAX_CANCEL_WAIT_MS = 30_000;
+    // App and chat agents can receive the same sidecar frame. Only the
+    // requester may send history, acknowledge compaction or drive tools.
+    const owner = message.type === 'commit-context-compaction' ? message.chatRequestId
+      : 'requestId' in message ? message.requestId : undefined;
+    if (owner !== undefined && !this.ownsRequest(owner)
+      && !('toolRequestId' in message && this.tools.belongsTo(message.toolRequestId, owner))) {
+      return;
+    }
+    if (message.type === 'sync-mismatch' && message.sessionId !== this.config.sessionId) return;
+
+    // Heartbeats and other requests must not delay an outstanding cancellation.
     if (
       message.type !== 'cancelled' &&
-      message.type !== 'pong' &&
       this.cancelTimer !== null &&
-      this.activeRequestId
+      owner !== undefined && owner === this.cancelRequestId
     ) {
-      const pending = this.pendingRequests.get(this.activeRequestId);
+      const pending = this.pendingRequests.get(owner);
       const waitedMs = this.cancelRequestedAt !== null ? Date.now() - this.cancelRequestedAt : 0;
       if (pending && waitedMs < MAX_CANCEL_WAIT_MS) {
         clearTimeout(this.cancelTimer);
         this.cancelTimer = null;
-        this.scheduleCancelTermination(this.activeRequestId, pending, CANCEL_ACK_GRACE_MS);
+        this.scheduleCancelTermination(owner, pending, Math.min(CANCEL_ACK_GRACE_MS, MAX_CANCEL_WAIT_MS - waitedMs));
       }
     }
 
@@ -987,28 +861,17 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
       return;
     }
 
-    if (message.type === 'cancelled') {
-      // 取消的回合不会再有 complete/result 帧：兜底清掉该回合在飞的子代理进度。
-      finalizeSubagentRunsForRequest(message.requestId);
-      const pending = this.pendingRequests.get(message.requestId);
-      if (pending) {
-        this.clearCancelTimer();
-        this.clearSnapshotTimer();
-        this.pendingRequests.delete(message.requestId);
-        // 仅当被取消的仍是当前活跃请求时才清空 activeRequestId：取消 ACK 到达
-        // 前用户可能已开启新回合（新 requestId），无差别置空会让新回合的
-        // cancel() 找不到 requestId 而失效。
-        if (this.activeRequestId === message.requestId) {
-          this.activeRequestId = null;
-        }
-        this.flushDeltas(pending);
-        // 保留同步坐标：被取消回合可能已在 worker 缓存里留下部分尾部，但
-        // 主日志未变（坐标仍等于主日志长度），下次增量校验前缀哈希后裁剪
-        // 尾部即可——旧实现整体置失效会强迫长会话全量克隆。
-        pending.reject(new DOMException('Session was cancelled', 'AbortError'));
-      }
+    if (message.type === 'cancelled' ||
+      ((message.type === 'result' || message.type === 'error') && message.requestId === this.cancelRequestId)) {
+      this.settleCancelled(message.requestId);
       return;
     }
+
+    // The worker releases these waiters when processing cancel-session.
+    if (owner === this.cancelRequestId && (
+      message.type === 'tool-request' || message.type === 'proxy-chat' ||
+      message.type === 'commit-context-compaction' || message.type === 'refresh-bootstrap-request'
+    )) return;
 
     if (message.type === 'sync-mismatch') {
       // worker 缓存前缀校验失败（中途压缩改写后回合失败等罕见路径）：
@@ -1041,31 +904,12 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
     }
 
     if (message.type === 'tool-host-activity') {
-      const appAgentEntry = this.appAgentRequests.get(message.requestId);
-      if (appAgentEntry) {
-        this.armAppAgentIdleTimer(message.requestId);
-      }
-      if (message.phase === 'start') {
-        this.inflightToolExecutions.set(message.toolRequestId, {
-          requestId: message.requestId,
-          controller: new AbortController(),
-        });
-      } else {
-        this.inflightToolExecutions.delete(message.toolRequestId);
-      }
+      this.tools.hostActivity(message);
       return;
     }
 
     if (message.type === 'cancel-tool-request') {
-      const execution = this.inflightToolExecutions.get(message.toolRequestId);
-      if (execution?.requestId === message.requestId) {
-        try {
-          execution.controller.abort();
-        } catch {
-          // already aborted
-        }
-        this.inflightToolExecutions.delete(message.toolRequestId);
-      }
+      this.tools.cancel(message.requestId, message.toolRequestId);
       return;
     }
 
@@ -1082,146 +926,34 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
     if (message.type === 'app-agent-stream') {
       const entry = this.appAgentRequests.get(message.requestId);
       if (!entry) return;
-      this.armAppAgentIdleTimer(message.requestId);
-      if (!entry.onStream) return;
-
-      if (message.event.type === 'content-delta') {
-        entry.bufferedContentDelta += message.event.delta;
-        if (entry.bufferedContentDelta.length >= MAX_BUFFERED_STREAM_DELTA_CHARS) {
-          this.flushAppAgentDeltas(entry);
-          return;
-        }
-        this.scheduleAppAgentFlush(entry);
-        return;
-      }
-
-      if (message.event.type === 'reasoning-delta') {
-        entry.bufferedReasoningDelta += message.event.delta;
-        if (entry.bufferedReasoningDelta.length >= MAX_BUFFERED_STREAM_DELTA_CHARS) {
-          this.flushAppAgentDeltas(entry);
-          return;
-        }
-        this.scheduleAppAgentFlush(entry);
-        return;
-      }
-
-      this.flushAppAgentDeltas(entry);
-      entry.onStream(message.event);
+      this.armAppAgentIdleTimer(message.requestId, message.event);
+      entry.stream?.push(message.event);
       return;
     }
 
-    if (message.type === 'app-agent-result') {
-      const entry = this.appAgentRequests.get(message.requestId);
-      if (entry) {
-        this.flushAppAgentDeltas(entry);
-        if (entry.timeoutTimer !== null) clearTimeout(entry.timeoutTimer);
-        this.appAgentRequests.delete(message.requestId);
+    if (message.type === 'app-agent-result' || message.type === 'app-agent-error') {
+      const entry = this.releaseAppRequest(message.requestId);
+      if (!entry) return;
+      if (message.type === 'app-agent-result') {
         entry.resolve({
           content: message.content,
           reasoningContent: message.reasoningContent,
           steps: message.steps,
         });
-        this.maybeCleanupDetached();
+      } else {
+        const error = new Error(message.error);
+        if (message.errorName) error.name = message.errorName;
+        entry.reject(error);
       }
-      return;
-    }
-
-    if (message.type === 'app-agent-error') {
-      const entry = this.appAgentRequests.get(message.requestId);
-      if (entry) {
-        this.flushAppAgentDeltas(entry);
-        if (entry.timeoutTimer !== null) clearTimeout(entry.timeoutTimer);
-        this.appAgentRequests.delete(message.requestId);
-        entry.reject(new Error(message.error));
-        this.maybeCleanupDetached();
-      }
+      this.maybeCleanupDetached();
       return;
     }
 
     if (message.type === 'tool-request') {
-      // App-agent runs (papr.agent.run) are tracked in appAgentRequests, not
-      // pendingRequests, but their tool calls cross the same bridge. Requests
-      // belonging to cancelled/unknown runs (in neither map) are still dropped.
       const pending = this.pendingRequests.get(message.requestId);
-      const appAgentEntry = this.appAgentRequests.get(message.requestId);
-      if (!pending && !appAgentEntry) {
-        return;
-      }
-      // A tool executing on the main thread is activity: keep the app-agent
-      // idle timer from firing mid-run (e.g. slow bash/websearch calls).
-      if (appAgentEntry) {
-        this.armAppAgentIdleTimer(message.requestId);
-      }
-
-      const toolController = new AbortController();
-      this.inflightToolExecutions.set(message.toolRequestId, {
-        requestId: message.requestId,
-        controller: toolController,
-      });
-
-      // Prefer matching by tool-call id (robust even for concurrent identical
-      // calls); fall back to name+arguments for older paths without an id.
-      const match = pending
-        ? ((message.toolCallId
-            ? pending.pendingToolCalls.find((item) => item.toolCallId === message.toolCallId)
-            : undefined) ??
-          pending.pendingToolCalls.find(
-            (item) =>
-              item.toolName === message.toolName &&
-              item.argumentsKey === stableStringify(message.arguments)
-          ))
-        : undefined;
-
-      void this.toolExecutor(message.toolName, message.arguments, {
-        toolCallId: match?.toolCallId,
-        appAccess: message.appAccess,
-        signal: toolController.signal,
-        userMessageId: message.userMessageId,
-        onProgress: pending?.streamListener
-          ? (progressEvent) => {
-              pending.streamListener?.(progressEvent);
-            }
-          : undefined,
-      })
-        .then((result) => {
-          if (appAgentEntry) {
-            this.armAppAgentIdleTimer(message.requestId);
-          }
-          this.postToWorker({
-            type: 'tool-response',
-            payload: {
-              requestId: message.requestId,
-              toolRequestId: message.toolRequestId,
-              success: true,
-              result,
-            },
-          } satisfies MainToAgentWorkerMessage);
-        })
-        .catch((error) => {
-          if (appAgentEntry) {
-            this.armAppAgentIdleTimer(message.requestId);
-          }
-          this.postToWorker({
-            type: 'tool-response',
-            payload: {
-              requestId: message.requestId,
-              toolRequestId: message.toolRequestId,
-              success: false,
-              error: error instanceof Error ? error.message : String(error),
-            },
-          } satisfies MainToAgentWorkerMessage);
-        })
-        .finally(() => {
-          this.inflightToolExecutions.delete(message.toolRequestId);
-        });
+      const owner = pending ?? this.appAgentRequests.get(message.requestId);
+      if (owner) void this.tools.run(message, owner, pending?.pendingToolCalls.match(message), pending?.stream?.push);
       return;
-    }
-
-    // 出错回合的结算兜底：子代理 complete 帧丢失时，error 帧同样收尾该回合
-    // 在飞的进度条目。放在 pending 校验之前——迟到/重复的 error 帧可能已无
-    // pending 记录，但残留的进度条目仍需清除。
-    if (message.type === 'error') {
-      finalizeSubagentRunsForRequest(message.requestId);
     }
 
     const pending = this.pendingRequests.get(message.requestId);
@@ -1231,60 +963,8 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
 
     if (message.type === 'stream') {
       this.scheduleStreamSnapshot();
-      if (message.event.type === 'tool-call-start') {
-        const startEvent = message.event;
-        const alreadyTracked = pending.pendingToolCalls.some(
-          (item) => item.toolCallId === startEvent.toolCallId
-        );
-        if (!alreadyTracked) {
-          pending.pendingToolCalls.push({
-            toolCallId: startEvent.toolCallId,
-            toolName: startEvent.toolName,
-            argumentsKey: stableStringify(startEvent.arguments),
-          });
-        }
-      } else if (message.event.type === 'tool-call-end') {
-        const finishedToolCallId = message.event.toolCallId;
-        if (finishedToolCallId) {
-          pending.pendingToolCalls = pending.pendingToolCalls.filter(
-            (item) => item.toolCallId !== finishedToolCallId
-          );
-        } else {
-          // end 事件缺 toolCallId（旧/兜底路径）时按工具名移除最早一条：
-          // 否则列表整回合膨胀，name+arguments 兜底匹配可能把新请求配对到
-          // 早已结束的调用条目。
-          const finishedToolName = message.event.toolName;
-          const oldestIndex = pending.pendingToolCalls.findIndex(
-            (item) => item.toolName === finishedToolName
-          );
-          if (oldestIndex >= 0) {
-            pending.pendingToolCalls.splice(oldestIndex, 1);
-          }
-        }
-      }
-
-      if (message.event.type === 'content-delta') {
-        pending.bufferedContentDelta += message.event.delta;
-        if (pending.bufferedContentDelta.length >= MAX_BUFFERED_STREAM_DELTA_CHARS) {
-          this.flushDeltas(pending);
-          return;
-        }
-        this.scheduleFlush(pending);
-        return;
-      }
-
-      if (message.event.type === 'reasoning-delta') {
-        pending.bufferedReasoningDelta += message.event.delta;
-        if (pending.bufferedReasoningDelta.length >= MAX_BUFFERED_STREAM_DELTA_CHARS) {
-          this.flushDeltas(pending);
-          return;
-        }
-        this.scheduleFlush(pending);
-        return;
-      }
-
-      this.flushDeltas(pending);
-      pending.streamListener?.(message.event);
+      pending.pendingToolCalls.observe(message.event);
+      pending.stream?.push(message.event);
       return;
     }
 
@@ -1314,26 +994,19 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
       return;
     }
 
+    this.releaseChatRequest(message.requestId, pending);
     if (message.type === 'result') {
-      // 回合已结算：该回合在飞的子代理进度不会再有 complete 帧（丢失/迟到的
-      // 兜底），无论正常与否都收尾，杜绝「子代理结束但面板永远转圈」。
-      finalizeSubagentRunsForRequest(message.requestId);
-      this.clearCancelTimer();
-      this.clearSnapshotTimer();
-      this.flushDeltas(pending);
-      this.pendingRequests.delete(message.requestId);
-      // 与 cancelled 分支同口径：旧回合迟到的 result（取消后立即重发、并发
-      // 回合）不得踩掉新回合的 activeRequestId，否则新回合的 cancel 失效。
-      if (this.activeRequestId === message.requestId) {
-        this.activeRequestId = null;
-      }
       let apply: Promise<unknown>;
       if (message.compacted && message.fullMessages) {
         // Mid-loop compaction replaced the worker log this turn: adopt the
         // compacted epoch wholesale instead of appending deltas, whose indices no
         // longer align after the worker reset its log.
-        this.logStore.reset();
-        apply = this.logStore.appendBatch(message.fullMessages);
+        try {
+          this.logStore.replaceMessages(message.fullMessages);
+          apply = Promise.resolve();
+        } catch (error) {
+          apply = Promise.reject(error);
+        }
       } else {
         apply = this.logStore.appendBatch(message.deltaMessages);
       }
@@ -1348,27 +1021,25 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
       return;
     }
 
-    this.clearCancelTimer();
-    this.clearSnapshotTimer();
-    this.flushDeltas(pending);
-    this.pendingRequests.delete(message.requestId);
-    // 同 result 分支：仅当本请求仍是当前活跃请求时才清空，避免旧回合
-    // 迟到的错误响应踩掉新回合的 activeRequestId。
-    if (this.activeRequestId === message.requestId) {
-      this.activeRequestId = null;
-    }
     // 保留同步坐标（同 cancelled 分支）：出错回合在缓存里的残留尾部由下次
     // 增量的前缀哈希校验裁剪；若回合中途压缩改写过缓存，哈希不一致会触发
     // sync-mismatch 全量重建兜底。
     pending.reject(reconstructWorkerError(message));
   };
 
-  private handleCrash(message: string, detail?: string): void {
+  private handleCrash(message: string, detail?: string, unresponsive = false): void {
     if (this.crashed) return;
     this.crashed = true;
     this.crashInfo = { message, detail };
+    const cancelledId = this.cancelRequestId;
+    this.clearCancelTimer();
     this.clearHeartbeat();
     this.clearSnapshotTimer();
+    this.tools.abort();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    }
+    if (activeInstance === this) activeInstance = null;
     // Capture live state synchronously: writeCrashLog awaits a dynamic import,
     // by which time the rejection loops below have already drained the maps.
     const crashReport = {
@@ -1380,19 +1051,17 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
       visibilityState:
         typeof document !== 'undefined' ? document.visibilityState : 'unavailable',
     };
-    console.error('[AgentWorker] crashed:', message, detail ?? '');
-    void this.writeCrashLog(crashReport);
-    this.rejectAllAppAgentRequests(new WorkerCrashError(message, detail));
+    if (!cancelledId) {
+      console.error('[AgentWorker] crashed:', message, detail ?? '');
+      void this.writeCrashLog(crashReport);
+    }
 
     const error = new WorkerCrashError(message, detail);
     for (const [requestId, pending] of this.pendingRequests) {
-      this.flushDeltas(pending);
-      pending.reject(error);
-      this.pendingRequests.delete(requestId);
+      this.releaseChatRequest(requestId, pending);
+      pending.reject(requestId === cancelledId ? new DOMException('Agent was terminated', 'AbortError') : error);
     }
     this.activeRequestId = null;
-    // worker 已死：不会再有 complete/result 帧，按会话清掉在飞的子代理进度。
-    finalizeSubagentRunsForSession(this.config.sessionId);
 
     this.abortAllPendingFetches();
 
@@ -1402,10 +1071,11 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
     this.unsubscribePermissionWait = null;
 
     try {
-      this.transport.terminate({ kill: true });
+      this.transport.terminate({ kill: true, unresponsive });
     } catch {
       // already terminated
     }
+    this.rejectAllAppAgentRequests(error);
   }
 
   private abortAllPendingFetches(): void {
@@ -1630,64 +1300,13 @@ export class WorkerBackedAgent implements AgentRuntimeHandle {
     }
   }
 
-  private clearCancelTimer(): void {
+  private clearCancelTimer(requestId?: string): void {
+    if (requestId !== undefined && this.cancelRequestId !== requestId) return;
     if (this.cancelTimer !== null) {
       clearTimeout(this.cancelTimer);
       this.cancelTimer = null;
     }
     this.cancelRequestedAt = null;
-  }
-
-  private flushDeltas(pending: PendingWorkerRequest): void {
-    if (pending.flushTimerId !== null) {
-      clearTimeout(pending.flushTimerId);
-      pending.flushTimerId = null;
-    }
-    if (pending.bufferedContentDelta) {
-      pending.streamListener?.({ type: 'content-delta', delta: pending.bufferedContentDelta });
-      pending.bufferedContentDelta = '';
-    }
-    if (pending.bufferedReasoningDelta) {
-      pending.streamListener?.({ type: 'reasoning-delta', delta: pending.bufferedReasoningDelta });
-      pending.bufferedReasoningDelta = '';
-    }
-  }
-
-  private scheduleFlush(pending: PendingWorkerRequest): void {
-    if (pending.flushTimerId !== null) return;
-    pending.flushTimerId = setTimeout(() => {
-      pending.flushTimerId = null;
-      this.flushDeltas(pending);
-    }, STREAM_DELTA_FLUSH_INTERVAL_MS);
-  }
-
-  private flushAppAgentDeltas(entry: {
-    onStream?: (event: IChatStreamEvent) => void;
-    bufferedContentDelta: string;
-    bufferedReasoningDelta: string;
-    flushTimerId: ReturnType<typeof setTimeout> | null;
-  }): void {
-    if (entry.flushTimerId !== null) {
-      clearTimeout(entry.flushTimerId);
-      entry.flushTimerId = null;
-    }
-    if (entry.bufferedContentDelta) {
-      entry.onStream?.({ type: 'content-delta', delta: entry.bufferedContentDelta });
-      entry.bufferedContentDelta = '';
-    }
-    if (entry.bufferedReasoningDelta) {
-      entry.onStream?.({ type: 'reasoning-delta', delta: entry.bufferedReasoningDelta });
-      entry.bufferedReasoningDelta = '';
-    }
-  }
-
-  private scheduleAppAgentFlush(entry: {
-    flushTimerId: ReturnType<typeof setTimeout> | null;
-  } & Parameters<typeof this.flushAppAgentDeltas>[0]): void {
-    if (entry.flushTimerId !== null) return;
-    entry.flushTimerId = setTimeout(() => {
-      entry.flushTimerId = null;
-      this.flushAppAgentDeltas(entry);
-    }, STREAM_DELTA_FLUSH_INTERVAL_MS);
+    this.cancelRequestId = null;
   }
 }

@@ -89,7 +89,7 @@ function runtimeLabel(id: string, t: SettingsTabProps['t']): string {
   }
 }
 
-export function SettingsLspTab({ local, update, t, currentLang }: SettingsTabProps) {
+export function SettingsLspTab({ local, update, t, currentLang, hasChanges }: SettingsTabProps & { hasChanges?: () => boolean }) {
   const workspacePath = useAgentStore((s) => s.workspacePath);
   const [inventory, setInventory] = useState<LspInventory | null>(null);
   const [loadError, setLoadError] = useState('');
@@ -160,7 +160,7 @@ export function SettingsLspTab({ local, update, t, currentLang }: SettingsTabPro
         </div>
       </FieldCard>
 
-      <SettingsKnowledgeGraph t={t} lang={currentLang} />
+      <SettingsKnowledgeGraph t={t} lang={currentLang} hasChanges={hasChanges} />
 
       {loadError && (
         <div className="rounded-2xl border border-danger-bg bg-danger-bg px-4 py-3 text-sm text-danger">

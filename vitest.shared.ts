@@ -11,6 +11,7 @@ import type { UserConfig } from 'vitest/config';
 export const sharedTestExclude: string[] = [
   '**/node_modules/**',
   '**/dist/**',
+  '**/.tmp-tsc-*/**',
   '**/coverage/**',
   '**/.{idea,git,cache,output,temp}/**',
 ];

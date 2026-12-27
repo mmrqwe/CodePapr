@@ -2,7 +2,9 @@ import type { WorkspaceProjectGraphResult } from '../../projectGraph';
 import { capitalize, escapeRegExp, extractParams, getExtension } from './graphUtils';
 import { isCallableSymbolKind, isTypeSymbolKind } from './graphSymbols';
 import { buildEdgeMaps, buildNodeMap } from './graphTraversal';
-import { countFunctionLines } from './codeMetrics';
+import { countFunctionLines, countFunctionLinesIndentBased, isIndentationBasedLanguage } from './codeMetrics';
+import { maskNonCode } from './codeMask';
+import { importsForDefinition, moveTarget, occupiedPaths, relativeModulePath } from './moveSymbol';
 
 export interface ExtractMethodPlan {
   symbolId: string;
@@ -58,7 +60,9 @@ export function planExtractMethod(
   const content = fileContents[node.path]?.content;
   if (!content) return null;
 
-  const funcLines = countFunctionLines(content, node.symbol.line);
+  const funcLines = isIndentationBasedLanguage(node.path, node.language)
+    ? countFunctionLinesIndentBased(content, node.symbol.line)
+    : countFunctionLines(content, node.symbol.line);
   if (funcLines < 15) return null;
 
   const calledBy = graph.edges.filter((e) => e.to === symbolId && e.kind === 'calls');
@@ -89,68 +93,37 @@ export function planMoveSymbol(
   if (!isTypeSymbolKind(node.symbol.kind)) return null;
 
   const nodeMap = buildNodeMap(graph);
-  const importers: string[] = [];
-  const dependencies: string[] = [];
-
+  const importers = new Set<string>();
   for (const edge of graph.edges) {
-    if (edge.to === symbolId) {
-      const fromNode = nodeMap.get(edge.from);
-      if (fromNode && fromNode.path !== node.path && !importers.includes(fromNode.path)) {
-        importers.push(fromNode.path);
-      }
-    }
-    if (edge.from === symbolId && (edge.kind === 'imports' || edge.kind === 'calls')) {
-      const toNode = nodeMap.get(edge.to);
-      if (toNode && toNode.path !== node.path && !dependencies.includes(toNode.path)) {
-        dependencies.push(toNode.path);
-      }
-    }
+    if (edge.to !== symbolId) continue;
+    const fromNode = nodeMap.get(edge.from);
+    if (fromNode && fromNode.path !== node.path) importers.add(fromNode.path);
   }
+  if (importers.size < 2) return null;
 
-  if (importers.length < 2) return null;
+  const { name, line } = node.symbol;
+  const targetPath = moveTarget(node.path, name, occupiedPaths(graph, fileContents));
+  const source = fileContents[node.path]?.content;
+  if (!targetPath || !source || node.symbol.containerName) return null;
+  const indented = isIndentationBasedLanguage(node.path, node.language);
+  const code = maskNonCode(source, indented ? 'python' : 'c-like').split(/\r?\n/);
+  if (!code[line - 1]?.match(/[\p{ID_Continue}$]+/gu)?.includes(name)) return null;
+  const length = indented ? countFunctionLinesIndentBased(code, line) : countFunctionLines(code, line);
+  if (!length) return null;
 
+  const lines = source.split(/\r?\n/);
+  const newline = source.includes('\r\n') ? '\r\n' : '\n';
+  let startLine = line;
+  while (startLine > 1 && /^\s*(?:\/\/|\/\*|\*|#|@)/.test(lines[startLine - 2])) startLine--;
+  const endLine = line + length - 1;
+  const definition = lines.slice(startLine - 1, endLine).join(newline);
   const ext = getExtension(node.path);
-  const safeName = node.symbol.name.replace(/[^a-zA-Z0-9]/g, '_').toLowerCase();
-  const targetPath = node.path.includes('/')
-    ? node.path.replace(/\/[^/]+$/, `/${safeName}.${ext}`)
-    : `${safeName}.${ext}`;
-  if (targetPath === node.path) return null;
-
-  const sourceContent = fileContents[node.path]?.content ?? '';
-  const sourceLines = sourceContent.split(/\r?\n/);
-  const symbolLine = node.symbol.line;
-
-  let startLine = symbolLine;
-  while (startLine > 1 && /^\s*(?:\/\/|\/\*|\*|#)/.test(sourceLines[startLine - 2]?.trim() ?? '')) {
-    startLine--;
-  }
-
-  let endLine = symbolLine;
-  let braceDepth = 0;
-  let foundOpen = false;
-  for (let i = symbolLine - 1; i < sourceLines.length; i++) {
-    for (const ch of sourceLines[i]) {
-      if (ch === '{') { braceDepth++; foundOpen = true; }
-      if (ch === '}') {
-        braceDepth--;
-        if (foundOpen && braceDepth === 0) {
-          endLine = i + 1;
-          i = sourceLines.length;
-          break;
-        }
-      }
-    }
-  }
-
-  const symbolDefinition = sourceLines.slice(startLine - 1, endLine).join('\n');
-  const depImports = buildDependencyImports(dependencies, node.path, ext);
-  const newFileContent = `${depImports}\n\n${symbolDefinition}\n`;
-
-  const importStatement = buildImportStatement(node.symbol.name, `./${safeName}`, ext);
-  const importAdditions = importers.map((filePath) => ({
-    filePath,
-    importStatement,
-  }));
+  const imports = importsForDefinition(source, definition, ext);
+  const newFileContent = [...imports, ...(imports.length ? [''] : []), definition, ''].join(newline);
+  const importAdditions = [...importers].flatMap(filePath => {
+    const statement = buildImportStatement(name, filePath, targetPath, ext, /\bexport\s+default\b/.test(code[line - 1]));
+    return statement ? [{ filePath, importStatement: statement }] : [];
+  });
 
   return {
     symbolId,
@@ -160,7 +133,7 @@ export function planMoveSymbol(
     newFileContent,
     importAdditions,
     sourceDeletion: { startLine, endLine },
-    reason: `${node.symbol.name} 被 ${importers.length} 个文件引用，可独立为 ${targetPath} 以提高模块化。`,
+    reason: `${node.symbol.name} 被 ${importers.size} 个文件引用，可独立为 ${targetPath} 以提高模块化。`,
   };
 }
 
@@ -182,38 +155,35 @@ export function planInlineVariable(
   const defLine = lines[node.symbol.line - 1];
   if (!defLine) return null;
 
-  const valueMatch = defLine.match(/(?:const|let|var|val)\s+\w+\s*=\s*(.+?)(?:;?\s*$)/);
-  if (!valueMatch) return null;
-
-  const definitionValue = valueMatch[1].trim();
-
-  const usageSites: Array<{ path: string; line: number; column: number }> = [];
   const varName = node.symbol.name;
+  const declaration = new RegExp(`^\\s*(?:export\\s+)?(?:const|let|var|val)\\s+${escapeRegExp(varName)}(?:\\s*:[^=]+)?\\s*=\\s*`);
+  const prefix = declaration.exec(defLine);
+  if (!prefix) return null;
+  const masked = maskNonCode(defLine, 'c-like');
+  const semicolon = masked.indexOf(';', prefix[0].length);
+  if (semicolon >= 0 && masked.slice(semicolon + 1).trim()) return null;
+  const definitionValue = defLine.slice(prefix[0].length, semicolon < 0 ? undefined : semicolon).trim();
+  if (!definitionValue) return null;
 
-  const candidatePaths = new Set<string>();
-  for (const otherNode of graph.nodes) {
-    if (otherNode.kind !== 'symbol' || !otherNode.symbol) continue;
-    if (otherNode.id === symbolId) continue;
-    candidatePaths.add(otherNode.path);
+  const usageSites: InlineVariablePlan['usageSites'] = [];
+  const candidatePaths = new Set([node.path]);
+  const nodes = buildNodeMap(graph);
+  for (const edge of graph.edges) {
+    if (edge.to !== symbolId || edge.kind !== 'imports' || (edge.label && edge.label !== varName)) continue;
+    const importer = nodes.get(edge.from);
+    if (importer) candidatePaths.add(importer.path);
   }
-
-  const seenSites = new Set<string>();
-  for (const otherPath of candidatePaths) {
-    const otherContent = fileContents[otherPath]?.content;
-    if (!otherContent) continue;
-
-    const otherLines = otherContent.split(/\r?\n/);
-    for (let i = 0; i < otherLines.length; i++) {
-      if (otherPath === node.path && i + 1 === node.symbol.line) continue;
-      const pattern = new RegExp(`\\b${escapeRegExp(varName)}\\b`, 'g');
-      let match: RegExpExecArray | null;
-      while ((match = pattern.exec(otherLines[i])) !== null) {
-        const beforeChar = otherLines[i][match.index - 1];
-        if (beforeChar && /[a-zA-Z0-9_$.]/.test(beforeChar)) continue;
-        const siteKey = `${otherPath}:${i + 1}:${match.index + 1}`;
-        if (seenSites.has(siteKey)) continue;
-        seenSites.add(siteKey);
-        usageSites.push({ path: otherPath, line: i + 1, column: match.index + 1 });
+  for (const path of candidatePaths) {
+    const source = fileContents[path]?.content;
+    if (!source) continue;
+    const code = maskNonCode(source, 'c-like').split(/\r?\n/);
+    for (const [index, line] of code.entries()) {
+      if (path === node.path && index + 1 === node.symbol.line) continue;
+      if (!line.includes(varName) || /^\s*(?:import\b|export\s*\{)/.test(line)) continue;
+      for (const match of line.matchAll(/[\p{ID_Continue}$]+/gu)) {
+        if (match[0] !== varName || /\.\s*$/.test(line.slice(0, match.index))) continue;
+        if (/^\s*(?:[+\-*/]?=[^=>]|\+\+|--)/.test(line.slice(match.index + varName.length))) return null;
+        usageSites.push({ path, line: index + 1, column: match.index + 1 });
       }
     }
   }
@@ -270,46 +240,19 @@ function inferReturnType(signature: string): string {
   return 'void';
 }
 
-function buildImportStatement(symbolName: string, modulePath: string, ext: string): string {
-  if (ext === 'py') return `from ${modulePath.replace(/^\.\//, '').replace(/\.py$/, '')} import ${symbolName}`;
-  if (ext === 'go') return `import "${modulePath.replace(/^\.\//, '')}"`;
-  if (ext === 'rs') return `use crate::${modulePath.replace(/^\.\//, '').replace(/\//g, '::')}::${symbolName};`;
-  if (ext === 'java') return `import ${modulePath.replace(/^\.\//, '').replace(/\//g, '.')}.${symbolName};`;
-  return `import { ${symbolName} } from '${modulePath}';`;
-}
-
-function buildDependencyImports(dependencies: string[], sourcePath: string, ext: string): string {
-  const imports: string[] = [];
-  for (const dep of dependencies) {
-    const relPath = computeRelativePath(sourcePath, dep);
-    const _depName = dep.split('/').pop()?.replace(/\.\w+$/, '') ?? 'module';
-    if (ext === 'py') {
-      imports.push(`from ${relPath.replace(/\//g, '.').replace(/^\./, '')} import *`);
-    } else if (ext === 'go') {
-      imports.push(`\t"${relPath}"`);
-    } else if (ext === 'rs') {
-      imports.push(`use crate::${relPath.replace(/\//g, '::')}::*;`);
-    } else if (ext === 'java') {
-      imports.push(`import ${relPath.replace(/\//g, '.')}.*;`);
-    } else {
-      imports.push(`import * from '${relPath}';`);
-    }
+function buildImportStatement(name: string, from: string, target: string, ext: string, isDefault: boolean): string {
+  const modulePath = relativeModulePath(from, target);
+  if (ext === 'py') {
+    const path = modulePath.replace(/^(?:\.\.\/)+/, prefix => '.'.repeat(prefix.length / 3 + 1))
+      .replace(/^\.\//, from.includes('/') ? '.' : '').replace(/\//g, '.');
+    return `from ${path} import ${name}`;
   }
-  if (ext === 'go' && imports.length > 0) {
-    return `import (\n${imports.join('\n')}\n)`;
+  if (ext === 'rs') {
+    const path = target.replace(/^(?:.*\/)?src\//, '').replace(/\.rs$/, '').replace(/\//g, '::');
+    return `use crate::${path}::${name};`;
   }
-  return imports.join('\n');
-}
-
-function computeRelativePath(fromPath: string, toPath: string): string {
-  const fromDir = fromPath.split('/').slice(0, -1);
-  const toParts = toPath.split('/');
-  let prefix = 0;
-  while (prefix < fromDir.length && prefix < toParts.length && fromDir[prefix] === toParts[prefix]) {
-    prefix++;
-  }
-  const upCount = fromDir.length - prefix;
-  const up = '../'.repeat(Math.max(0, upCount));
-  const down = toParts.slice(prefix).join('/');
-  return `./${up}${down}`.replace(/\/+/g, '/').replace(/\/\.\//g, '/');
+  // Package-level bindings such as Java and Go keep the same package.
+  if (!/^[cm]?[jt]sx?$/.test(ext)) return '';
+  const binding = isDefault ? name : `{ ${name} }`;
+  return `import ${binding} from '${modulePath.replace(/'/g, "\\'")}';`;
 }

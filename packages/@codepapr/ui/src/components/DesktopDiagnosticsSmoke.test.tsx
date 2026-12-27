@@ -57,6 +57,9 @@ vi.mock('./SplitPane', async () => {
   };
 });
 
+// This fixture supplies editor markers itself. Real F12 navigation runs in editor-links.e2e.ts.
+vi.mock('./monacoPreviewActions', () => ({}));
+
 vi.mock('./MonacoDiffEditor', async () => {
   const React = await import('react');
   return {
@@ -254,7 +257,7 @@ async function runWorkspaceCommand(params: {
       clearTimeout(timer);
       reject(error);
     });
-    child.on('exit', (status) => {
+    child.on('close', (status) => {
       clearTimeout(timer);
       resolve({
         command: params.command,
@@ -501,9 +504,15 @@ describe('desktop diagnostics smoke', () => {
       await click(findButtonByText(container, '重新诊断'));
 
       await waitFor(
-        () => container!.textContent?.includes(PROJECT_PASSED_TEXT) === true,
-        'project diagnostics should report passed'
+        () => useAgentStore.getState().projectDiagnosticsReport != null,
+        'project diagnostics should finish',
+        configuredWorkspacePath ? 140_000 : 30_000
       );
+      const report = useAgentStore.getState().projectDiagnosticsReport!;
+      const details = report.stages.filter(stage => !stage.success)
+        .map(stage => `${stage.label}: ${stage.excerpt || stage.failureReason}`);
+      expect(report.overallStatus, details.join('\n') || report.message).toBe('passed');
+      expect(container.textContent).toContain(PROJECT_PASSED_TEXT);
       await waitFor(
         () => invokeMock.mock.calls.some((call) => call[0] === 'run_workspace_command'),
         'project diagnostics should invoke workspace commands'

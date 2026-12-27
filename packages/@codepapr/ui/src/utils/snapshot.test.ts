@@ -60,4 +60,21 @@ describe('snapshotCreateWithRetry', () => {
     ).rejects.toThrow('index.lock');
     expect(invokeMock).toHaveBeenCalledTimes(1);
   });
+
+  it('取消发生在等待锁期间时，不再请求快照', async () => {
+    vi.useFakeTimers();
+    try {
+      invokeMock.mockRejectedValueOnce(new Error('index.lock exists')).mockResolvedValueOnce(snapshotInfo('late'));
+      let stopped = false;
+      const pending = snapshotCreateWithRetry('/ws', 'cp', { shouldAbort: () => stopped });
+      const result = expect(pending).rejects.toThrow('index.lock');
+      await vi.advanceTimersByTimeAsync(100);
+      stopped = true;
+      await vi.advanceTimersByTimeAsync(500);
+      await result;
+      expect(invokeMock).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

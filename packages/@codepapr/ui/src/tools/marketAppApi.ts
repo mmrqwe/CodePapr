@@ -1,4 +1,6 @@
 import type { PaprAppListing, PaprMarketRegistry } from '../utils/marketAppTypes';
+import { fetchMarketJson } from './marketAppFetch';
+import { APP_ID_KEBAB_RE, packageFilePath } from './marketAppPaths';
 import { cacheGet, cacheSet } from '../utils/cacheStorage';
 
 export const OFFICIAL_APPS_REGISTRY_URL =
@@ -9,95 +11,100 @@ export const OFFICIAL_APPS_RAW_BASE =
 const CACHE_KEY = 'market_apps_registry_v1';
 const CACHE_TTL_MS = 10 * 60 * 1_000; // 10 minutes
 
-async function fetchJson<T>(url: string): Promise<T> {
-  const response = await fetch(url, {
-    headers: { Accept: 'application/json' },
-  });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-  }
-  return response.json() as Promise<T>;
+interface RegistryRequest {
+  forceRefresh?: boolean;
+  signal?: AbortSignal;
 }
 
-export async function fetchMarketAppRegistry(options?: {
-  forceRefresh?: boolean;
-}): Promise<PaprMarketRegistry> {
+export async function fetchMarketAppRegistry(options?: RegistryRequest): Promise<PaprMarketRegistry> {
+  const signal = options?.signal;
+  signal?.throwIfAborted();
   if (!options?.forceRefresh) {
     const cached = await cacheGet<PaprMarketRegistry>(CACHE_KEY);
-    if (cached?.apps && Array.isArray(cached.apps)) {
-      return cached;
+    signal?.throwIfAborted();
+    if (Array.isArray(cached?.apps)) {
+      const result = normalizeRegistry(cached);
+      if (result) return result;
     }
   }
-
-  const registry = await fetchJson<PaprMarketRegistry>(OFFICIAL_APPS_REGISTRY_URL);
+  const registry = normalizeRegistry(await fetchMarketJson<PaprMarketRegistry>(OFFICIAL_APPS_REGISTRY_URL, signal));
+  if (!registry) throw new Error('Invalid app registry');
   await cacheSet(CACHE_KEY, registry, CACHE_TTL_MS);
   return registry;
 }
 
-/** D-3：registry 是不可信外部数据。一条脏条目（缺 tags/id/directory、kind
- *  非法）不能让市场弹窗整体白屏（视图中 `listing.tags.length` 等直接解引用）。
- *  必填字段校验 + 可选字段归一（tags → []、kind → 'app'），非法条目过滤并告警。 */
-function isStringArray(value: unknown): boolean {
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function label(value: unknown): string | undefined {
+  return typeof value === 'string' ? value.trim() || undefined : undefined;
+}
+
+function dimension(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function strings(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string');
 }
 
-function isStringRecord(value: unknown): boolean {
-  return (
-    !!value &&
-    typeof value === 'object' &&
-    !Array.isArray(value) &&
-    Object.values(value as Record<string, unknown>).every((v) => typeof v === 'string')
-  );
-}
-
-function sanitizeRegistryEntry(entry: unknown, index: number): PaprAppListing | null {
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-    console.warn(`[market] registry 条目 #${index} 不是对象，已跳过`);
-    return null;
+// Never spread unknown registry data into a React view. A malformed label can
+// fall back to the id. An invalid permission or file declaration must skip the app.
+function parseListing(item: unknown): PaprAppListing | null {
+  if (!record(item)) return null;
+  const id = label(item.id);
+  const version = label(item.version);
+  const directory = label(item.directory);
+  if (!id || !APP_ID_KEBAB_RE.test(id) || !version || !directory || !packageFilePath(directory)) return null;
+  const { tags, files, kind, entry, sha256, permissions } = item;
+  if (kind !== undefined && kind !== 'app' && kind !== 'plugin') return null;
+  if (tags !== undefined && !strings(tags)) return null;
+  if (files !== undefined && !strings(files)) return null;
+  if (entry !== undefined && (typeof entry !== 'string' || !packageFilePath(entry))) return null;
+  if (sha256 !== undefined && (!record(sha256) || !Object.values(sha256).every(
+    (value) => typeof value === 'string' && /^[a-f\d]{64}$/i.test(value),
+  ))) return null;
+  let access: PaprAppListing['permissions'];
+  if (permissions !== undefined) {
+    if (!record(permissions)) return null;
+    const { local, network } = permissions;
+    if (local !== undefined && local !== 'none' && local !== 'read' && local !== 'write') return null;
+    if (network !== undefined && typeof network !== 'boolean') return null;
+    access = { local, network };
   }
-  const e = entry as Record<string, unknown>;
-  const required = ['id', 'version', 'directory'] as const;
-  for (const key of required) {
-    if (typeof e[key] !== 'string' || !(e[key] as string).trim()) {
-      console.warn(`[market] registry 条目 #${index}（id=${String(e.id ?? '?')}）缺必填字段 ${key}，已跳过`);
-      return null;
-    }
-  }
-  if (e.kind !== undefined && e.kind !== 'app' && e.kind !== 'plugin') {
-    console.warn(`[market] registry 条目 "${String(e.id)}" kind 非法（${String(e.kind)}），已跳过`);
-    return null;
-  }
-  if (e.tags !== undefined && !isStringArray(e.tags)) {
-    console.warn(`[market] registry 条目 "${String(e.id)}" tags 非字符串数组，已跳过`);
-    return null;
-  }
-  if (e.files !== undefined && !isStringArray(e.files)) {
-    console.warn(`[market] registry 条目 "${String(e.id)}" files 非字符串数组，已跳过`);
-    return null;
-  }
-  if (e.sha256 !== undefined && !isStringRecord(e.sha256)) {
-    console.warn(`[market] registry 条目 "${String(e.id)}" sha256 非字符串映射，已跳过`);
-    return null;
-  }
+  const name = label(item.name) ?? id;
+  const surface = record(item.surface) ? item.surface : null;
   return {
-    ...(e as Omit<PaprAppListing, 'id' | 'version' | 'directory'>),
-    id: e.id as string,
-    version: e.version as string,
-    directory: e.directory as string,
-    kind: (e.kind as PaprAppListing['kind'] | undefined) ?? 'app',
-    tags: (e.tags as string[] | undefined) ?? [],
+    id, version, directory, files, entry, kind: kind ?? 'app',
+    name, title: label(item.title) ?? name, titleEn: label(item.titleEn),
+    description: label(item.description) ?? '', descriptionEn: label(item.descriptionEn),
+    author: label(item.author), icon: label(item.icon),
+    tags: [...new Set((tags ?? []).map((tag) => tag.trim()).filter(Boolean))],
+    sha256: sha256 as Record<string, string> | undefined,
+    permissions: access,
+    surface: surface ? {
+      type: label(surface.type), position: label(surface.position),
+      width: dimension(surface.width), height: dimension(surface.height),
+    } : undefined,
   };
 }
 
-export async function fetchMarketAppListings(options?: {
-  forceRefresh?: boolean;
-}): Promise<PaprAppListing[]> {
-  const registry = await fetchMarketAppRegistry(options);
-  const raw = Array.isArray(registry.apps) ? registry.apps : [];
-  const listings: PaprAppListing[] = [];
-  raw.forEach((entry, index) => {
-    const clean = sanitizeRegistryEntry(entry, index);
-    if (clean) listings.push(clean);
+function normalizeRegistry(registry: PaprMarketRegistry): PaprMarketRegistry | null {
+  if (!Array.isArray(registry?.apps)) return null;
+  const listings = new Map<string, PaprAppListing>();
+  registry.apps.forEach((item, index) => {
+    const app = parseListing(item);
+    if (!app || listings.has(app.id)) {
+      console.warn(`[market] Skipping invalid or duplicate registry entry #${index}`);
+      return;
+    }
+    listings.set(app.id, app);
   });
-  return listings;
+  if (!listings.size && registry.apps.length) return null;
+  return { ...registry, apps: [...listings.values()] };
+}
+
+export async function fetchMarketAppListings(options?: RegistryRequest): Promise<PaprAppListing[]> {
+  return (await fetchMarketAppRegistry(options)).apps;
 }

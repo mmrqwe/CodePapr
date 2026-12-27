@@ -16,7 +16,7 @@ import type { CompactionTrigger } from '@codepapr/types';
 import { createId } from '../../utils/createId';
 import {
   computeSurfaceNodes,
-  hydrateSurfaceMessages,
+  projectSessionMessages,
   isModelVisibleUiMessage,
   resolveCheckpointSummaryInfo,
   serializeDisabledRenderParams,
@@ -25,6 +25,7 @@ import {
 } from '../../utils/contextSurface';
 import {
   getLatestCheckpoint,
+  legacyContextMessages,
   type ContextCheckpointPayload,
   type ContextMessageLike,
 } from '../../utils/contextCompaction';
@@ -125,48 +126,23 @@ export function forgetContextSurfacesForWorkspace(workspacePath: string): void {
     }
   }
 }
-
-/**
- * 普通保存维护：把当前 model-visible 投影写回 surface。
- * - 无 surface：创建 generation 0（legacy 引导）；
- * - 有 surface 但存在未提交压缩（payload.generation ≠ surface.generation）：
- *   跳过（commit/failed 路径拥有推进权）；
- * - 其余：按当前投影替换该 generation 节点（幂等）。
- */
+/** Update the committed model view on save. Only a legacy archive without a
+ * surface may select its own checkpoint. Preserve a damaged generation until
+ * a read can recover its parent or the user undoes the reset. */
 export async function maintainContextSurface(
   workspacePath: string,
   sessionId: string,
   messages: readonly ContextMessageLike[],
   expectedHistoryRevision?: string
-): Promise<void> {
+): Promise<boolean> {
   try {
     const surface = await getContextSurfaceCached(workspacePath, sessionId);
-    const checkpoint = getLatestCheckpoint(messages);
-    const payload = checkpoint?.payload ?? null;
+    const id = getLatestCheckpoint(messages)?.payload.compactionId;
+    if (id && inFlightCompactionIds.has(id)) return false;
 
-    // 最新 checkpoint 的三态判定：
-    // 1. 在途（commit 进行中，含 mid-loop generation 未定的 checkpoint）→
-    //    跳过，commit/fail 路径拥有推进权；
-    // 2. 未提交孤儿（generation 未定，或 generation 与 active 不匹配，且
-    //    compactionId 不是当前 surface 的 compaction）→ 不采纳进节点
-    //    （不变式 5：失败压缩不得破坏上一个 completed generation）。
-    //    mid-loop payload.generation 在 commit 前为 undefined，崩溃后
-    //    inFlight 集合为空，必须按孤儿排除，不能落入当前 generation 节点。
-    let projectionMessages: readonly ContextMessageLike[] = messages;
-    if (checkpoint && payload?.compactionId) {
-      if (inFlightCompactionIds.has(payload.compactionId)) {
-        return;
-      }
-      const matchesActive =
-        !!surface &&
-        (payload.compactionId === surface.compactionId ||
-          (typeof payload.generation === 'number' && payload.generation === surface.generation));
-      if (surface && !matchesActive) {
-        projectionMessages = messages.filter((m) => m.id !== checkpoint.message.id);
-      }
-    }
-
-    const nodes = computeSurfaceNodes(projectionMessages);
+    const projected = surface ? projectSessionMessages(messages, surface.nodes) : legacyContextMessages(messages);
+    if (!projected) return false;
+    const nodes = computeSurfaceNodes(projected);
 
     if (!surface) {
       // v4：prune 已删除，render_params 恒为禁用常量（列保留兼容旧存档）。
@@ -182,7 +158,7 @@ export async function maintainContextSurface(
       };
       await saveContextSurface(workspacePath, created, expectedHistoryRevision);
       rememberContextSurface(workspacePath, created);
-      return;
+      return true;
     }
 
     const updated: PersistedContextSurface = {
@@ -200,8 +176,10 @@ export async function maintainContextSurface(
     // 「本进程内首次加载/创建时」的旧节点子集，静默截掉之后新增的消息
     // （典型：取消回合后 agent 失效重建 → 被取消回合从模型上下文消失）。
     rememberContextSurface(workspacePath, updated);
+    return true;
   } catch (err) {
     console.warn('[surface] 维护 surface 失败:', err instanceof Error ? err.message : err);
+    return false;
   }
 }
 
@@ -209,6 +187,7 @@ export interface CommitContextCheckpointOptions {
   workspacePath: string;
   sessionId: string;
   expectedHistoryRevision?: string;
+  expectedCheckpointId?: string;
   /** 已插入 checkpoint 的消息数组（checkpoint 位于 insertIndex 处）。 */
   messages: readonly ContextMessageLike[];
   /** payload 缺 trigger 时的兜底。 */
@@ -229,6 +208,9 @@ export async function commitContextCheckpoint(
   const checkpoint = getLatestCheckpoint(options.messages);
   if (!checkpoint) {
     throw new Error('[surface] 提交压缩失败：消息数组中没有 checkpoint');
+  }
+  if (options.expectedCheckpointId && checkpoint.message.id !== options.expectedCheckpointId) {
+    throw new Error('Checkpoint selection changed before commit');
   }
   const payload = checkpoint.payload;
   const validated = validateCompactionCommit(payload);
@@ -366,28 +348,6 @@ export interface HydratedSessionContext {
   degraded: boolean;
 }
 
-function hydrateSurfaceWithArchiveTail(
-  archive: readonly ContextMessageLike[],
-  surface: PersistedContextSurface
-): ContextMessageLike[] | undefined {
-  const nodeIds = surface.nodes.map((node) => node.messageId);
-  const hydrated = hydrateSurfaceMessages(archive, nodeIds);
-  if (!hydrated.complete) return undefined;
-
-  // The persisted order still governs the projected prefix. CLI writes and
-  // failed projection saves can leave newer archive messages beyond that
-  // prefix, but earlier omissions and uncommitted checkpoints stay omitted.
-  const projected = new Set(nodeIds);
-  let tailStart = archive.length;
-  while (tailStart > 0 && !projected.has(archive[tailStart - 1].id)) {
-    tailStart -= 1;
-  }
-  const tail = archive.slice(tailStart).filter(
-    (message) => !message.contextCheckpoint && isModelVisibleUiMessage(message)
-  );
-  return [...hydrated.messages, ...tail];
-}
-
 /**
  * Recover a model view from the newest usable projection. The in-memory
  * archive can be older than SQLite, so hydration never modifies the database.
@@ -397,20 +357,20 @@ export async function hydrateSessionContext(
   sessionId: string,
   archiveMessages: readonly ContextMessageLike[]
 ): Promise<HydratedSessionContext> {
-  const fallback: HydratedSessionContext = {
-    messages: [...archiveMessages],
+  const fallback = (): HydratedSessionContext => ({
+    messages: legacyContextMessages(archiveMessages),
     degraded: false,
-  };
+  });
 
   let surface: PersistedContextSurface | null;
   try {
     surface = await getContextSurfaceCached(workspacePath, sessionId);
   } catch {
-    return fallback;
+    return fallback();
   }
-  if (!surface) return fallback;
+  if (!surface) return fallback();
 
-  const hydrated = hydrateSurfaceWithArchiveTail(archiveMessages, surface);
+  const hydrated = projectSessionMessages(archiveMessages, surface.nodes);
   if (hydrated) return { messages: hydrated, degraded: false };
 
   forgetContextSurface(workspacePath, sessionId);
@@ -422,7 +382,7 @@ export async function hydrateSessionContext(
     try {
       const parent = await loadContextSurface(workspacePath, sessionId, surface.parentGeneration);
       if (parent) {
-        const parentHydrated = hydrateSurfaceWithArchiveTail(archiveMessages, parent);
+        const parentHydrated = projectSessionMessages(archiveMessages, parent.nodes);
         if (parentHydrated) return { messages: parentHydrated, degraded: true };
       }
     } catch (err) {
@@ -434,9 +394,8 @@ export async function hydrateSessionContext(
   }
 
   return {
-    messages: archiveMessages.filter(
-      (message) => !message.contextCheckpoint && isModelVisibleUiMessage(message)
-    ),
+    messages: projectSessionMessages(archiveMessages, surface.nodes, true)
+      ?? archiveMessages.filter(isModelVisibleUiMessage),
     degraded: true,
   };
 }

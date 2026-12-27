@@ -59,6 +59,20 @@ describe('findInstalledServer', () => {
 });
 
 describe('listingToServerConfig（P0 安装默认）', () => {
+  it('uses explicit env values, keeps missing required variables visible, and limits each item to a single line', () => {
+    const config = listingToServerConfig(mcpListing({
+      envVars: [
+        { name: 'REGION', value: 'west', default: 'east' },
+        { name: 'LANGUAGE', default: 'en' },
+        { name: 'ACCESS_KEY', isRequired: true, value: '{access_key}' },
+        { name: 'BROKEN', default: 'value\nUNRELATED=auto' },
+        { name: 'BAD=FIELD', value: 'old' },
+      ],
+    }));
+    expect(config.env).toBe('REGION=west\nLANGUAGE=en\nACCESS_KEY=YOUR_ACCESS_KEY_HERE');
+    expect(config.enabled).toBe(false);
+  });
+
   it('只读安装不写 allowedTools=*，避免放行变更工具', () => {
     const config = listingToServerConfig(mcpListing({
       transport: { type: 'streamable-http' },

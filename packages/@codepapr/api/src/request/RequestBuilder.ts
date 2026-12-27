@@ -22,7 +22,9 @@ import {
   CacheConsistencyError,
 } from '@codepapr/types';
 import { Logger, sha256, estimateTokens } from '@codepapr/common';
-import { Serializer, applyHistoryToolSummaries, normalizeToolCallRuns, stripConsumedImages } from '@codepapr/core';
+import {
+  IMAGE_WIRE_TOKEN_WEIGHT, Serializer, applyHistoryToolSummaries, normalizeToolCallRuns, stripConsumedImages,
+} from '@codepapr/core';
 import { DEFAULT_MAX_TOKENS, sanitizeMaxTokens, getProviderContextLimit } from '../tokenLimits';
 
 const log = new Logger('RequestBuilder');
@@ -81,14 +83,13 @@ export class RequestBuilder {
     const requestTools = opts.answerOnly ? [] : prefixTools;
 
     // ✅ 检查 3: 日志只追加
-    this.validateAppendOnly(opts.appendLog);
+    const logMessages = this.validateAppendOnly(opts.appendLog);
 
     // ✅ 检查 4: 前缀未变化
     this.validatePrefixUnchanged(opts.prefix);
 
     // ✅ 检查 5: 构造消息数组（前缀 + 日志 [+ 临时续写尾部]）
     const prefixMessages = opts.prefix.toMessageArray();
-    const logMessages = opts.appendLog.toMessageArray();
     let messages = [...prefixMessages, ...logMessages, ...(opts.suffixMessages ?? [])];
 
     // Tool-call continuity guard: legacy/interrupted histories can contain a
@@ -126,7 +127,12 @@ export class RequestBuilder {
     // ✅ 检查 7: 估算 token 数
     const budgetTokens = estimateTokens(serialized);
     const outputTokens = sanitizeMaxTokens(opts.maxTokens ?? DEFAULT_MAX_TOKENS, opts.provider);
-    const totalInputTokens = estimateTokens(JSON.stringify(messages));
+    // 已序列化的请求形状包含工具定义，且不会把工具结果重复计算两次。
+    // 图片按实际发送的张数估算，避免把整段 base64 当作文本 token。
+    const totalInputTokens = budgetTokens + messages.reduce(
+      (sum, message) => sum + (message.images?.filter(image => image.data).length ?? 0) * IMAGE_WIRE_TOKEN_WEIGHT,
+      0,
+    );
     const contextLimit = getProviderContextLimit(opts.provider);
     if (totalInputTokens + outputTokens > contextLimit) {
       const oversizeBytes = Math.round((totalInputTokens + outputTokens - contextLimit) * 4);
@@ -144,11 +150,11 @@ export class RequestBuilder {
       thinking: opts.thinking,
       temperature: opts.temperature ?? 0.7,
       topP: opts.topP ?? 0.9,
-      maxTokens: sanitizeMaxTokens(opts.maxTokens ?? DEFAULT_MAX_TOKENS, opts.provider),
+      maxTokens: outputTokens,
       tools: requestTools.length > 0 ? [...requestTools] : undefined,
       cacheControl: buildProviderCacheControl(opts.provider, budgetTokens),
       metadata: {
-        prefixHash: opts.prefix.computeHash(),
+        prefixHash: this.lastPrefixHash,
         logHash: opts.appendLog.computeHash(),
         expectedPrefixHash,
         requestShapeHash,
@@ -202,7 +208,8 @@ export class RequestBuilder {
     runtimeTools: IToolDefinition[] | undefined,
     prefixTools: ReadonlyArray<IToolDefinition>
   ): void {
-    if (!runtimeTools) {
+    if (!runtimeTools || (runtimeTools.length === prefixTools.length &&
+      runtimeTools.every((tool, index) => tool === prefixTools[index]))) {
       return;
     }
 
@@ -219,15 +226,15 @@ export class RequestBuilder {
   /**
    * 验证日志只允许追加
    */
-  private validateAppendOnly(appendLog: IAppendOnlyLog): void {
+  private validateAppendOnly(appendLog: IAppendOnlyLog): IMessage[] {
     const currentCount = appendLog.length();
-    const currentMessages = appendLog.toMessageArray();
 
     if (!appendLog.validate()) {
       throw new CacheConsistencyError(
         'Log validation failed - append-only invariant violated'
       );
     }
+    const currentMessages = appendLog.toMessageArray();
 
     if (this.lastLogMessageCount > 0) {
       // 不允许消息减少
@@ -238,9 +245,7 @@ export class RequestBuilder {
       }
 
       // 验证前 N 条消息哈希不变（只追加，不允许改写历史内容）
-      const historicalMessagesHash = this.hashMessages(
-        currentMessages.slice(0, this.lastLogMessageCount)
-      );
+      const historicalMessagesHash = this.hashLogPrefix(appendLog, this.lastLogMessageCount, currentMessages);
 
       if (historicalMessagesHash !== this.lastLogMessagesHash) {
         throw new CacheConsistencyError(
@@ -249,8 +254,9 @@ export class RequestBuilder {
       }
     }
 
-    this.lastLogMessagesHash = this.hashMessages(currentMessages);
+    this.lastLogMessagesHash = this.hashLogPrefix(appendLog, currentCount, currentMessages);
     this.lastLogMessageCount = currentCount;
+    return currentMessages;
   }
 
   /**
@@ -288,13 +294,18 @@ export class RequestBuilder {
    * 避免 validateAppendOnly 因消息减少而抛出 CacheConsistencyError
    */
   syncAfterPop(appendLog: IAppendOnlyLog): void {
-    const currentMessages = appendLog.toMessageArray();
-    this.lastLogMessagesHash = this.hashMessages(currentMessages);
+    this.lastLogMessagesHash = this.hashLogPrefix(appendLog, appendLog.length());
     this.lastLogMessageCount = appendLog.length();
   }
 
-  private hashMessages(messages: ReadonlyArray<unknown>): string {
-    return sha256(Serializer.stringify(messages));
+  // 复用 AppendOnlyLog 的增量前缀哈希。外部实现没有该方法时保留原校验。
+  private hashLogPrefix(
+    log: IAppendOnlyLog & { computeHashUpTo?(count: number): string },
+    count: number,
+    messages?: readonly IMessage[],
+  ): string {
+    return log.computeHashUpTo?.(count)
+      ?? sha256(Serializer.stringify((messages ?? log.toMessageArray()).slice(0, count)));
   }
 
   private hashToolDefinitions(tools: ReadonlyArray<IToolDefinition>): string {

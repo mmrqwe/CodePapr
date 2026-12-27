@@ -304,7 +304,7 @@ describe('buildWorkspaceProjectMap', () => {
         language: 'Swift',
         symbols: expect.arrayContaining([
           expect.objectContaining({ kind: 'interface', name: 'ChatPresenting' }),
-          expect.objectContaining({ kind: 'class', name: 'ChatView' }),
+          expect.objectContaining({ kind: 'struct', name: 'ChatView', line: 3 }),
           expect.objectContaining({ kind: 'function', name: 'reloadMessages' }),
         ]),
       }),

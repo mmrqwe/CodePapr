@@ -27,7 +27,6 @@ test.describe('App boot smoke', () => {
   test('exposes the Tauri-mock E2E hook', async ({ page }) => {
     await page.goto('/');
     const handlers = await page.evaluate(() => {
-      // @ts-expect-error injected by tauriMock
       return window.__CODEPAPR_E2E__?.listHandlers?.() ?? null;
     });
     expect(handlers).not.toBeNull();

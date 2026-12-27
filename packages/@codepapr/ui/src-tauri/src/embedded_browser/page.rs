@@ -30,7 +30,7 @@ const DEFAULT_WEBVIEW_HEIGHT: f64 = 900.0;
 const LOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 const EVAL_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
-/// 两阶段协议中 Rust 侧轮询的额外宽限（JS 侧超时后还需一次 poll 取回错误）。
+/// 允许一次跨进程往返取回页面超时错误。
 const WAIT_GRACE: Duration = Duration::from_secs(3);
 
 const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
@@ -121,36 +121,36 @@ fn extract_error(value: &serde_json::Value) -> String {
         .unwrap_or_else(|| format!("JS 执行失败: {value}"))
 }
 
-/// 两阶段协议：Phase 1 启动等待型操作，随后轮询 Phase 2 取回结果。
+/// 首次执行或后续轮询都可能直接完成操作。只在目标还没出现时轮询，绝不重发操作。
 async fn run_wait_action(
     webview: &tauri::Webview<tauri::Wry>,
     phase1_script: &str,
     token: &str,
     timeout: Duration,
 ) -> Result<serde_json::Value, String> {
-    let started = eval_json(webview, phase1_script, EVAL_TIMEOUT).await?;
-    if started.get("ok").and_then(|item| item.as_bool()) != Some(true) {
-        return Err(extract_error(&started));
-    }
-
     let poll_script = js::poll_script(token);
     let deadline = Instant::now() + timeout + WAIT_GRACE;
+    let mut script = phase1_script;
     loop {
-        let polled = eval_json(webview, &poll_script, EVAL_TIMEOUT).await?;
-        if polled.get("done").and_then(|item| item.as_bool()) == Some(true) {
-            let result = polled
-                .get("result")
-                .cloned()
-                .unwrap_or_else(|| json!({ "ok": false, "error": "页面未返回操作结果" }));
-            if result.get("ok").and_then(|item| item.as_bool()) == Some(true) {
-                return Ok(result);
-            }
-            return Err(extract_error(&result));
-        }
-        if Instant::now() > deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err("等待页面操作完成超时".to_string());
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
+        let mut reply = eval_json(webview, script, remaining.min(EVAL_TIMEOUT)).await?;
+        match reply["done"].as_bool() {
+            Some(false) => {
+                script = &poll_script;
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+            Some(true) => {
+                let result = reply["result"].take();
+                if result["ok"] != true {
+                    return Err(extract_error(&result));
+                }
+                return Ok(result);
+            }
+            None => return Err(extract_error(&reply)),
+        }
     }
 }
 
@@ -188,7 +188,37 @@ async fn finish_navigation(
         }
         return Err(error);
     }
+    session.ensure_current()?;
     session_result(session)
+}
+
+async fn perform_action(
+    session: &EmbeddedSession,
+    script: &str,
+    token: &str,
+    timeout: Duration,
+    wait_for_navigation: Option<bool>,
+) -> Result<(String, String, Option<String>), String> {
+    let _operation = session.lock_operation().await?;
+    let waiter = wait_for_navigation
+        .unwrap_or(false)
+        .then(|| arm_load_waiter(session));
+    let result = run_wait_action(&session.webview, script, token, timeout).await?;
+    let warning = if let Some(rx) = waiter {
+        match wait_for_load(rx, timeout).await {
+            Ok(url) => {
+                // 点击时 JS 仍处在旧文档。导航完成后使用新文档的状态。
+                session.ensure_current()?;
+                return Ok((url, state_snapshot(session).1, None));
+            }
+            Err(error) => Some(error),
+        }
+    } else {
+        None
+    };
+    session.ensure_current()?;
+    let (url, title) = state_from_result(&result).unwrap_or_else(|| state_snapshot(session));
+    Ok((url, title, warning))
 }
 
 fn parse_url(raw: &str) -> Result<url::Url, String> {
@@ -223,6 +253,7 @@ async fn open_or_navigate(
 
     if let Some(session) = get_session(&key) {
         drop(creating);
+        let _operation = session.lock_operation().await?;
         let rx = arm_load_waiter(&session);
         session
             .webview
@@ -342,8 +373,14 @@ async fn open_or_navigate(
     // 主窗口或尚未退出的旧进程共用启动参数。默认由 Chromium 判断 GPU 兼容性。
     #[cfg(windows)]
     let builder = {
-        let root = app.path().app_local_data_dir()
+        let root = app
+            .path()
+            .app_local_data_dir()
             .map_err(|err| format!("获取内置浏览器目录失败: {err}"))?;
+        #[cfg(test)]
+        let root = std::env::var_os("CODEPAPR_TEST_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or(root);
         if super::software_rendering() {
             builder
                 .data_directory(root.join("embedded-browser-software"))
@@ -371,8 +408,10 @@ async fn open_or_navigate(
         webview,
         state,
         load_waiter,
+        operation: Default::default(),
         capture: Default::default(),
     };
+    let _operation = session.operation.lock().await;
     insert_session(&session);
     drop(creating);
     let result = finish_navigation(&session, rx, timeout).await?;
@@ -420,6 +459,7 @@ pub(crate) async fn embedded_browser_reload(
     timeout_seconds: Option<u64>,
 ) -> Result<BrowserPageSessionResult, String> {
     let (_, session) = require_session(&workspace_path)?;
+    let _operation = session.lock_operation().await?;
     let rx = arm_load_waiter(&session);
     session
         .webview
@@ -435,6 +475,7 @@ pub(crate) async fn embedded_browser_history(
     direction: String,
 ) -> Result<BrowserPageSessionResult, String> {
     let (_, session) = require_session(&workspace_path)?;
+    let _operation = session.lock_operation().await?;
     let rx = arm_load_waiter(&session);
     let script = match direction.as_str() {
         "forward" => js::HISTORY_FORWARD_SCRIPT,
@@ -468,14 +509,8 @@ pub(crate) async fn embedded_browser_click(
         timeout.as_millis() as u64,
     );
 
-    let waiter = wait_for_navigation.unwrap_or(false).then(|| arm_load_waiter(&session));
-    let result = run_wait_action(&session.webview, &script, &token, timeout).await?;
-    let navigation_warning = match waiter {
-        Some(rx) => wait_for_load(rx, timeout).await.err(),
-        None => None,
-    };
-
-    let (url, title) = state_from_result(&result).unwrap_or_else(|| state_snapshot(&session));
+    let (url, title, navigation_warning) =
+        perform_action(&session, &script, &token, timeout, wait_for_navigation).await?;
     Ok(BrowserPageActionResult {
         action: "click".to_string(),
         url,
@@ -513,14 +548,8 @@ pub(crate) async fn embedded_browser_input(
         timeout.as_millis() as u64,
     );
 
-    let waiter = wait_for_navigation.unwrap_or(false).then(|| arm_load_waiter(&session));
-    let result = run_wait_action(&session.webview, &script, &token, timeout).await?;
-    let navigation_warning = match waiter {
-        Some(rx) => wait_for_load(rx, timeout).await.err(),
-        None => None,
-    };
-
-    let (url, title) = state_from_result(&result).unwrap_or_else(|| state_snapshot(&session));
+    let (url, title, navigation_warning) =
+        perform_action(&session, &script, &token, timeout, wait_for_navigation).await?;
     Ok(BrowserPageActionResult {
         action: "input".to_string(),
         url,
@@ -541,6 +570,7 @@ pub(crate) async fn embedded_browser_read_dom(
     timeout_seconds: Option<u64>,
 ) -> Result<BrowserPageDomResult, String> {
     let (_, session) = require_session(&workspace_path)?;
+    let _operation = session.lock_operation().await?;
     let selector_kind = parse_browser_selector_kind(selector_type.as_deref())?;
     let dom_content_type = parse_browser_dom_content_type(content_type.as_deref())?;
     let timeout = browser_action_timeout(timeout_seconds);
@@ -554,6 +584,7 @@ pub(crate) async fn embedded_browser_read_dom(
     );
 
     let result = run_wait_action(&session.webview, &script, &token, timeout).await?;
+    session.ensure_current()?;
 
     let content = result
         .get("content")
@@ -585,7 +616,11 @@ pub(crate) async fn embedded_browser_screenshot(
     timeout_seconds: Option<u64>,
 ) -> Result<BrowserPageScreenshotResult, String> {
     let (key, session) = require_session(&workspace_path)?;
-    let _capture = session.capture.try_lock().map_err(|_| "内置浏览器正在截图")?;
+    let _capture = session
+        .capture
+        .try_lock()
+        .map_err(|_| "内置浏览器正在截图")?;
+    let _operation = session.lock_operation().await?;
     let screenshot_format = parse_browser_screenshot_format(format.as_deref())?;
     let selector_kind = parse_browser_selector_kind(selector_type.as_deref())?;
     let timeout = browser_action_timeout(timeout_seconds);
@@ -615,6 +650,7 @@ pub(crate) async fn embedded_browser_screenshot(
         }
     })??;
 
+    session.ensure_current()?;
     let workspace = codepapr_core::shared::canonical_workspace(&key)?;
     let path = write_browser_binary_file(
         &workspace,

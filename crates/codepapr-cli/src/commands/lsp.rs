@@ -36,21 +36,19 @@ pub async fn run(
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
                 let available = res.get("available").and_then(|v| v.as_bool()).unwrap_or(false);
-                let mode = res.get("mode").and_then(|v| v.as_str()).unwrap_or("unknown");
                 println!("LSP Availability for '{language}':");
                 println!("  Available: {available}");
-                println!("  Mode:      {mode}");
-                if let Some(reason) = res.get("reason").and_then(|v| v.as_str()) {
-                    println!("  Reason:    {reason}");
+                println!("  Running:   {}", res["running"].as_bool().unwrap_or(false));
+                if let Some(origin) = res["toolOrigin"].as_str() {
+                    println!("  Origin:    {origin}");
+                }
+                if let Some(source) = res["toolSource"].as_str() {
+                    println!("  Source:    {source}");
                 }
             }
         }
         LspSubcommand::Diag { language, path } => {
-            let res = client.call("lsp/diagnostics", json!({
-                "workspacePath": workspace,
-                "languageId": language,
-                "relativePath": path,
-            })).await?;
+            let res = diagnostics(client, workspace, &language, path.as_deref()).await?;
 
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&res)?);
@@ -58,6 +56,56 @@ pub async fn run(
                 print!("{}", render_diagnostics(&res));
             }
         }
+    }
+    Ok(())
+}
+
+async fn diagnostics(
+    client: &RpcClient,
+    workspace: &str,
+    language: &str,
+    path: Option<&str>,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let mut params = json!({"workspacePath": workspace, "languageId": language});
+    let Some(path) = path else {
+        let server = client.call("lsp/startServer", params.clone()).await?;
+        require_diagnostics(&server)?;
+        let result = client.call("lsp/diagnostics", params).await?;
+        if result["diagnostics"].as_object().is_none_or(|reports| reports.is_empty()) {
+            return Err("No workspace diagnostics published yet. Use --path <file> to check a file.".into());
+        }
+        return Ok(result);
+    };
+
+    // A fresh CLI connection has no open documents. Most servers publish
+    // diagnostics only after didOpen, even if the file is already on disk.
+    let file = client.call("fs/readTextFile", json!({
+        "workspacePath": workspace, "relativePath": path, "maxBytes": 1_000_000,
+    })).await?;
+    if file["truncatedByBytes"] == true || file["truncatedByRange"] == true {
+        return Err(format!("Cannot diagnose a partial document: {path}").into());
+    }
+    params["relativePath"] = json!(file["path"].as_str().unwrap_or(path));
+    let mut open = params.clone();
+    open["content"] = json!(file["content"].as_str().ok_or("Missing file content")?);
+    open["version"] = json!(1);
+    // The host returns as soon as a report arrives for this document.
+    open["diagWaitMs"] = json!(2_000);
+    let reply = client.call("lsp/openDocument", open).await?;
+    let closed = client.call("lsp/closeDocument", params).await;
+    let message = &reply["message"];
+    require_diagnostics(&message["server"])?;
+    let report = &message["diagnostics"][0];
+    let Some(uri) = report["uri"].as_str().filter(|_| report["diagnostics"].is_array()) else {
+        return Err(format!("No diagnostics received for {path} before the deadline.").into());
+    };
+    closed?;
+    Ok(json!({"diagnostics": { (uri): report }}))
+}
+
+fn require_diagnostics(server: &Value) -> Result<(), Box<dyn std::error::Error>> {
+    if server["toolSource"] == "builtin-fallback" {
+        return Err("Diagnostics unavailable. The built-in symbol parser cannot provide diagnostics.".into());
     }
     Ok(())
 }
@@ -82,6 +130,10 @@ fn render_diagnostics(result: &Value) -> String {
     }
     format!("Diagnostics ({count}):\n{details}")
 }
+
+#[cfg(test)]
+#[path = "lsp/diagnostics_tests.rs"]
+mod diagnostics_tests;
 
 #[cfg(test)]
 mod tests {

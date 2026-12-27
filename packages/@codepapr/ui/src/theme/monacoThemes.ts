@@ -10,8 +10,9 @@ import type { ThemeTokens } from './types';
 
 const MONACO_THEME_PREFIX = 'codepapr-';
 
-/** 已注册的 monaco 主题键（themeId + accent），避免重复 define。 */
-const registered = new Set<string>();
+// Monaco keeps one definition per name. Returning to an earlier accent
+// must replace the most recent definition, even if both were used before.
+const registered = new Map<string, string>();
 
 export function monacoThemeNameFor(themeId: string): string {
   return `${MONACO_THEME_PREFIX}${themeId}`;
@@ -187,9 +188,9 @@ export function registerMonacoTheme(
   mode: 'light' | 'dark',
   accent: string | null,
 ): string {
-  const key = `${themeId}:${accent ?? ''}`;
   const name = monacoThemeNameFor(themeId);
-  if (!registered.has(key)) {
+  const key = JSON.stringify([mode, accent, tokens]);
+  if (registered.get(name) !== key) {
     const effective = accent ? { ...tokens, ...deriveAccentTokens(accent, mode) } : tokens;
     monaco.editor.defineTheme(name, {
       base: mode === 'dark' ? 'vs-dark' : 'vs',
@@ -197,7 +198,7 @@ export function registerMonacoTheme(
       rules: buildThemeRules(effective),
       colors: buildThemeColors(effective, mode),
     });
-    registered.add(key);
+    registered.set(name, key);
   }
   return name;
 }

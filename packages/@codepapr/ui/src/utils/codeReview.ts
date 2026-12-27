@@ -26,6 +26,7 @@ export type ReviewFileStatus = 'added' | 'modified' | 'deleted' | 'renamed';
 
 export interface ReviewFileEntry {
   path: string;
+  oldPath?: string;
   status: ReviewFileStatus;
 }
 
@@ -47,12 +48,13 @@ export function mapSnapshotDiffStatus(status: string): ReviewFileStatus {
 }
 
 export function fileEntriesFromSnapshotDiffs(
-  files: ReadonlyArray<{ path: string; status: string }>
+  files: ReadonlyArray<{ path: string; oldPath?: string | null; status: string }>
 ): ReviewFileEntry[] {
   return files
     .filter((file) => file.path.trim().length > 0)
     .map((file) => ({
       path: file.path,
+      ...(file.status === 'R' && file.oldPath ? { oldPath: file.oldPath } : {}),
       status: mapSnapshotDiffStatus(file.status),
     }));
 }

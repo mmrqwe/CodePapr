@@ -16,6 +16,5 @@
     "noUnusedParameters": false,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src"],
-  "exclude": ["src/agent/agentRuntime.sidecar.ts"]
+  "include": ["src"]
 }

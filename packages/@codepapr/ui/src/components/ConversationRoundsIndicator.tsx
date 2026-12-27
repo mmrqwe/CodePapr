@@ -1,197 +1,180 @@
-import { useRef, useEffect, useState, useCallback, useMemo, memo } from 'react';
-import type { RefObject } from 'react';
-import type { UIMessage } from '../store/agentStore';
-import { useAgentStore } from '../store/agentStore';
+import { memo, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useAgentStore, type UIMessage } from '../store/agentStore';
 import { getTranslation } from '../utils/i18n';
+import { buildUserMessageTitleSource } from '../utils/taskTitle';
 
-interface ConversationRoundsIndicatorProps {
-  messages: UIMessage[];
-  scrollContainerRef: RefObject<HTMLDivElement | null>;
-  /** Preferred jump handler (e.g. chat pane that may need to widen its render
-   *  window first). Falls back to a direct DOM scroll when omitted. */
-  onScrollToMessage?: (messageId: string) => void;
-  /** Externally computed current round (1-based). Takes precedence over the
-   *  internal scroll-ratio estimate, which becomes inaccurate when the chat
-   *  pane virtualizes history with placeholder spacers. */
-  currentRoundIndex?: number;
+interface Props {
+  messages: readonly UIMessage[];
+  roundStarts: readonly number[];
+  currentRoundIndex: number; // 1-based
+  onScrollToMessage: (id: string) => void;
 }
 
-interface RoundData {
-  id: string;
-  index: number;
-  content: string;
+const MAX_TICKS = 33;
+const ROW_HEIGHT = 32;
+const PAGE = 12; // 420px panel less its header
+const BUFFER = 4;
+
+function RoundList({
+  messages, roundStarts, currentRoundIndex, onScrollToMessage, label, focus,
+}: Props & { label: string; focus: boolean }) {
+  const lang = useAgentStore((s) => s.settings.lang);
+  const list = useRef<HTMLDivElement>(null);
+  const id = useId();
+  const count = roundStarts.length;
+  const [cursor, setCursor] = useState(currentRoundIndex - 1);
+  const [first, setFirst] = useState(Math.max(0, currentRoundIndex - 1 - PAGE / 2));
+  const start = Math.max(0, Math.min(first, count - PAGE) - BUFFER);
+  const end = Math.min(count, start + PAGE + 2 * BUFFER);
+  const active = Math.min(Math.max(cursor, start), end - 1);
+
+  useLayoutEffect(() => {
+    const el = list.current!;
+    if (focus) el.focus({ preventScroll: true });
+    const height = el.clientHeight || ROW_HEIGHT * PAGE;
+    const index = Math.min(count - 1, Math.max(0, currentRoundIndex - 1));
+    el.scrollTop = Math.max(0, (index + 0.5) * ROW_HEIGHT - height / 2);
+    setFirst(Math.floor(el.scrollTop / ROW_HEIGHT));
+    setCursor(index);
+  }, [count, currentRoundIndex, focus]);
+
+  function handleKey(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return;
+    const el = event.currentTarget;
+    const height = el.clientHeight || ROW_HEIGHT * PAGE;
+    const page = Math.max(1, Math.floor(height / ROW_HEIGHT));
+    let next = active;
+    switch (event.key) {
+      case 'Home': next = 0; break;
+      case 'End': next = count - 1; break;
+      case 'PageUp': next -= page; break;
+      case 'PageDown': next += page; break;
+      case 'ArrowUp': next--; break;
+      case 'ArrowDown': next++; break;
+      case ' ':
+      case 'Enter':
+        event.preventDefault();
+        onScrollToMessage(messages[roundStarts[active]].id);
+        return;
+      default: return;
+    }
+    event.preventDefault();
+    next = Math.max(0, Math.min(next, count - 1));
+    if (next * ROW_HEIGHT < el.scrollTop) el.scrollTop = next * ROW_HEIGHT;
+    else if ((next + 1) * ROW_HEIGHT > el.scrollTop + height) el.scrollTop = (next + 1) * ROW_HEIGHT - height;
+    setCursor(next);
+    setFirst(Math.floor(el.scrollTop / ROW_HEIGHT));
+  }
+
+  return (
+    <div
+      ref={list} className="rounds-panel-list" role="listbox" aria-label={label}
+      tabIndex={0} aria-activedescendant={`${id}-${active}`}
+      onKeyDown={handleKey}
+      onScroll={(e) => setFirst(Math.floor(e.currentTarget.scrollTop / ROW_HEIGHT))}
+    >
+      <div style={{ paddingTop: start * ROW_HEIGHT, paddingBottom: (count - end) * ROW_HEIGHT }}>
+        {roundStarts.slice(start, end).map((messageIndex, offset) => {
+          const i = start + offset;
+          const msg = messages[messageIndex];
+          const source = buildUserMessageTitleSource(msg.content, msg.attachedFiles, msg.images?.length ?? 0, lang);
+          const title = source.slice(0, 180).split('\n', 1)[0];
+          const current = currentRoundIndex === i + 1;
+          return (
+            <div
+              key={msg.id} id={`${id}-${i}`} role="option"
+              aria-posinset={i + 1} aria-setsize={count} aria-selected={i === active}
+              aria-current={current ? 'true' : undefined} style={{ height: ROW_HEIGHT }}
+              className={`rounds-panel-item${current ? ' current' : ''}`}
+              onClick={() => onScrollToMessage(msg.id)}
+            >
+              <span className="rounds-panel-num">#{i + 1}</span>
+              <span className="rounds-panel-text" title={title}>{title}</span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 }
 
-function getFirstSentence(text: string): string {
-  const firstLine = text.split('\n')[0].trim();
-  if (!firstLine) return '';
-  if (firstLine.length <= 60) return firstLine;
-  const end = firstLine.search(/[。！？.!?]/);
-  if (end > 0 && end <= 60) return firstLine.slice(0, end + 1);
-  return `${firstLine.slice(0, 60)}…`;
-}
+export const ConversationRoundsIndicator = memo(function ConversationRoundsIndicator(props: Props) {
+  const lang = useAgentStore((s) => s.settings.lang);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [mode, setMode] = useState<'preview' | 'focus' | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const count = props.roundStarts.length;
+  const cancelHide = () => clearTimeout(timer.current);
+  useEffect(() => cancelHide, []);
+  if (count < 2) return null;
 
-const MAX_BAR_HEIGHT = 200;
-const MIN_BAR_HEIGHT = 40;
-const TICK_MIN_SPACING = 6;
-const LEAVE_DELAY = 200;
+  const ticks = Math.min(MAX_TICKS, count);
+  const height = Math.max(40, (ticks - 1) * 6 + 4);
+  const current = Math.min(count, Math.max(1, props.currentRoundIndex));
+  const activeTick = Math.round((current - 1) / (count - 1) * (ticks - 1));
+  const t = getTranslation(lang);
+  const label = t.roundsPanelTitle.replace('{{count}}', String(count));
 
-export const ConversationRoundsIndicator = memo(
-  function ConversationRoundsIndicator({
-    messages,
-    scrollContainerRef,
-    onScrollToMessage,
-    currentRoundIndex,
-  }: ConversationRoundsIndicatorProps) {
-    const lang = useAgentStore((s) => s.settings.lang);
-    const rounds = useMemo<RoundData[]>(() => {
-      let idx = 0;
-      const result: RoundData[] = [];
-      for (const m of messages) {
-        if (m.role !== 'user' || m.hidden || !m.content) continue;
-        idx++;
-        result.push({
-          id: m.id,
-          index: idx,
-          content: getFirstSentence(m.content),
-        });
-      }
-      return result;
-    }, [messages]);
+  function scheduleHide() {
+    cancelHide();
+    timer.current = setTimeout(() => setMode((prev) => prev === 'preview' ? null : prev), 200);
+  }
 
-    const [internalRoundIndex, setInternalRoundIndex] = useState(1);
-    const [panelOpen, setPanelOpen] = useState(false);
-    const indicatorRef = useRef<HTMLDivElement | null>(null);
-    const panelRef = useRef<HTMLDivElement | null>(null);
-    const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const rafRef = useRef(0);
+  function close() {
+    cancelHide();
+    if (mode === 'focus') trigger.current?.focus({ preventScroll: true });
+    setMode(null);
+  }
 
-    // lightweight current-round tracking via scroll ratio (no DOM queries).
-    // Skipped when the parent supplies currentRoundIndex (accurate even when
-    // the chat pane virtualizes history with placeholder spacers).
-    useEffect(() => {
-      if (currentRoundIndex !== undefined) return;
-      const container = scrollContainerRef.current;
-      if (!container || rounds.length < 2) return;
-
-      const update = () => {
-        if (rafRef.current) return;
-        rafRef.current = requestAnimationFrame(() => {
-          rafRef.current = 0;
-          const sh = container.scrollHeight - container.clientHeight;
-          const ratio = sh > 0 ? container.scrollTop / sh : 0;
-          const idx = Math.round(1 + ratio * (rounds.length - 1));
-          setInternalRoundIndex(Math.max(1, Math.min(rounds.length, idx)));
-        });
-      };
-
-      update();
-      container.addEventListener('scroll', update, { passive: true });
-      return () => {
-        container.removeEventListener('scroll', update);
-        if (rafRef.current) cancelAnimationFrame(rafRef.current);
-      };
-    }, [rounds.length, scrollContainerRef, currentRoundIndex]);
-
-    const activeRoundIndex = Math.max(
-      1,
-      Math.min(rounds.length || 1, currentRoundIndex ?? internalRoundIndex)
-    );
-
-    // hover handlers
-    const showPanel = useCallback(() => {
-      if (leaveTimerRef.current) { clearTimeout(leaveTimerRef.current); leaveTimerRef.current = null; }
-      setPanelOpen(true);
-    }, []);
-    const scheduleHide = useCallback(() => {
-      leaveTimerRef.current = setTimeout(() => setPanelOpen(false), LEAVE_DELAY);
-    }, []);
-    const cancelHide = useCallback(() => {
-      if (leaveTimerRef.current) { clearTimeout(leaveTimerRef.current); leaveTimerRef.current = null; }
-    }, []);
-    const hidePanel = useCallback(() => setPanelOpen(false), []);
-
-    const scrollToRound = useCallback(
-      (roundId: string) => {
-        if (onScrollToMessage) {
-          onScrollToMessage(roundId);
-          hidePanel();
-          return;
-        }
-        const container = scrollContainerRef.current;
-        if (!container) return;
-        const el = container.querySelector(`[data-message-id="${roundId}"]`);
-        if (!el) return;
-        container.scrollTo?.({ top: Math.max(0, (el as HTMLElement).offsetTop - 80), behavior: 'smooth' });
-        hidePanel();
-      },
-      [onScrollToMessage, scrollContainerRef, hidePanel],
-    );
-
-    // cleanup
-    useEffect(() => () => { if (leaveTimerRef.current) clearTimeout(leaveTimerRef.current); }, []);
-
-    if (rounds.length < 2) return null;
-
-    const barHeight = Math.min(MAX_BAR_HEIGHT, Math.max(MIN_BAR_HEIGHT, (rounds.length - 1) * TICK_MIN_SPACING + 4));
-    const tickSpacing = rounds.length > 1 ? (barHeight - 4) / (rounds.length - 1) : 0;
-
-    return (
-      <>
+  return (
+    <>
+      <button
+        ref={trigger} type="button" className="rounds-indicator-bar" style={{ height }}
+        aria-label={label} aria-haspopup="listbox" aria-expanded={!!mode}
+        onMouseEnter={() => { cancelHide(); setMode((prev) => prev ?? 'preview'); }}
+        onMouseLeave={scheduleHide}
+        onClick={() => setMode('focus')}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            setMode('focus');
+          } else if (e.key === 'Escape') close();
+        }}
+      >
+        {Array.from({ length: ticks }, (_, i) => (
+          <span
+            key={i} className={`rounds-indicator-tick${i === activeTick ? ' current' : ''}`}
+            style={{ top: 2 + i * (height - 4) / (ticks - 1) }}
+          />
+        ))}
+      </button>
+      {mode && (
         <div
-          ref={indicatorRef}
-          className="rounds-indicator-bar"
-          style={{ height: barHeight }}
-          onMouseEnter={showPanel}
-          onMouseLeave={scheduleHide}
+          className="rounds-panel" onMouseEnter={cancelHide} onMouseLeave={scheduleHide}
+          onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget)) setMode(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.stopPropagation();
+              close();
+            }
+          }}
         >
-          {rounds.map((round, i) => {
-            const isCurrent = round.index === activeRoundIndex;
-            return (
-              <div
-                key={round.id}
-                className={`rounds-indicator-tick${isCurrent ? ' current' : ''}`}
-                style={{ top: 2 + i * tickSpacing }}
-                title={round.content}
-              />
-            );
-          })}
-        </div>
-
-        {panelOpen && (
-          <div ref={panelRef} className="rounds-panel" onMouseEnter={cancelHide} onMouseLeave={hidePanel}>
-            <div className="rounds-panel-header">
-              <span className="rounds-panel-title">{getTranslation(lang).roundsPanelTitle.replace('{{count}}', String(rounds.length))}</span>
-              <button type="button" className="rounds-panel-close" onClick={(e) => { e.stopPropagation(); hidePanel(); }}>
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className="h-3.5 w-3.5">
-                  <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
-                </svg>
-              </button>
-            </div>
-            <div className="rounds-panel-list">
-              {rounds.map((round) => {
-                const isCurrent = round.index === activeRoundIndex;
-                return (
-                  <button
-                    key={round.id}
-                    type="button"
-                    className={`rounds-panel-item${isCurrent ? ' current' : ''}`}
-                    onClick={() => scrollToRound(round.id)}
-                  >
-                    <span className="rounds-panel-num">#{round.index}</span>
-                    <span className="rounds-panel-text">{round.content}</span>
-                  </button>
-                );
-              })}
-            </div>
+          <div className="rounds-panel-header">
+            <span className="rounds-panel-title">{label}</span>
+            <button type="button" aria-label={t.appModalClose} className="rounds-panel-close" onClick={close}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className="h-3.5 w-3.5">
+                <path d="M18 6 6 18M6 6l12 12" />
+              </svg>
+            </button>
           </div>
-        )}
-      </>
-    );
-  },
-  (prev, next) =>
-    prev.messages === next.messages &&
-    prev.scrollContainerRef === next.scrollContainerRef &&
-    prev.onScrollToMessage === next.onScrollToMessage &&
-    prev.currentRoundIndex === next.currentRoundIndex,
-);
+          <RoundList
+            {...props} label={label} focus={mode === 'focus'}
+            onScrollToMessage={(id) => { close(); props.onScrollToMessage(id); }}
+          />
+        </div>
+      )}
+    </>
+  );
+});

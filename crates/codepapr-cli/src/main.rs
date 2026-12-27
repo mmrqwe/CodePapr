@@ -1,8 +1,8 @@
 #![recursion_limit = "256"]
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use rpc_client::{JsonRpcNotification, RpcClient};
-use std::path::PathBuf;
+use codepapr_core::host_rpc::workspace_path;
 use tokio::sync::mpsc;
 
 mod commands;
@@ -28,7 +28,7 @@ struct Cli {
     #[arg(short = 'v', long, global = true, help = "Verbose output")]
     verbose: bool,
 
-    #[arg(long, global = true, env = "CODEPAPR_AUTH_TOKEN", help = "TCP auth token")]
+    #[arg(long, global = true, env = "CODEPAPR_AUTH_TOKEN", hide_env_values = true, help = "TCP auth token")]
     auth_token: Option<String>,
 
     #[command(subcommand)]
@@ -89,11 +89,17 @@ enum Commands {
     Run(commands::run::RunArgs),
 }
 
-fn normalize_workspace_path(path_str: String) -> String {
-    if let Some(stripped) = path_str.strip_prefix(r"\\?\") {
-        stripped.to_string()
-    } else {
-        path_str
+impl Cli {
+    // The global --json flag may precede the subcommand. Clap's per-command
+    // conflicts_with check runs before that flag is propagated to chat.
+    fn validate_output(&self) -> Result<(), clap::Error> {
+        if self.json && matches!(&self.command, Some(Commands::Chat(args)) if args.raw) {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "chat --raw writes one frame per line and cannot be used with --json",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -110,22 +116,29 @@ async fn main() -> std::process::ExitCode {
 
 async fn main_inner() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    cli.validate_output().unwrap_or_else(|error| error.exit());
 
-    let raw_workspace = match cli.workspace {
-        Some(w) => {
-            let p = PathBuf::from(&w);
-            std::fs::canonicalize(&p)
-                .map(|c| c.to_string_lossy().to_string())
-                .unwrap_or(w)
+    // The daemon may have a different cwd. Even diagnostic calls must never
+    // send a relative path when the client's directory is unavailable.
+    let path = std::path::absolute(cli.workspace.as_deref().unwrap_or("."))?;
+    if !matches!(
+        cli.command,
+        Some(Commands::Doctor | Commands::Ping)
+            | Some(Commands::Server {
+                cmd: commands::server::ServerCommand::Info
+            })
+    ) {
+        let metadata = std::fs::metadata(&path)
+            .map_err(|err| format!("Cannot open workspace {}: {err}", path.display()))?;
+        if !metadata.is_dir() {
+            return Err(format!("Workspace is not a directory: {}", path.display()).into());
         }
-        None => {
-            let cur = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            std::fs::canonicalize(&cur)
-                .map(|c| c.to_string_lossy().to_string())
-                .unwrap_or_else(|_| cur.to_string_lossy().to_string())
-        }
-    };
-    let workspace = normalize_workspace_path(raw_workspace);
+    }
+    let workspace = workspace_path(
+        path.into_os_string()
+            .into_string()
+            .map_err(|_| "Workspace path is not valid UTF-8")?,
+    );
 
     // Special case: start server directly
     if let Some(Commands::Server { cmd: commands::server::ServerCommand::Start { port } }) = cli.command {
@@ -168,7 +181,7 @@ async fn main_inner() -> Result<std::process::ExitCode, Box<dyn std::error::Erro
             commands::fs::run(&client, &workspace, cmd, cli.json).await?;
         }
         Some(Commands::Shell { command, args }) => {
-            commands::shell::run(&client, &workspace, command, args, cli.json).await?;
+            return commands::shell::run(&client, &workspace, command, args, cli.json).await;
         }
         Some(Commands::Lsp { cmd }) => {
             commands::lsp::run(&client, &workspace, cmd, cli.json).await?;
@@ -209,13 +222,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_normalize_workspace_path() {
-        assert_eq!(normalize_workspace_path(r"\\?\C:\project".to_string()), r"C:\project");
-        assert_eq!(normalize_workspace_path(r"C:\project".to_string()), r"C:\project");
-        assert_eq!(normalize_workspace_path("/home/user/project".to_string()), "/home/user/project");
-    }
-
-    #[test]
     fn test_cli_parse_ping() {
         let cli = Cli::try_parse_from(["codepapr", "ping"]).unwrap();
         match cli.command {
@@ -233,6 +239,20 @@ mod tests {
                 assert_eq!(args, vec!["status", "--short"]);
             }
             _ => panic!("Expected Shell command"),
+        }
+    }
+
+    #[test]
+    fn raw_frames_and_single_json_document_are_exclusive_in_both_orders() {
+        for args in [
+            ["codepapr", "--json", "chat", "--raw"],
+            ["codepapr", "chat", "--raw", "--json"],
+        ] {
+            let err = Cli::try_parse_from(args).and_then(|cli| cli.validate_output()).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        for args in [["codepapr", "--json", "chat", "提问"], ["codepapr", "chat", "--raw", "提问"]] {
+            Cli::try_parse_from(args).unwrap().validate_output().unwrap();
         }
     }
 

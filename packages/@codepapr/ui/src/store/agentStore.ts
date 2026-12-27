@@ -4,7 +4,6 @@ import { applyBrowserEngine } from './browserViewStore';
 import {
   applySkillEnablement,
   BUILTIN_AGENTS,
-  EditHistory,
   type AgentDefinition,
   type SkillDefinition,
   mergeAgentDefinitions,
@@ -15,46 +14,37 @@ import type { IToolDefinition } from '@codepapr/types';
 import { CacheValidator, RequestBuilder } from '@codepapr/api';
 import { createId } from '../utils/createId';
 import { getTranslation } from '../utils/i18n';
-import { loadProjectState } from '../utils/projectStorage';
+import { compareWorkspacePaths } from '../utils/workspaceIdentity';
 import {
   applyImageDataToMessages,
   collectUnresolvedImagePaths,
-  hydrateImageMessages,
   loadChatImageData,
 } from '../utils/chatImageStore';
 import {
   loadSessions,
-  loadSessionMessages,
   rememberLoadedMessageBatch,
+  invalidateMessageBatchHash,
   loadAllProjectMeta,
-  aggregateSessionRuntimeInDb,
   enqueueProjectStateSave,
   waitForPendingProjectStateSave,
   loadContextCompactions,
   archiveSessionById,
   restoreSessionById,
-  deleteSessionById,
   loadArchivedSessions as loadArchivedSessionsFromDb,
   type ProjectSessionMeta,
 } from '../utils/projectStorage';
 import { getContextSurfaceCached, forgetContextSurface, hydrateSessionContext } from './internals/contextSurfaceStore';
 import { runProjectDiagnostics } from '../utils/projectDiagnostics';
-import { loadAppSettings, queueAppSettingsSave } from '../utils/appSettingsStorage';
-import {
-  snapshotEnsure,
-  snapshotList,
-  restoreExecute,
-  restoreUndo,
-  loadCheckpointRecords,
-  deleteCheckpointByMessage,
-  deleteCheckpointsForSession,
-} from '../utils/snapshot';
-import { nextCheckpointSequence } from '../utils/workspaceGitPanel';
+import { loadAppSettings, queueAppSettingsSave, readSettingsForMerge } from '../utils/appSettingsStorage';
+import { mergeSettings } from '../utils/settingsMerge';
+import { settingsUnavailableMessage } from '../utils/settingsFormStorage';
+import { createCheckpointLoader } from './internals/workspaceCheckpoints';
 import { acquireSleepPrevention, releaseSleepPrevention } from '../utils/sleepPrevention';
 import { warmupLspForWorkspace, stopWorkspaceLsp } from '../utils/lspWarmup';
 import { grantWorkspaceAssetScope } from '../utils/workspaceAssetScope';
 import { restoreTodoListContexts, resetTodoListContext } from '../tools/todoListRegistry';
-import { loadMcpToolDefinitions } from '../tools/mcpTools';
+import { flushPendingTodoPersist } from '../tools/todoListTool';
+import { loadMcpToolDefinitions, setMcpSettingsResolver, syncMcpSettings } from '../tools/mcpTools';
 import {
   loadSkillDefinitions,
   loadAgentDefinitions,
@@ -66,65 +56,57 @@ import {
 import {
   createEmptyConversationStats,
   DEFAULT_SETTINGS,
-  SESSION_MESSAGE_CACHE_LIMIT,
 } from './internals/defaults';
 import {
   getProviderLabel as _getProviderLabel,
   getSettingsError,
   isApiConfigured as _isApiConfigured,
   normalizeSettings,
+  normalizeSettingsUpdate,
   resolveProviderName,
 } from './internals/settingsNormalizer';
+import { getSessionConversationStats } from './internals/stats';
 import {
-  addConversationRuntime,
-  cloneConversationStats,
-  getSessionConversationStats,
-} from './internals/stats';
-import {
-  normalizeProjectSnapshot,
   normalizeSessionMetaList,
-  normalizeSessionProvider,
-  normalizeSkillEnabledState,
-  projectMessageImagesForPersistence,
   sanitizeMessageForPersistence,
 } from './internals/persistence';
+import { ProjectSaveBaseline } from './internals/projectSaveBaseline';
+import { adoptScratchSessions, readWorkspaceHistory } from './internals/workspaceHistory';
 import { saveCurrentProjectState } from './internals/projectSnapshot';
+import { createConversationRestoreActions } from './internals/conversationRestore';
+import { bindInitialDraft, captureRemovedSession, clearQuestionDraft, evictSessionMessageCache, readSessionHistory } from './internals/sessionHistory';
 import {
   buildAgentRuntimeSystemPrompt,
   buildAgentSessionBootstrapPrompt,
-  buildProjectGraphBootstrapSummary,
   captureSessionCharacterPrompt,
 } from './internals/promptBuilders';
 import {
   buildAgentSessionParts,
   createAgent,
-  setDefaultOnWorkspaceMutatedResolver,
   type AgentRuntimeConfig,
 } from './internals/agentFactory';
 import type { AgentRuntimeHandle } from '../agent/WorkerBackedAgent';
 import { handleWorkspaceMutation } from './internals/backgroundDiagnostics';
-import { createSendMessage, invalidateAgentHandle, isTurnInFlight, resetSendMessageWorkspaceGuards } from './internals/sendMessage';
+import { createSendMessage, resetSendMessageWorkspaceGuards } from './internals/sendMessage';
+import { cancelSessionAndInvalidate } from './internals/sessionAgent';
 import { resetWorkspaceEphemeralState } from './internals/workspaceEphemeralReset';
 import { createSessionProjectMemoryReader } from './internals/sessionProjectMemory';
-import { finalizeCancelledToolInvocations } from './internals/messageMutators';
+import { finishCancelledTurn } from './internals/messageMutators';
 import { useGoalStore } from './goalStore';
-import { upsertRecentWorkspace, sortRecentWorkspaces } from './internals/recentWorkspaces';
+import { sortRecentWorkspaces } from './internals/recentWorkspaces';
+import { recentWorkspaceError, updateRecentWorkspaces } from '../utils/recentWorkspaceStorage';
 import { toast } from './toastStore';
 import { applySessionCharacterMap, syncActiveCharacterFromSession, useCharactersStore } from './charactersStore';
 import type {
   AgentActions,
   AgentState,
-  PendingRestoreUndo,
-  ResetToMessageResult,
   SessionMeta,
   Settings,
   StoreGet,
   StoreSet,
   UIMessage,
-  UndoConversationResetResult,
 } from './internals/types';
-import { MAX_QUEUED_TURNS } from './internals/types';
-import type { QueuedTurnMessage } from './internals/types';
+import { createQueuedTurnActions } from './internals/queuedTurns';
 
 // Re-exports preserved for the public agentStore module surface
 export type {
@@ -149,7 +131,7 @@ export type {
   UndoConversationResetResult,
   WorkspaceEntry,
 } from './internals/types';
-export { MAX_QUEUED_TURNS } from './internals/types';
+export { MAX_QUEUED_PAYLOAD_MIB, MAX_QUEUED_TURNS } from './internals/types';
 export {
   createDefaultProfile,
   findProfileById,
@@ -168,66 +150,100 @@ export {
 void _getProviderLabel;
 void _isApiConfigured;
 
-/** Evict least-recently-used session messages so at most
- *  SESSION_MESSAGE_CACHE_LIMIT sessions stay resident in memory. Eviction only
- *  drops the in-memory copy — SQLite keeps the full history, and every mutation
- *  is persisted before eviction can run (saveCurrentProjectState captures the
- *  state snapshot at call time), so no data is lost.
- *
- *  The session that is currently mid-turn (loadingSessionId) is always
- *  protected: evicting it while a turn is in flight would make the turn-end
- *  write fall back to the wrong session's messages and corrupt its history. */
-function evictSessionMessageCache(get: StoreGet, set: StoreSet, protectIds: string[]): void {
-  const { sessionMessages, _sessionLru, loadingSessionId } = get();
-  const loadedIds = Object.keys(sessionMessages);
-  if (loadedIds.length <= SESSION_MESSAGE_CACHE_LIMIT) return;
-
-  const protectedSet = new Set(protectIds);
-  if (loadingSessionId) {
-    protectedSet.add(loadingSessionId);
-  }
-  const loadedSet = new Set(loadedIds);
-  const evictIds: string[] = [];
-  const remaining = () => loadedSet.size - evictIds.length;
-
-  for (let i = _sessionLru.length - 1; i >= 0 && remaining() > SESSION_MESSAGE_CACHE_LIMIT; i--) {
-    const id = _sessionLru[i];
-    if (protectedSet.has(id) || !loadedSet.has(id)) continue;
-    evictIds.push(id);
-  }
-  // Sessions loaded but missing from the LRU (defensive): evict them too.
-  for (const id of loadedIds) {
-    if (remaining() <= SESSION_MESSAGE_CACHE_LIMIT) break;
-    if (protectedSet.has(id) || evictIds.includes(id)) continue;
-    evictIds.push(id);
-  }
-  if (evictIds.length === 0) return;
-
-  set((s) => {
-    const next = { ...s.sessionMessages };
-    for (const id of evictIds) {
-      delete next[id];
-    }
-    return { sessionMessages: next };
-  });
-}
-
 interface AppAgentInitialization {
   scopeKey: string;
   promise: Promise<AgentRuntimeHandle>;
 }
 
 let appAgentEnsureInFlight: AppAgentInitialization | null = null;
-let appAgentConfigRevision = 0;
-let workspaceConfigReadiness: { workspaceSeq: number; path: string; promise: Promise<void> } | null = null;
+let agentConfigRevision = 0;
+let workspaceConfigReadiness: {
+  workspaceSeq: number;
+  path: string;
+  promise: Promise<void>;
+  supersede: () => void;
+} | null = null;
+
+/** 历史可见时规则可能仍在加载。等待同一项目中最后发起的刷新。 */
+function pendingProjectConfig(path: string, workspaceSeq: number): Promise<void> | undefined {
+  const current = workspaceConfigReadiness;
+  if (current?.workspaceSeq !== workspaceSeq || current.path !== path) return;
+  return current.promise.then(() => pendingProjectConfig(path, workspaceSeq));
+}
 
 // openWorkspace 的工作区身份令牌：每次打开递增；异步加载完成后凭令牌判断
 // 是否仍是当前工作区，防止旧加载结果覆盖新工作区（读旧覆新）。
 let openWorkspaceSeq = 0;
+let loadSettingsSeq = 0;
+// 仅在真正离开项目时递增。尝试打开失效路径不得中止仍在使用的项目。
+let activeWorkspaceRevision = 0;
+let historyReadSeq = 0;
+let diagnosticsRequestSeq = 0;
 let archivedSessionsLoadSeq = 0;
 
 export function getWorkspaceSelectionRevision(): number {
   return openWorkspaceSeq;
+}
+
+export function getActiveWorkspaceRevision(): number {
+  return activeWorkspaceRevision;
+}
+
+/** Claim the displayed question once. Only undo this exact change on a refused submission. */
+export function beginPlanAnswer(sessionId: string, messageId: string): (() => void) | undefined {
+  const state = useAgentStore.getState();
+  if (state.activeSessionId !== sessionId) return;
+  const question = state.messages.find((message) => message.id === messageId);
+  if (!question || question.questionAnswered) return;
+  const revision = activeWorkspaceRevision;
+  const replace = (expected: UIMessage, next: UIMessage) => {
+    const current = useAgentStore.getState();
+    const active = current.activeSessionId === sessionId;
+    const source = active ? current.messages : current.sessionMessages[sessionId];
+    if (revision !== activeWorkspaceRevision || !source?.includes(expected)) return false;
+    const messages = source.map((message) => message === expected ? next : message);
+    useAgentStore.setState({
+      ...(active ? { messages } : {}),
+      sessionMessages: { ...current.sessionMessages, [sessionId]: messages },
+    });
+    return true;
+  };
+  const answered = { ...question, questionAnswered: true };
+  if (!replace(question, answered)) return;
+  return () => {
+    if (replace(answered, question)) void saveCurrentProjectState(useAgentStore.getState());
+  };
+}
+
+// A→B→A 时第一次 A 的迟到结果不能替换第二次读取的历史、版本号或图片。
+function beginHistoryRead(get: StoreGet, path: string, id: string) {
+  const revision = activeWorkspaceRevision;
+  const request = ++historyReadSeq;
+  return () => request === historyReadSeq && revision === activeWorkspaceRevision
+    && get().workspacePath === path && get().activeSessionId === id;
+}
+
+async function loadSelectedSessionHistory(get: StoreGet, set: StoreSet, path: string, id: string): Promise<boolean> {
+  const isCurrent = beginHistoryRead(get, path, id);
+  const history = await readSessionHistory(path, id, isCurrent).catch(() => null);
+  const current = get();
+  if (!isCurrent() || !current.sessionMessagesLoading) return false;
+
+  const messages = history?.messages ?? [];
+  if (history) {
+    rememberLoadedMessageBatch(
+      path, id, messages.map(sanitizeMessageForPersistence), history.revision, current.sessions.find((s) => s.id === id), messages,
+    );
+  }
+  set((s) => ({
+    messages,
+    sessionMessages: { ...s.sessionMessages, [id]: messages },
+    sessionMessagesLoading: false,
+    // 读失败时显示空列表，但绝不能把空列表写回覆盖数据库历史。
+    _messageLoadFailedSessions: { ...s._messageLoadFailedSessions, [id]: !history },
+  }));
+  evictSessionMessageCache(get, set, [id]);
+  return Boolean(history);
 }
 
 function appAgentScopeKey(get: StoreGet): string {
@@ -235,8 +251,8 @@ function appAgentScopeKey(get: StoreGet): string {
   const characterId = settings.experimentalCharacters
     ? sessions.find((session) => session.id === activeSessionId)?.activeCharacterId
     : undefined;
-  return JSON.stringify([workspacePath, workspacePath ? openWorkspaceSeq : null,
-    appAgentConfigRevision, activeSessionId, characterId]);
+  return JSON.stringify([workspacePath, workspacePath ? activeWorkspaceRevision : null,
+    agentConfigRevision, activeSessionId, characterId]);
 }
 
 async function loadLegacySessionBindings(path: string, sessions: ProjectSessionMeta[]): Promise<ProjectSessionMeta[]> {
@@ -261,20 +277,67 @@ function disposeAgentHandle(get: StoreGet): void {
   }
 }
 
-function disposeAppAgentHandle(get: StoreGet): void {
+// Only a deliberate configuration refresh permits an old worker to finish.
+// A crash, replacement or workspace change still invalidates its responses.
+const finishingAppAgents = new WeakSet<AgentRuntimeHandle>();
+export function isFinishingAppAgent(agent: AgentRuntimeHandle): boolean {
+  return finishingAppAgents.has(agent);
+}
+
+function disposeAppAgentHandle(get: StoreGet, finishRequests = false): void {
   const agent = get()._appAgent;
   if (!agent) return;
   try {
+    if (finishRequests && agent.hasActiveAppAgentRequests?.() && agent.detachAndCleanupWhenIdle) {
+      finishingAppAgents.add(agent);
+      agent.detachAndCleanupWhenIdle();
+      return;
+    }
     agent.destroy();
   } catch {
     // already torn down
   }
 }
 
-function disposeWorkspaceAgents(get: StoreGet, options?: { preserveAppInitialization?: boolean }): void {
-  if (!options?.preserveAppInitialization) appAgentConfigRevision += 1;
+function disposeWorkspaceAgents(get: StoreGet): void {
+  appAgentEnsureInFlight = null;
+  workspaceConfigReadiness?.supersede();
+  workspaceConfigReadiness = null;
   disposeAgentHandle(get);
   disposeAppAgentHandle(get);
+}
+
+/** 配置变动只影响下一轮。保留当前聊天句柄，使停止按钮仍能取消正在执行的请求。 */
+function invalidateProjectAgents(get: StoreGet, preserveAppInitialization = false): Partial<AgentState> {
+  if (!preserveAppInitialization) agentConfigRevision += 1;
+  const running = get().isLoading;
+  if (!running) disposeAgentHandle(get);
+  disposeAppAgentHandle(get, true);
+  return {
+    ...(!running && { _agent: null, _agentSessionId: null }),
+    _agentModel: null,
+    _agentPromptKey: null,
+    _appAgent: null,
+  };
+}
+
+function prepareSessionRollback(get: StoreGet, set: StoreSet, session: SessionMeta, archive?: SessionMeta) {
+  const revision = activeWorkspaceRevision;
+  const before = get();
+  const { workspacePath } = before;
+  const affectedArchive = !!archive || before.archivedSessions.includes(session);
+  const restore = captureRemovedSession(before, session);
+  return (persist = true) => {
+    const state = get();
+    if (revision !== activeWorkspaceRevision || state.workspacePath !== workspacePath ||
+        state.sessions.some((item) => item.id === session.id)) return;
+    // 归档后又删除、恢复等操作优先，不能重复写回同一个会话。
+    if (state.archivedSessions.find((item) => item.id === session.id) !== archive) return;
+    if (affectedArchive) archivedSessionsLoadSeq += 1;
+    restore(set);
+    if (persist) void saveCurrentProjectState(get());
+    return true;
+  };
 }
 
 /** 从侧栏/内存卸下会话（删除与归档共用）。归档时保留 checkpoint 与 DB 行。 */
@@ -282,9 +345,11 @@ function detachSessionFromUi(
   get: StoreGet,
   set: StoreSet,
   id: string,
+  archive = false,
 ): void {
   const running = get();
-  resetTodoListContext(id);
+  if (running.loadingSessionId === id) useGoalStore.getState().abortGoal();
+  if (!archive) resetTodoListContext(id);
   if (running._agentSessionId === id && running._agent) {
     disposeAgentHandle(get);
   }
@@ -301,7 +366,9 @@ function detachSessionFromUi(
     const sessionInputState = { ...s._sessionInputState };
     const queuedMessages = { ...s.queuedMessages };
     delete sessionMessages[id];
-    delete sessionConversationStats[id];
+    // 旧会话可能没有单独统计。归档后仍用此记录识别项目所属的清单，重启时归档列表尚未加载。
+    if (archive) sessionConversationStats[id] ??= isActive ? s.conversationStats : createEmptyConversationStats();
+    else delete sessionConversationStats[id];
     delete sessionInputState[id];
     delete queuedMessages[id];
     return {
@@ -314,6 +381,7 @@ function detachSessionFromUi(
       conversationStats: isActive ? createEmptyConversationStats() : s.conversationStats,
       isLoading: wasLoading ? false : s.isLoading,
       loadingSessionId: wasLoading ? null : s.loadingSessionId,
+      _stopRequestedSeq: wasLoading ? s._stopRequestedSeq + 1 : s._stopRequestedSeq,
       // 队列与 loading 在同一 set 中清理：drain 订阅读到的 prevState 队列已为空，
       // 不会向被删除的会话补发回合。
       queuedMessages,
@@ -324,7 +392,7 @@ function detachSessionFromUi(
       _latestContextSnapshot: isActive ? null : s._latestContextSnapshot,
       _sessionInputState: sessionInputState,
       _sessionLru: s._sessionLru.filter((x) => x !== id),
-      _messageCheckpoints: Object.fromEntries(
+      _messageCheckpoints: archive ? s._messageCheckpoints : Object.fromEntries(
         Object.entries(s._messageCheckpoints).filter(
           ([, entry]) => entry.sessionId !== id
         )
@@ -336,21 +404,73 @@ function detachSessionFromUi(
   });
 }
 
-/** 持久化设置：成功时清除历史持久化错误标记（横幅不再常驻）；
- *  失败时记录 _persistenceError 并 toast 提示。保存走串行队列。 */
+const SETTINGS_READ_WARNING = '设置加载失败，更改将不会被保存到磁盘';
+const SETTINGS_SAVE_FAILURE = '设置保存失败：';
+
+/** 回滚点、设置读取和设置写入共用提示栏。写入成功只代表设置写入故障已恢复。 */
+function clearSettingsSaveError(get: StoreGet, set: StoreSet): void {
+  if (get()._persistenceError?.startsWith(SETTINGS_SAVE_FAILURE)) set({ _persistenceError: null });
+}
+
 function persistAppSettings(get: StoreGet, set: StoreSet, settings: Settings): void {
   void queueAppSettingsSave(settings).then(
-    () => {
-      if (get()._persistenceError) {
-        set({ _persistenceError: null });
-      }
-    },
+    () => clearSettingsSaveError(get, set),
     (err) => {
-      const message = `设置保存失败：${err instanceof Error ? err.message : String(err)}`;
-      set({ _persistenceError: message });
+      const message = SETTINGS_SAVE_FAILURE + (err instanceof Error ? err.message : String(err));
+      const previous = get()._persistenceError;
+      if (!previous || previous.startsWith(SETTINGS_SAVE_FAILURE)) set({ _persistenceError: message });
       toast.error(message);
     },
   );
+}
+
+/** Reload settings without opening a recent project or applying unsaved form values. */
+export async function mergeSettingsDraft(
+  changes: Partial<Settings>,
+  validate?: (result: ReturnType<typeof mergeSettings>) => void,
+) {
+  const { getState: get, setState: set } = useAgentStore;
+  const previous = get().settings;
+  const snapshot = await readSettingsForMerge();
+  if (get().settings !== previous || !get()._settingsPersistable) throw new Error('Settings changed during reload');
+  const latest = normalizeSettings(snapshot.latest, 'stored');
+  const desired = changes.modelProfiles || changes.primaryProfileId || changes.fastProfileId || changes.mentorProfileId
+    ? normalizeSettingsUpdate(previous, changes) : { ...previous, ...changes };
+  const result = mergeSettings(normalizeSettings(snapshot.baseline, 'stored'), desired, latest);
+  validate?.(result);
+  snapshot.accept();
+  applySettings(get, set, latest);
+  clearSettingsSaveError(get, set);
+  if (JSON.stringify(previous.mcp) !== JSON.stringify(latest.mcp)) {
+    // Apply only the already-persisted policy. No tool discovery or draft launch.
+    try {
+      await syncMcpSettings(latest.mcp);
+    } catch {
+      toast.error(latest.lang === 'en' ? 'Settings reloaded, but MCP connections could not be refreshed. Restart the app.'
+        : latest.lang === 'zh-TW' ? '設定已重新載入，MCP 連線更新失敗，請重新啟動應用程式。'
+          : '设置已重新加载，MCP 连接更新失败，请重启应用。');
+    }
+  }
+  return result;
+}
+
+function applySettings(get: StoreGet, set: StoreSet, settings: Settings, preserveAgent = false): void {
+  const { settings: previous } = get();
+  // 让正在运行的回合用原配置跑完，但下一条消息必须按新配置重建 agent。
+  if (preserveAgent) {
+    set({ settings });
+  } else {
+    set({ settings, ...invalidateProjectAgents(get) });
+  }
+  // Local appearance changes can still arrive while settings are read-only.
+  // Never push fallback permission, language server or browser settings to the host.
+  if (!get()._settingsPersistable) return;
+  void invoke('set_external_access_yolo', { enabled: settings.folderAccessYolo }).catch(() => undefined);
+  void invoke('lsp_set_disabled_families', { families: settings.lspDisabledFamilies }).catch(() => undefined);
+  if (settings.browserEngine !== previous.browserEngine ||
+      settings.browserSoftwareRendering !== previous.browserSoftwareRendering) {
+    void applyBrowserEngine(settings.browserEngine, settings.browserSoftwareRendering);
+  }
 }
 
 /** 为 App Agent 确保存在可用 Agent（独立 Worker，不占用聊天 `_agent`）。
@@ -367,14 +487,8 @@ async function ensureAgentForAppInternal(
   };
   ensureCurrent();
   const workspacePath = get().workspacePath;
-  const workspaceSeq = openWorkspaceSeq;
-  const waitForProjectConfig = async () => {
-    while (workspaceConfigReadiness?.workspaceSeq === workspaceSeq && workspaceConfigReadiness.path === workspacePath) {
-      await workspaceConfigReadiness.promise;
-      ensureCurrent();
-    }
-  };
-  await waitForProjectConfig();
+  const workspaceSeq = activeWorkspaceRevision;
+  await pendingProjectConfig(workspacePath, workspaceSeq);
   ensureCurrent();
   const existing = get()._appAgent;
   if (existing && !existing.isCrashed()) return existing;
@@ -419,7 +533,7 @@ async function ensureAgentForAppInternal(
 
   let mcpToolDefinitions: IToolDefinition[] = [];
   let mcpToolMappings: Array<{ serverId: string; toolName: string; displayName: string }> = [];
-  if (normalizedSettings.mcp.enabled && normalizedSettings.mcp.exposeTools) {
+  if (normalizedSettings.agentToolProfile !== 'minimal' && normalizedSettings.mcp.enabled && normalizedSettings.mcp.exposeTools) {
     try {
       const loadedMcpTools = await loadMcpToolDefinitions(normalizedSettings.mcp);
       mcpToolDefinitions = loadedMcpTools.definitions;
@@ -429,13 +543,17 @@ async function ensureAgentForAppInternal(
     }
   }
 
-  await waitForProjectConfig();
+  await pendingProjectConfig(workspacePath, workspaceSeq);
   ensureCurrent();
   const state = get();
   const characterPrompt = captureSessionCharacterPrompt(normalizedSettings, state.sessions, sessionId, 'app');
 
   const runtimeConfig: AgentRuntimeConfig = {
-    editHistory: state._editHistory,
+    onWorkspaceMutated: (paths) => {
+      if (activeWorkspaceRevision === workspaceSeq && get().workspacePath === workspacePath) {
+        get().noteWorkspaceMutation(paths);
+      }
+    },
     rulesSection: state._projectRulesSection,
     customPrompt: normalizedSettings.systemPrompt,
     characterPrompt,
@@ -452,29 +570,18 @@ async function ensureAgentForAppInternal(
   return agent;
 }
 
-/** 重置撤销栈深度上限：防止无限连续重置导致栈（及其持久化体积）无界增长。 */
-const MAX_RESTORE_UNDOS = 20;
-
-/** 入栈并限深：超出上限时丢弃最旧条目，其 checkpoint timeline 记录一并删除
- *  （被截消息已无处回放，记录失去意义）。 */
-function pushRestoreUndo(
-  stack: PendingRestoreUndo[],
-  entry: PendingRestoreUndo
-): PendingRestoreUndo[] {
-  const next = [...stack, entry];
-  if (next.length <= MAX_RESTORE_UNDOS) {
-    return next;
-  }
-  const dropped = next.slice(0, next.length - MAX_RESTORE_UNDOS);
-  for (const d of dropped) {
-    for (const id of Object.keys(d.removedCheckpoints)) {
-      void deleteCheckpointByMessage(d.workspacePath, id).catch(() => undefined);
-    }
-  }
-  return next.slice(next.length - MAX_RESTORE_UNDOS);
+function leaveWorkspace(get: StoreGet): void {
+  const previousPath = get().workspacePath;
+  void flushPendingConversationState();
+  openWorkspaceSeq += 1;
+  activeWorkspaceRevision += 1;
+  disposeWorkspaceAgents(get);
+  resetWorkspaceEphemeralState(previousPath);
+  resetSendMessageWorkspaceGuards();
+  if (previousPath) void stopWorkspaceLsp(previousPath);
 }
 
-export function createWorkspaceResetPatch(path: string = '') {
+export function createWorkspaceResetPatch(path = '', error: string | null = null) {
   return {
     workspacePath: path,
     workspaceMutationVersion: 0,
@@ -489,6 +596,9 @@ export function createWorkspaceResetPatch(path: string = '') {
     conversationStats: createEmptyConversationStats(),
     sessionConversationStats: {},
     sessionMessagesLoading: false,
+    _messageLoadFailedSessions: {},
+    _pendingChatJump: null,
+    _pendingSelectLocation: null,
     projectDiagnosticsReport: null,
     isLoading: false,
     loadingSessionId: null,
@@ -500,21 +610,45 @@ export function createWorkspaceResetPatch(path: string = '') {
     _appAgent: null,
     _latestContextSnapshot: null,
     _sessionInputState: {},
-    _editHistory: new EditHistory(),
+    _scratchOrigin: null,
     _projectRulesSection: '',
     _skillDefinitions: [],
     _agentDefinitions: [...BUILTIN_AGENTS],
     _taskChecklists: {},
     _pendingRestoreUndos: [],
+    _saveBaseline: new ProjectSaveBaseline(),
+    _restoringConversation: false,
     _messageCheckpoints: {},
     _gitReady: false,
     _gitReadyError: null,
     _checkpointError: null,
-    _persistenceError: null,
+    _persistenceError: error === SETTINGS_READ_WARNING || error?.startsWith(SETTINGS_SAVE_FAILURE) ? error : null,
     _checkpointSeq: 0,
     _turnSeq: 0,
     _sessionLru: [],
   };
+}
+
+async function restoreInitialProject(settings: Settings, load: number): Promise<void> {
+  const get = useAgentStore.getState;
+  const recent = sortRecentWorkspaces(settings.recentWorkspaces);
+  for (const entry of recent) {
+    const opening = get().openWorkspace(entry.path);
+    const request = openWorkspaceSeq;
+    try {
+      await opening;
+      return;
+    } catch (error) {
+      // 数据库暂时忙碌或磁盘尚未挂载，保留最近项目以便重试。
+      if (request !== openWorkspaceSeq || load !== loadSettingsSeq) return;
+      const detail = error instanceof Error ? error.message : String(error);
+      toast.error(settings.lang === 'en' ? `Could not open ${entry.path}. ${detail}`
+        : settings.lang === 'zh-TW' ? `無法開啟專案「${entry.path}」。${detail}`
+          : `无法打开项目「${entry.path}」。${detail}`);
+    }
+  }
+  // 仅首次使用时自动创建。最近项目加载失败时保留原路径和当前工作区。
+  if (!recent.length && !get().workspacePath) await get().ensureDefaultWorkspace({ restoreLastSession: true });
 }
 
 export const useAgentStore = create<AgentState & AgentActions>()((set, get, store) => ({
@@ -522,6 +656,8 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
       workspacePath: '',
   workspaceMutationVersion: 0,
       _pendingRestoreUndos: [],
+      _saveBaseline: new ProjectSaveBaseline(),
+      _restoringConversation: false,
       sessions: [],
       archivedSessions: [],
       activeSessionId: null,
@@ -539,6 +675,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
       projectGraphPhase: null as null | { phase: string; current: number; total: number },
       showSettings: false,
       settingsLoaded: false,
+      _restoringInitialProject: false,
       _settingsPersistable: false,
       _messageLoadFailedSessions: {},
       _agent: null,
@@ -547,9 +684,9 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
       _agentSessionId: null,
       _appAgent: null,
       _sessionInputState: {},
+      _scratchOrigin: null,
       _requestBuilder: new RequestBuilder(),
       _cacheValidator: new CacheValidator(),
-      _editHistory: new EditHistory(),
       _projectRulesSection: '',
       _skillDefinitions: [],
       _agentDefinitions: [...BUILTIN_AGENTS],
@@ -566,18 +703,26 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
       _currentMode: 'agent',
       _sessionLru: [],
       _pendingChatJump: null,
-      _pendingSelectPath: null,
+      _pendingSelectLocation: null,
 
-      loadSettings: async () => {
+      loadSettings: async ({ restoreWorkspace = true, signal } = {}) => {
+        const initialRequest = openWorkspaceSeq;
+        const load = ++loadSettingsSeq;
         let settings = get().settings;
         try {
-          const storedSettings = await loadAppSettings();
-          settings = normalizeSettings(storedSettings ?? get().settings);
-          disposeWorkspaceAgents(get);
-           set({ settings, settingsLoaded: true, _settingsPersistable: true, _agent: null, _agentModel: null, _agentPromptKey: null, _agentSessionId: null, _appAgent: null });
-           await applyBrowserEngine(settings.browserEngine, settings.browserSoftwareRendering);
-           void invoke('set_external_access_yolo', { enabled: settings.folderAccessYolo }).catch(() => undefined);
-           void invoke('lsp_set_disabled_families', { families: settings.lspDisabledFamilies }).catch(() => undefined);
+          const storedSettings = await loadAppSettings(signal);
+          if (load !== loadSettingsSeq || signal?.aborted) return;
+          settings = normalizeSettings(storedSettings ?? get().settings, 'stored');
+          set({
+            settings, settingsLoaded: true, _settingsPersistable: true,
+            _restoringInitialProject: restoreWorkspace,
+            ...invalidateProjectAgents(get),
+            ...(get()._persistenceError === SETTINGS_READ_WARNING ? { _persistenceError: null } : {}),
+          });
+          await applyBrowserEngine(settings.browserEngine, settings.browserSoftwareRendering);
+          if (load !== loadSettingsSeq) return;
+          void invoke('set_external_access_yolo', { enabled: settings.folderAccessYolo }).catch(() => undefined);
+          void invoke('lsp_set_disabled_families', { families: settings.lspDisabledFamilies }).catch(() => undefined);
 
           // No proactive write-back on load: legacy plaintext-key migration is
           // already handled (and re-persisted) by the backend's
@@ -585,89 +730,67 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
           // would run on every launch and could feed an empty apiKey into the
           // vault (interpreted as "user cleared the key") when vault injection
           // returns nothing, destroying a stored key.
-        } catch {
+        } catch (error) {
+          if (load !== loadSettingsSeq || signal?.aborted) return;
           // 加载失败：内存中是默认设置。保持 _settingsPersistable=false，
           // 禁止后续自动回写，避免用默认值（含空 apiKey）摧毁磁盘上的真实配置。
           settings = get().settings;
-          disposeWorkspaceAgents(get);
-          set({ settingsLoaded: true, _settingsPersistable: false, _agent: null, _agentModel: null, _agentPromptKey: null, _agentSessionId: null, _appAgent: null });
+          set({ settingsLoaded: true, _settingsPersistable: false, _restoringInitialProject: false,
+            ...invalidateProjectAgents(get) });
+          toast.error(`${settingsUnavailableMessage(settings.lang)} ${error instanceof Error ? error.message : String(error)}`);
+          return;
         }
 
-        const recentWorkspaces = sortRecentWorkspaces(settings.recentWorkspaces);
-        let openedWorkspace = false;
-        for (const entry of recentWorkspaces) {
-          try {
-            await get().openWorkspace(entry.path);
-            openedWorkspace = true;
-            break;
-          } catch {
-            const currentSettings = get().settings;
-            const withoutFailed = currentSettings.recentWorkspaces.filter(
-              (e) => e.path !== entry.path,
-            );
-            const nextSettings = normalizeSettings({
-              ...currentSettings,
-              recentWorkspaces: withoutFailed,
-            });
-            disposeWorkspaceAgents(get);
-            set({ settings: nextSettings, _agent: null, _agentModel: null, _agentPromptKey: null, _agentSessionId: null, _appAgent: null });
-            if (get()._settingsPersistable) {
-              // 持久化失败不可静默：内存已推进，磁盘仍是旧设置，下次启动即分叉。
-              persistAppSettings(get, set, nextSettings);
-            }
-          }
-        }
-
-        // 兜底：没有任何可用项目（首次启动或全部 recent 已失效）时，
-        // 自动创建并打开默认项目，保证对话产生的文件始终有落点。
-        if (!openedWorkspace) {
-          await get().ensureDefaultWorkspace();
+        if (!restoreWorkspace) return;
+        try {
+          if (initialRequest === openWorkspaceSeq) await restoreInitialProject(settings, load);
+        } finally {
+          if (load === loadSettingsSeq) set({ _restoringInitialProject: false });
         }
       },
 
       setSettings: (partial, options) => {
-        const previous = get().settings;
-        const settings = normalizeSettings({ ...get().settings, ...partial });
-        // N7：运行中的回合必须保留（继续用回合启动时的配置跑完），保存设置
-        // 不得静默杀掉它；仅在回合空闲时销毁 agent（旧配置不得复用）。
-        // 回合运行中变更设置时置空 _agentModel/_agentPromptKey：下一条消息
-        // 的复用检查（model/promptKey 不匹配即重建）据此按新设置重建 agent，
-        // 避免旧配置（temperature/maxTokens 等不进 promptKey 的字段）被复用。
-        const turnRunning = get().isLoading;
-        if (!options?.preserveAgent) {
-          if (turnRunning) appAgentConfigRevision += 1;
-          else disposeWorkspaceAgents(get);
-        }
-        set(options?.preserveAgent || turnRunning
-          ? {
-              settings,
-              ...(turnRunning && !options?.preserveAgent
-                ? { _agentModel: null, _agentPromptKey: null }
-                : {}),
-            }
-          : { settings, _agent: null, _agentModel: null, _agentPromptKey: null, _agentSessionId: null, _appAgent: null });
-        // _settingsPersistable 为 false 表示启动时设置加载失败、内存中是默认值，
-        // 此时回写会用默认值（含空 apiKey）覆盖磁盘真实配置：extract_and_store_secrets
-        // 会把"存在但为空"的 apiKey 视为用户主动清除，导致 vault 密钥被永久删除。
-        // 与 openWorkspace/loadSettings 的守卫一致：跳过持久化，并明确提示用户。
+        const settings = normalizeSettingsUpdate(get().settings, partial);
+        applySettings(get, set, settings, options?.preserveAgent);
+        // 加载失败时内存里是默认值，不能让空 apiKey 覆盖磁盘里的凭据。
         if (get()._settingsPersistable) {
           persistAppSettings(get, set, settings);
         } else {
-          set({ _persistenceError: '设置加载失败，更改将不会被保存到磁盘' });
+          set({ _persistenceError: SETTINGS_READ_WARNING });
         }
-        void invoke('set_external_access_yolo', { enabled: settings.folderAccessYolo }).catch(() => undefined);
-        void invoke('lsp_set_disabled_families', { families: settings.lspDisabledFamilies }).catch(() => undefined);
-        if (settings.browserEngine !== previous.browserEngine ||
-            settings.browserSoftwareRendering !== previous.browserSoftwareRendering) {
-          void applyBrowserEngine(settings.browserEngine, settings.browserSoftwareRendering);
+      },
+
+      saveSettingsDraft: async (partial) => {
+        for (;;) {
+          const { settings: previous, settingsLoaded, _settingsPersistable } = get();
+          if (!settingsLoaded || !_settingsPersistable) {
+            throw new Error(settingsUnavailableMessage(previous.lang));
+          }
+          const settings = normalizeSettingsUpdate(previous, partial);
+          settings.recentWorkspaces = previous.recentWorkspaces;
+          await queueAppSettingsSave(settings, { draft: true });
+          const current = get().settings;
+          if (!get()._settingsPersistable) continue;
+          if (current !== previous) {
+            // Recent projects commit separately. Only another full settings
+            // edit requires merging the draft again at the end of the queue.
+            const fields = Object.keys(current) as Array<keyof Settings>;
+            if (fields.some(key => key !== 'recentWorkspaces' && current[key] !== previous[key])) continue;
+            settings.recentWorkspaces = current.recentWorkspaces;
+          }
+          applySettings(get, set, settings);
+          clearSettingsSaveError(get, set);
+          return;
         }
       },
 
       setWorkspacePath: (path) => {
-        disposeWorkspaceAgents(get);
         const previousPath = get().workspacePath;
+        if (previousPath !== path) void flushPendingConversationState();
+        disposeWorkspaceAgents(get);
         if (previousPath !== path) {
           openWorkspaceSeq += 1;
+          activeWorkspaceRevision += 1;
           resetWorkspaceEphemeralState(previousPath);
           resetSendMessageWorkspaceGuards();
         }
@@ -675,7 +798,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
           if (s.workspacePath === path) {
             return { workspacePath: path, _agent: null, _appAgent: null, workspaceMutationVersion: 0 };
           }
-          return createWorkspaceResetPatch(path);
+          return createWorkspaceResetPatch(path, s._persistenceError);
         });
         if (previousPath !== path) syncActiveCharacterFromSession(null);
         if (path) {
@@ -692,313 +815,91 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
         // 阻止系统休眠状态正确释放。
         // 同时递增工作区身份令牌：在飞的 openWorkspace 加载（先加载后切换，
         // N12）完成后必须丢弃结果，否则关闭后旧工作区会被重新打开。
-        const previousPath = get().workspacePath;
-        openWorkspaceSeq += 1;
-        disposeWorkspaceAgents(get);
-        resetWorkspaceEphemeralState(previousPath);
-        resetSendMessageWorkspaceGuards();
-        set(createWorkspaceResetPatch(''));
+        leaveWorkspace(get);
+        set(createWorkspaceResetPatch('', get()._persistenceError));
         syncActiveCharacterFromSession(null);
-        if (previousPath) {
-          void stopWorkspaceLsp(previousPath);
-        }
       },
 
-      openWorkspace: async (path) => {
-        const normalizedWorkspacePath = path.trim();
+      openWorkspace: async (requestedPath, { signal, scratchSessionId } = {}) => {
+        const path = requestedPath.trim();
+        const adopting = scratchSessionId !== undefined;
+        // 重新选择当前项目也要撤销另一个在途打开，保留当前对话、草稿和队列。
+        const workspaceSeq = ++openWorkspaceSeq;
+        if (!path || signal?.aborted) return;
+        const previous = get().workspacePath;
+        const comparison = compareWorkspacePaths(previous, path);
+        const same = typeof comparison === 'boolean' ? comparison : await comparison;
+        const stillRequested = () => {
+          const current = get();
+          if (adopting && (current.workspacePath || current.activeSessionId !== scratchSessionId)) return false;
+          return !signal?.aborted && workspaceSeq === openWorkspaceSeq && current.workspacePath === previous && (!same
+            || (!current.sessions.length && !current._sessionInputState[''] && !current.isLoading && !current._restoringConversation));
+        };
+        if (!stillRequested()) return;
 
         // N12：先加载后切换——失效路径（目录被删除/移动）加载失败时，当前
         // 工作区必须保持原样，错误由调用方提示。旧实现先 closeWorkspace 再
         // 加载，失败不可恢复：静默落到空状态且把用户当前工作区一起关掉。
         // 加载成功后才关闭旧工作区并 set 新状态。
 
-        // 工作区身份令牌：openWorkspace 是异步加载（loadSessions → set），
-        // 期间用户可能再次切换工作区。旧实现没有守卫——前一次加载完成后
-        // 无条件 set()，用旧工作区的数据覆盖新工作区的状态（读旧覆新）。
-        // 每次打开递增令牌，set 前校验，不一致即丢弃本次结果。
-        // closeWorkspace 同样递增令牌（见上），关闭后旧加载结果不得复活。
-        const workspaceSeq = ++openWorkspaceSeq;
-
         // asset 协议 scope 默认为空（收紧后见 grant_workspace_asset_scope）：
         // 聊天图片/代码预览图片显示依赖该授权，必须在加载消息前完成，
         // 否则本次加载的图片回填会因 403 失败。幂等且去重，重复打开不重复授权。
-        await grantWorkspaceAssetScope(normalizedWorkspacePath);
+        await grantWorkspaceAssetScope(path);
+        if (!stillRequested()) return;
+        const { history, revision, sessionTodoLists, legacyMessages } = await readWorkspaceHistory(path, !adopting, stillRequested);
+        if (!stillRequested()) return;
 
-        // 读前先排空该工作区挂起的保存队列（与 legacy loadProjectState 的
-        // waitForPendingProjectStateSave 对齐）：A→B→A 快速切换时，A 的
-        // 挂起保存未落库就读 A 会读到旧数据，再被下方 saveCurrentProjectState
-        // 回写，把新数据永久覆盖掉。
-        await waitForPendingProjectStateSave(normalizedWorkspacePath);
-
-        let sessions: SessionMeta[] = [];
-        let sessionMessages: Record<string, UIMessage[]> = {};
-        let activeSessionId: string | null = null;
-        let skillEnabledById: Record<string, boolean> = {};
-        let conversationStats = createEmptyConversationStats();
-        let sessionConversationStats: Record<string, unknown> = {};
-        let projectDiagnosticsReport: unknown = null;
-        let messageCheckpoints: Record<string, { sha: string; sessionId: string }> = {};
-        let sessionTodoLists: Record<string, unknown> = {};
-        let pendingRestoreUndos: PendingRestoreUndo[] = [];
-        let loadedHistoryRevision: string | undefined;
-        const messageLoadFailed: Record<string, boolean> = {};
-
-        try {
-          sessions = (await loadSessions(normalizedWorkspacePath)).map((meta) => ({
-            ...meta,
-            provider: normalizeSessionProvider(meta.provider),
-            createdAt: meta.createdAt,
-            updatedAt: meta.updatedAt ?? meta.createdAt,
-          }));
-
-          const meta = await loadAllProjectMeta(normalizedWorkspacePath);
-          const characterMap = (meta.session_active_characters as Record<string, string | null>) ?? {};
-          sessions = applySessionCharacterMap(sessions, characterMap);
-          const rawActiveSessionId = (meta.active_session_id as string) ?? null;
-          activeSessionId = rawActiveSessionId && sessions.some(s => s.id === rawActiveSessionId)
-            ? rawActiveSessionId
-            : null;
-
-          // Lazy loading: only the active session's messages are loaded upfront.
-          // Other sessions are loaded on demand in selectSession and cached with
-          // an LRU limit, keeping workspace open fast and memory bounded even
-          // with many sessions.
-          if (activeSessionId) {
-            try {
-              const loaded = await loadSessionMessages(normalizedWorkspacePath, activeSessionId);
-              // 图片在消息里只有落盘引用（path），从磁盘回填 base64 供展示。
-              sessionMessages[activeSessionId] = await hydrateImageMessages(
-                normalizedWorkspacePath,
-                loaded.messages
-              );
-              loadedHistoryRevision = loaded.revision;
-            } catch {
-              // 读取失败 ≠ 会话为空：置 [] 但标记失败，禁止后续把空数组
-              // 全量替换回 DB（会抹掉该会话的全部消息）。
-              sessionMessages[activeSessionId] = [];
-              messageLoadFailed[activeSessionId] = true;
-            }
-          }
-
-          skillEnabledById = normalizeSkillEnabledState(
-            meta.skill_enabled_by_id as Record<string, boolean> | undefined
-          );
-          const rawStats = meta.conversation_stats as { primary?: unknown; fast?: unknown } | null;
-          // cloneConversationStats fills in any tier missing from older persisted
-          // data (e.g. the mentor tier added later), so loaded stats always have
-          // a complete primary/fast/mentor shape.
-          conversationStats = rawStats && rawStats.primary && rawStats.fast
-            ? cloneConversationStats(rawStats as Parameters<typeof cloneConversationStats>[0])
-            : createEmptyConversationStats();
-          const rawSessionStats = meta.session_conversation_stats as Record<string, unknown> | null;
-          sessionConversationStats = {};
-          for (const [id, stats] of Object.entries(rawSessionStats ?? {})) {
-            sessionConversationStats[id] = cloneConversationStats(
-              stats as Parameters<typeof cloneConversationStats>[0]
-            );
-          }
-          projectDiagnosticsReport = meta.project_diagnostics_report ?? null;
-          sessionTodoLists = (meta.session_todo_lists as Record<string, unknown>) ?? {};
-          // 恢复持久化的重置撤销栈（#20：重启后仍可撤销上次重置）。
-          // 会话已不存在的条目无法回放消息，加载时即丢弃（其 timeline 记录
-          // 随会话删除已清理）。
-          const rawPendingUndos = (meta.pending_restore_undos as PendingRestoreUndo[] | null) ?? [];
-          pendingRestoreUndos = rawPendingUndos.filter(
-            (entry) =>
-              entry &&
-              typeof entry.workspacePath === 'string' &&
-              (entry.sessionId === null || sessions.some((s) => s.id === entry.sessionId))
-          );
-
-          // 安全兜底：如果新表完全无数据（sessions 和 meta 都空），回退到旧格式
-          if (sessions.length === 0 && Object.keys(meta).length === 0) {
-            throw new Error('新表无数据，尝试旧格式');
-          }
-        } catch (metaErr) {
-          loadedHistoryRevision = undefined;
-          console.warn('[CodePapr] 从新表加载失败，回退到旧格式:', metaErr);
-          const snapshot = normalizeProjectSnapshot(await loadProjectState(normalizedWorkspacePath));
-          const normalizedById = new Map(sessions.map((session) => [session.id, session]));
-          sessions = snapshot.sessions.map((meta) => {
-            const normalized = normalizedById.get(meta.id);
-            return {
-              ...meta,
-              provider: normalizeSessionProvider(meta.provider),
-              updatedAt: meta.updatedAt ?? meta.createdAt,
-              activeCharacterId: normalized?.createdAt === meta.createdAt && normalized.activeCharacterId !== undefined
-                ? normalized.activeCharacterId
-                : meta.activeCharacterId,
-            };
-          });
-          activeSessionId = snapshot.activeSessionId;
-          // Keep only the active session's messages resident; the rest are
-          // loaded on demand (see selectSession).
-          const snapshotMessages = snapshot.sessionMessages as Record<string, UIMessage[]>;
-          const rawActiveMessages = activeSessionId
-            ? snapshotMessages[activeSessionId] ?? []
-            : [];
-          sessionMessages = activeSessionId
-            ? {
-                [activeSessionId]: await hydrateImageMessages(
-                  normalizedWorkspacePath,
-                  rawActiveMessages
-                ),
-              }
-            : {};
-          skillEnabledById = normalizeSkillEnabledState(snapshot.skillEnabledById);
-          conversationStats = snapshot.activeSessionId
-            ? getSessionConversationStats(snapshot.sessionConversationStats ?? {}, snapshot.activeSessionId)
-            : createEmptyConversationStats();
-          sessionConversationStats = {};
-          for (const [id, stats] of Object.entries(snapshot.sessionConversationStats ?? {})) {
-            sessionConversationStats[id] = cloneConversationStats(
-              stats as Parameters<typeof cloneConversationStats>[0]
-            );
-          }
-          projectDiagnosticsReport = snapshot.projectDiagnosticsReport;
-          // 旧格式锚点是纯字符串（无会话归属）：升级为 { sha, sessionId: '' }，
-          // sessionId 为空永不匹配任何会话，clearMessages 不会误删。
-          messageCheckpoints = Object.fromEntries(
-            Object.entries(snapshot.messageCheckpoints ?? {}).map(([id, value]) => [
-              id,
-              typeof value === 'string'
-                ? { sha: value, sessionId: '' }
-                : value,
-            ])
-          ) as Record<string, { sha: string; sessionId: string }>;
-          sessionTodoLists = snapshot.sessionTodoLists ?? {};
+        const adopted = adopting ? adoptScratchSessions(history, get(), activeWorkspaceRevision) : undefined;
+        const { sessions, activeSessionId, messages } = adopted ?? history;
+        const activeSession = sessions.find((session) => session.id === activeSessionId);
+        if (activeSessionId && revision) {
+          rememberLoadedMessageBatch(path, activeSessionId, messages.map(sanitizeMessageForPersistence), revision, activeSession, messages);
         }
+        // A transient empty state would cancel the scratch session's pending attachment reads.
+        leaveWorkspace(get);
+        set({ ...createWorkspaceResetPatch(path, get()._persistenceError), ...history, ...adopted });
+        syncActiveCharacterFromSession(activeSession?.activeCharacterId ?? null);
+        restoreTodoListContexts(sessionTodoLists);
 
-        // 回填旧会话运行时长：session_conversation_stats 旧数据没有 runtimeMs
-        // 字段，从 DB 消息时间戳聚合补齐（幂等：只处理 runtimeMs 为 undefined
-        // 的条目，新回合实时累计后不会再触发）。
-        try {
-          const runtimeBySession = await aggregateSessionRuntimeInDb(normalizedWorkspacePath);
-          for (const [sessionId, runtimeMs] of Object.entries(runtimeBySession)) {
-            const existing = sessionConversationStats[sessionId] as
-              | import('./internals/types').ConversationStats
-              | undefined;
-            if (existing && typeof existing.runtimeMs === 'number') continue;
-            sessionConversationStats[sessionId] = addConversationRuntime(
-              cloneConversationStats(existing),
-              runtimeMs
-            );
-          }
-        } catch (err) {
-          console.warn(
-            '[CodePapr] 回填会话运行时长失败:',
-            err instanceof Error ? err.message : err
-          );
-        }
-
-        const messages = activeSessionId
-          ? (sessionMessages[activeSessionId] ?? [])
-          : [];
-
-        const finalConversationStats = activeSessionId
-          ? getSessionConversationStats(
-              sessionConversationStats as Record<string, import('./internals/types').ConversationStats>,
-              activeSessionId
-            )
-          : conversationStats;
-
-        // 工作区身份守卫：加载期间用户又切换了工作区（openWorkspace 令牌已
-        // 递增）则丢弃本次结果，绝不把旧工作区数据 set() 到新工作区上。
-        if (workspaceSeq !== openWorkspaceSeq) {
-          return;
-        }
-
-        // 加载成功：先持久化最近项目（原子读改写，重启不恢复成旧列表），
-        // 再关闭旧工作区（销毁 agent/清空状态），随后 set 新工作区状态。
-        await invoke('note_recent_workspace', { path: normalizedWorkspacePath }).catch(() => undefined);
-        if (workspaceSeq !== openWorkspaceSeq) return;
-        if (activeSessionId && loadedHistoryRevision) {
-          rememberLoadedMessageBatch(
-            normalizedWorkspacePath, activeSessionId, messages.map(sanitizeMessageForPersistence), loadedHistoryRevision
-          );
-        }
-        get().closeWorkspace();
-
-        set({
-          workspacePath: path,
-          workspaceMutationVersion: 0,
-          projectGraphLoading: false,
-          projectGraphPhase: null,
-          sessions,
-          archivedSessions: [],
-          activeSessionId,
-          messages,
-          sessionMessages,
-          sessionMessagesLoading: false,
-          skillEnabledById,
-          conversationStats: finalConversationStats,
-          sessionConversationStats: sessionConversationStats as Record<string, import('./internals/types').ConversationStats>,
-          projectDiagnosticsReport: projectDiagnosticsReport as import('../utils/projectDiagnostics').ProjectDiagnosticsReport | null,
-          _agent: null,
-          _agentModel: null,
-          _agentPromptKey: null,
-          _agentSessionId: null,
-          _appAgent: null,
-          _editHistory: new EditHistory(),
-          _projectRulesSection: '',
-          _skillDefinitions: [],
-          _agentDefinitions: [...BUILTIN_AGENTS],
-          _taskChecklists: {},
-          _messageCheckpoints: { ...messageCheckpoints },
-          _pendingRestoreUndos: pendingRestoreUndos,
-          _gitReady: false,
-          _gitReadyError: null,
-          _checkpointError: null,
-      _persistenceError: null,
-          _checkpointSeq: 0,
-          _turnSeq: 0,
-          // Active session first; the rest follow the persisted (updatedAt DESC)
-          // order as the initial LRU approximation.
-          _sessionLru: [
-            ...(activeSessionId ? [activeSessionId] : []),
-            ...sessions.filter((s) => s.id !== activeSessionId).map((s) => s.id),
-          ],
-          _messageLoadFailedSessions: messageLoadFailed,
-        });
-        syncActiveCharacterFromSession(
-          sessions.find((session) => session.id === activeSessionId)?.activeCharacterId ?? null
-        );
-
-        if (sessionTodoLists && Object.keys(sessionTodoLists).length > 0) {
-          restoreTodoListContexts(sessionTodoLists as Record<string, import('@codepapr/types').TodoListContext>);
-        }
-
-        // 仅当确实加载到会话时才回写，避免用空状态覆盖磁盘上的历史数据
-        // （加载失败/数据库为空等场景下不应触发回写）
         if (sessions.length > 0) {
-          saveCurrentProjectState(get());
+          const state = get();
+          saveCurrentProjectState(legacyMessages
+            ? { ...state, sessionMessages: { ...legacyMessages, ...adopted?.sessionMessages } }
+            : state);
         }
-        await get()._loadProjectConfig(path);
-        void get()._ensureWorkspaceGitReady(path);
-        void warmupLspForWorkspace(path, get().settings.lspDisabledFamilies);
+        const openedRevision = activeWorkspaceRevision;
+        // Only a committed selection may move the project to the front of recents.
+        const noteRecent = async () => {
+          if (!get().settingsLoaded || !get()._settingsPersistable) return;
+          try {
+            const recentWorkspaces = await updateRecentWorkspaces(
+              () => get().settings.recentWorkspaces, { kind: 'open', path },
+            );
+            if (get()._settingsPersistable) set({ settings: { ...get().settings, recentWorkspaces } });
+          } catch (error) {
+            toast.error(recentWorkspaceError(get().settings.lang, path, error));
+          }
+        };
+        await Promise.all([noteRecent(), get()._loadProjectConfig(path).then(() => {
+          if (openedRevision !== activeWorkspaceRevision || get().workspacePath !== path) return;
+          void get()._ensureWorkspaceGitReady(path);
+          void warmupLspForWorkspace(path, get().settings.lspDisabledFamilies);
+        })]);
 
-        const currentSettings = get().settings;
-        // _settingsPersistable 为 false 表示启动时设置加载失败、内存中是默认值，
-        // 此时回写会用默认设置（含空 apiKey）覆盖磁盘上的真实配置，必须跳过。
-        if (get().settingsLoaded && get()._settingsPersistable && normalizedWorkspacePath) {
-          const nextRecent = upsertRecentWorkspace(currentSettings.recentWorkspaces, normalizedWorkspacePath);
-          const nextSettings = normalizeSettings({
-            ...currentSettings,
-            recentWorkspaces: nextRecent,
-          });
-          set({ settings: nextSettings });
-          persistAppSettings(get, set, nextSettings);
-        }
       },
 
-      ensureDefaultWorkspace: async () => {
+      ensureDefaultWorkspace: async ({ restoreLastSession = false } = {}) => {
         const previousWorkspace = get().workspacePath;
         const requestSequence = openWorkspaceSeq;
+        const origin = activeWorkspaceRevision;
+        const scratchSessionId = previousWorkspace || restoreLastSession ? undefined : get().activeSessionId;
         try {
           const result = await invoke<{ path: string }>('ensure_default_project');
           const path = result?.path?.trim();
           if (!path || openWorkspaceSeq !== requestSequence || get().workspacePath !== previousWorkspace) return null;
-          await get().openWorkspace(path);
+          await get().openWorkspace(path, { scratchSessionId });
+          if (scratchSessionId !== undefined && get()._scratchOrigin !== origin) return null;
           return get().workspacePath === path ? path : null;
         } catch (err) {
           console.warn('[CodePapr] 创建默认项目失败:', err);
@@ -1018,16 +919,21 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
 
       _loadProjectConfig: (path) => {
         if (!path || get().workspacePath !== path) return Promise.resolve();
-        const workspaceSeq = openWorkspaceSeq;
+        const workspaceSeq = activeWorkspaceRevision;
+        const isCurrent = (): boolean => workspaceConfigReadiness === readiness &&
+          workspaceSeq === activeWorkspaceRevision && get().workspacePath === path;
         const load = async () => {
+          if (!isCurrent()) return;
           await ensureProjectAgentsFile(invoke, path, get().settings.lang).catch(() => undefined);
+          if (!isCurrent()) return;
           await ensureDefaultSearchSkill(invoke, path, get().settings.lang).catch(() => undefined);
+          if (!isCurrent()) return;
           const [rulesSection, skillDefinitions, agentDefinitions] = await Promise.all([
             loadProjectRulesSection(invoke, path, get().settings.lang).catch(() => ''),
             loadSkillDefinitions(invoke, path).catch(() => [] as SkillDefinition[]),
             loadAgentDefinitions(invoke, path).catch(() => [] as AgentDefinition[]),
           ]);
-          if (workspaceConfigReadiness !== readiness || workspaceSeq !== openWorkspaceSeq || get().workspacePath !== path) return;
+          if (!isCurrent()) return;
 
           const mergedAgents = mergeAgentDefinitions(BUILTIN_AGENTS, agentDefinitions);
           const { settings } = get();
@@ -1043,21 +949,23 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
             }
           }
           const enabledSkillDefinitions = applySkillEnablement(skillDefinitions, get().skillEnabledById);
-          disposeWorkspaceAgents(get, { preserveAppInitialization: true });
           set({
+            ...invalidateProjectAgents(get, true),
             _projectRulesSection: rulesSection,
             _skillDefinitions: enabledSkillDefinitions,
             _agentDefinitions: mergedAgents,
-            _agent: null,
-            _agentPromptKey: null,
-            _agentSessionId: null,
-            _appAgent: null,
           });
         };
+        // A superseded read may never reply. Wake waiters so they can join its
+        // replacement, without letting the late result replace newer rules.
+        workspaceConfigReadiness?.supersede();
+        let supersede!: () => void;
+        const replaced = new Promise<void>(resolve => { supersede = resolve; });
         const readiness = {
           workspaceSeq,
           path,
-          promise: Promise.resolve().then(load).finally(() => {
+          supersede,
+          promise: Promise.race([Promise.resolve().then(load), replaced]).finally(() => {
             if (workspaceConfigReadiness === readiness) workspaceConfigReadiness = null;
           }),
         };
@@ -1065,71 +973,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
         return readiness.promise;
       },
 
-      _ensureWorkspaceGitReady: async (path) => {
-        if (!path) {
-          set({ _gitReady: false, _gitReadyError: null, _checkpointError: null });
-          return;
-        }
-        // 最多重试 2 次：并发初始化时可能因 index.lock 冲突而失败，
-        // 等待 500ms 后重试可以解决绝大多数竞态。
-        let lastError: string | null = null;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            const result = await snapshotEnsure(path);
-            if (get().workspacePath !== path) return;
-            if (result.ready) {
-              if (result.rebuilt) {
-                // shadow repo 损坏被重建：历史快照已丢失（损坏目录保留在
-                // .CodePapr/ 下），明确记录便于排查"回滚点消失"问题。
-                console.warn('[CodePapr] shadow git 仓库损坏，已自动重建:', path);
-              }
-              set({ _gitReady: true, _gitReadyError: null });
-              try {
-                const [snapshots, records] = await Promise.all([
-                  snapshotList(path, 200),
-                  loadCheckpointRecords(path, undefined),
-                ]);
-                if (get().workspacePath !== path) return;
-                if (records.length > 0) {
-                  const cps: Record<string, { sha: string; sessionId: string }> = {};
-                  let maxSeq = 0;
-                  for (const r of records) {
-                    cps[r.messageId] = { sha: r.sha, sessionId: r.sessionId };
-                    const seqMatch = r.label.match(/checkpoint #(\d+)/);
-                    if (seqMatch) {
-                      maxSeq = Math.max(maxSeq, parseInt(seqMatch[1], 10));
-                    }
-                  }
-                  set({ _messageCheckpoints: cps, _checkpointSeq: maxSeq });
-                } else {
-                  const subjects = snapshots.map((s) => s.label);
-                  const next = nextCheckpointSequence(subjects);
-                  set({ _checkpointSeq: Math.max(0, next - 1) });
-                }
-              } catch {
-                // 推断失败不影响功能，序号会从 0 开始
-              }
-              return;
-            }
-            lastError = result.error ?? null;
-          } catch (err) {
-            if (get().workspacePath !== path) return;
-            lastError = err instanceof Error ? err.message : String(err);
-          }
-          // 等待 500ms 后重试（最后一次不等待）
-          if (attempt < 2) {
-            await new Promise((r) => setTimeout(r, 500));
-          }
-        }
-        // 所有重试都失败
-        if (get().workspacePath !== path) return;
-        set({
-          _gitReady: false,
-          _gitReadyError: lastError,
-          _checkpointError: null,
-      _persistenceError: null,
-        });
-      },
+      _ensureWorkspaceGitReady: createCheckpointLoader(get, set),
 
       setSkillEnabledState: (skillId, enabled) => {
         const normalizedSkillId = skillId.trim();
@@ -1137,7 +981,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
           return;
         }
 
-        disposeWorkspaceAgents(get);
+        const agents = invalidateProjectAgents(get);
         set((state) => {
           const skillEnabledById = { ...state.skillEnabledById };
           if (enabled === null || enabled) {
@@ -1151,10 +995,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
             _skillDefinitions: state._skillDefinitions.map((skill) =>
               skill.id === normalizedSkillId ? { ...skill, enabled: enabled !== false } : skill
             ),
-            _agent: null,
-            _agentPromptKey: null,
-            _agentSessionId: null,
-            _appAgent: null,
+            ...agents,
           };
         });
 
@@ -1170,8 +1011,8 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
       computeContextSnapshot: async () => {
         const { workspacePath, activeSessionId, sessionMessages, sessions, settings, _currentMode: mode } = get();
         if (!activeSessionId || !workspacePath) return;
-        const workspaceSeq = openWorkspaceSeq;
-        const isCurrent = () => workspaceSeq === openWorkspaceSeq && get().workspacePath === workspacePath
+        const workspaceSeq = activeWorkspaceRevision;
+        const isCurrent = () => workspaceSeq === activeWorkspaceRevision && get().workspacePath === workspacePath
           && get().activeSessionId === activeSessionId;
         const readMemory = createSessionProjectMemoryReader(workspacePath, activeSessionId);
         const normalizedSettings = normalizeSettings(settings);
@@ -1180,28 +1021,12 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
         // 维护，未落库时水合会拿到过期节点，Inspector 与实际重建上下文不一致。
         await waitForPendingProjectStateSave(workspacePath);
         if (!isCurrent()) return;
+        await pendingProjectConfig(workspacePath, workspaceSeq);
+        if (!isCurrent()) return;
         const messages = sessionMessages[activeSessionId] ?? [];
         const rulesSection = get()._projectRulesSection;
         const skillDefinitions = get()._skillDefinitions;
         const agentDefinitions = get()._agentDefinitions;
-
-        let projectGraphSummary: string | undefined;
-        try {
-          const cachedRaw = await invoke<string | null>('load_projectgraph_cache', { workspacePath });
-          if (cachedRaw) {
-            const cacheData = JSON.parse(cachedRaw);
-            if (cacheData?.projectGraph) {
-              projectGraphSummary = buildProjectGraphBootstrapSummary(
-                cacheData.projectGraph,
-                undefined,
-                undefined,
-                normalizedSettings.lang ?? 'zh-CN'
-              );
-            }
-          }
-        } catch {
-          // 无 ProjectGraph 缓存：跳过
-        }
 
         const memorySection = normalizedSettings.agentToolProfile === 'minimal' || characterPrompt?.roleplay
           ? undefined
@@ -1210,7 +1035,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
 
         let mcpToolDefinitions: IToolDefinition[] = [];
         let mcpToolMappings: Array<{ serverId: string; toolName: string; displayName: string }> = [];
-        if (normalizedSettings.mcp.enabled && normalizedSettings.mcp.exposeTools) {
+        if (normalizedSettings.agentToolProfile !== 'minimal' && normalizedSettings.mcp.enabled && normalizedSettings.mcp.exposeTools) {
           try {
             const loadedMcpTools = await loadMcpToolDefinitions(normalizedSettings.mcp);
             mcpToolDefinitions = loadedMcpTools.definitions;
@@ -1258,12 +1083,10 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
           contextMessages,
           { systemPrompt: runtimeSystemPrompt },
           {
-            editHistory: get()._editHistory,
             mcpToolDefinitions,
             mcpToolMappings,
             rulesSection,
             memorySection,
-            projectGraphSummary,
             customPrompt: normalizedSettings.systemPrompt,
             lang: normalizedSettings.lang,
             mode,
@@ -1368,6 +1191,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
         }
         set((s) => ({
           sessions: [meta, ...s.sessions],
+          _sessionInputState: bindInitialDraft(s, id),
           activeSessionId: id,
           messages: [],
           sessionMessagesLoading: false,
@@ -1408,8 +1232,12 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
           disposeAgentHandle(get);
         }
 
+        // 选择与加载状态一次发布，订阅者不能在此窗口向空历史发消息。
+        const cached = get().sessionMessages[id];
         set((s) => ({
           activeSessionId: id,
+          messages: cached ?? [],
+          sessionMessagesLoading: !cached,
           conversationStats: getSessionConversationStats(sessionConversationStats, id),
           _agent: keepAgent ? s._agent : null,
           _agentModel: keepAgent ? s._agentModel : null,
@@ -1419,17 +1247,15 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
         }));
         syncActiveCharacterFromSession(meta.activeCharacterId ?? null);
 
-        const cached = get().sessionMessages[id];
         if (cached) {
-          set({ messages: cached, sessionMessagesLoading: false });
+          const isCurrent = beginHistoryRead(get, workspacePath, id);
           saveCurrentProjectState(get());
           const unresolved = collectUnresolvedImagePaths(cached);
           if (unresolved.length > 0 && workspacePath) {
             void (async () => {
-              const dataByPath = await loadChatImageData(workspacePath, unresolved);
-              if (dataByPath.size === 0) return;
+              const dataByPath = await loadChatImageData(workspacePath, unresolved, isCurrent);
+              if (dataByPath.size === 0 || !isCurrent()) return;
               const current = get();
-              if (current.activeSessionId !== id || current.workspacePath !== workspacePath) return;
               // 竞态守卫：回填期间离开的会话可能仍在流式输出（keepAgent 保留
               // agent），sessionMessages[id] 已被并发回合更新。用「当前」数组
               // 合并图片数据，而不是用选中时刻的快照整体覆盖——后者会丢弃
@@ -1447,102 +1273,70 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
           return;
         }
 
-        // On-demand load: messages were evicted (or never loaded). SQLite is
-        // the source of truth, so load from there instead of keeping every
-        // session resident in memory.
-        set({ messages: [], sessionMessagesLoading: true });
-        void (async () => {
-          // 读前排空该工作区挂起的保存队列（与 openWorkspace 对齐）：
-          // 该会话的消息缓存可能刚被 LRU 逐出，其最新内容只存在于挂起的
-          // 保存任务中尚未落库；不等队列直接读会读到旧数据。
-          // （内部不会抛错。）
-          await waitForPendingProjectStateSave(workspacePath);
-          let loaded: UIMessage[] = [];
-          let loadedHistoryRevision: string | undefined;
-          try {
-            const snapshot = await loadSessionMessages(workspacePath, id);
-            loaded = await hydrateImageMessages(workspacePath, snapshot.messages);
-            loadedHistoryRevision = snapshot.revision;
-          } catch {
-            // 读取失败 ≠ 会话为空：标记失败，禁止把空数组全量替换回 DB。
-            loaded = [];
-          }
-          // Race guard: the user may have switched to another session (or
-          // workspace) while the load was in flight.
-          const current = get();
-          if (current.activeSessionId !== id || current.workspacePath !== workspacePath) return;
-          if (loadedHistoryRevision) {
-            rememberLoadedMessageBatch(workspacePath, id, loaded.map(sanitizeMessageForPersistence), loadedHistoryRevision);
-          }
-          set((s) => ({
-            messages: loaded,
-            sessionMessages: { ...s.sessionMessages, [id]: loaded },
-            sessionMessagesLoading: false,
-            _messageLoadFailedSessions: {
-              ...s._messageLoadFailedSessions,
-              [id]: !loadedHistoryRevision,
-            },
-          }));
-          evictSessionMessageCache(get, set, [id]);
-        })();
-        // Persist the active-session switch immediately; the loaded messages
-        // already live in SQLite and need no write-back.
+        void loadSelectedSessionHistory(get, set, workspacePath, id);
+        // 消息由 SQLite 加载，无需回写。立即保存用户切换到的会话。
         saveCurrentProjectState(get());
       },
 
       retryLoadSessionMessages: async (): Promise<boolean> => {
-        const { workspacePath, activeSessionId } = get();
-        if (!workspacePath || !activeSessionId) return false;
-        // 未被标记失败：无需重试。
-        if (!get()._messageLoadFailedSessions[activeSessionId]) return true;
-
-        try {
-          // 读前排空挂起保存队列（与 selectSession/openWorkspace 对齐），
-          // 避免读到旧数据。
-          await waitForPendingProjectStateSave(workspacePath);
-          const snapshot = await loadSessionMessages(workspacePath, activeSessionId);
-          const loaded = await hydrateImageMessages(workspacePath, snapshot.messages);
-          // 竞态守卫：加载期间用户可能已切换会话/工作区。
-          const current = get();
-          if (
-            current.activeSessionId !== activeSessionId ||
-            current.workspacePath !== workspacePath
-          ) {
-            return false;
-          }
-          rememberLoadedMessageBatch(workspacePath, activeSessionId, loaded.map(sanitizeMessageForPersistence), snapshot.revision);
-          set((s) => ({
-            messages: loaded,
-            sessionMessages: { ...s.sessionMessages, [activeSessionId]: loaded },
-            sessionMessagesLoading: false,
-            _messageLoadFailedSessions: {
-              ...s._messageLoadFailedSessions,
-              [activeSessionId]: false,
-            },
-          }));
-          evictSessionMessageCache(get, set, [activeSessionId]);
-          saveCurrentProjectState(get());
-          return true;
-        } catch {
-          // 仍失败：保留失败标记（防止空视图回写覆盖 DB 历史）。
-          return false;
-        }
+        const { workspacePath, activeSessionId, sessionMessagesLoading, _messageLoadFailedSessions } = get();
+        if (!workspacePath || !activeSessionId || sessionMessagesLoading) return false;
+        if (!_messageLoadFailedSessions[activeSessionId]) return true;
+        set({ sessionMessagesLoading: true });
+        const loaded = await loadSelectedSessionHistory(get, set, workspacePath, activeSessionId);
+        if (loaded) saveCurrentProjectState(get());
+        return loaded;
       },
 
       deleteSession: (id) => {
-        if (!get().sessions.some((session) => session.id === id)) return;
+        const session = get().sessions.find((item) => item.id === id);
+        if (!session) return;
+        const onDeleteFailure = prepareSessionRollback(get, set, session);
         detachSessionFromUi(get, set, id);
-        saveCurrentProjectState(get(), { purgeDeletedContent: true, deletedSessionId: id });
+        saveCurrentProjectState(get(), { purgeDeletedContent: true, deletedSession: session, onDeleteFailure });
       },
 
       archiveSession: (id) => {
         const running = get();
         const session = running.sessions.find((item) => item.id === id);
         if (!session) return;
-        const workspaceSeq = openWorkspaceSeq;
-        if (running.workspacePath) {
-          void enqueueProjectStateSave(running.workspacePath, () => archiveSessionById(running.workspacePath, id)).catch((err) => {
-            if (workspaceSeq !== openWorkspaceSeq || get().workspacePath !== running.workspacePath) return;
+        const archived = { ...session, archivedAt: Date.now() };
+        // 回合被归档时不会再走正常结束逻辑。先按原会话入队输出，再归档。
+        if (running.loadingSessionId === id) void flushPendingConversationState();
+        const workspaceSeq = activeWorkspaceRevision;
+        const { workspacePath } = running;
+        if (workspacePath) {
+          const rollback = prepareSessionRollback(get, set, session, archived);
+          void enqueueProjectStateSave(workspacePath, () => {
+            if (running._saveBaseline.writes.errors.getState().has(id)) {
+              throw new Error(getTranslation(running.settings.lang).sessionSaveFailed);
+            }
+            return archiveSessionById(workspacePath, id);
+          }).catch((err) => {
+            if (workspaceSeq !== activeWorkspaceRevision || get().workspacePath !== workspacePath) return;
+            if (String(err).includes('session-not-found')) {
+              const current = get();
+              if (!current.archivedSessions.includes(archived) || current.sessions.some(s => s.id === id)) return;
+              const local = running.sessionMessages[id] || running.activeSessionId === id ||
+                running.loadingSessionId === id || running._sessionInputState[id] || running.queuedMessages[id]?.length ||
+                running._messageLoadFailedSessions[id] || running._pendingRestoreUndos.some(entry => entry.sessionId === id);
+              if (local) {
+                // Keep local work available for copying, without immediately
+                // writing it back into a session that may have been deleted.
+                if (!rollback(false)) return;
+                invalidateMessageBatchHash(workspacePath, id);
+                running._saveBaseline.writes.reject(id, 'session-history-conflict');
+              } else {
+                archivedSessionsLoadSeq += 1;
+                set({ archivedSessions: current.archivedSessions.filter(item => item !== archived) });
+              }
+              const lang = current.settings.lang;
+              const missing = lang === 'en' ? 'Could not archive this session. No saved copy was found.'
+                : lang === 'zh-TW' ? '找不到此會話的儲存記錄，無法歸檔。' : '找不到此会话的保存记录，无法归档。';
+              toast.error(local ? [missing, getTranslation(lang).sessionSaveRecovery].join(lang === 'en' ? ' ' : '') : missing);
+              return;
+            }
+            rollback();
             const message = `${getTranslation(get().settings.lang).archiveFailed}：${
               err instanceof Error ? err.message : String(err)
             }`;
@@ -1550,10 +1344,10 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
           });
         }
         archivedSessionsLoadSeq += 1;
-        detachSessionFromUi(get, set, id);
+        detachSessionFromUi(get, set, id, true);
         set((s) => ({
           archivedSessions: [
-            { ...session, archivedAt: Date.now() },
+            archived,
             ...s.archivedSessions.filter((item) => item.id !== id),
           ],
         }));
@@ -1562,54 +1356,82 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
 
       loadArchivedSessions: async () => {
         const path = get().workspacePath;
-        const workspaceSeq = openWorkspaceSeq;
+        const workspaceSeq = activeWorkspaceRevision;
         const loadSeq = ++archivedSessionsLoadSeq;
         const isCurrent = () => loadSeq === archivedSessionsLoadSeq
-          && workspaceSeq === openWorkspaceSeq && get().workspacePath === path;
+          && workspaceSeq === activeWorkspaceRevision && get().workspacePath === path;
         if (!path) {
           set({ archivedSessions: [] });
-          return;
+          return true;
         }
         try {
           await waitForPendingProjectStateSave(path);
-          if (!isCurrent()) return;
+          if (!isCurrent()) return true;
           const list = await loadLegacySessionBindings(path, await loadArchivedSessionsFromDb(path));
-          if (!isCurrent()) return;
+          if (!isCurrent()) return true;
           set({ archivedSessions: normalizeSessionMetaList(list) });
+          return true;
         } catch (err) {
-          if (!isCurrent()) return;
+          if (!isCurrent()) return true;
           console.warn(
             '[CodePapr] 加载归档会话失败:',
             err instanceof Error ? err.message : err
           );
-          set({ archivedSessions: [] });
+          return false;
         }
       },
 
       restoreArchivedSession: async (id) => {
         const path = get().workspacePath;
-        const workspaceSeq = openWorkspaceSeq;
-        const isCurrent = () => workspaceSeq === openWorkspaceSeq && get().workspacePath === path;
+        const workspaceSeq = activeWorkspaceRevision;
+        const archived = get().archivedSessions.find((item) => item.id === id);
+        const lastKnown = archived && { ...archived, archivedAt: null, archivedRevision: undefined, updatedAt: Date.now() };
+        const isCurrent = () => workspaceSeq === activeWorkspaceRevision && get().workspacePath === path
+          && (!archived || get().archivedSessions.some((item) => item.id === id && item.createdAt === archived.createdAt
+            && (!archived.archivedRevision || item.archivedRevision === archived.archivedRevision)));
         let restored: ProjectSessionMeta | undefined;
         if (path) {
           try {
             restored = await enqueueProjectStateSave(path, async () => {
+              if (!isCurrent()) return undefined;
               await restoreSessionById(path, id);
               if (!isCurrent()) return undefined;
-              const list = await loadSessions(path);
-              return (await loadLegacySessionBindings(path, list.filter((session) => session.id === id)))[0];
+              let list: ProjectSessionMeta[];
+              try {
+                list = await loadSessions(path);
+              } catch (error) {
+                // The write already succeeded. Keep the row visible without
+                // inventing an empty history. Selection loads it with its revision.
+                if (!isCurrent()) return undefined;
+                if (!lastKnown) throw error;
+                const lang = get().settings.lang;
+                toast.warning(lang === 'en'
+                  ? 'Session restored. Could not refresh its details. The sidebar shows its last known name.'
+                  : lang === 'zh-TW' ? '會話已恢復。詳細資料暫時無法更新，側邊欄保留原名稱。'
+                  : '会话已恢复。暂时无法刷新详情，侧栏保留原名称。');
+                return lastKnown;
+              }
+              // Older hosts acknowledged a restore even when another window
+              // had already removed its row.
+              const row = list.find(session => session.id === id);
+              if (!row) throw new Error('session-not-found');
+              return (await loadLegacySessionBindings(path, [row]))[0];
             });
           } catch (err) {
             if (!isCurrent()) return;
-            const message = `${getTranslation(get().settings.lang).restoreFailed}：${
-              err instanceof Error ? err.message : String(err)
-            }`;
-            toast.error(message);
+            const detail = err instanceof Error ? err.message : String(err);
+            const lang = get().settings.lang;
+            if (detail.includes('session-not-found')) {
+              toast.error(lang === 'en' ? 'Could not restore this session. It is no longer available.'
+                : lang === 'zh-TW' ? '無法恢復會話。此會話已不存在。' : '无法恢复会话。此会话已不存在。');
+              await get().loadArchivedSessions();
+              return;
+            }
+            toast.error(`${getTranslation(lang).restoreFailed}：${detail}`);
             return;
           }
         } else {
-          const archived = get().archivedSessions.find((item) => item.id === id);
-          if (archived) restored = { ...archived, archivedAt: null, updatedAt: Date.now() };
+          restored = lastKnown;
         }
         if (!isCurrent() || !restored) return;
         const session = restored;
@@ -1625,31 +1447,14 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
 
       deleteArchivedSession: (id) => {
         const running = get();
-        if (running.sessions.some((item) => item.id === id)) {
-          get().deleteSession(id);
-          return;
-        }
-        if (!running.archivedSessions.some((item) => item.id === id)) return;
-        resetTodoListContext(id);
-        if (running.workspacePath) {
-          forgetContextSurface(running.workspacePath, id);
-          void enqueueProjectStateSave(running.workspacePath, () =>
-            deleteSessionById(running.workspacePath, id)
-          ).catch((err) => {
-            toast.error(
-              `${getTranslation(get().settings.lang).deleteSession}：${
-                err instanceof Error ? err.message : String(err)
-              }`
-            );
-          });
-        }
-        set((s) => ({
-          archivedSessions: s.archivedSessions.filter((item) => item.id !== id),
-          _messageCheckpoints: Object.fromEntries(
-            Object.entries(s._messageCheckpoints).filter(([, entry]) => entry.sessionId !== id)
-          ),
-          _pendingRestoreUndos: s._pendingRestoreUndos.filter((entry) => entry.sessionId !== id),
-        }));
+        if (running.sessions.some((item) => item.id === id)) return;
+        const session = running.archivedSessions.find((item) => item.id === id);
+        if (!session) return;
+        const onDeleteFailure = prepareSessionRollback(get, set, session);
+        archivedSessionsLoadSeq += 1;
+        detachSessionFromUi(get, set, id);
+        set((s) => ({ archivedSessions: s.archivedSessions.filter((item) => item.id !== id) }));
+        saveCurrentProjectState(get(), { purgeDeletedContent: true, deletedSession: session, onDeleteFailure });
       },
 
       clearMessages: () => {
@@ -1657,8 +1462,10 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
         // AgentDestroyedError 终止在飞回合；清空运行中会话的消息也会让
         // 回合的消息写入落在空视图上。与 newSession/setSettings/selectSession
         // 的回合守卫保持一致。
-        if (get().isLoading) return;
+        if (get().isLoading || get().sessionMessagesLoading || get()._restoringConversation) return;
         const sessionId = get().activeSessionId;
+        if (sessionId && get()._messageLoadFailedSessions[sessionId]) return;
+        if (sessionId) resetTodoListContext(sessionId);
         disposeAgentHandle(get);
         // surface 内存缓存失效：消息已清空，缓存的 surface 节点全部脱节。
         if (sessionId && get().workspacePath) {
@@ -1666,6 +1473,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
         }
         set((s) => ({
           messages: [],
+          _sessionInputState: clearQuestionDraft(s, sessionId),
           sessionMessages: s.activeSessionId
             ? {
                 ...s.sessionMessages,
@@ -1703,238 +1511,17 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
           _checkpointSeq: 0,
           _turnSeq: 0,
           _checkpointError: null,
-      _persistenceError: null,
           _latestContextSnapshot: null,
         }));
-        saveCurrentProjectState(get(), { purgeDeletedContent: true });
-        if (sessionId) {
-          void deleteCheckpointsForSession(get().workspacePath, sessionId).catch(() => undefined);
-        }
-      },
-
-      resetToMessage: async (messageId): Promise<ResetToMessageResult> => {
-        // 纵深防御：UI 在回合运行中已隐藏重置入口，store 层再守一道——
-        // 运行中的回合会持续写文件/消息，重置会与它互相践踏。
-        if (get().isLoading || isTurnInFlight()) {
-          return { ok: false, reason: 'turn-running' };
-        }
-
-        const { messages, activeSessionId, _messageCheckpoints, workspacePath } = get();
-        const targetSha = _messageCheckpoints[messageId]?.sha ?? null;
-
-        const msgIndex = messages.findIndex((m) => m.id === messageId);
-        if (msgIndex === -1) return { ok: false, reason: 'message-not-found' };
-
-        // checkpoint 锚定的是"发送这条消息之前的代码状态"——既然要回到那一刻，
-        // 这条用户消息和之后的所有内容都应被截掉。被截的用户消息内容会通过
-        // 返回的 restoredInput 由调用方回填到输入框，方便用户修改后重发。
-        const cutIndex = msgIndex;
-        const messagesRemoved = messages.length - cutIndex;
-        const restoredInput = messages[msgIndex]?.content ?? '';
-        // 只回填有数据的图片（落盘引用未回填成功时 data 为空，回填进输入框会显示损坏预览）。
-        const restoredImages = messages[msgIndex]?.images?.filter((img) => img.data);
-
-        let filesChanged = 0;
-        let backupSha: string | null = null;
-
-        // 无锚点（空工作区从未产生 checkpoint、或该消息快照创建失败）时降级为
-        // 「仅重置对话」：跳过代码回滚，仍截断消息。横幅会明确告知文件未回滚。
-        if (targetSha) {
-          try {
-            const r = await restoreExecute(workspacePath, targetSha);
-            // Rust 侧失败通常走 Err（invoke 抛出），但 ok=false 是显式失败信号，
-            // 同样必须按 git-failed 处理，不得继续截断对话。
-            if (!r.ok) {
-              return {
-                ok: false,
-                reason: 'git-failed',
-                error: r.error ?? undefined,
-              };
-            }
-            filesChanged = r.filesRestored;
-            backupSha = r.backupSha ?? null;
-          } catch (err) {
-            // git2 reset 失败：通常是 .git 损坏或权限问题。本期不再做 EditHistory 降级，
-            // 因为 git2 在 ensure 阶段已确保仓库可用，失败是真实异常。
-            return {
-              ok: false,
-              reason: 'git-failed',
-              error: err instanceof Error ? err.message : String(err),
-            };
-          }
-        }
-
-        const truncatedMessages = messages.slice(0, cutIndex);
-        const keptIds = new Set(truncatedMessages.map((m) => m.id));
-        const nextCheckpoints: Record<string, { sha: string; sessionId: string }> = {};
-        const removedCheckpoints: Record<string, { sha: string; sessionId: string }> = {};
-        for (const [id, entry] of Object.entries(_messageCheckpoints)) {
-          // 其他会话的锚点必须原样保留：重置只截断当前会话，旧实现把
-          // 不在 keptIds 里的锚点全部移除，会连带销毁其他会话的回滚点。
-          if (keptIds.has(id) || entry.sessionId !== activeSessionId) {
-            nextCheckpoints[id] = entry;
-          } else {
-            removedCheckpoints[id] = entry;
-          }
-        }
-        // 被截掉的 checkpoint 的 timeline 记录暂不删除：撤销（undoConversationReset）
-        // 还要靠它们恢复锚点，删了的话撤销后一重启锚点就永久丢失。
-        // 记录的删除推迟到撤销条目真正失效时（dismissRestoreUndo / 会话删除 /
-        // 清空会话）。多级撤销栈下，栈中较早条目的记录同样保留。
-
-        disposeAgentHandle(get);
-        // surface 内存缓存失效：消息被截断，缓存的 surface 节点可能引用已删消息。
-        if (activeSessionId && workspacePath) {
-          forgetContextSurface(workspacePath, activeSessionId);
-        }
-        set({
-          messages: truncatedMessages,
-          sessionMessages: activeSessionId
-            ? { ...get().sessionMessages, [activeSessionId]: truncatedMessages }
-            : get().sessionMessages,
-          _messageCheckpoints: nextCheckpoints,
-          _taskChecklists: activeSessionId
-            ? { ...get()._taskChecklists, [activeSessionId]: null }
-            : get()._taskChecklists,
-          _agent: null,
-          _agentModel: null,
-          _agentPromptKey: null,
-          _agentSessionId: null,
-          _latestContextSnapshot: null,
-          // N8：备份被截掉的尾部消息与 checkpoint 锚点，供撤销入口回放。
-          // 入栈（栈顶=最近一次）：连续多次重置可逐级撤销。
-          // backupSha：撤销时校验 BACKUP_REF 未被其它破坏性操作覆盖。
-          // 图片收敛为落盘引用：撤销栈随 project_meta 持久化，不得携带
-          // 大体积 base64；撤销回放时按路径回填（见 undoConversationReset）。
-          _pendingRestoreUndos: pushRestoreUndo(get()._pendingRestoreUndos, {
-            workspacePath,
-            sessionId: activeSessionId,
-            truncatedMessages: projectMessageImagesForPersistence(messages.slice(cutIndex)),
-            removedCheckpoints,
-            filesRestored: targetSha !== null,
-            backupSha,
-          }),
+        saveCurrentProjectState(get(), {
+          purgeDeletedContent: true, restoreSessionId: sessionId ?? undefined, clearedSessionId: sessionId ?? undefined,
         });
-
-        get()._editHistory.clear();
-        saveCurrentProjectState(get(), { purgeDeletedContent: true });
-        get().noteWorkspaceMutation();
-
-        return {
-          ok: true,
-          codeReset: targetSha !== null ? 'git' : 'none',
-          filesChanged,
-          messagesRemoved,
-          restoredInput,
-          restoredImages,
-        };
       },
+
+      ...createConversationRestoreActions(get, set, () => activeWorkspaceRevision),
 
       setProjectDiagnosticsReport: (report) => {
         set({ projectDiagnosticsReport: report });
-        saveCurrentProjectState(get());
-      },
-
-      undoConversationReset: async (): Promise<UndoConversationResetResult> => {
-        const stack = get()._pendingRestoreUndos;
-        const pending = stack[stack.length - 1];
-        if (!pending) {
-          return { ok: false, message: 'nothing-to-undo' };
-        }
-        // 工作区已切换：撤销只对发起重置时的工作区有意义，拒绝跨工作区撤销。
-        if (pending.workspacePath !== get().workspacePath) {
-          return { ok: false, message: 'workspace-changed' };
-        }
-
-        // N8：代码回退撤销——把工作区文件恢复到重置前状态。仅当重置确实
-        // 执行了文件回滚时才处理。优先走 restore_undo 并传入重置时拿到的
-        // backupSha 校验（BACKUP_REF 被所有破坏性操作共用，若重置后又做过
-        // 其它 git 操作，备份已被覆盖，Rust 侧会拒绝）。校验失败时降级为
-        // restore_execute(backupSha)：备份提交是不可变的，直接 reset 到它
-        // 仍是"恢复到重置前状态"的正确语义（且会先备份当前状态，可再撤销）。
-        // 多级撤销栈中撤销较早条目时，BACKUP_REF 必然已被后续操作覆盖，
-        // 降级路径是它们的唯一可行路径。
-        if (pending.filesRestored) {
-          try {
-            await restoreUndo(pending.workspacePath, pending.backupSha);
-          } catch (err) {
-            if (pending.backupSha) {
-              try {
-                const r = await restoreExecute(pending.workspacePath, pending.backupSha);
-                if (!r.ok) {
-                  return { ok: false, message: r.error ?? 'restore failed' };
-                }
-              } catch (fallbackErr) {
-                return {
-                  ok: false,
-                  message: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
-                };
-              }
-            } else {
-              return {
-                ok: false,
-                message: err instanceof Error ? err.message : String(err),
-              };
-            }
-          }
-        }
-
-        const { sessionId, removedCheckpoints } = pending;
-        // 撤销栈里存的是图片落盘引用（无 base64）：回放前从磁盘回填数据。
-        const truncatedMessages = await hydrateImageMessages(
-          pending.workspacePath,
-          pending.truncatedMessages
-        );
-        const sessionExists =
-          sessionId !== null && get().sessions.some((s) => s.id === sessionId);
-        if (sessionId && sessionExists && truncatedMessages.length > 0) {
-          set((s) => {
-            const current = s.sessionMessages[sessionId] ?? [];
-            const existingIds = new Set(current.map((m) => m.id));
-            // 重置后用户可能又发过消息：按 id 去重，只回放仍缺失的尾部消息。
-            const restored = [
-              ...current,
-              ...truncatedMessages.filter((m) => !existingIds.has(m.id)),
-            ];
-            return {
-              messages: s.activeSessionId === sessionId ? restored : s.messages,
-              sessionMessages: { ...s.sessionMessages, [sessionId]: restored },
-              _messageCheckpoints: {
-                ...s._messageCheckpoints,
-                ...removedCheckpoints,
-              },
-              _latestContextSnapshot: null,
-            };
-          });
-        }
-
-        // 上下文已变：失效 agent，下一条消息按恢复后的 sessionMessages 重建。
-        invalidateAgentHandle(get, set);
-        // surface 内存缓存失效：消息尾部被回放，缓存的 surface 节点可能已脱节。
-        if (sessionId && sessionExists) {
-          forgetContextSurface(pending.workspacePath, sessionId);
-        }
-        // 弹出栈顶：栈中仍有较早条目时，撤销入口继续显示下一级。
-        set({ _pendingRestoreUndos: stack.slice(0, -1) });
-        get().noteWorkspaceMutation();
-        saveCurrentProjectState(get());
-        return { ok: true };
-      },
-
-      dismissRestoreUndo: () => {
-        // 用户放弃栈顶条目：被截掉的消息再也无法回放，此时才删除其 checkpoint
-        // 的 timeline 记录（重置时延迟删除，保证撤销后重启锚点仍在）。
-        const stack = get()._pendingRestoreUndos;
-        const pending = stack[stack.length - 1];
-        if (pending && Object.keys(pending.removedCheckpoints).length > 0) {
-          for (const id of Object.keys(pending.removedCheckpoints)) {
-            void deleteCheckpointByMessage(pending.workspacePath, id).catch(() => undefined);
-          }
-        }
-        set({ _pendingRestoreUndos: stack.slice(0, -1) });
-        // 撤销栈随 project_meta 持久化：放弃动作必须落盘，否则重启后
-        // 已关闭的条目重新载入，撤回提醒反复出现。（不动工作区文件，
-        // 无需 noteWorkspaceMutation。）
         saveCurrentProjectState(get());
       },
 
@@ -1943,6 +1530,8 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
       },
 
       refreshProjectDiagnostics: async () => {
+        const revision = activeWorkspaceRevision;
+        const request = ++diagnosticsRequestSeq;
         const workspacePath = get().workspacePath.trim();
         if (!workspacePath) {
           get().setProjectDiagnosticsReport(null);
@@ -1950,132 +1539,65 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
         }
 
         const report = await runProjectDiagnostics(workspacePath, invoke);
+        if (revision !== activeWorkspaceRevision || request !== diagnosticsRequestSeq ||
+            get().workspacePath.trim() !== workspacePath) return null;
         get().setProjectDiagnosticsReport(report);
         return report;
       },
 
       cancelMessage: () => {
-        const { _agent, isLoading, loadingSessionId } = get();
+        const { isLoading, loadingSessionId } = get();
 
-        // N5：goal 外循环的验证阶段没有在飞的 agent 请求（120s 验证命令 +
-        // verifier 只读子代理在主线程独立执行），cancelSession 是空操作——停止
-        // 按钮必须通过 goalStore 的 aborted 标志 + goalAbortController 让
-        // GoalRunner / verifier 子代理感知中断（在飞的命令/子代理调用完成后
-        // 立即停下；verifier 子代理中飞可通过 abort 信号直接取消）。
+        // 验收命令与验证子代理通过目标循环的信号取消，主模型只取消这个会话。
         useGoalStore.getState().abortGoal();
 
         if (!isLoading) return;
+        if (loadingSessionId) get().setQueuePaused(loadingSessionId, true);
 
         // N11：agent 创建前的前置 await 阶段（MCP 发现/图缓存等，可达数十
         // 秒）没有在飞的 agent 请求可取消——记录停止请求序号，sendMessage
         // 的前置 await 检查到变化即抛 AbortError 终止回合。
         set({ _stopRequestedSeq: get()._stopRequestedSeq + 1 });
 
-        if (_agent) {
-          // 停止按钮只取消当前聊天回合：旧实现调用 cancel() 会连带
-          // cancelAllAppAgents()，把独立的 papr app-agent 运行一并杀掉。
-          _agent.cancelSession();
+        cancelSessionAndInvalidate(get, set);
 
-          // 失效 agent（N3）：取消的回合不会进入 agent 的 logStore（worker
-          // 取消不提交 delta），复用旧实例会让下一条消息的上下文缺少被取消
-          // 回合——UI 显示但模型看不到。必须与 isLoading 复位同步完成：复位
-          // 后立刻发送的新消息不能撞上仍存活的旧 agent。
-          invalidateAgentHandle(get, set);
-        }
-
-        set((s) => {
-          const sessionId = loadingSessionId ?? s.activeSessionId;
-          if (!sessionId) return { isLoading: false, loadingSessionId: null };
-
-          const currentMessages = s.sessionMessages[sessionId] ?? s.messages;
-          // 补上取消时刻的时间戳：与 sendMessage 的取消路径（accumulateTurnRuntime）
-          // 保持同口径，保证按消息时间戳回溯运行时长时不丢这一段。
-          // N10：同步把仍显示"执行中"的工具调用标记为已取消（晚到的 end
-          // 事件会被丢弃，不清理的话琥珀色脉冲点永远常亮）。
-          const nextMessages = currentMessages.map((message) => {
-            const next = message.isStreaming
-              ? { ...message, isStreaming: false, statusText: undefined, timestamp: Date.now() }
-              : message;
-            return finalizeCancelledToolInvocations(next);
-          });
-
-          return {
-            isLoading: false,
-            loadingSessionId: null,
-            messages: sessionId === s.activeSessionId ? nextMessages : s.messages,
-            sessionMessages: {
-              ...s.sessionMessages,
-              [sessionId]: nextMessages,
-            },
-          };
-        });
+        finishCancelledTurn(set, loadingSessionId);
         saveCurrentProjectState(get());
       },
 
-      queueMessage: (sessionId, taskText, displayText, mode, images, attachedFiles) => {
-        const current = get().queuedMessages[sessionId] ?? [];
-        if (current.length >= MAX_QUEUED_TURNS) return false;
-        const entry: QueuedTurnMessage = {
-          id: createId(),
-          sessionId,
-          taskText,
-          displayText,
-          mode,
-          images,
-          attachedFiles,
-          createdAt: Date.now(),
-        };
-        set((s) => ({
-          queuedMessages: {
-            ...s.queuedMessages,
-            [sessionId]: [...(s.queuedMessages[sessionId] ?? []), entry],
-          },
-        }));
-        return true;
-      },
-
-      removeQueuedMessage: (queuedId) => {
-        set((s) => {
-          const next: Record<string, QueuedTurnMessage[]> = {};
-          let changed = false;
-          for (const [sid, list] of Object.entries(s.queuedMessages)) {
-            const filtered = list.filter((item) => item.id !== queuedId);
-            if (filtered.length !== list.length) changed = true;
-            if (filtered.length > 0) next[sid] = filtered;
-          }
-          return changed ? { queuedMessages: next } : {};
-        });
-      },
-
-      clearQueuedMessages: (sessionId) => {
-        set((s) => {
-          if (!s.queuedMessages[sessionId]) return {};
-          const next = { ...s.queuedMessages };
-          delete next[sessionId];
-          return { queuedMessages: next };
-        });
-      },
+      ...createQueuedTurnActions(get, set, store.subscribe, () => activeWorkspaceRevision),
 
       requestChatScrollToMessage: (messageId: string) => {
         if (!messageId) return;
         set((s) => ({
-          _pendingChatJump: { messageId, seq: (s._pendingChatJump?.seq ?? 0) + 1 },
+          _pendingChatJump: { messageId, workspacePath: s.workspacePath, sessionId: s.activeSessionId },
         }));
       },
 
-      requestSelectWorkspaceFile: (path: string) => {
-        const trimmed = path.trim();
-        if (!trimmed) return;
-        set({ _pendingSelectPath: trimmed });
+      requestSelectWorkspaceFile: (path: string, line?: number) => {
+        if (!path.trim()) return;
+        set({ _pendingSelectLocation: { workspacePath: get().workspacePath, path, line } });
       },
 
-      sendMessage: createSendMessage(set, get, store.subscribe, getWorkspaceSelectionRevision),
+      sendMessage: createSendMessage(set, get, store.subscribe, {
+        getWorkspaceRevision: () => activeWorkspaceRevision,
+        getAgentConfigRevision: () => agentConfigRevision,
+        pendingProjectConfig,
+      }),
     }));
 
-// Wire the agent factory's lazy fallback resolver to the live store.
-// This breaks the static import cycle while preserving the original behavior:
-// callers that omit `onWorkspaceMutated` fall back to the store's noteWorkspaceMutation.
-setDefaultOnWorkspaceMutatedResolver(() => useAgentStore.getState().noteWorkspaceMutation);
+setMcpSettingsResolver(() => useAgentStore.getState().settings.mcp);
+
+/** 切换项目或退出前，写入仍在节流窗口内的清单和流式回复，不回写空白或未加载的项目。 */
+export async function flushPendingConversationState(): Promise<void> {
+  const todoSave = flushPendingTodoPersist();
+  if (todoSave) return todoSave;
+  const state = useAgentStore.getState();
+  const id = state.loadingSessionId;
+  if (!state.workspacePath) return;
+  const streaming = state.isLoading && id && state.sessionMessages[id]?.length && !state._messageLoadFailedSessions[id];
+  if (streaming || state._saveBaseline.writes.errors.getState().size) await saveCurrentProjectState(state);
+}
 
 // 回合进行中阻止系统空闲休眠：macOS 休眠/唤醒循环会让 WKWebView 静默杀掉
 // Agent Worker，导致回合丢失（见 power.rs）。isLoading 覆盖普通回合、Goal
@@ -2089,82 +1611,5 @@ useAgentStore.subscribe((state, prevState) => {
   } else if (!state.isLoading && sleepBlockHeld) {
     sleepBlockHeld = false;
     void releaseSleepPrevention();
-  }
-});
-
-/** 同会话队列 drain 的在飞标志：同一会话至多一个 drain 循环，turn-end 与
- *  切回会话两个触发源可能同时到达。 */
-const drainingSessions = new Set<string>();
-
-/** 回合结束（isLoading true→false）或用户切回带队列的会话时，把该会话队首
- *  消息作为下一回合发送。sendMessage 绑定 activeSessionId（没有会话参数），
- *  因此队列只会在「队列所属会话处于前台」时消费：用户切走时 drain 挂起等待，
- *  切回后自动继续。sendMessage 返回 false（被单执行守卫/配置拒绝）时放回队首，
- *  等下一次触发源重试。 */
-async function drainQueuedTurn(sessionId: string): Promise<void> {
-  if (drainingSessions.has(sessionId)) return;
-  drainingSessions.add(sessionId);
-  try {
-    const deadline = Date.now() + 5 * 60_000;
-    for (;;) {
-      const s = useAgentStore.getState();
-      if ((s.queuedMessages[sessionId]?.length ?? 0) === 0) return;
-      if (
-        !s.isLoading &&
-        s.activeSessionId === sessionId &&
-        !s.sessionMessagesLoading &&
-        !isTurnInFlight()
-      ) {
-        break;
-      }
-      if (Date.now() >= deadline) return;
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    }
-    const list = useAgentStore.getState().queuedMessages[sessionId] ?? [];
-    if (list.length === 0) return;
-    const [head] = list;
-    useAgentStore.setState((s) => {
-      const rest = (s.queuedMessages[sessionId] ?? []).filter((item) => item.id !== head.id);
-      const next = { ...s.queuedMessages };
-      if (rest.length > 0) next[sessionId] = rest;
-      else delete next[sessionId];
-      return { queuedMessages: next };
-    });
-    const consumed = await useAgentStore
-      .getState()
-      .sendMessage(head.taskText, head.displayText, head.mode, head.images, head.attachedFiles);
-    if (!consumed) {
-      // 放回队首（期间可能又有新消息入队或被用户清空，按 id 去重）。
-      useAgentStore.setState((s) => {
-        const current = s.queuedMessages[sessionId] ?? [];
-        if (current.some((item) => item.id === head.id)) return {};
-        return { queuedMessages: { ...s.queuedMessages, [sessionId]: [head, ...current] } };
-      });
-    }
-  } finally {
-    drainingSessions.delete(sessionId);
-  }
-}
-
-useAgentStore.subscribe((state, prevState) => {
-  // 触发源 1：回合结束。用 prevState 的归属会话（state 已复位为 null）。
-  const endedSessionId = prevState.loadingSessionId;
-  if (
-    prevState.isLoading &&
-    !state.isLoading &&
-    endedSessionId &&
-    (state.queuedMessages[endedSessionId]?.length ?? 0) > 0
-  ) {
-    void drainQueuedTurn(endedSessionId);
-  }
-  // 触发源 2：切回一个有队列且全局空闲的会话（drain 循环可能已超时退出）。
-  const nowActive = state.activeSessionId;
-  if (
-    nowActive &&
-    nowActive !== prevState.activeSessionId &&
-    !state.isLoading &&
-    (state.queuedMessages[nowActive]?.length ?? 0) > 0
-  ) {
-    void drainQueuedTurn(nowActive);
   }
 });

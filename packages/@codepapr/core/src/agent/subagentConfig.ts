@@ -17,7 +17,7 @@ import type {
   RequestBodyOverrides,
   ThinkingPayload,
 } from '@codepapr/types';
-import { createHeadlessCompaction } from './headlessCompaction';
+import { createHeadlessCompaction, type HeadlessCompactionParams } from './headlessCompaction';
 import {
   Agent,
   PERMISSION_WAITING_TOOL_TIMEOUTS,
@@ -37,6 +37,7 @@ import {
   type PromptLang,
 } from './promptSystem';
 import {
+  filterToolsForAgent,
   sanitizeAgentPrompt,
   resolveAgentPrompt,
   SUBAGENT_DEFAULT_MAX_TOOL_ROUNDS,
@@ -149,11 +150,12 @@ export function resolveSubagentExecution(
   }
 
   let resolvedModel: string | undefined = definition.model;
+  const usingFast = definition.model === 'fast' && input.fastModelEnabled && !!input.fastModel.trim();
   let usingMentor = false;
   let mentor: ResolvedSubagentMentor | null = null;
 
   if (definition.model === 'fast') {
-    resolvedModel = input.fastModel || input.baseModel;
+    resolvedModel = usingFast ? input.fastModel : input.baseModel;
   } else if (definition.model === 'mentor') {
     const m = input.mentor;
     if (m?.enabled && m.model.trim()) {
@@ -184,6 +186,7 @@ export function resolveSubagentExecution(
     fastModel: input.fastModel,
     taskPrompt: input.taskPrompt,
     explicitModel: resolvedModel,
+    explicitTier: usingFast ? 'fast' : 'primary',
     defaultTemperature: DEFAULT_ROUTE_TEMPERATURE,
     explicitTemperature: definition.temperature,
   });
@@ -250,7 +253,7 @@ export interface SubagentSessionDeps {
   lang?: string;
   exec: ResolvedSubagentExecution;
   registry: ToolRegistry;
-  /** 暴露给模型的工具子集（如子代理白名单过滤后）；缺省取 registry.getAll()。 */
+  /** 候选工具子集，缺省取 registry.getAll()。仍须应用子代理的工具白名单。 */
   tools?: IToolDefinition[];
   provider: ILLMProvider;
   providerName: 'deepseek' | 'openai' | 'claude' | 'response';
@@ -269,12 +272,11 @@ export interface SubagentSessionDeps {
   toolOutputTruncation?: ToolOutputTruncationOptions;
   toolContextConfig?: ToolContextConfig;
   onToolCallEnd?: (event: Extract<IChatStreamEvent, { type: 'tool-call-end' }>) => void;
+  /** Per-request deltas, including retries. Do not add result.cacheStats again. */
+  onRequestUsage?: (tier: SubagentSessionResult['tier'], stats: ICacheStatistics) => void;
   /** v4：headless 压缩（同主会话引擎：90% 触发、骨架、一次二级摘要）。
    *  internal 代理（compactor）自动跳过——压缩链深度结构上封顶为 1。 */
-  compaction?: {
-    windowTokens: number;
-    summarize?: (input: string) => Promise<string | null>;
-  };
+  compaction?: Pick<HeadlessCompactionParams, 'windowTokens' | 'summaryInputTokens' | 'summarize'>;
 }
 
 export interface SubagentSessionResult {
@@ -355,7 +357,7 @@ export async function runSubagentSession(
   const toolInvocations: ISubagentToolInvocation[] = [];
   const invocationStarts = new Map<string, Record<string, unknown>>();
 
-  const tools = deps.tools ?? deps.registry.getAll();
+  const tools = filterToolsForAgent(deps.tools ?? deps.registry.getAll(), definition.tools);
   const systemPrompt = buildRuntimeSystemPrompt({
     mode: 'agent',
     workspacePath: deps.workspacePath,
@@ -398,17 +400,22 @@ export async function runSubagentSession(
     model: exec.route.model,
     parameters: { ...exec.parameters },
   });
+  let active = true;
   const session = new Session({
     sessionId: `subagent-${definition.name}-${Date.now()}`,
     prefix,
     toolRegistry: deps.registry,
     log,
+    onRequestUsage: stats => {
+      if (active && !deps.abortSignal?.aborted) deps.onRequestUsage?.(exec.tier, stats);
+    },
   });
 
   const agent = new Agent({
     session,
     provider: deps.provider,
     providerName: deps.providerName,
+    requestContext: 'off',
     requestBuilder: deps.requestBuilder,
     cacheValidator: deps.cacheValidator,
     maxToolRounds: exec.maxToolRounds,
@@ -421,9 +428,8 @@ export async function runSubagentSession(
     contextCompaction:
       deps.compaction && !deps.definition.internal
         ? createHeadlessCompaction({
-            windowTokens: deps.compaction.windowTokens,
+            ...deps.compaction,
             lang: deps.lang === 'en' ? 'en' : deps.lang === 'zh-TW' ? 'zh-TW' : 'zh-CN',
-            summarize: deps.compaction.summarize,
           })
         : undefined,
   });
@@ -447,7 +453,7 @@ export async function runSubagentSession(
             toolInvocations.push({
               id: event.toolCallId,
               name: event.toolName,
-              arguments: invocationStarts.get(event.toolCallId) ?? {},
+              arguments: invocationStarts.get(event.toolCallId) ?? event.arguments ?? {},
               status: event.success ? 'success' : 'error',
               ...(event.error ? { error: event.error } : {}),
               ...(event.output !== undefined ? { output: event.output } : {}),
@@ -481,6 +487,9 @@ export async function runSubagentSession(
       (wrapped as { requestId?: string }).requestId = (err as { requestId?: string }).requestId;
     }
     throw wrapped;
+  } finally {
+    // A transport may finish after the wall-clock deadline and after the next turn starts.
+    active = false;
   }
 
   return {

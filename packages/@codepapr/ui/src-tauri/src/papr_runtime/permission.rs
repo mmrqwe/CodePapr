@@ -1,39 +1,60 @@
 use crate::papr_runtime::manifest::PaprManifest;
-
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-
-static APP_SETTINGS: OnceLock<Mutex<AppPermissionSettings>> = OnceLock::new();
-
-fn app_settings() -> &'static Mutex<AppPermissionSettings> {
-    APP_SETTINGS.get_or_init(|| {
-        let persisted = codepapr_core::db::papr_load_permission_settings()
-            .ok()
-            .flatten()
-            .and_then(|json| serde_json::from_str::<AppPermissionSettings>(&json).ok());
-        Mutex::new(persisted.unwrap_or_default())
-    })
-}
-
-fn persist_settings(settings: &AppPermissionSettings) {
-    // 测试构建绝不写真实用户 DB：permission 测试会设置各种 app_overrides
-    //（含 "test-app"），持久化后 APP_SETTINGS 的 OnceLock 在下次运行时从
-    // DB 重新读到这些测试残留，导致真实 app 的权限被测试数据污染（曾使
-    // services 的 "test-app" 用例在后续运行中永久失败）。
-    #[cfg(not(test))]
-    if let Ok(json) = serde_json::to_string(settings) {
-        let _ = codepapr_core::db::papr_save_permission_settings(&json);
-    }
-    #[cfg(test)]
-    let _ = settings;
-}
 
 #[cfg(test)]
-fn reset_test_settings() {
-    let default = AppPermissionSettings::default();
-    persist_settings(&default);
-    if let Some(guard) = APP_SETTINGS.get() {
-        *guard.lock().unwrap_or_else(|e| e.into_inner()) = default;
+use tests::APP_SETTINGS;
+
+#[cfg(not(test))]
+const APP_SETTINGS: PermissionStore = PermissionStore {
+    load: codepapr_core::db::papr_load_permission_settings,
+    replace: codepapr_core::db::papr_replace_permission_settings,
+};
+
+struct PermissionStore {
+    load: fn() -> Result<Option<String>, String>,
+    replace: fn(Option<&str>, &str) -> Result<bool, String>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct PermissionEdit {
+    expected: AppPermissionSettings,
+    desired: AppPermissionSettings,
+}
+
+impl PermissionStore {
+    // Re-read when checking access. A second window can narrow permissions
+    // without going through this process.
+    fn read(&self) -> Result<(Option<String>, AppPermissionSettings), String> {
+        let raw = (self.load)()?;
+        let settings = raw
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|err| format!("解析 Papr 权限设置失败: {err}"))?
+            .unwrap_or_default();
+        Ok((raw, settings))
+    }
+
+    fn commit(&self, raw: Option<&str>, settings: &AppPermissionSettings) -> Result<bool, String> {
+        let json = serde_json::to_string(settings)
+            .map_err(|err| format!("序列化 Papr 权限设置失败: {err}"))?;
+        (self.replace)(raw, &json)
+    }
+
+    // None acknowledges this draft (including a replay after a lost reply).
+    // Some returns the actual settings for the dialog's three-way merge.
+    fn update(&self, edit: &PermissionEdit) -> Result<Option<AppPermissionSettings>, String> {
+        let (raw, latest) = self.read()?;
+        if latest == edit.desired {
+            return Ok(None);
+        }
+        if latest != edit.expected {
+            return Ok(Some(latest));
+        }
+        if self.commit(raw.as_deref(), &edit.desired)? {
+            return Ok(None);
+        }
+        Ok(Some(self.read()?.1))
     }
 }
 
@@ -55,7 +76,10 @@ pub struct PaprAccess {
 }
 
 impl PaprAccess {
-    pub const NONE: Self = Self { local: PaprLocalAccess::None, network: false };
+    pub const NONE: Self = Self {
+        local: PaprLocalAccess::None,
+        network: false,
+    };
 }
 
 /// 旧四档等级 → 两轴映射（迁移用）：
@@ -63,9 +87,18 @@ impl PaprAccess {
 pub fn legacy_level_to_access(level: u8) -> PaprAccess {
     match level.min(3) {
         0 => PaprAccess::NONE,
-        1 => PaprAccess { local: PaprLocalAccess::Read, network: false },
-        2 => PaprAccess { local: PaprLocalAccess::Read, network: true },
-        _ => PaprAccess { local: PaprLocalAccess::Write, network: true },
+        1 => PaprAccess {
+            local: PaprLocalAccess::Read,
+            network: false,
+        },
+        2 => PaprAccess {
+            local: PaprLocalAccess::Read,
+            network: true,
+        },
+        _ => PaprAccess {
+            local: PaprLocalAccess::Write,
+            network: true,
+        },
     }
 }
 
@@ -76,11 +109,18 @@ pub fn intersect_access(a: PaprAccess, b: PaprAccess) -> PaprAccess {
         PaprLocalAccess::Read => 1,
         PaprLocalAccess::Write => 2,
     };
-    let local = if rank(a.local) < rank(b.local) { a.local } else { b.local };
-    PaprAccess { local, network: a.network && b.network }
+    let local = if rank(a.local) < rank(b.local) {
+        a.local
+    } else {
+        b.local
+    };
+    PaprAccess {
+        local,
+        network: a.network && b.network,
+    }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppPermissionSettings {
     pub default_local: PaprLocalAccess,
@@ -104,43 +144,48 @@ impl<'de> serde::Deserialize<'de> for AppPermissionSettings {
     where
         D: serde::Deserializer<'de>,
     {
+        use serde::de::Error;
+
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Rule {
+            Access(PaprAccess),
+            Level(u8),
+        }
+
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct NewSettings {
-            default_local: PaprLocalAccess,
-            default_network: bool,
-            app_overrides: Option<HashMap<String, PaprAccess>>,
+        struct Settings {
+            default_local: Option<PaprLocalAccess>,
+            default_network: Option<bool>,
+            default_level: Option<u8>,
+            #[serde(default)]
+            app_overrides: HashMap<String, Rule>,
         }
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct LegacyOverride {
-            #[serde(rename = "appOverrides")]
-            app_overrides: Option<HashMap<String, serde_json::Value>>,
-        }
-        let value = serde_json::Value::deserialize(deserializer)?;
-        if let Ok(new) = serde_json::from_value::<NewSettings>(value.clone()) {
-            return Ok(Self {
-                default_local: new.default_local,
-                default_network: new.default_network,
-                app_overrides: new.app_overrides.unwrap_or_default(),
-            });
-        }
-        let legacy_level = value
-            .get("defaultLevel")
-            .and_then(|v| v.as_u64())
-            .map(|lvl| legacy_level_to_access(lvl as u8));
-        let default = legacy_level.unwrap_or(PaprAccess::NONE);
-        let legacy_overrides = serde_json::from_value::<LegacyOverride>(value)
-            .ok()
-            .and_then(|l| l.app_overrides)
-            .unwrap_or_default();
-        let mut overrides = HashMap::new();
-        for (app_id, raw) in legacy_overrides {
-            if let Some(level) = raw.as_u64() {
-                overrides.insert(app_id, legacy_level_to_access(level as u8));
-            } else if let Ok(access) = serde_json::from_value::<PaprAccess>(raw) {
-                overrides.insert(app_id, access);
+
+        let legacy = |level: u8| {
+            if level > 3 {
+                return Err(D::Error::custom("invalid Papr permission level"));
             }
+            Ok(legacy_level_to_access(level))
+        };
+        let settings = Settings::deserialize(deserializer)?;
+        let default = match (
+            settings.default_local,
+            settings.default_network,
+            settings.default_level,
+        ) {
+            (Some(local), Some(network), _) => PaprAccess { local, network },
+            (None, None, Some(level)) => legacy(level)?,
+            _ => return Err(D::Error::custom("invalid Papr default permissions")),
+        };
+        let mut overrides = HashMap::new();
+        for (key, rule) in settings.app_overrides {
+            let access = match rule {
+                Rule::Access(access) => access,
+                Rule::Level(level) => legacy(level)?,
+            };
+            overrides.insert(key, access);
         }
         Ok(Self {
             default_local: default.local,
@@ -150,17 +195,16 @@ impl<'de> serde::Deserialize<'de> for AppPermissionSettings {
     }
 }
 
-pub fn get_app_settings() -> AppPermissionSettings {
-    app_settings().lock().unwrap_or_else(|e| e.into_inner()).clone()
+pub fn get_app_settings() -> Result<AppPermissionSettings, String> {
+    Ok(APP_SETTINGS.read()?.1)
 }
 
-pub fn set_app_settings(settings: AppPermissionSettings) {
-    persist_settings(&settings);
-    *app_settings().lock().unwrap_or_else(|e| e.into_inner()) = settings;
+pub fn set_app_settings(edit: PermissionEdit) -> Result<Option<AppPermissionSettings>, String> {
+    APP_SETTINGS.update(&edit)
 }
 
 /// manifest 声明的两轴访问；缺省回落到用户全局默认。
-pub fn manifest_access(manifest: &PaprManifest) -> PaprAccess {
+fn manifest_access(manifest: &PaprManifest, settings: &AppPermissionSettings) -> PaprAccess {
     if let Some(local) = manifest.local {
         return PaprAccess {
             local,
@@ -170,7 +214,6 @@ pub fn manifest_access(manifest: &PaprManifest) -> PaprAccess {
     if let Some(level) = manifest.level {
         return legacy_level_to_access(level);
     }
-    let settings = get_app_settings();
     PaprAccess {
         local: settings.default_local,
         network: settings.default_network,
@@ -196,40 +239,41 @@ fn scope_for_app(app_id: &str) -> String {
         .unwrap_or_default()
 }
 
-/// 一次性迁移旧格式：裸 appId 键 → 当前工作区的命名空间键（读时回写）。
-fn migrate_legacy_override(app_id: &str, scoped_key: &str) {
-    let mut settings = get_app_settings();
-    let Some(legacy) = settings.app_overrides.remove(app_id) else {
-        return;
-    };
-    if !settings.app_overrides.contains_key(scoped_key) {
-        settings
-            .app_overrides
-            .insert(scoped_key.to_string(), legacy);
+impl PermissionStore {
+    fn effective_access(
+        &self,
+        manifest: &PaprManifest,
+        app_id: &str,
+        scoped_key: &str,
+    ) -> Result<PaprAccess, String> {
+        for _ in 0..3 {
+            let (raw, mut settings) = self.read()?;
+            let declared = manifest_access(manifest, &settings);
+            if let Some(&access) = settings.app_overrides.get(scoped_key) {
+                return Ok(intersect_access(access, declared));
+            }
+            let Some(legacy) = settings.app_overrides.remove(app_id) else {
+                return Ok(declared);
+            };
+            settings.app_overrides.insert(scoped_key.to_owned(), legacy);
+            if self.commit(raw.as_deref(), &settings)? {
+                return Ok(intersect_access(legacy, declared));
+            }
+            // An edit landed between read and migration. Re-evaluate the new
+            // permissions instead of restoring the previous user's limits.
+        }
+        Err("应用权限已更改，请重试".into())
     }
-    set_app_settings(settings);
 }
 
-/// 生效的两轴访问：manifest 声明 ∩ 用户逐 app 覆盖（覆盖只能收窄）。
-/// 覆盖查找先按 `<scope>::<appId>`，未命中回落裸 appId（旧数据，命中即迁移回写）。
+fn try_effective_access(manifest: &PaprManifest, app_id: &str) -> Result<PaprAccess, String> {
+    let key = override_key(&scope_for_app(app_id), app_id);
+    APP_SETTINGS.effective_access(manifest, app_id, &key)
+}
+
+/// CSP 生成不能返回错误，设置不可用时按最低权限处理。
 pub fn resolve_effective_access(manifest: &PaprManifest, app_id: &str) -> PaprAccess {
-    let manifest_access = manifest_access(manifest);
-    let scoped_key = override_key(&scope_for_app(app_id), app_id);
-    {
-        let settings = get_app_settings();
-        if let Some(override_access) = settings.app_overrides.get(&scoped_key).copied() {
-            return intersect_access(override_access, manifest_access);
-        }
-        if !settings.app_overrides.contains_key(app_id) {
-            return manifest_access;
-        }
-    }
-    migrate_legacy_override(app_id, &scoped_key);
-    let settings = get_app_settings();
-    match settings.app_overrides.get(&scoped_key).copied() {
-        Some(override_access) => intersect_access(override_access, manifest_access),
-        None => manifest_access,
-    }
+    try_effective_access(manifest, app_id).unwrap_or(PaprAccess::NONE)
 }
 
 fn manifest_declares_agent(manifest: &PaprManifest, agent_name: &str) -> bool {
@@ -245,10 +289,13 @@ fn manifest_declares_agent(manifest: &PaprManifest, agent_name: &str) -> bool {
 ///   local 轴只约束项目工作区（agent read/write/bash），与 JS 层 accessAllows 对齐；
 /// - http 需要网络轴开启；
 /// - agent:run:<name> 需要 manifest 声明了该 agent（工具集由 worker 按轴过滤）。
-pub fn check_permission(manifest: &PaprManifest, app_id: &str, capability: &str) -> Result<(), String> {
-    let access = resolve_effective_access(manifest, app_id);
-
+pub fn check_permission(
+    manifest: &PaprManifest,
+    app_id: &str,
+    capability: &str,
+) -> Result<(), String> {
     if capability.starts_with("http:") {
+        let access = try_effective_access(manifest, app_id)?;
         if access.network {
             return Ok(());
         }
@@ -278,228 +325,4 @@ pub fn check_permission(manifest: &PaprManifest, app_id: &str, capability: &str)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::papr_runtime::manifest::PaprManifest;
-
-    fn make_manifest(local: Option<PaprLocalAccess>, network: Option<bool>, level: Option<u8>) -> PaprManifest {
-        PaprManifest {
-            spec: "papr/0.1".into(),
-            name: "Test".into(),
-            version: None,
-            entry: None,
-            icon: None,
-            kind: None,
-            surface: None,
-            lifecycle: None,
-            permissions: None,
-            agents: Some(vec![crate::papr_runtime::manifest::PaprAgentDef {
-                name: "assistant".into(),
-                model: None,
-                system_prompt: None,
-                tools: None,
-                max_tool_rounds: None,
-                inherit_context: None,
-            }]),
-            command: None,
-            args: None,
-            port: None,
-            level,
-            local,
-            network,
-            inbox: None,
-        }
-    }
-
-    #[test]
-    fn legacy_level_mapping() {
-        assert_eq!(legacy_level_to_access(0), PaprAccess::NONE);
-        assert_eq!(
-            legacy_level_to_access(1),
-            PaprAccess { local: PaprLocalAccess::Read, network: false }
-        );
-        assert_eq!(
-            legacy_level_to_access(2),
-            PaprAccess { local: PaprLocalAccess::Read, network: true }
-        );
-        assert_eq!(
-            legacy_level_to_access(3),
-            PaprAccess { local: PaprLocalAccess::Write, network: true }
-        );
-    }
-
-    #[test]
-    fn intersect_only_narrows() {
-        let a = PaprAccess { local: PaprLocalAccess::Write, network: true };
-        let b = PaprAccess { local: PaprLocalAccess::Read, network: false };
-        let narrowed = intersect_access(a, b);
-        assert_eq!(narrowed.local, PaprLocalAccess::Read);
-        assert!(!narrowed.network);
-        // 覆盖不会放大
-        let kept = intersect_access(b, a);
-        assert_eq!(kept, narrowed);
-    }
-
-    /// APP_SETTINGS / app_context 是进程级全局：本模块凡读写生效档的测试
-    /// 必须串行，否则并行运行时互相覆盖（尤其带迁移回写的用例）。
-    static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn _settings_guard() -> std::sync::MutexGuard<'static, ()> {
-        SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    #[test]
-    fn manifest_access_prefers_two_axis_over_legacy_level() {
-        let _guard = _settings_guard();
-        reset_test_settings();
-        let m = make_manifest(Some(PaprLocalAccess::Read), Some(true), Some(0));
-        assert_eq!(
-            manifest_access(&m),
-            PaprAccess { local: PaprLocalAccess::Read, network: true }
-        );
-        let legacy = make_manifest(None, None, Some(2));
-        assert_eq!(
-            manifest_access(&legacy),
-            PaprAccess { local: PaprLocalAccess::Read, network: true }
-        );
-    }
-
-    #[test]
-    fn check_storage_always_available() {
-        let _guard = _settings_guard();
-        reset_test_settings();
-        // papr.db / papr.fs 是 app 自有沙箱：local=none 也放行
-        let none = make_manifest(Some(PaprLocalAccess::None), Some(false), None);
-        assert!(check_permission(&none, "test-app", "storage:read").is_ok());
-        assert!(check_permission(&none, "test-app", "storage:write").is_ok());
-        assert!(check_permission(&none, "test-app", "fs:read").is_ok());
-        assert!(check_permission(&none, "test-app", "fs:write").is_ok());
-        let read = make_manifest(Some(PaprLocalAccess::Read), Some(false), None);
-        assert!(check_permission(&read, "test-app", "storage:write").is_ok());
-        assert!(check_permission(&read, "test-app", "fs:write").is_ok());
-    }
-
-    #[test]
-    fn check_http_requires_network() {
-        let _guard = _settings_guard();
-        reset_test_settings();
-        let off = make_manifest(Some(PaprLocalAccess::Read), Some(false), None);
-        assert!(check_permission(&off, "test-app", "http:get").is_err());
-        let on = make_manifest(Some(PaprLocalAccess::Read), Some(true), None);
-        assert!(check_permission(&on, "test-app", "http:post").is_ok());
-    }
-
-    #[test]
-    fn check_agent_requires_declared_agent() {
-        let _guard = _settings_guard();
-        reset_test_settings();
-        let m = make_manifest(Some(PaprLocalAccess::None), Some(false), None);
-        assert!(check_permission(&m, "test-app", "agent:run:assistant").is_ok());
-        assert!(check_permission(&m, "test-app", "agent:run:nobody").is_err());
-    }
-
-    #[test]
-    fn user_override_narrows_manifest_access() {
-        let _guard = _settings_guard();
-        reset_test_settings();
-        // 用独立 app id：persist 的 override 是全局共享状态，若与其它测试
-        // 共用 "test-app" 且不清理，并行运行时会把其它用例的断言收窄失败。
-        let app_id = "override-app";
-        set_app_settings(AppPermissionSettings {
-            default_local: PaprLocalAccess::None,
-            default_network: false,
-            app_overrides: {
-                let mut map = HashMap::new();
-                map.insert(
-                    app_id.into(),
-                    PaprAccess { local: PaprLocalAccess::None, network: false },
-                );
-                map
-            },
-        });
-        let m = make_manifest(Some(PaprLocalAccess::Write), Some(true), None);
-        let access = resolve_effective_access(&m, app_id);
-        assert_eq!(access.local, PaprLocalAccess::None);
-        assert!(!access.network);
-        // 未覆盖的 app 使用 manifest 声明
-        let other = make_manifest(Some(PaprLocalAccess::Read), Some(true), None);
-        let access2 = resolve_effective_access(&other, "other-app");
-        assert_eq!(access2.local, PaprLocalAccess::Read);
-        assert!(access2.network);
-
-        // 清理全局 settings，避免污染并行运行的其它用例
-        reset_test_settings();
-    }
-
-    #[test]
-    fn scoped_overrides_do_not_leak_across_workspaces() {
-        let _guard = _settings_guard();
-        reset_test_settings();
-        // 两个工作区各有一个同名 app "shared"：override 必须按 scope 隔离
-        let mut map = HashMap::new();
-        map.insert(
-            override_key("/tmp/proj-a", "shared"),
-            PaprAccess { local: PaprLocalAccess::None, network: false },
-        );
-        map.insert(
-            override_key("/tmp/proj-b", "shared"),
-            PaprAccess { local: PaprLocalAccess::Read, network: false },
-        );
-        set_app_settings(AppPermissionSettings {
-            default_local: PaprLocalAccess::Write,
-            default_network: true,
-            app_overrides: map,
-        });
-        let m = make_manifest(Some(PaprLocalAccess::Write), Some(true), None);
-        // 同名 app 在两个工作区分别命中各自的 override（尾部分隔符归一化）
-        crate::papr_runtime::app_context::register("shared", "/tmp/proj-a");
-        let a = resolve_effective_access(&m, "shared");
-        assert_eq!(a.local, PaprLocalAccess::None);
-        crate::papr_runtime::app_context::register("shared", "/tmp/proj-b/");
-        let b = resolve_effective_access(&m, "shared");
-        assert_eq!(b.local, PaprLocalAccess::Read);
-        assert!(!b.network);
-
-        crate::papr_runtime::app_context::unregister("shared");
-        reset_test_settings();
-    }
-
-    #[test]
-    fn legacy_bare_override_migrates_to_scoped_key_once() {
-        let _guard = _settings_guard();
-        reset_test_settings();
-        crate::papr_runtime::app_context::register("migrate-app", "/tmp/ws-mig");
-        let mut map = HashMap::new();
-        map.insert(
-            "migrate-app".to_string(),
-            PaprAccess { local: PaprLocalAccess::Read, network: false },
-        );
-        set_app_settings(AppPermissionSettings {
-            default_local: PaprLocalAccess::None,
-            default_network: false,
-            app_overrides: map,
-        });
-        let m = make_manifest(Some(PaprLocalAccess::Write), Some(true), None);
-        let access = resolve_effective_access(&m, "migrate-app");
-        assert_eq!(access.local, PaprLocalAccess::Read);
-        assert!(!access.network);
-        // 读时回写：裸键消失，命名空间键出现
-        let after = get_app_settings();
-        assert!(!after.app_overrides.contains_key("migrate-app"));
-        assert!(after.app_overrides.contains_key("/tmp/ws-mig::migrate-app"));
-
-        crate::papr_runtime::app_context::unregister("migrate-app");
-        reset_test_settings();
-    }
-
-    #[test]
-    fn legacy_settings_deserialize() {
-        let json = r#"{"defaultLevel":2,"allowLevel3":false,"appOverrides":{"app-a":1}}"#;
-        let settings: AppPermissionSettings = serde_json::from_str(json).unwrap();
-        assert_eq!(settings.default_local, PaprLocalAccess::Read);
-        assert!(settings.default_network);
-        let override_access = settings.app_overrides.get("app-a").unwrap();
-        assert_eq!(override_access.local, PaprLocalAccess::Read);
-        assert!(!override_access.network);
-    }
-}
+mod tests;

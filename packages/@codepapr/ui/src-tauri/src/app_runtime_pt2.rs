@@ -60,9 +60,9 @@ pub fn check_port_available_structured(port: u16) -> Result<PortProbeResult, Str
 /// macOS/Linux 优先 lsof；Windows / 无 lsof 时回落 netstat，不能只靠 lsof。
 #[tauri::command]
 pub fn check_port_owner(port: u16) -> Vec<u32> {
-    let mut pids = check_port_owner_lsof(port);
+    let mut pids = if cfg!(windows) { Vec::new() } else { check_port_owner_lsof(port) };
     if pids.is_empty() {
-        pids = check_port_owner_netstat(port);
+        pids = parse_netstat_listen_pids(&netstat_listeners(), port);
     }
     pids.sort_unstable();
     pids.dedup();
@@ -71,7 +71,7 @@ pub fn check_port_owner(port: u16) -> Vec<u32> {
 
 fn check_port_owner_lsof(port: u16) -> Vec<u32> {
     let output = background_command("lsof")
-        .args(["-ti", &format!(":{port}")])
+        .args(["-nP", "-t", "-a", "-i", &format!("TCP:{port}"), "-sTCP:LISTEN"])
         .output();
     if let Ok(out) = output {
         if out.status.success() {
@@ -82,59 +82,6 @@ fn check_port_owner_lsof(port: u16) -> Vec<u32> {
         }
     }
     Vec::new()
-}
-
-fn check_port_owner_netstat(port: u16) -> Vec<u32> {
-    let output = if cfg!(windows) {
-        background_command("netstat")
-            .args(["-ano", "-p", "TCP"])
-            .output()
-    } else {
-        background_command("netstat")
-            .args(["-anv", "-p", "tcp"])
-            .output()
-            .or_else(|_| {
-                background_command("netstat")
-                    .args(["-tlnp"])
-                    .output()
-            })
-    };
-    match output {
-        Ok(out) if out.status.success() => {
-            parse_netstat_listen_pids(&String::from_utf8_lossy(&out.stdout), port)
-        }
-        _ => Vec::new(),
-    }
-}
-
-fn parse_netstat_listen_pids(stdout: &str, port: u16) -> Vec<u32> {
-    let needle = format!(":{port}");
-    let mut pids = Vec::new();
-    for line in stdout.lines() {
-        let upper = line.to_ascii_uppercase();
-        if !upper.contains("LISTEN") {
-            continue;
-        }
-        if !port_token_in_netstat_line(line, &needle) {
-            continue;
-        }
-        if let Some(pid) = line
-            .split_whitespace()
-            .last()
-            .and_then(|tok| tok.split('/').next())
-            .and_then(|tok| tok.parse::<u32>().ok())
-        {
-            pids.push(pid);
-        }
-    }
-    pids
-}
-
-fn port_token_in_netstat_line(line: &str, needle: &str) -> bool {
-    line.split_whitespace().any(|tok| {
-        let hostport = tok.split('%').next().unwrap_or(tok);
-        hostport.ends_with(needle) || hostport.contains(&format!("{needle}["))
-    })
 }
 
 /// 端口监听者是否属于给定 pid 的进程组。
@@ -169,65 +116,20 @@ pub fn check_port_owned_by(port: u16, pid: u32) -> bool {
 /// 说明后端把服务暴露到了局域网，启动必须失败并给出明确提示。
 #[tauri::command]
 pub fn check_port_bind_address(port: u16) -> Vec<String> {
-    let lsof = background_command("lsof")
-        .args(["-nP", "-i", &format!(":{port}"), "-sTCP:LISTEN"])
-        .output();
-    if let Ok(out) = lsof {
-        if out.status.success() {
-            let hosts = parse_lsof_bind_hosts(&String::from_utf8_lossy(&out.stdout));
-            if !hosts.is_empty() {
-                return hosts;
+    if !cfg!(windows) {
+        if let Ok(out) = background_command("lsof")
+            .args(["-nP", "-a", "-i", &format!("TCP:{port}"), "-sTCP:LISTEN"])
+            .output()
+        {
+            if out.status.success() {
+                let hosts = parse_lsof_bind_hosts(&String::from_utf8_lossy(&out.stdout));
+                if !hosts.is_empty() {
+                    return hosts;
+                }
             }
         }
     }
-    parse_netstat_bind_hosts(
-        &{
-            let output = if cfg!(windows) {
-                background_command("netstat")
-                    .args(["-ano", "-p", "TCP"])
-                    .output()
-            } else {
-                background_command("netstat")
-                    .args(["-an", "-p", "tcp"])
-                    .output()
-            };
-            match output {
-                Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
-                _ => String::new(),
-            }
-        },
-        port,
-    )
-}
-
-fn parse_netstat_bind_hosts(stdout: &str, port: u16) -> Vec<String> {
-    let needle = format!(":{port}");
-    let mut hosts = Vec::new();
-    for line in stdout.lines() {
-        let upper = line.to_ascii_uppercase();
-        if !upper.contains("LISTEN") {
-            continue;
-        }
-        let Some(addr) = line.split_whitespace().nth(1) else {
-            continue;
-        };
-        if !port_token_in_netstat_line(addr, &needle) && !addr.ends_with(&needle) {
-            continue;
-        }
-        let host = addr
-            .rsplit_once(':')
-            .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
-            .unwrap_or(addr);
-        let normalized = if host == "0.0.0.0" || host == "*" || host == "::" {
-            "*".to_string()
-        } else {
-            host.to_string()
-        };
-        if !hosts.contains(&normalized) {
-            hosts.push(normalized);
-        }
-    }
-    hosts
+    parse_netstat_bind_hosts(&netstat_listeners(), port)
 }
 
 fn parse_lsof_bind_hosts(stdout: &str) -> Vec<String> {
@@ -293,11 +195,13 @@ pub fn handle_app_protocol<R: tauri::Runtime>(
 }
 
 /// 协议 serve 主体（不依赖 UriSchemeContext，便于单测）：D-2 回归测试直接调它。
-fn serve_app_uri(uri: &str, parent_origin_literal: &str) -> Response<Vec<u8>> {
+pub(crate) fn serve_app_uri(uri: &str, parent_origin_literal: &str) -> Response<Vec<u8>> {
+    // Query parameters used for cache busting and fragments are not file names.
+    let uri = uri.split(['?', '#']).next().unwrap_or_default();
     let path = uri
         .strip_prefix("codepapr-app://localhost/")
         .or_else(|| uri.strip_prefix("codepapr-app://"))
-        .unwrap_or(&uri);
+        .unwrap_or(uri);
 
     let path = path.trim_start_matches('/');
 
@@ -351,14 +255,25 @@ fn serve_app_uri(uri: &str, parent_origin_literal: &str) -> Response<Vec<u8>> {
     }
 
     let file_path = if file_path.is_empty() { "index.html" } else { file_path };
-
-    // The injected script resolves against the app's own origin.
-    if file_path == "__papr_sdk.js" {
-        return serve_sdk();
+    // Decode exactly once before applying the existing path and private-file guards.
+    // This is a URL path, so a literal '+' remains a plus sign.
+    if file_path.split('%').skip(1).any(|part| {
+        !part.as_bytes().get(..2).is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+    }) {
+        return resp(StatusCode::BAD_REQUEST, "invalid file URL");
     }
+    let decoded = match percent_encoding::percent_decode_str(file_path).decode_utf8() {
+        Ok(decoded) => decoded,
+        Err(_) => return resp(StatusCode::BAD_REQUEST, "invalid UTF-8 in file URL"),
+    };
+    let file_path = decoded.as_ref();
 
-    if file_path.contains("..") || file_path.contains('\\') {
+    if file_path.contains("..") || file_path.contains(['\\', '\0']) || file_path.starts_with('/') {
         return resp(StatusCode::FORBIDDEN, "path traversal blocked".to_string());
+    }
+    // Nested pages may explicitly load the reserved SDK using a relative URL.
+    if file_path.rsplit('/').next() == Some("__papr_sdk.js") {
+        return serve_sdk();
     }
 
     // papr.db 的数据库文件（含 WAL/SHM 边车）是 app 私有状态且可能正在被写入，
@@ -367,6 +282,12 @@ fn serve_app_uri(uri: &str, parent_origin_literal: &str) -> Response<Vec<u8>> {
         return resp(StatusCode::NOT_FOUND, "file not found".to_string());
     }
 
+    // A directory swap temporarily exposes a global copy with the same ID.
+    let data = crate::app_market_install::AppData::for_id(app_id);
+    let _access = match data.access() {
+        Ok(access) => access,
+        Err(err) => return resp(StatusCode::SERVICE_UNAVAILABLE, err),
+    };
     let map = app_workspaces().lock().unwrap_or_else(|e| e.into_inner());
     let workspace = match map.get(app_id) {
         Some(ws) => ws.clone(),
@@ -408,30 +329,24 @@ fn serve_app_uri(uri: &str, parent_origin_literal: &str) -> Response<Vec<u8>> {
         }
     };
 
-    let mime = if file_path.ends_with(".html") || file_path.ends_with(".htm") {
-        "text/html; charset=utf-8"
-    } else if file_path.ends_with(".css") {
-        "text/css; charset=utf-8"
-    } else if file_path.ends_with(".js") || file_path.ends_with(".mjs") {
-        "application/javascript; charset=utf-8"
-    } else if file_path.ends_with(".json") {
-        "application/json; charset=utf-8"
-    } else if file_path.ends_with(".svg") {
-        "image/svg+xml"
-    } else if file_path.ends_with(".png") {
-        "image/png"
-    } else if file_path.ends_with(".jpg") || file_path.ends_with(".jpeg") {
-        "image/jpeg"
-    } else if file_path.ends_with(".gif") {
-        "image/gif"
-    } else if file_path.ends_with(".webp") {
-        "image/webp"
-    } else if file_path.ends_with(".ico") {
-        "image/x-icon"
-    } else if file_path.ends_with(".woff2") {
-        "font/woff2"
-    } else {
-        "application/octet-stream"
+    let extension = std::path::Path::new(file_path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mime = match extension.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
     };
 
     // 两轴模型的核心强制点：iframe 直接联网由 CSP 拦截，网络只能走 papr.http
@@ -440,46 +355,31 @@ fn serve_app_uri(uri: &str, parent_origin_literal: &str) -> Response<Vec<u8>> {
     // 且 connect-src/img-src 关闭时外部脚本无法回传数据。
     // fail-closed：manifest 缓存缺失时按最严档（PaprAccess::NONE）生成 CSP，
     // 绝不因缓存未命中而裸奔（无 CSP = network:false 承诺失效）。
-    let csp: Option<String> = if file_path.ends_with(".html") || file_path.ends_with(".htm") {
-        Some(match papr_runtime::manifest::get_manifest(app_id) {
-            Ok(m) => {
-                let access = papr_runtime::permission::resolve_effective_access(&m, app_id);
-                build_app_csp(access, m.port)
-            }
-            Err(_) => build_app_csp(
-                papr_runtime::permission::PaprAccess::NONE,
-                None,
-            ),
-        })
-    } else {
-        None
-    };
-
-    let body = if file_path.ends_with(".html") || file_path.ends_with(".htm") {
-        let html = String::from_utf8_lossy(&content);
-        let mut injected = papr_runtime::sdk_inject::inject_sdk_into_html(&html);
-
-        let mut pre_scripts =
+    let (body, csp) = if matches!(extension.as_str(), "html" | "htm") {
+        let mut bootstrap =
             format!("<script>window.__PAPR_PARENT_ORIGIN={parent_origin_literal};</script>\n");
-
-        if let Ok(manifest) = papr_runtime::manifest::get_manifest(app_id) {
-            if let Some(port) = runtime_backend_port(app_id, manifest.port) {
-                pre_scripts.push_str(&format!(
-                    "<script>window.__PAPR_BACKEND_URL='http://127.0.0.1:{}';</script>\n",
-                    port
-                ));
+        let csp = match papr_runtime::manifest::get_manifest(app_id) {
+            Ok(manifest) => {
+                // Resolve once: the assigned local port can differ from the
+                // preferred one. Apps without a declared backend stay static.
+                let backend_port = manifest
+                    .port
+                    .and_then(|port| runtime_backend_port(app_id, Some(port)));
+                if let Some(port) = backend_port {
+                    bootstrap.push_str(&format!(
+                        "<script>window.__PAPR_BACKEND_URL='http://127.0.0.1:{port}';</script>\n"
+                    ));
+                }
+                let access = papr_runtime::permission::resolve_effective_access(&manifest, app_id);
+                build_app_csp(access, backend_port)
             }
-        }
-
-        if let Some(pos) = injected.find("__papr_sdk.js") {
-            if let Some(start) = injected[..pos].rfind("<script") {
-                injected.insert_str(start, &pre_scripts);
-            }
-        }
-
-        injected.into_bytes()
+            Err(_) => build_app_csp(papr_runtime::permission::PaprAccess::NONE, None),
+        };
+        let html = String::from_utf8_lossy(&content);
+        let injected = papr_runtime::sdk_inject::inject_sdk_into_html(&html, &bootstrap);
+        (injected.into_bytes(), Some(csp))
     } else {
-        content
+        (content, None)
     };
 
     // D-2：与 resp() 同理不发 ACAO `*`，保住 app 间 origin 隔离。

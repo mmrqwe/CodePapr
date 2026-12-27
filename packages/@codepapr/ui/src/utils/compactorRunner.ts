@@ -23,6 +23,7 @@ import {
   SUBAGENT_DEFAULT_MAX_TOOL_ROUNDS,
   ToolRegistry,
   type AgentDefinition,
+  type SubagentSessionDeps,
   type SubagentSessionResult,
 } from '@codepapr/core';
 import { RequestBuilder, CacheValidator } from '@codepapr/api';
@@ -97,6 +98,7 @@ export interface RunCompactorSessionParams {
   lang: 'zh-CN' | 'zh-TW' | 'en';
   /** 用户中断信号：中飞可取消（子代理 abort 抛 AbortError，调用方按约定上抛）。 */
   abortSignal?: AbortSignal;
+  onRequestUsage?: SubagentSessionDeps['onRequestUsage'];
 }
 
 /**
@@ -152,6 +154,7 @@ export async function runCompactorSession(
     cacheValidator: new CacheValidator(),
     graphToolTimeoutMs: COMPACTOR_GRAPH_TOOL_TIMEOUT_MS,
     abortSignal,
+    onRequestUsage: params.onRequestUsage,
   });
 }
 
@@ -163,8 +166,10 @@ export async function runCompactorSession(
 export function createSubagentSummarizer(
   settings: CompactionSettings,
   lang: 'zh-CN' | 'zh-TW' | 'en',
-): (input: string) => Promise<string | null> {
-  return async (input: string) => {
+  onRequestUsage?: SubagentSessionDeps['onRequestUsage'],
+): (input: string, signal?: AbortSignal) => Promise<string | null> {
+  return async (input, abortSignal) => {
+    abortSignal?.throwIfAborted();
     if (settings.compactionModel === 'fast' && !(settings.fastModelEnabled && settings.fastModel.trim())) {
       return null;
     }
@@ -174,9 +179,14 @@ export function createSubagentSummarizer(
         ...buildCompactorDefinition({ settings, lang, baseModel }),
         prompt: SKELETON_SUMMARY_SYSTEM_PROMPTS[lang],
       };
-      const result = await runCompactorSession({ definition, prompt: input, settings, baseModel, lang });
+      const result = await runCompactorSession({
+        definition, prompt: input, settings, baseModel, lang, abortSignal, onRequestUsage,
+      });
+      abortSignal?.throwIfAborted();
       return result.content?.trim() || null;
     } catch (err) {
+      abortSignal?.throwIfAborted();
+      if (err instanceof Error && err.name === 'AbortError') throw err;
       console.warn('[compactor] 子代理二级摘要失败，走确定性降级:', err);
       return null;
     }

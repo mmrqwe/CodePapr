@@ -3,6 +3,7 @@
 //! These helpers are used by 3+ unrelated domains (db, fs, shell, browser, web)
 //! and have no dependencies on any domain-specific crate.
 
+pub(crate) mod atomic_write;
 pub mod git_guard;
 pub mod git_locks;
 pub mod paths;
@@ -29,3 +30,8 @@ pub use runtime::{
 pub use strings::parse_browser_url;
 pub use sync::{lock, read, write};
 pub use time::unix_millis;
+
+/// IDs exposed to clients can return in delayed messages after a host restart.
+pub fn unique_id() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}

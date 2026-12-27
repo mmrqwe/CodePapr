@@ -115,12 +115,13 @@ describe('registerWorkspaceGraphLspTools', () => {
       edges: [],
     });
 
+    const { signal } = new AbortController();
     const result = await buildRegistry().execute('workspace_symbol_references', {
       relativePath: 'src/a.ts',
       line: 1,
-    });
+    }, { signal });
 
-    expect(buildIntelligenceProjectGraph).toHaveBeenCalled();
+    expect(buildIntelligenceProjectGraph).toHaveBeenCalledWith({ relativePath: undefined, line: 1 }, signal);
     expect(result).toMatchObject({
       available: false,
       source: 'ast',

@@ -7,6 +7,7 @@ import {
   touchSession,
 } from './persistence';
 import type { SessionMeta, UIMessage } from './types';
+import { buildEffectiveContextMessages, TOOL_RESULT_MISSING_PLACEHOLDER } from '../../utils/contextCompaction';
 
 function session(id: string, createdAt: number, updatedAt?: number): SessionMeta {
   return {
@@ -117,6 +118,7 @@ describe('normalizeSessionProvider', () => {
     expect(normalizeSessionProvider('deepseek')).toBe('deepseek');
     expect(normalizeSessionProvider('openai')).toBe('openai');
     expect(normalizeSessionProvider('claude')).toBe('claude');
+    expect(normalizeSessionProvider('response')).toBe('response');
   });
 
   it('falls back to deepseek for unknown values', () => {
@@ -126,6 +128,33 @@ describe('normalizeSessionProvider', () => {
 });
 
 describe('sanitizeMessageForPersistence', () => {
+  it.each(['running', 'cancelled'] as const)('keeps %s tools distinct from successful empty results in the next request', status => {
+    const base = { name: 'read', arguments: {} };
+    const message: UIMessage = {
+      id: 'row', role: 'assistant', content: '', timestamp: 1,
+      toolInvocations: [
+        { ...base, id: 'complete', status: 'success', output: '' },
+        { ...base, id: 'waiting', status },
+        { ...base, id: 'partial', status, output: 'still reading…' },
+        { ...base, id: 'failure', status: 'error', output: 'file not found' },
+        { ...base, id: 'finished', status: 'error', output: 'detail', contextContent: 'model-visible error' },
+      ],
+    };
+    const restored = JSON.parse(JSON.stringify(sanitizeMessageForPersistence(message))) as UIMessage;
+    expect(restored.toolInvocations?.[2]?.output).toBe('still reading…');
+    for (const row of [message, restored]) {
+      const results = buildEffectiveContextMessages([row]).filter(m => m.role === 'tool');
+      expect(results.map(m => [m.toolResult?.toolCallId, m.toolResult?.success, m.content])).toEqual([
+        ['complete', true, ''],
+        ['waiting', false, TOOL_RESULT_MISSING_PLACEHOLDER],
+        ['partial', false, TOOL_RESULT_MISSING_PLACEHOLDER],
+        ['failure', false, 'file not found'],
+        ['finished', false, 'model-visible error'],
+      ]);
+      expect(results[2].toolResult?.result).toBe(TOOL_RESULT_MISSING_PLACEHOLDER);
+    }
+  });
+
   it('marks a running tool invocation as errored and backfills empty output', () => {
     const message: UIMessage = {
       id: 'a1',

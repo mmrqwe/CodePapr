@@ -93,6 +93,7 @@ export const LEGACY_SYSTEM_PROMPT_MARKERS = [
  *  recently used non-active session. The SQLite store remains the source of
  *  truth, so eviction never loses data. */
 export const SESSION_MESSAGE_CACHE_LIMIT = 5;
+export const MAX_RESTORE_UNDOS = 20;
 
 // Only migrate the exact previous built-in text. Preserve edited copies.
 const PREVIOUS_DEFAULT_PROMPT = `你是一名资深软件工程师。遇到架构决策、技术选型、复杂 Bug 排查时，先自行分析上下文并做出判断。

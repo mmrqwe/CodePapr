@@ -19,6 +19,32 @@ function createPrefix(tools: IToolDefinition[] = []): ImmutablePrefix {
 }
 
 describe('RequestBuilder - DeepSeek cache stability', () => {
+  it('checks a changed prefix even when the restored log has the same length', async () => {
+    const log = new AppendOnlyLog('same-length');
+    const builder = new RequestBuilder();
+    const build = () => builder.build({ prefix: createPrefix(), appendLog: log, model: 'test', provider: 'openai' });
+    await log.append({ id: 'm', role: 'user', content: 'original', timestamp: 1 });
+    build();
+    log.reset();
+    await log.append({ id: 'm', role: 'user', content: 'modified', timestamp: 1 });
+    expect(build).toThrow(CacheConsistencyError);
+    builder.syncAfterPop(log);
+    expect(build().messages[1].content).toBe('modified');
+  });
+
+  it('materializes the request log only once per build and uses its prefix hash', async () => {
+    const log = new AppendOnlyLog('long-log');
+    const messages = vi.spyOn(log, 'toMessageArray');
+    const hash = vi.spyOn(log, 'computeHashUpTo');
+    const builder = new RequestBuilder();
+    const prefix = createPrefix();
+    for (let i = 1; i <= 3; i++) {
+      await log.append({ id: String(i), role: 'user', content: 'message', timestamp: i });
+      builder.build({ prefix, appendLog: log, model: 'test', provider: 'openai' });
+    }
+    expect(messages).toHaveBeenCalledTimes(3);
+    expect(hash).toHaveBeenCalledWith(2);
+  });
   it('requestShapeHash 忽略本地 id/timestamp，只跟 API 相关内容有关', async () => {
     const log1 = new AppendOnlyLog('s1');
     const log2 = new AppendOnlyLog('s2');
@@ -406,6 +432,31 @@ describe('RequestBuilder - tool-call continuity guard', () => {
     expect(req.messages[2]?.toolResult?.toolCallId).toBe('c1');
     expect(req.messages[3]?.toolResult?.toolCallId).toBe('c2');
     expect(req.messages[4]?.content).toBe('[Image from tool read]');
+  });
+
+  it('removes orphaned and duplicate results from interrupted transcripts on the request copy', async () => {
+    const messages = [
+      toolResult('old', 'previous'),
+      assistantWithTools('a1', ['c1', 'c2']),
+      toolResult('t1', 'c1'),
+      toolResult('t2', 'c1'),
+      toolResult('t3', 'c2'),
+      toolResult('extra', 'unknown'),
+    ];
+    const req = await buildRequest(messages);
+    expect(req.messages.slice(1).map((message) => message.id)).toEqual(['a1', 't1', 't3']);
+    expect(messages).toHaveLength(6);
+  });
+
+  it('repairs duplicate IDs within an archived assistant batch without duplicating the first result', async () => {
+    const old = assistantWithTools('a1', ['c1', 'c1', 'c2']);
+    const req = await buildRequest([
+      old, toolResult('t1', 'c1'), toolResult('t2', 'c1'), toolResult('t3', 'c2'),
+      assistantWithTools('a2', ['c1']), toolResult('t4', 'c1'),
+    ]);
+    expect(req.messages.slice(1).map(message => message.id)).toEqual(['a1', 't1', 't3', 'a2', 't4']);
+    expect(req.messages[1]?.toolCalls?.map(call => call.id)).toEqual(['c1', 'c2']);
+    expect(old.toolCalls).toHaveLength(3);
   });
 
   it('inserts a failure placeholder for a missing tool result', async () => {

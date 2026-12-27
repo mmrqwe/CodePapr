@@ -124,7 +124,7 @@ fn decode_pcm_call_with_empty_chunk_and_leftover_keeps_leftover() {
 
 /// Minimal 44-byte canonical WAV header with given format params.
 /// PCM, 16-bit. data_size is set to 0 (followed by no PCM body).
-fn make_wav_header(sample_rate: u32, channels: u16) -> Vec<u8> {
+pub(super) fn make_wav_header(sample_rate: u32, channels: u16) -> Vec<u8> {
     let mut h = Vec::with_capacity(44);
     h.extend_from_slice(b"RIFF");
     h.extend_from_slice(&36u32.to_le_bytes()); // file size - 8 (placeholder)
@@ -142,6 +142,19 @@ fn make_wav_header(sample_rate: u32, channels: u16) -> Vec<u8> {
     h.extend_from_slice(b"data");
     h.extend_from_slice(&0u32.to_le_bytes()); // data size
     h
+}
+
+#[test]
+fn parse_wav_header_skips_riff_padding_and_rejects_unsupported_pcm() {
+    let mut header = make_wav_header(24000, 1);
+    header.splice(36..36, *b"JUNK\x03\0\0\0abc\0");
+    assert_eq!(parse_wav_header(&header).unwrap().data_offset, 56);
+    for (offset, value) in [(20, 3u16), (22, 0), (34, 24)] {
+        let mut invalid = make_wav_header(24000, 1);
+        invalid[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        assert!(parse_wav_header(&invalid).is_none());
+    }
+    assert!(parse_wav_header(&make_wav_header(0, 1)).is_none());
 }
 
 #[test]
@@ -313,7 +326,9 @@ fn delete_character_voices_removes_ref_and_train_dir() {
         retired_at: [("char1".to_string(), i64::MAX)].into_iter().collect(),
         reference_paths: Vec::new(),
     };
-    super::voice_storage::prune(root.path(), &roster, &[], Some("char1")).unwrap();
+    super::voice_storage::prune(
+        root.path(), &roster, &[], super::voice_storage::Cleanup::DeletedCharacter("char1"),
+    ).unwrap();
 
     assert!(!ref_wav.exists());
     assert!(!ref_mp3.exists());

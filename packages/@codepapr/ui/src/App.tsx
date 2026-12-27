@@ -1,6 +1,5 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { invoke } from '@tauri-apps/api/core';
 import { useAgentStore, isApiConfigured } from './store/agentStore';
 import { usePreviewStore } from './store/previewStore';
 import { useBrowserViewStore } from './store/browserViewStore';
@@ -20,12 +19,12 @@ import {
 } from './tools/mcpTools';
 import { useMcpConfirmStore } from './store/mcpConfirmStore';
 import type { ReviewScope } from './utils/codeReview';
-import { getTranslation } from './utils/i18n';
+import { getTranslation, normalizeLang } from './utils/i18n';
 import { usePermissionStore } from './store/permissionStore';
 import type { PreviewLocation } from './utils/projectDiagnosticLocations';
 import type { GitFileSelection } from './utils/workspaceGitPanel';
 import { useAppThemeBoot } from './useAppThemeBoot';
-import { restoreWorkspaceApps } from './restoreWorkspaceApps';
+import { switchWorkspaceApps } from './restoreWorkspaceApps';
 import { AppMainView } from './AppMainView';
 
 function normalizeSelectedPath(path: string | null, workspacePath: string): string | null {
@@ -33,13 +32,12 @@ function normalizeSelectedPath(path: string | null, workspacePath: string): stri
     return null;
   }
 
-  const trimmed = path.trim();
-  if (!trimmed) {
+  if (!path.trim()) {
     return null;
   }
 
   const normalizedWorkspacePath = workspacePath.replace(/\\/g, '/').replace(/\/+$/, '');
-  const normalizedPath = trimmed.replace(/\\/g, '/');
+  const normalizedPath = path.replace(/\\/g, '/');
 
   if (normalizedWorkspacePath && normalizedPath.startsWith(`${normalizedWorkspacePath}/`)) {
     return normalizedPath.slice(normalizedWorkspacePath.length + 1);
@@ -78,8 +76,8 @@ export default function App() {
     setShowSettings,
     workspacePath,
     settingsLoaded,
-    projectGraphLoading,
-    projectGraphPhase,
+    restoringProject,
+    settingsPersistable,
   } = useAgentStore(
     useShallow((state) => ({
       loadSettings: state.loadSettings,
@@ -88,8 +86,8 @@ export default function App() {
       setShowSettings: state.setShowSettings,
       workspacePath: state.workspacePath,
       settingsLoaded: state.settingsLoaded,
-      projectGraphLoading: state.projectGraphLoading,
-      projectGraphPhase: state.projectGraphPhase,
+      restoringProject: state._restoringInitialProject,
+      settingsPersistable: state._settingsPersistable,
     }))
   );
   const activePreviewSession = usePreviewStore((state) => state.activePreviewSession);
@@ -109,8 +107,6 @@ export default function App() {
       pluginChrome: state.pluginChrome,
     }),
   );
-  const clearApps = useAppRuntimeStore((state) => state.clearApps);
-  const mountApp = useAppRuntimeStore((state) => state.mountApp);
   const t = getTranslation(settings.lang);
   const [showStats, setShowStats] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
@@ -130,6 +126,10 @@ export default function App() {
   const [isGitPanelExpanded, setIsGitPanelExpanded] = useState(false);
   const [selectedDiagnosticLocation, setSelectedDiagnosticLocation] = useState<PreviewLocation | null>(null);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  // Incomplete custom routes belong in the profile editor. Quick setup
+  // must never convert them into a different provider.
+  const showOnboarding = settingsLoaded && !onboardingDismissed && !showSettings &&
+    (!settingsPersistable || (settings.apiMode === 'deepseek' && !isApiConfigured(settings)));
   const selectedFileName = selectedPath ? basename(selectedPath) : null;
   const nativeLayerBlocked = Boolean(
     showSettings
@@ -144,21 +144,32 @@ export default function App() {
       || activePreviewSession
       || pendingPermission
       || pendingMcpConfirm
-      || (settingsLoaded && !isApiConfigured(settings) && !onboardingDismissed && !showSettings),
+      || showOnboarding,
   );
 
   useEffect(() => {
-    void loadSettings();
-    void useCharactersStore.getState().loadCharacters();
+    document.documentElement.lang = normalizeLang(settings.lang);
+  }, [settings.lang]);
+
+  const started = useRef(false);
+  useEffect(() => {
+    // A second startup read can race the first workspace open and overwrite
+    // edits. React Strict Mode replays subscriptions, not the initial restore.
+    if (!started.current) {
+      started.current = true;
+      void loadSettings();
+      void useCharactersStore.getState().loadCharacters();
+    }
     registerSettingsFlushListener();
     void initMcpConfirmListener();
-    setMcpConfirmHandler((request) => useMcpConfirmStore.getState().requestConfirm(request));
+    setMcpConfirmHandler((request, signal) => useMcpConfirmStore.getState().requestConfirm(request, signal));
     startMcpHealthCheck(30_000, (serverIds) => {
       pushDebugLog('mcp', 'pruned dead MCP connections', { serverIds });
     });
     return () => {
       stopMcpHealthCheck();
       setMcpConfirmHandler(null);
+      useMcpConfirmStore.getState().cancelPendingConfirms();
       void disposeMcpConfirmListener();
     };
   }, [loadSettings]);
@@ -175,7 +186,7 @@ export default function App() {
     }
   }, [settings.experimentalCharacters, hasEnabledCharacterActivity]);
 
-  useAppThemeBoot(settingsLoaded);
+  useAppThemeBoot(settingsLoaded && settingsPersistable);
 
   useEffect(() => {
     setShowStats(false);
@@ -184,17 +195,7 @@ export default function App() {
     setSelectedPath(null);
     setSelectedGitFile(null);
     setSelectedDiagnosticLocation(null);
-    const currentApps = useAppRuntimeStore.getState().apps;
-    for (const app of currentApps) {
-      invoke('unregister_app_workspace', { appId: app.appId }).catch(() => {});
-      if (app.pid) {
-        invoke('stop_background_process', { pid: app.pid, source: 'workspace-change-effect' }).catch(() => {});
-      }
-    }
-    clearApps();
-    // C-2：papr 权限缓存（manifest 缓存 + appSettings）随工作区失效——
-    // 否则切项目后 manifestRef 为 null 的 app 会命中上个项目同 id 的陈旧
-    // manifest（错误的 agents/访问档）。appSettings 置 null 会触发重新拉取。
+    // 切换工作区后重新加载 Papr 权限设置。应用清单只由当前挂载的副本提供。
     usePaprPermissionStore.getState().clearAll();
 
     // 扫描 .CodePapr/apps/ 目录，恢复之前创建的应用。
@@ -202,12 +203,8 @@ export default function App() {
     // 因此需要在 workspace 打开时重新注册。
     // 无工作区时也要恢复 global 应用（空串 = scan 只扫 ~/.codepapr/apps）：
     // 否则市场装到全局的应用在冷启动无工作区时不可见、协议未注册。
-    if (workspacePath) {
-      void restoreWorkspaceApps(workspacePath, mountApp);
-    } else {
-      void restoreWorkspaceApps('', mountApp);
-    }
-  }, [workspacePath, clearApps, mountApp]);
+    return switchWorkspaceApps(workspacePath);
+  }, [workspacePath]);
 
   useEffect(() => {
     if (!settings.experimentalCharacters) {
@@ -220,22 +217,14 @@ export default function App() {
       const normalizedPath = normalizeSelectedPath(path, workspacePath);
       setSelectedPath(normalizedPath);
       setSelectedDiagnosticLocation(null);
-      if (!normalizedPath || selectedGitFile?.path !== normalizedPath) {
-        setSelectedGitFile(null);
-      }
+      // 同一路径也可能从 Git 对比切回工作区原文件。
+      setSelectedGitFile(null);
       setActiveMainTab(normalizedPath ? 'code' : 'chat');
     },
-    [workspacePath, selectedGitFile]
+    [workspacePath]
   );
 
-  const pendingSelectPath = useAgentStore((state) => state._pendingSelectPath);
-  useEffect(() => {
-    if (!pendingSelectPath) return;
-    handleSelectPath(pendingSelectPath);
-    useAgentStore.setState({ _pendingSelectPath: null });
-  }, [pendingSelectPath, handleSelectPath]);
-
-  const handleNavigateToLocation = (location: PreviewLocation) => {
+  const handleNavigateToLocation = useCallback((location: PreviewLocation) => {
     const normalizedPath = normalizeSelectedPath(location.path, workspacePath);
     if (!normalizedPath) {
       return;
@@ -243,13 +232,23 @@ export default function App() {
 
     setSelectedPath(normalizedPath);
     setSelectedGitFile(null);
-    setSelectedDiagnosticLocation({
-      path: normalizedPath,
-      line: location.line,
-      column: location.column,
-    });
+    setSelectedDiagnosticLocation({ ...location, path: normalizedPath });
     setActiveMainTab('code');
-  };
+  }, [workspacePath]);
+
+  const pendingSelection = useAgentStore((state) => state._pendingSelectLocation);
+  useEffect(() => {
+    // A graph link may be waiting for the user to finish a settings draft.
+    // Revealing a location in Monaco also moves keyboard focus to the editor.
+    if (showSettings) return;
+    const current = useAgentStore.getState();
+    if (!pendingSelection || current._pendingSelectLocation !== pendingSelection) return;
+    useAgentStore.setState({ _pendingSelectLocation: null });
+    if (pendingSelection.workspacePath !== workspacePath || workspacePath !== current.workspacePath) return;
+    const { path, line } = pendingSelection;
+    if (line && Number.isInteger(line) && line > 0) handleNavigateToLocation({ path, line, column: 1 });
+    else handleSelectPath(path);
+  }, [pendingSelection, workspacePath, showSettings, handleNavigateToLocation, handleSelectPath]);
 
   const handleCloseCodeTab = () => {
     setActiveMainTab('chat');
@@ -260,8 +259,7 @@ export default function App() {
 
   return (
     <AppMainView
-      projectGraphLoading={projectGraphLoading}
-      projectGraphPhase={projectGraphPhase}
+      loadingFirstProject={(!settingsLoaded || restoringProject) && !workspacePath}
       workspacePath={workspacePath}
       t={t}
       openedAppId={openedAppId}
@@ -298,8 +296,7 @@ export default function App() {
       setShowSkillMarket={setShowSkillMarket}
       showSkillMarket={showSkillMarket}
       showCodeReview={showCodeReview}
-      settingsLoaded={settingsLoaded}
-      onboardingDismissed={onboardingDismissed}
+      showOnboarding={showOnboarding}
       setOnboardingDismissed={setOnboardingDismissed}
       nativeLayerBlocked={nativeLayerBlocked}
       activePreviewSession={activePreviewSession}

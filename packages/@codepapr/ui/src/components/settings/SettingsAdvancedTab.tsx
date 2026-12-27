@@ -1,8 +1,15 @@
-import { FieldCard, SelectField, TextField } from '../forms';
+import { FieldCard, SelectField } from '../forms';
+import { IntegerSettingField } from './IntegerSettingField';
 import { detectPlatform } from '../../utils/pathComparison';
 import type { SettingsTabProps } from './types';
 
 export function SettingsAdvancedTab({ local, update, t, currentLang }: SettingsTabProps) {
+  const graphFields = [
+    ['projectGraphMaxDepth', t.projectGraphMaxDepthLabel, t.projectGraphMaxDepthHint, 20],
+    ['projectGraphMaxFiles', t.projectGraphMaxFilesLabel, t.projectGraphMaxFilesHint],
+    ['projectGraphMaxEdges', t.projectGraphMaxEdgesLabel, t.projectGraphMaxEdgesHint],
+    ['projectGraphMaxTreeEntries', t.projectGraphMaxTreeEntriesLabel, t.projectGraphMaxTreeEntriesHint],
+  ] as const;
   return (
     <div className="space-y-5">
       <div className="rounded-2xl border border-warn-bg bg-warn-bg px-5 py-5">
@@ -33,19 +40,10 @@ export function SettingsAdvancedTab({ local, update, t, currentLang }: SettingsT
             <option value="fast">{t.compactionModelFast}</option>
             <option value="primary">{t.compactionModelPrimary}</option>
           </SelectField>
-          <TextField
-            label={t.compactionMaxTokensLabel}
-            type="number"
-            min="100"
-            max="100000"
-            step="100"
-            value={local.compactionMaxTokens}
-            onChange={(e) => {
-              const parsed = parseInt(e.target.value, 10);
-              update({ compactionMaxTokens: Number.isFinite(parsed) ? parsed : local.compactionMaxTokens });
-            }}
-            title={t.compactionMaxTokensLabel}
-            hint={t.compactionMaxTokensHint}
+          <IntegerSettingField
+            label={t.compactionMaxTokensLabel} hint={t.compactionMaxTokensHint}
+            min={100} max={100_000} value={local.compactionMaxTokens}
+            change={compactionMaxTokens => update({ compactionMaxTokens })}
           />
           <div>
             <label className="mb-2 block text-xs font-semibold uppercase tracking-[0.18em] text-fg-muted">
@@ -70,18 +68,10 @@ export function SettingsAdvancedTab({ local, update, t, currentLang }: SettingsT
           {t.streamOutputSettings}
         </label>
         <div className="grid gap-5 md:grid-cols-2">
-          <TextField
-            label={t.streamIdleTimeoutLabel}
-            type="number"
-            min="10"
-            max="1800"
-            step="10"
+          <IntegerSettingField
+            label={t.streamIdleTimeoutLabel} min={10} max={1800}
             value={Math.round(local.streamIdleTimeoutMs / 1000)}
-            onChange={(e) => {
-              const parsed = parseInt(e.target.value, 10);
-              update({ streamIdleTimeoutMs: Number.isFinite(parsed) ? parsed * 1000 : local.streamIdleTimeoutMs });
-            }}
-            title={t.streamIdleTimeoutLabel}
+            change={seconds => update({ streamIdleTimeoutMs: seconds * 1000 })}
           />
         </div>
       </FieldCard>
@@ -117,15 +107,10 @@ export function SettingsAdvancedTab({ local, update, t, currentLang }: SettingsT
       <FieldCard padding="loose">
         <h3 className="mb-4 text-xs font-semibold uppercase tracking-[0.18em] text-fg-muted">{t.goalSettingsTitle}</h3>
         <div className="grid gap-5 md:grid-cols-2">
-          <TextField
-            label={t.goalMaxIterationsLabel}
-            type="number"
-            min="1"
-            max="100"
-            step="1"
-            value={local.goalMaxIterations}
-            onChange={(e) => { const p = parseInt(e.target.value, 10); update({ goalMaxIterations: Number.isFinite(p) ? p : local.goalMaxIterations }); }}
-            title={t.goalMaxIterationsHint}
+          <IntegerSettingField
+            label={t.goalMaxIterationsLabel} title={t.goalMaxIterationsHint}
+            min={1} max={100} value={local.goalMaxIterations}
+            change={goalMaxIterations => update({ goalMaxIterations })}
           />
         </div>
         <div className="mt-4 grid gap-5 md:grid-cols-3">
@@ -139,15 +124,10 @@ export function SettingsAdvancedTab({ local, update, t, currentLang }: SettingsT
             <option value="primary">{t.verifierModelTierPrimary}</option>
             <option value="mentor">{t.verifierModelTierMentor}</option>
           </SelectField>
-          <TextField
-            label={t.verifierMaxTokensLabel}
-            type="number"
-            min="100"
-            max="10000"
-            step="100"
-            value={local.verifierMaxTokens}
-            onChange={(e) => { const p = parseInt(e.target.value, 10); update({ verifierMaxTokens: Number.isFinite(p) ? p : local.verifierMaxTokens }); }}
-            title={t.verifierMaxTokensHint}
+          <IntegerSettingField
+            label={t.verifierMaxTokensLabel} title={t.verifierMaxTokensHint}
+            min={100} max={10_000} value={local.verifierMaxTokens}
+            change={verifierMaxTokens => update({ verifierMaxTokens })}
           />
           <div>
             <label className="mb-2 block text-xs font-semibold uppercase tracking-[0.18em] text-fg-muted">{t.verifierTemperatureLabel}: <span className="font-mono text-accent-text">{local.verifierTemperature}</span></label>
@@ -162,30 +142,11 @@ export function SettingsAdvancedTab({ local, update, t, currentLang }: SettingsT
       <FieldCard padding="loose">
         <h3 className="mb-1 text-xs font-semibold uppercase tracking-[0.18em] text-fg-muted">{t.workspaceProjectGraph}</h3>
         <div className="mt-4 grid gap-5 md:grid-cols-2">
-          <TextField
-            label={t.projectGraphMaxFilesLabel}
-            type="number"
-            min="0"
-            step="100"
-            value={local.projectGraphMaxFiles}
-            onChange={(e) => {
-              const parsed = parseInt(e.target.value, 10);
-              update({ projectGraphMaxFiles: Number.isFinite(parsed) ? parsed : local.projectGraphMaxFiles });
-            }}
-            title={t.projectGraphMaxFilesHint}
-          />
-          <TextField
-            label={t.projectGraphMaxTreeEntriesLabel}
-            type="number"
-            min="0"
-            step="100"
-            value={local.projectGraphMaxTreeEntries}
-            onChange={(e) => {
-              const parsed = parseInt(e.target.value, 10);
-              update({ projectGraphMaxTreeEntries: Number.isFinite(parsed) ? parsed : local.projectGraphMaxTreeEntries });
-            }}
-            title={t.projectGraphMaxTreeEntriesHint}
-          />
+          {graphFields.map(([key, label, hint, max]) => (
+            <IntegerSettingField key={key} label={label} title={hint} min={0} max={max}
+              value={local[key]} change={value => update({ [key]: value })}
+            />
+          ))}
         </div>
       </FieldCard>
 
@@ -196,7 +157,7 @@ export function SettingsAdvancedTab({ local, update, t, currentLang }: SettingsT
           onChange={(e) => update({ systemPrompt: e.target.value })}
           rows={5}
           placeholder={currentLang === 'en' ? 'e.g. Always respond in English. Prefer functional style.' : currentLang === 'zh-TW' ? '例如：始終使用繁體中文回覆。偏好函數式風格。' : '例如：始终使用中文回复。偏好函数式风格。'}
-          className="w-full resize-y rounded-xl border border-line bg-base px-4 py-3 text-sm text-fg placeholder-slate-700 focus:border-accent-soft focus:outline-none"
+          className="w-full resize-y rounded-xl border border-line bg-base px-4 py-3 text-sm text-fg placeholder:text-fg-muted focus:border-accent-soft focus:outline-none"
         />
       </FieldCard>
     </div>

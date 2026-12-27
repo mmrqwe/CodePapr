@@ -520,6 +520,9 @@ describe('contextCompaction', () => {
       const effective = buildEffectiveContextMessages(messages);
       const toolMsg = effective.find((m) => m.role === 'tool');
       expect(toolMsg?.content).toBe(truncated);
+      expect((toolMsg?.toolResult?.result as string).length).toBe(truncated.length);
+      expect(toolMsg?.toolResult?.result).toBe(truncated);
+      expect(measureWireTokens(effective)).toBeLessThan(500);
     });
 
     it('falls back to output when contextContent is absent (legacy data)', () => {

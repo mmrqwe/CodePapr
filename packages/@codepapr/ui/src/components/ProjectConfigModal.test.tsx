@@ -12,6 +12,7 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: invokeMock,
 }));
 
+vi.mock('monaco-editor/esm/vs/editor/contrib/find/browser/findController', () => ({}));
 vi.mock('./MonacoTextEditor', () => ({
   MonacoTextEditor: (props: {
     value: string;
@@ -260,7 +261,7 @@ describe('ProjectConfigModal', () => {
     ).toBe(loadCountBeforeToggle);
   });
 
-  it('deletes packaged skills by removing the whole folder', async () => {
+  it('only removes registered skill files and leaves the enclosing folder intact', async () => {
     await act(async () => {
       root.render(
         <ProjectConfigModal
@@ -290,10 +291,12 @@ describe('ProjectConfigModal', () => {
     expect(
       invokeMock.mock.calls.some(
         ([command, args]) =>
-          command === 'delete_workspace_dir' &&
-          args?.relativePath === '.CodePapr/skills/search'
+          command === 'delete_workspace_file' &&
+          args?.relativePath === '.CodePapr/skills/search/SKILL.md'
       )
     ).toBe(true);
+    expect(invokeMock.mock.calls.some(([command]) => command === 'delete_workspace_dir')).toBe(false);
+    expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('保留'));
     expect(skillsLockJson).not.toContain('"search"');
   });
 
@@ -373,7 +376,7 @@ describe('ProjectConfigModal', () => {
     });
 
     expect(
-      invokeMock.mock.calls.some(([command]) => command === 'delete_workspace_dir')
+      invokeMock.mock.calls.some(([command]) => command.startsWith('delete_workspace'))
     ).toBe(false);
   });
 });

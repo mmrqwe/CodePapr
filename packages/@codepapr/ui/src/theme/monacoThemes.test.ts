@@ -111,6 +111,18 @@ describe('registerMonacoTheme', () => {
     expect(keyword?.foreground).not.toBe('#ff0000');
   });
 
+  it('restores an earlier accent and applies edits to the same named theme', () => {
+    const { tokens, mode } = getBuiltinTheme('midnight')!;
+    const id = 'custom-roundtrip';
+    registerMonacoTheme(id, tokens, mode, null);
+    registerMonacoTheme(id, tokens, mode, '#fa4600');
+    registerMonacoTheme(id, tokens, mode, null);
+    expect(defineThemeMock).toHaveBeenCalledTimes(3);
+    expect(defineThemeMock.mock.calls[2][1]).toEqual(defineThemeMock.mock.calls[0][1]);
+    registerMonacoTheme(id, { ...tokens, 'code-bg': '#112233' }, mode, null);
+    expect(defineThemeMock.mock.calls[3][1].colors['editor.background']).toEqual('#112233');
+  });
+
   it('keeps selection colors neutral per mode, decoupled from accent', () => {
     const paperLight = getBuiltinTheme('paper-light')!;
     registerMonacoTheme(paperLight.id, paperLight.tokens, paperLight.mode, '#ff0000');

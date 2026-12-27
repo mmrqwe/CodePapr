@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act } from 'react';
+import { act, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -30,7 +30,8 @@ vi.mock('./AgentContribution', () => ({
 }));
 
 vi.mock('./ToolUsageStats', () => ({
-  ToolUsageStats: () => null,
+  ToolUsageStats: ({ workspacePath, refreshKey }: { workspacePath: string; refreshKey: number }) =>
+    <span data-workspace={workspacePath} data-refresh={refreshKey} />,
 }));
 
 import {
@@ -187,6 +188,70 @@ describe('ProjectStatsModal cache display', () => {
     });
   }
 
+  it('does not start or cancel a duplicate native scan during Strict Mode setup', async () => {
+    await act(async () => root.render(
+      <StrictMode><ProjectStatsModal workspacePath="/ws" lang="en" embedded /></StrictMode>
+    ));
+    expect(invokeMock.mock.calls.map(([command]) => command)).toEqual(['compute_project_stats']);
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('keeps the previous result visible on refresh failure and updates tool counts only on success', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(10_000);
+    try {
+      renderModal('/ws');
+      await act(async () => undefined);
+      const refresh = () => [...container.querySelectorAll('button')].find(el => el.textContent === '重新统计')!;
+      const stamp = () => container.querySelector('[data-workspace="/ws"]')?.getAttribute('data-refresh');
+      const first = stamp();
+      mockCompute(async () => { throw new Error('fixture read error'); });
+      await act(async () => refresh().click());
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain('fixture read error');
+      expect(container.textContent).toMatch(/4,?242/);
+      expect(first).toBe('10000');
+      expect(stamp()).toBe(first);
+      clock.mockReturnValue(13_000);
+      mockCompute(async () => ({ ...SAMPLE_STATS, totalFiles: 11 }));
+      await act(async () => refresh().click());
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).not.toMatch(/4,?242/);
+      expect(stamp()).toBe('13000');
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('does not suppress a read failure just because its path contains cancel', async () => {
+    mockCompute(async () => { throw new Error('permission denied: /ws/cancel_test.rs'); });
+    renderModal('/ws');
+    await act(async () => undefined);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('permission denied');
+  });
+
+  it('shows sortable columns to keyboard users and clears a project-specific filter on a switch', async () => {
+    mockCompute(async () => ({ ...SAMPLE_STATS, languages: [
+      ...SAMPLE_STATS.languages, { ...SAMPLE_STATS.languages[0], id: 'python', lines: 10 },
+    ] }));
+    renderModal('/ws');
+    await act(async () => undefined);
+    const header = container.querySelector('th')!;
+    expect(header.querySelector('button')).toBeTruthy();
+    await act(async () => header.querySelector('button')!.click());
+    expect(header.getAttribute('aria-sort')).toBe('ascending');
+    expect(container.querySelector('tbody tr')?.textContent).toContain('Python');
+    const input = container.querySelector('input')!;
+    expect(input.getAttribute('aria-label')).toBeTruthy();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'python');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container.querySelectorAll('tbody tr')).toHaveLength(1);
+    renderModal('/other');
+    await act(async () => undefined);
+    expect(container.querySelector('input')?.value).toBe('');
+    expect(container.querySelectorAll('tbody tr')).toHaveLength(2);
+  });
+
   it('shows a loading banner on first scan when there is no cache', async () => {
     const pending = defer<typeof SAMPLE_STATS>();
     mockCompute(() => pending.promise);
@@ -280,7 +345,11 @@ describe('ProjectStatsModal cache display', () => {
     expect(container.textContent).not.toContain(' skipped');
 
     act(() => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, isComposing: true }));
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    act(() => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
     expect(onClose).toHaveBeenCalledTimes(1);
 

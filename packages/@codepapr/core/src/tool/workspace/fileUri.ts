@@ -20,7 +20,8 @@ function stripWindowsLongPathPrefix(value: string): string {
   return value;
 }
 
-function normalizePath(value: string): string {
+/** Preserve the spelling of names and UNC roots. Never collapse a parent traversal. */
+export function normalizeWorkspacePath(value: string): string {
   let normalized = value.replace(/\\/g, '/');
   normalized = stripWindowsLongPathPrefix(normalized);
   const unc = isUncPath(normalized);
@@ -28,11 +29,20 @@ function normalizePath(value: string): string {
   if (unc && !normalized.startsWith('//')) {
     normalized = `/${normalized}`;
   }
-  return normalized;
+  return normalized.replace(/(^|\/)(?:\.\/)+/g, '$1');
+}
+
+function isWindowsPath(path: string): boolean {
+  return isUncPath(path) || /^[A-Za-z]:(?:\/|$)/.test(path);
+}
+
+export function workspacePathKey(workspacePath: string, relativePath: string): string {
+  const path = normalizeWorkspacePath(relativePath);
+  return isWindowsPath(normalizeWorkspacePath(workspacePath)) ? path.toLowerCase() : path;
 }
 
 export function normalizeAbsolutePath(value: string): string {
-  const normalized = normalizePath(value).replace(/\/+$/, '');
+  const normalized = normalizeWorkspacePath(value).replace(/\/+$/, '');
   return normalized.replace(/^\/([A-Za-z]:\/)/, '$1');
 }
 
@@ -47,7 +57,8 @@ function encodeFileUriPath(fullPath: string): string {
 
 export function workspaceFileUri(workspacePath: string, relativePath: string): string {
   const workspace = normalizeAbsolutePath(workspacePath);
-  const relative = normalizePath(relativePath).replace(/^\.\//, '');
+  const relative = normalizeWorkspacePath(relativePath);
+  if (relative.startsWith('/') || isWindowsPath(relative)) return encodeFileUriPath(relative);
   const fullPath = relative ? `${workspace}/${relative}` : workspace;
   return encodeFileUriPath(fullPath);
 }
@@ -55,10 +66,7 @@ export function workspaceFileUri(workspacePath: string, relativePath: string): s
 function pathFromFileUrl(url: URL): string {
   const pathname = decodeURIComponent(url.pathname);
   const host = url.host || url.hostname;
-  if (host && /^[A-Za-z]:?$/.test(host)) {
-    const drive = host.endsWith(':') ? host : `${host}:`;
-    return normalizeAbsolutePath(`${drive}${pathname}`);
-  }
+  // URL already parses file://C:/dir as file:///C:/dir. A one-letter host is UNC.
   if (host) {
     return normalizeAbsolutePath(`//${host}${pathname}`);
   }
@@ -73,6 +81,8 @@ export function filePathFromFileUri(uri: string): string | null {
   if (!trimmed.toLowerCase().startsWith('file:')) {
     return normalizeAbsolutePath(trimmed);
   }
+  // Reject ambiguous paths before URL removes dot segments or strips control characters.
+  if (/[?#]|\p{Cc}|%(?:2f|5c|00)|[/\\](?:\.|%2e){2}(?:[/\\]|$)/iu.test(trimmed)) return null;
   try {
     return pathFromFileUrl(new URL(trimmed));
   } catch {
@@ -85,17 +95,17 @@ export function findFileUriForRelativePath(
   relativePath: string,
   uris: Iterable<string>,
 ): string | undefined {
-  const wanted = relativePath.replace(/\\/g, '/');
-  const wantedLower = wanted.toLowerCase();
+  const wanted = relativePathFromFileUri(workspacePath, workspaceFileUri(workspacePath, relativePath));
+  if (!wanted) return undefined;
+  const windows = isWindowsPath(normalizeWorkspacePath(workspacePath));
+  let fallback: string | undefined;
   for (const uri of uris) {
     const mapped = relativePathFromFileUri(workspacePath, uri);
     if (mapped === null) continue;
-    const normalized = mapped.replace(/\\/g, '/');
-    if (normalized === wanted || normalized.toLowerCase() === wantedLower) {
-      return uri;
-    }
+    if (mapped === wanted) return uri;
+    if (windows && mapped.toLowerCase() === wanted.toLowerCase()) fallback ??= uri;
   }
-  return undefined;
+  return fallback;
 }
 
 export function relativePathFromFileUri(workspacePath: string, uri: string | undefined): string | null {
@@ -109,15 +119,13 @@ export function relativePathFromFileUri(workspacePath: string, uri: string | und
       return null;
     }
     const workspace = normalizeAbsolutePath(workspacePath);
-    const lowerRawPath = rawPath.toLowerCase();
-    const lowerWorkspace = workspace.toLowerCase();
-    if (lowerRawPath === lowerWorkspace) {
-      return '';
-    }
-    if (!lowerRawPath.startsWith(`${lowerWorkspace}/`)) {
-      return null;
-    }
-    return rawPath.slice(workspace.length + 1);
+    const root = rawPath.slice(0, workspace.length);
+    if (isWindowsPath(workspace) ? root.toLowerCase() !== workspace.toLowerCase() : root !== workspace) return null;
+    if (rawPath.length === workspace.length) return '';
+    if (rawPath[workspace.length] !== '/' || (!workspace && isUncPath(rawPath))) return null;
+    const relative = rawPath.slice(workspace.length + 1);
+    if (relative.trim() !== relative || /(?:^|\/)\.\.(?:\/|$)|\p{Cc}/u.test(relative)) return null;
+    return relative;
   } catch {
     return null;
   }

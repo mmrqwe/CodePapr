@@ -36,6 +36,22 @@ describe('getChatAutoScrollBehavior', () => {
     ).toBe('smooth');
   });
 
+  it('respects the system motion preference for both jumping and automatic follow', () => {
+    const matchMedia = vi.fn((query: string) => ({ matches: query === '(prefers-reduced-motion: reduce)' }));
+    vi.stubGlobal('window', { matchMedia });
+    try {
+      const pane = { scrollTop: 0, scrollHeight: 600, scrollTo: vi.fn() };
+      scrollContainerToBottom(pane, 'smooth');
+      expect(pane.scrollTop).toBe(600);
+      expect(pane.scrollTo).not.toHaveBeenCalled();
+      expect(getChatAutoScrollBehavior({
+        previousTailMessageId: 'first', nextTailMessageId: 'last', hasStreamingMessage: false,
+      })).toBe('auto');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('detects when a scroll container is near the bottom', () => {
     expect(
       isScrollContainerNearBottom({

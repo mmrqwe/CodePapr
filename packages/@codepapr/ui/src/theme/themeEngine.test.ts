@@ -72,6 +72,14 @@ describe('tokensToCss / buildThemeCss', () => {
     expect(css).not.toContain('{');
   });
 
+  it('ignores malformed optional tokens in an older imported theme', () => {
+    const theme = getBuiltinTheme('paper-light')!;
+    const tokens = { ...theme.tokens, decoration: 42 } as unknown as typeof theme.tokens;
+    const css = buildThemeCss({ ...theme, builtin: false, tokens }, null);
+    expect(css).not.toContain('--decoration');
+    expect(css).toContain('--bg-base: #fffdf9;');
+  });
+
   it('skips keys that are not valid variable names', () => {
     expect(tokensToCss({ 'bg base!': 'red', 'ok-key': 'blue' })).toBe('--ok-key: blue;');
   });
@@ -146,6 +154,7 @@ describe('resolveTheme', () => {
 
   it('returns null for unknown ids', () => {
     expect(resolveTheme('missing')).toBeNull();
+    expect(resolveTheme('constructor')).toBeNull();
     expect(resolveTheme(null)).toBeNull();
   });
 });

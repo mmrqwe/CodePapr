@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
+use crate::lsp::LspSession;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, OnceLock},
 };
 
 const BUILTIN_COMMAND: &str = "codepapr-builtin-symbols";
@@ -17,14 +18,19 @@ pub struct FallbackServerSnapshot {
     pub stderr_tail: Vec<String>,
 }
 
-#[derive(Clone)]
-struct FallbackDocument {
+pub(crate) struct FallbackDocument {
     text: String,
+    parsed: OnceLock<ParsedDocument>,
 }
 
-struct FallbackServerState {
+struct ParsedDocument {
+    lines: Vec<usize>,
+    symbols: Vec<ParsedSymbol>,
+}
+
+pub(crate) struct FallbackServerState {
     server_family: String,
-    open_documents: HashMap<String, FallbackDocument>,
+    open_documents: HashMap<String, Arc<FallbackDocument>>,
 }
 
 #[derive(Clone)]
@@ -38,10 +44,9 @@ struct ParsedSymbol {
     end_column: usize,
 }
 
-static FALLBACK_SERVERS: OnceLock<Mutex<HashMap<String, FallbackServerState>>> = OnceLock::new();
-
-fn fallback_servers() -> &'static Mutex<HashMap<String, FallbackServerState>> {
-    FALLBACK_SERVERS.get_or_init(|| Mutex::new(HashMap::new()))
+pub(crate) fn stop_family(family: &str) {
+    crate::shared::lock(&LspSession::current().fallback)
+        .retain(|_, server| server.server_family != family);
 }
 
 pub fn supports_language(language_id: &str) -> bool {
@@ -49,13 +54,31 @@ pub fn supports_language(language_id: &str) -> bool {
 }
 
 pub fn ensure_server(workspace_path: &str, language_id: &str) -> Option<FallbackServerSnapshot> {
+    update_server(workspace_path, language_id, None)
+}
+
+fn update_server(
+    workspace_path: &str,
+    language_id: &str,
+    document: Option<(&str, &str)>,
+) -> Option<FallbackServerSnapshot> {
     let key = fallback_key(workspace_path, language_id)?;
     let server_family = fallback_family(language_id)?.to_string();
-    let mut servers = fallback_servers().lock().ok()?;
+    let session = LspSession::current();
+    let mut servers = session.fallback.lock().ok()?;
+    if LspSession::stopped() || crate::shared::lock(&session.disabled).contains(&server_family) {
+        return None;
+    }
     let server = servers.entry(key).or_insert_with(|| FallbackServerState {
         server_family,
         open_documents: HashMap::new(),
     });
+    if let Some((uri, text)) = document {
+        server.open_documents.insert(
+            uri.to_string(),
+            Arc::new(FallbackDocument::new(text)),
+        );
+    }
     Some(snapshot(server))
 }
 
@@ -66,25 +89,16 @@ pub fn open_document(
     content: &str,
     _version: i32,
 ) -> Option<FallbackServerSnapshot> {
-    let key = fallback_key(workspace_path, language_id)?;
-    let server_family = fallback_family(language_id)?.to_string();
-    let mut servers = fallback_servers().lock().ok()?;
-    let server = servers.entry(key).or_insert_with(|| FallbackServerState {
-        server_family,
-        open_documents: HashMap::new(),
-    });
-    server.open_documents.insert(
-        uri.to_string(),
-        FallbackDocument {
-            text: content.to_string(),
-        },
-    );
-    Some(snapshot(server))
+    update_server(workspace_path, language_id, Some((uri, content)))
 }
 
 pub fn close_document(workspace_path: &str, language_id: &str, uri: &str) -> Option<bool> {
     let key = fallback_key(workspace_path, language_id)?;
-    let mut servers = fallback_servers().lock().ok()?;
+    let session = LspSession::current();
+    let mut servers = session.fallback.lock().ok()?;
+    if LspSession::stopped() {
+        return Some(false);
+    }
     let Some(server) = servers.get_mut(&key) else {
         return Some(false);
     };
@@ -93,8 +107,24 @@ pub fn close_document(workspace_path: &str, language_id: &str, uri: &str) -> Opt
 }
 
 pub fn stop_server(workspace_path: &str, language_id: &str) -> Option<bool> {
+    stop_server_if(workspace_path, language_id, false)
+}
+
+pub(crate) fn stop_server_if(
+    workspace_path: &str,
+    language_id: &str,
+    only_if_idle: bool,
+) -> Option<bool> {
     let key = fallback_key(workspace_path, language_id)?;
-    let mut servers = fallback_servers().lock().ok()?;
+    let session = LspSession::current();
+    let mut servers = session.fallback.lock().ok()?;
+    if only_if_idle
+        && servers
+            .get(&key)
+            .is_some_and(|server| !server.open_documents.is_empty())
+    {
+        return Some(false);
+    }
     Some(servers.remove(&key).is_some())
 }
 
@@ -112,22 +142,41 @@ pub fn request(
         .to_string();
 
     let document = {
-        let servers = fallback_servers().lock().ok()?;
+        let session = LspSession::current();
+        let servers = session.fallback.lock().ok()?;
         let server = servers.get(&key)?;
         server.open_documents.get(&uri)?.clone()
     };
 
-    let symbols = parse_symbols(language_id, &document.text);
-    let result = match method {
-        "textDocument/documentSymbol" => Ok(document_symbol_result(&document.text, &symbols)),
-        "textDocument/definition" => definition_result(params, &uri, &document.text, &symbols),
-        "textDocument/hover" => hover_result(params, &document.text, &symbols),
-        _ => Ok(Value::Null),
-    };
-
-    Some(result)
+    Some(document.request(language_id, &uri, method, params))
 }
 
+impl FallbackDocument {
+    pub(crate) fn new(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            parsed: OnceLock::new(),
+        }
+    }
+
+    // One-shot tools can analyze their own text without replacing an
+    // editor's snapshot. Parse lazily outside the document registry.
+    pub(crate) fn request(
+        &self,
+        language_id: &str,
+        uri: &str,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, String> {
+        let parsed = || self.parsed.get_or_init(|| parse_document(language_id, &self.text));
+        match method {
+            "textDocument/documentSymbol" => Ok(document_symbol_result(&self.text, parsed())),
+            "textDocument/definition" => definition_result(params, uri, &self.text, parsed()),
+            "textDocument/hover" => hover_result(params, &self.text, parsed()),
+            _ => Ok(Value::Null),
+        }
+    }
+}
 fn fallback_family(language_id: &str) -> Option<&'static str> {
     match language_id {
         "csharp" => Some("csharp"),
@@ -161,14 +210,14 @@ fn snapshot(server: &FallbackServerState) -> FallbackServerSnapshot {
     }
 }
 
-fn document_symbol_result(text: &str, symbols: &[ParsedSymbol]) -> Value {
-    let line_starts = line_start_offsets(text);
+fn document_symbol_result(text: &str, parsed: &ParsedDocument) -> Value {
     Value::Array(
-        symbols
+        parsed
+            .symbols
             .iter()
             .map(|symbol| {
-                let line_text = line_text(text, &line_starts, symbol.line).unwrap_or("");
-                let line_len = line_text.len();
+                let line_text = line_text(text, &parsed.lines, symbol.line).unwrap_or("");
+                let line_len = line_text.encode_utf16().count();
                 json!({
                     "name": symbol.name,
                     "detail": symbol.detail,
@@ -185,18 +234,17 @@ fn definition_result(
     params: &Value,
     uri: &str,
     text: &str,
-    symbols: &[ParsedSymbol],
+    parsed: &ParsedDocument,
 ) -> Result<Value, String> {
     let position =
         request_position(params).ok_or_else(|| "fallback definition 缺少 position".to_string())?;
-    let line_starts = line_start_offsets(text);
     let Some((identifier, _, _)) =
-        identifier_at_position(text, &line_starts, position.0, position.1)
+        identifier_at_position(text, &parsed.lines, position.0, position.1)
     else {
         return Ok(Value::Array(Vec::new()));
     };
 
-    let Some(symbol) = nearest_symbol(symbols, &identifier, position.0) else {
+    let Some(symbol) = nearest_symbol(&parsed.symbols, &identifier, position.0) else {
         return Ok(Value::Array(Vec::new()));
     };
 
@@ -206,17 +254,16 @@ fn definition_result(
     })]))
 }
 
-fn hover_result(params: &Value, text: &str, symbols: &[ParsedSymbol]) -> Result<Value, String> {
+fn hover_result(params: &Value, text: &str, parsed: &ParsedDocument) -> Result<Value, String> {
     let position =
         request_position(params).ok_or_else(|| "fallback hover 缺少 position".to_string())?;
-    let line_starts = line_start_offsets(text);
     let Some((identifier, start_column, end_column)) =
-        identifier_at_position(text, &line_starts, position.0, position.1)
+        identifier_at_position(text, &parsed.lines, position.0, position.1)
     else {
         return Ok(Value::Null);
     };
 
-    let Some(symbol) = nearest_symbol(symbols, &identifier, position.0) else {
+    let Some(symbol) = nearest_symbol(&parsed.symbols, &identifier, position.0) else {
         return Ok(Value::Null);
     };
 
@@ -256,7 +303,7 @@ fn range_value(line: usize, start_column: usize, end_column: usize) -> Value {
     })
 }
 
-fn parse_symbols(language_id: &str, text: &str) -> Vec<ParsedSymbol> {
+fn parse_document(language_id: &str, text: &str) -> ParsedDocument {
     let lines = line_start_offsets(text);
     let mut symbols = match language_id {
         "csharp" => parse_csharp_symbols(text, &lines),
@@ -268,7 +315,7 @@ fn parse_symbols(language_id: &str, text: &str) -> Vec<ParsedSymbol> {
         _ => Vec::new(),
     };
     symbols.sort_by_key(|symbol| (symbol.line, symbol.column));
-    symbols
+    ParsedDocument { lines, symbols }
 }
 
 fn parse_csharp_symbols(text: &str, lines: &[usize]) -> Vec<ParsedSymbol> {
@@ -447,7 +494,7 @@ fn callable_symbol(
     let name_match = captures.get(1)?;
     let raw_name = name_match.as_str();
     let normalized_name = raw_name.rsplit("::").next().unwrap_or(raw_name);
-    if is_control_keyword(normalized_name) {
+    if matches!(language, "csharp" | "java" | "cpp") && is_control_keyword(normalized_name) {
         return None;
     }
     let detail = if language == "cpp" {
@@ -472,7 +519,7 @@ fn callable_symbol(
         kind,
         line: line_index,
         column: byte_to_column(line, name_match.start()),
-        end_column: byte_to_column(line, name_match.start() + normalized_name.len()),
+        end_column: byte_to_column(line, name_match.end()),
     })
 }
 
@@ -494,82 +541,14 @@ fn is_control_keyword(value: &str) -> bool {
     )
 }
 
-fn line_start_offsets(text: &str) -> Vec<usize> {
-    let mut offsets = vec![0];
-    for (index, byte) in text.bytes().enumerate() {
-        if byte == b'\n' {
-            offsets.push(index + 1);
-        }
-    }
-    offsets
-}
-
-fn iter_lines<'a>(
-    text: &'a str,
-    offsets: &'a [usize],
-) -> impl Iterator<Item = (usize, &'a str)> + 'a {
-    offsets
-        .iter()
-        .enumerate()
-        .map(move |(index, _)| (index, line_text(text, offsets, index).unwrap_or("")))
-}
-
-fn line_text<'a>(text: &'a str, offsets: &[usize], line: usize) -> Option<&'a str> {
-    let start = *offsets.get(line)?;
-    let end = if line + 1 < offsets.len() {
-        offsets[line + 1].saturating_sub(1)
-    } else {
-        text.len()
-    };
-    text.get(start..end)
-}
-
-fn identifier_at_position(
-    text: &str,
-    offsets: &[usize],
-    line: usize,
-    column: usize,
-) -> Option<(String, usize, usize)> {
-    let line_text = line_text(text, offsets, line)?;
-    let bytes = line_text.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-
-    let mut index = column.min(bytes.len().saturating_sub(1));
-    if !is_identifier_byte(bytes[index]) {
-        if index > 0 && is_identifier_byte(bytes[index - 1]) {
-            index -= 1;
-        } else {
-            return None;
-        }
-    }
-
-    let mut start = index;
-    while start > 0 && is_identifier_byte(bytes[start - 1]) {
-        start -= 1;
-    }
-    let mut end = index + 1;
-    while end < bytes.len() && is_identifier_byte(bytes[end]) {
-        end += 1;
-    }
-    Some((line_text.get(start..end)?.to_string(), start, end))
-}
-
-fn is_identifier_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-fn byte_to_column(line: &str, byte_index: usize) -> usize {
-    line.get(..byte_index)
-        .map(|prefix| prefix.chars().count())
-        .unwrap_or(0)
-}
+use crate::symbol_provider::positions::{
+    byte_to_column, identifier_at_position, iter_lines, line_start_offsets, line_text,
+};
 
 fn csharp_type_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r"^\s*(?:\[[^\]]+\]\s*)*(?:(?:public|private|protected|internal|static|sealed|abstract|partial|readonly|unsafe|new)\s+)*(class|interface|struct|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)")
+        Regex::new(r"^\s*(?:\[[^\]]+\]\s*)*(?:(?:public|private|protected|internal|static|sealed|abstract|partial|readonly|unsafe|new)\s+)*(class|interface|struct|enum|record)\s+([\p{L}_][\p{L}\p{N}_]*)")
             .expect("valid csharp type regex")
     })
 }
@@ -577,7 +556,7 @@ fn csharp_type_regex() -> &'static Regex {
 fn csharp_callable_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r"^\s*(?:\[[^\]]+\]\s*)*(?:(?:public|private|protected|internal|static|sealed|abstract|virtual|override|async|extern|unsafe|partial|new)\s+)*(?:<[A-Za-z0-9_,\s]+>\s*)?(?:[A-Za-z_][A-Za-z0-9_<>,\[\]?.\s]*\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+        Regex::new(r"^\s*(?:\[[^\]]+\]\s*)*(?:(?:public|private|protected|internal|static|sealed|abstract|virtual|override|async|extern|unsafe|partial|new)\s+)*(?:<[\p{L}\p{N}_,\s]+>\s*)?(?:[\p{L}_][\p{L}\p{N}_<>,\[\]?.\s]*\s+)?([\p{L}_][\p{L}\p{N}_]*)\s*\(")
             .expect("valid csharp callable regex")
     })
 }
@@ -585,7 +564,7 @@ fn csharp_callable_regex() -> &'static Regex {
 fn java_type_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r"^\s*(?:(?:public|private|protected|static|final|abstract|sealed|non-sealed)\s+)*(class|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)")
+        Regex::new(r"^\s*(?:(?:public|private|protected|static|final|abstract|sealed|non-sealed)\s+)*(class|interface|enum|record)\s+([\p{L}_][\p{L}\p{N}_]*)")
             .expect("valid java type regex")
     })
 }
@@ -593,7 +572,7 @@ fn java_type_regex() -> &'static Regex {
 fn java_callable_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r"^\s*(?:(?:public|private|protected|static|final|abstract|synchronized|native|default|strictfp)\s+)*(?:<[A-Za-z0-9_,\s]+>\s*)?(?:[A-Za-z_][A-Za-z0-9_<>,\[\]?.\s]*\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+        Regex::new(r"^\s*(?:(?:public|private|protected|static|final|abstract|synchronized|native|default|strictfp)\s+)*(?:<[\p{L}\p{N}_,\s]+>\s*)?(?:[\p{L}_][\p{L}\p{N}_<>,\[\]?.\s]*\s+)?([\p{L}_][\p{L}\p{N}_]*)\s*\(")
             .expect("valid java callable regex")
     })
 }
@@ -601,7 +580,7 @@ fn java_callable_regex() -> &'static Regex {
 fn cpp_type_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r"^\s*(?:template\s*<[^>]+>\s*)?(class|struct|enum)\s+([A-Za-z_][A-Za-z0-9_]*)")
+        Regex::new(r"^\s*(?:template\s*<[^>]+>\s*)?(class|struct|enum)\s+([\p{L}_][\p{L}\p{N}_]*)")
             .expect("valid cpp type regex")
     })
 }
@@ -609,7 +588,7 @@ fn cpp_type_regex() -> &'static Regex {
 fn cpp_callable_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r"^\s*(?:template\s*<[^>]+>\s*)?(?:(?:inline|static|constexpr|virtual|explicit|friend|extern|auto|consteval|constinit)\s+)*(?:[A-Za-z_~][A-Za-z0-9_:<>*&\s,]*\s+)?([A-Za-z_~][A-Za-z0-9_:~]*)\s*\([^;]*\)\s*(?:const\s*)?(?:\{|;)" )
+        Regex::new(r"^\s*(?:template\s*<[^>]+>\s*)?(?:(?:inline|static|constexpr|virtual|explicit|friend|extern|auto|consteval|constinit)\s+)*(?:[\p{L}_~][\p{L}\p{N}_:<>*&\s,]*\s+)?([\p{L}_~][\p{L}\p{N}_:~]*)\s*\([^;]*\)\s*(?:const\s*)?(?:\{|;)" )
             .expect("valid cpp callable regex")
     })
 }
@@ -617,7 +596,7 @@ fn cpp_callable_regex() -> &'static Regex {
 fn swift_type_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r"^\s*(?:public\s+|private\s+|internal\s+|fileprivate\s+)*(?:final\s+)?(?:open\s+|public\s+)?\s*(class|struct|enum|protocol|actor|extension)\s+([A-Za-z_][A-Za-z0-9_]*)")
+        Regex::new(r"^\s*(?:public\s+|private\s+|internal\s+|fileprivate\s+)*(?:final\s+)?(?:open\s+|public\s+)?\s*(class|struct|enum|protocol|actor|extension)\s+([\p{L}_][\p{L}\p{N}_]*)")
             .expect("valid swift type regex")
     })
 }
@@ -625,7 +604,7 @@ fn swift_type_regex() -> &'static Regex {
 fn swift_callable_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r"(?i)^\s*(?:@[A-Za-z]+\s*)?(?:(?:public|private|internal|fileprivate|open)\s+)?(?:override\s+|mutating\s+|nonmutating\s+|static\s+|class\s+)?(?:async\s+)?(?:throws\s+|rethrows\s+)?func\s+([A-Za-z_][A-Za-z0-9_]*)")
+        Regex::new(r"(?i)^\s*(?:@[A-Za-z]+\s*)?(?:(?:public|private|internal|fileprivate|open)\s+)?(?:override\s+|mutating\s+|nonmutating\s+|static\s+|class\s+)?(?:async\s+)?(?:throws\s+|rethrows\s+)?func\s+([\p{L}_][\p{L}\p{N}_]*)")
             .expect("valid swift callable regex")
     })
 }
@@ -633,7 +612,7 @@ fn swift_callable_regex() -> &'static Regex {
 fn rust_type_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)")
+        Regex::new(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(struct|enum|trait)\s+([\p{L}_][\p{L}\p{N}_]*)")
             .expect("valid rust type regex")
     })
 }
@@ -641,7 +620,7 @@ fn rust_type_regex() -> &'static Regex {
 fn rust_callable_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r#"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[(<]"#)
+        Regex::new(r#"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?fn\s+([\p{L}_][\p{L}\p{N}_]*)\s*[(<]"#)
             .expect("valid rust callable regex")
     })
 }
@@ -649,7 +628,7 @@ fn rust_callable_regex() -> &'static Regex {
 fn go_type_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(struct|interface)\b")
+        Regex::new(r"^\s*type\s+([\p{L}_][\p{L}\p{N}_]*)\s+(struct|interface)\b")
             .expect("valid go type regex")
     })
 }
@@ -657,15 +636,95 @@ fn go_type_regex() -> &'static Regex {
 fn go_callable_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
-        Regex::new(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+        Regex::new(r"^\s*func\s+(?:\([^)]*\)\s*)?([\p{L}_][\p{L}\p{N}_]*)\s*\(")
             .expect("valid go callable regex")
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{definition_result, nearest_symbol, parse_symbols};
+    use super::{definition_result, nearest_symbol, parse_document};
     use serde_json::json;
+
+    fn parse_symbols(language_id: &str, text: &str) -> Vec<super::ParsedSymbol> {
+        parse_document(language_id, text).symbols
+    }
+
+    #[test]
+    fn fallback_cache_lasts_only_for_the_open_document_version() {
+        let ws = "fallback-cache-test";
+        let uri = "file:///fixture.rs";
+        let key = super::fallback_key(ws, "rust").unwrap();
+        let params = json!({"textDocument":{"uri":uri},"position":{"line":0,"character":3}});
+        let request = |method| {
+            super::request(ws, "rust", method, &params)
+                .unwrap()
+                .unwrap()
+        };
+        super::open_document(ws, "rust", uri, "fn old() {}", 1).unwrap();
+        let session = super::LspSession::current();
+        let doc = session.fallback.lock().unwrap()[&key].open_documents[uri].clone();
+        assert_eq!(request("textDocument/formatting"), serde_json::Value::Null);
+        assert!(doc.parsed.get().is_none());
+        assert_eq!(request("textDocument/documentSymbol")[0]["name"], "old");
+        assert!(doc.parsed.get().is_some());
+        assert_eq!(
+            request("textDocument/definition")[0]["range"]["start"]["character"],
+            3
+        );
+        super::open_document(ws, "rust", uri, "fn new() {}", 2).unwrap();
+        assert_eq!(std::sync::Arc::strong_count(&doc), 1);
+        assert_eq!(request("textDocument/documentSymbol")[0]["name"], "new");
+        assert_eq!(super::close_document(ws, "rust", uri), Some(true));
+        assert!(super::request(ws, "rust", "textDocument/hover", &params).is_none());
+        assert_eq!(super::stop_server(ws, "rust"), Some(true));
+    }
+
+    #[test]
+    fn unicode_callable_names_round_trip_in_each_fallback_family() {
+        let cases = [
+            ("csharp", "public int 求和() {}"),
+            ("java", "public int 求和() {}"),
+            ("cpp", "int 求和() { return 1; }"),
+            ("rust", "fn 求和() {}"),
+            ("swift", "func 求和() {}"),
+            ("go", "func 求和() {}"),
+        ];
+        let mut missing = Vec::new();
+        for (language, declaration) in cases {
+            let symbols = parse_symbols(language, declaration);
+            let column = declaration
+                .split("求和")
+                .next()
+                .unwrap()
+                .encode_utf16()
+                .count();
+            if !symbols
+                .iter()
+                .any(|s| s.name == "求和" && (s.column, s.end_column) == (column, column + 2))
+            {
+                missing.push(language);
+            }
+        }
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn utf16_hover_and_ranges_ignore_crlf_and_multibyte_prefixes() {
+        let text = "fn value() {} // 🚀\r\nlet x = \"中文🚀\"; value();\r\n";
+        let symbols = parse_document("rust", text);
+        let first = text.lines().next().unwrap();
+        let outline = super::document_symbol_result(text, &symbols);
+        assert_eq!(
+            outline[0]["range"]["end"]["character"],
+            first.encode_utf16().count()
+        );
+        let column = "let x = \"中文🚀\"; ".encode_utf16().count();
+        let params = json!({"position":{"line":1,"character":column}});
+        let hover = super::hover_result(&params, text, &symbols).unwrap();
+        assert_eq!(hover["range"]["start"]["character"], column);
+        assert_eq!(hover["range"]["end"]["character"], column + 5);
+    }
 
     #[test]
     fn parses_csharp_symbols() {
@@ -695,12 +754,24 @@ mod tests {
     #[test]
     fn cpp_fallback_jumps_to_declaration_from_call_statements() {
         let text = "class C {\n    C();\n};\nint add(int a, int b) { return a + b; }\nint main() {\n    add(1, 2);\n    unknown();\n    return add(1, 2);\n}\n";
-        let symbols = parse_symbols("cpp", text);
-        assert!(symbols.iter().any(|symbol| symbol.name == "C" && symbol.line == 1));
-        assert_eq!(symbols.iter().filter(|symbol| symbol.name == "add").count(), 1);
+        let parsed = parse_document("cpp", text);
+        let symbols = &parsed.symbols;
+        assert!(symbols
+            .iter()
+            .any(|symbol| symbol.name == "C" && symbol.line == 1));
+        assert_eq!(
+            symbols.iter().filter(|symbol| symbol.name == "add").count(),
+            1
+        );
         let uri = "file:///test/main.cpp";
         for (line, character) in [(5, 5), (7, 12)] {
-            let result = definition_result(&json!({"position":{"line":line,"character":character}}), uri, text, &symbols).unwrap();
+            let result = definition_result(
+                &json!({"position":{"line":line,"character":character}}),
+                uri,
+                text,
+                &parsed,
+            )
+            .unwrap();
             assert_eq!(result[0]["uri"], uri);
             assert_eq!(result[0]["range"]["start"], json!({"line":3,"character":4}));
         }
@@ -708,12 +779,10 @@ mod tests {
 
         let qualified = "struct C { int get(); ~C(); };\nint C::get() { return 42; }\nC::~C() {}\n";
         let symbols = parse_symbols("cpp", qualified);
-        assert!(symbols.iter().any(|symbol|
-            symbol.name == "get" && (symbol.line, symbol.column) == (1, 4)
-        ));
-        assert!(symbols.iter().any(|symbol|
-            symbol.name == "~C" && (symbol.line, symbol.column) == (2, 0)
-        ));
+        assert!(symbols.iter().any(|symbol| symbol.name == "get"
+            && (symbol.line, symbol.column, symbol.end_column) == (1, 4, 10)));
+        assert!(symbols.iter().any(|symbol| symbol.name == "~C"
+            && (symbol.line, symbol.column, symbol.end_column) == (2, 0, 5)));
     }
 
     #[test]

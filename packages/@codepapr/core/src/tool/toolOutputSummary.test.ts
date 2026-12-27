@@ -100,6 +100,75 @@ describe('headTailPreview', () => {
 });
 
 describe('summarizeToolOutput', () => {
+  it('preserves command status and the ends of both output channels', () => {
+    const result = {
+      status: 1, timedOut: false, stdout: 'building\n'.repeat(5_000) + 'build failed',
+      stderr: 'error TS1000\n' + 'trace\n'.repeat(500) + 'final diagnostic',
+    };
+    const summary = summarizeToolOutput('bash', { command: 'npm test' }, result, true, 500);
+    expect(summary).toContain('[bash] ✗');
+    expect(summary).toContain('退出码 1');
+    for (const line of ['building', 'build failed', 'error TS1000', 'final diagnostic']) {
+      expect(summary).toContain(line);
+    }
+    expect(summary).not.toContain('全文 1 行');
+    const timed = summarizeToolOutput('bash', {}, { ...result, status: null, timedOut: true }, true, 100);
+    expect(timed).toContain('✗');
+    expect(timed).toContain('超时');
+    expect(summarizeToolOutput('bash', {}, { ...result, status: 0 }, true, 100)).toContain('✓');
+    const oneLine = summarizeToolOutput('bash', { command: 'test' }, {
+      status: 2, stdout: 'START' + 'x'.repeat(1_000) + 'END', stderr: 'ERROR' + '.'.repeat(1_000) + 'FAILED',
+    }, true, 500);
+    for (const token of ['START', 'END', 'ERROR', 'FAILED']) expect(oneLine).toContain(token);
+  });
+
+  it('uses the actual selected file text and marks partial reads', () => {
+    const result = {
+      path: '目录/说明.md', startLine: 11, endLine: 22, totalLines: 300, truncatedByRange: true,
+      content: Array.from({ length: 12 }, (_, i) => 'line-' + (11 + i)).join('\n'),
+    };
+    const summary = summarizeToolOutput('read', { path: result.path, aroundLine: 15 }, result, true, 500);
+    for (const token of [result.path, '12 行', 'L11-22', '300', 'line-11', 'line-22', '截断']) {
+      expect(summary).toContain(token);
+    }
+    expect(summary).not.toContain('line-17');
+  });
+
+  it('counts structured grep/glob results and flags incomplete or degraded search', () => {
+    const matches = Array.from({ length: 10 }, (_, line) => ({ path: '目录/示例.ts', line: line + 1, preview: 'TODO ' + line }));
+    const summary = summarizeToolOutput('grep', { query: 'TODO', semantic: true }, {
+      matches, truncated: true, skippedFiles: 4, degraded: true,
+    }, true, 500);
+    for (const token of ['10 条匹配', '目录/示例.ts:1', 'TODO 0', '截断', '跳过 4', '降级']) {
+      expect(summary).toContain(token);
+    }
+    expect(summary).not.toContain('TODO 9');
+    const symbols = [{ name: 'foo', relativePath: 'a.ts', line: 3 }, { name: 'bar', relativePath: 'b.ts', line: 5 }];
+    const semantic = summarizeToolOutput('grep', { semantic: true }, { symbols }, true, 500);
+    expect(semantic).toContain('2 条匹配');
+    expect(semantic).toContain('b.ts:5');
+    expect(semantic).toContain('bar');
+    expect(summarizeToolOutput('glob', {}, { matches: [] }, true, 500)).toContain('0 个文件');
+    const glob = summarizeToolOutput('glob', {}, { matches: [{ path: 'src', isDir: true }, { path: 'a.ts' }] }, true, 500);
+    expect(glob).toContain('1 个文件');
+    expect(glob).toContain('1 个目录');
+    expect(glob).toContain('a.ts');
+    expect(summarizeToolOutput('grep', {}, { error: 'cancelled' }, false, 500)).not.toContain('条匹配');
+  });
+
+  it('keeps valid unicode within the complete card budget, including the spill pointer', () => {
+    const path = '.CodePapr/tool-output/中文📁.txt';
+    for (const limit of [1, 2, 48, 100, 150, 500]) {
+      const summary = prepareHistorySummary({
+        toolName: 'read', args: { path: '示例😀' }, result: '😀'.repeat(1000),
+        originalChars: 2000, success: true, spilledPath: path,
+      }, makeConfig({ defaultMode: 'summary', summaryMaxChars: limit }))!;
+      expect(summary.length).toBeLessThanOrEqual(limit);
+      expect(summary).not.toMatch(/[\uD800-\uDFFF]/u);
+      if (limit >= path.length) expect(summary).toContain(path);
+    }
+  });
+
   it('summarizes bash output with head and tail', () => {
     const output = Array.from({ length: 20 }, (_, i) => `out${i + 1}`).join('\n');
     const summary = summarizeToolOutput('bash', { command: 'npm run build' }, output, true, 500);

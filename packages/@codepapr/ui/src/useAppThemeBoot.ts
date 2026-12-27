@@ -25,8 +25,8 @@ export function useAppThemeBoot(settingsLoaded: boolean): void {
       const parsed = parseThemeCache(cached);
       if (parsed) cachedThemeRef.current = parsed;
       const cachedTheme = cachedThemeRef.current;
-      const { settings, settingsLoaded } = useAgentStore.getState();
-      if (settingsLoaded) {
+      const { settings, _settingsPersistable } = useAgentStore.getState();
+      if (_settingsPersistable) {
         const pristineSlots =
           settings.lightTheme === 'paper-light' &&
           settings.darkTheme === 'paper-dark' &&
@@ -119,7 +119,7 @@ export function useAppThemeBoot(settingsLoaded: boolean): void {
 
   // 启动缓存镜像回写：仅在水合完成后允许，避免空值覆盖旧版缓存。
   useEffect(() => {
-    if (!themeHydratedRef.current) return;
+    if (!themeHydratedRef.current || !useAgentStore.getState()._settingsPersistable) return;
     const theme = useThemeStore.getState();
     void cacheSet<ThemeCacheValue>(THEME_CACHE_KEY, {
       mode: theme.mode,

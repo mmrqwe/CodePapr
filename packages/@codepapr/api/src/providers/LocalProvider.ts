@@ -18,8 +18,9 @@ export class LocalProvider extends OpenAIProvider {
 
   constructor(config: Partial<ProviderConfig> = {}) {
     super({
-      baseURL: DEFAULT_LOCAL_BASE_URL,
       ...config,
+      // An explicitly undefined profile field must not select the remote parent default.
+      baseURL: config.baseURL?.trim() || DEFAULT_LOCAL_BASE_URL,
       // 本地服务通常无需鉴权；保留占位以兼容 Authorization 头
       apiKey: config.apiKey && config.apiKey.trim() ? config.apiKey : 'local',
     });

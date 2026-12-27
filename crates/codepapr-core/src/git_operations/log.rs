@@ -13,7 +13,7 @@ pub fn git_log_impl(workspace: &std::path::Path, limit: usize) -> Vec<GitLogEntr
         Err(_) => return vec![],
     };
     revwalk.set_sorting(git2::Sort::TIME | git2::Sort::TOPOLOGICAL).ok();
-    if revwalk.push_head().is_err() {
+    if head_oid.is_none_or(|id| revwalk.push(id).is_err()) {
         return vec![];
     }
 

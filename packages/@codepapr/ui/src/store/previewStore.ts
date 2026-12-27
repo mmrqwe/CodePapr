@@ -2,6 +2,10 @@ import { create } from 'zustand';
 
 export interface PreviewSession {
   pid: number | null;
+  /** 启动进程的 Unix 毫秒时间，区别于预览打开时间。 */
+  startedAt?: number;
+  /** 宿主确认的应用目录，null 表示普通后台命令，undefined 为旧版宿主。 */
+  appDir?: string | null;
   url: string;
   title: string;
   workspacePath: string;

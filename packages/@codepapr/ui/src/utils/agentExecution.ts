@@ -1,4 +1,4 @@
-import type { IAgentResponse, ICacheStatistics, IMessage } from '@codepapr/types';
+import type { IAgentResponse, IMessage } from '@codepapr/types';
 import type { ProjectDiagnosticsReport } from './projectDiagnostics';
 import type { WorkMode } from './agentPrompts';
 import type { Lang } from './i18n';
@@ -726,45 +726,7 @@ export function isAgentResponseSuccessfullyFinalized(params: {
   return collectUnresolvedToolFailures(params.executedTools).length === 0;
 }
 
-export function accumulateCacheStats(
-  current: ICacheStatistics | undefined,
-  next: ICacheStatistics | undefined
-): ICacheStatistics | undefined {
-  if (!current) return next;
-  if (!next) return current;
-
-  const promptCacheHitTokens =
-    typeof current.promptCacheHitTokens === 'number' ||
-    typeof next.promptCacheHitTokens === 'number'
-      ? (current.promptCacheHitTokens ?? 0) + (next.promptCacheHitTokens ?? 0)
-      : undefined;
-  const promptCacheMissTokens =
-    typeof current.promptCacheMissTokens === 'number' ||
-    typeof next.promptCacheMissTokens === 'number'
-      ? (current.promptCacheMissTokens ?? 0) + (next.promptCacheMissTokens ?? 0)
-      : undefined;
-
-  const newInputTokens = current.newInputTokens + next.newInputTokens;
-  const cacheReadTokens = current.cacheReadTokens + next.cacheReadTokens;
-  const cacheCreationTokens = current.cacheCreationTokens + next.cacheCreationTokens;
-  const outputTokens = current.outputTokens + next.outputTokens;
-  const totalInput = newInputTokens + cacheReadTokens + cacheCreationTokens;
-
-  return {
-    newInputTokens,
-    cacheReadTokens,
-    cacheCreationTokens,
-    outputTokens,
-    cacheHitRate: totalInput > 0 ? cacheReadTokens / totalInput : 0,
-    calls: (current.calls ?? 0) + (next.calls ?? 0),
-    ...(typeof promptCacheHitTokens === 'number'
-      ? { promptCacheHitTokens }
-      : {}),
-    ...(typeof promptCacheMissTokens === 'number'
-      ? { promptCacheMissTokens }
-      : {}),
-  };
-}
+export { accumulateCacheStats } from './agentUsage';
 
 export function collectExecutedTools(messages: readonly IMessage[]): ExecutedToolSummary[] {
   const toolCalls = new Map<string, { name: string; arguments: Record<string, unknown> }>();

@@ -2,7 +2,7 @@ import { test, expect } from './fixtures';
 
 /**
  * Toast UI invariants: the container appears only after a toast is queued,
- * stacks horizontally on the bottom-right, and dismiss button removes it.
+ * stacks vertically on the bottom-right, and dismiss button removes it.
  */
 test.describe('Toast notifications', () => {
   test('container renders only when toasts exist', async ({ page }) => {
@@ -11,18 +11,7 @@ test.describe('Toast notifications', () => {
     // Initially no toast container in DOM.
     await expect(page.locator('[data-toast-container]')).toHaveCount(0);
 
-    // Trigger a toast via the test hook on the toast store. The store is
-    // not exposed on window by default, so we drive it through a helper
-    // that imports it into the page context. We bridge by dispatching a
-    // synthetic event the app does not normally use, but we need direct
-    // store access. Use the shipped test hook: the toast store exposes
-    // `useToastStore` via globalThis when running E2E builds. To avoid
-    // shipping that hook in production, we use a back door: open the
-    // chat panel and trigger an oversized text-file paste, which already
-    // produces a toast.
-    //
-    // Simpler path: run code in page context that imports the store via
-    // a Vite module URL (only the dev server is in use during E2E).
+    // Vite dev only. No production hook exposes the store.
     await page.evaluate(async () => {
       const mod = await import('/src/store/toastStore.ts');
       mod.toast.info('e2e hello');
@@ -58,5 +47,34 @@ test.describe('Toast notifications', () => {
     });
 
     await expect(page.locator('[data-toast-container] [role="alert"]')).toHaveCount(1);
+  });
+
+  test('long messages remain readable and dismissible in a short window', async ({ page }) => {
+    await page.setViewportSize({ width: 760, height: 480 });
+    await page.goto('/');
+    await page.evaluate(async () => {
+      const modulePath = '/src/store/toastStore.ts';
+      const { toast } = await import(modulePath);
+      for (let i = 0; i < 5; i++) {
+        toast.error('Detail\n'.repeat(200) + 'Last line ' + i, { title: 'Recount failed ' + i, durationMs: 0 });
+      }
+    });
+    const stack = page.locator('[data-toast-container]');
+    await expect(stack.getByRole('alert')).toHaveCount(5);
+    await expect(stack).toBeInViewport({ ratio: 1 });
+    for (const close of await stack.getByRole('button').all()) {
+      await expect(close).toBeInViewport({ ratio: 1 });
+    }
+    const first = stack.getByRole('alert').first();
+    const text = first.getByText(/Detail.*Last line 0/s).last();
+    await text.hover();
+    await page.mouse.wheel(0, 20000);
+    await expect.poll(() => text.evaluate(el => {
+      const body = el.parentElement!;
+      return body.scrollTop > 0 && body.scrollHeight - body.scrollTop <= body.clientHeight + 2;
+    })).toBe(true);
+    await first.getByRole('button').click();
+    await expect(stack.getByRole('alert')).toHaveCount(4);
+    await expect(stack).not.toContainText('Last line 0');
   });
 });

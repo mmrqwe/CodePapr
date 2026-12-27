@@ -6,7 +6,6 @@ import { ImmutablePrefix } from '../cache/ImmutablePrefix';
 import { AppendOnlyLog } from '../cache/AppendOnlyLog';
 import { VolatileScratch } from '../cache/VolatileScratch';
 import { CachePartition } from '../cache/CachePartition';
-import { Serializer } from '../cache/Serializer';
 import { ToolRegistry } from '../tool/ToolRegistry';
 import { clearConsumedImageData } from '../context/wireShape';
 import { ICacheStatistics, IMessage } from '@codepapr/types';
@@ -28,6 +27,8 @@ export interface SessionOptions {
   toolRegistry: ToolRegistry;
   log?: AppendOnlyLog;
   scratch?: VolatileScratch;
+  /** Per-request delta. The child may fail or be cancelled before its final reply. */
+  onRequestUsage?: (stats: ICacheStatistics) => void;
 }
 
 export class Session {
@@ -40,6 +41,7 @@ export class Session {
   readonly toolsHash: string;
 
   private statsHistory: ICacheStatistics[] = [];
+  private readonly onRequestUsage?: SessionOptions['onRequestUsage'];
 
   constructor(opts: SessionOptions) {
     this.sessionId = opts.sessionId;
@@ -47,6 +49,7 @@ export class Session {
     this.logStore = opts.log ?? new AppendOnlyLog(opts.sessionId);
     this.scratch = opts.scratch ?? new VolatileScratch();
     this.toolRegistry = opts.toolRegistry;
+    this.onRequestUsage = opts.onRequestUsage;
 
     if (!this.toolRegistry.isFrozen()) {
       this.toolsHash = this.toolRegistry.freeze();
@@ -60,6 +63,7 @@ export class Session {
 
   recordStats(stats: ICacheStatistics): void {
     this.statsHistory.push(stats);
+    this.onRequestUsage?.(stats);
   }
 
   getAggregateStats(): ICacheStatistics {
@@ -118,24 +122,11 @@ export class Session {
    * tracking after this.
    */
   replaceLog(messages: IMessage[]): void {
-    this.logStore.reset();
-    if (messages.length === 0) {
-      return;
-    }
     // epoch 重写：顺手把「已经不再上线」的图片 base64 清出 log（保留
     // mediaType/path，需要时按 path 重新 hydrate）。它们本来就只随「消费它的
     // 那一次请求」发送（RequestBuilder 的 stripConsumedImages 只改请求副本），
     // 留在 log 里既白占内存/快照，又会被预算估算按字节计入——一张截图数百 KB，
     // 足以让每一轮都误判超预算。epoch 已经重排，这里清数据不额外损失缓存。
-    const slimmed = clearConsumedImageData(messages);
-    const totalBytes = slimmed.reduce(
-      (sum, message) => sum + Serializer.getByteLength(message),
-      0
-    );
-    this.logStore.loadFromSnapshot({
-      messages: slimmed,
-      lastMessageIndex: slimmed.length - 1,
-      totalBytes,
-    });
+    this.logStore.replaceMessages(clearConsumedImageData(messages));
   }
 }

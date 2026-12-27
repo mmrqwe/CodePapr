@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
+import { clearAppPosters } from '../papr/appChannelHub';
+import { appProcessScope, appWorkspaceSignal, queueAppOperation, type AppProcessScope } from '../papr/appWorkspaceLifecycle';
 import {
   isPluginApp,
   readAppManifest,
@@ -48,9 +50,11 @@ export interface AppInstance {
   args?: string[];
   port?: number;
   pid?: number;
+  processScope?: AppProcessScope;
   url?: string;
   manifestJson?: string;
   scope?: 'workspace' | 'global';
+  appDir?: string;
 }
 
 interface AppRuntimeState {
@@ -71,9 +75,9 @@ interface AppRuntimeState {
   clearApps: () => void;
   openAppModal: (appId: string) => void;
   closeAppModal: () => void;
-  enablePlugin: (appId: string) => void;
+  enablePlugin: (appId: string, opts?: { silent?: boolean }) => void;
   disablePlugin: (appId: string) => void;
-  pinPlugin: (appId: string) => void;
+  pinPlugin: (appId: string, opts?: { silent?: boolean }) => void;
   unpinPlugin: (appId: string) => void;
   dockPlugin: (appId: string) => void;
   undockPlugin: (appId: string) => void;
@@ -81,8 +85,8 @@ interface AppRuntimeState {
   persistPluginUi: () => void;
   hydratePluginUi: (state: PluginUiState) => void;
   resetPluginLayout: (appId: string) => void;
-  setAppRunning: (appId: string, pid: number, url: string) => void;
-  setAppStopped: (appId: string) => void;
+  setAppRunning: (appId: string, pid: number, url: string, processScope?: AppProcessScope) => void;
+  setAppStopped: (appId: string, options?: { portCleared?: boolean }) => void;
   reloadApp: (appId: string) => void;
 }
 
@@ -178,21 +182,6 @@ function chromeForPersist(
   return result;
 }
 
-function schedulePersist(get: () => AppRuntimeState): void {
-  queueMicrotask(() => {
-    try {
-      const workspacePath = useAgentStore.getState().workspacePath;
-      if (!workspacePath) return;
-      const state = get();
-      void queueSavePluginUi(workspacePath, {
-        chrome: chromeForPersist(state.pluginChrome, state.apps),
-      });
-    } catch {
-      /* 持久化失败不阻塞 UI */
-    }
-  });
-}
-
 export const useAppRuntimeStore = create<AppRuntimeState>()((set, get) => ({
   apps: [],
   activeAppId: null,
@@ -216,42 +205,47 @@ export const useAppRuntimeStore = create<AppRuntimeState>()((set, get) => ({
         port: input.port,
         manifestJson: input.manifestJson,
         scope: input.scope,
+        appDir: input.appDir,
         createdAt: input.createdAt ?? now,
         updatedAt: input.updatedAt ?? now,
       };
 
       const existingIndex = state.apps.findIndex((app) => app.appId === input.appId);
-      const nextApps =
-        existingIndex >= 0
-          ? state.apps.map((app, index) =>
-              index === existingIndex
-                ? {
-                    ...app,
-                    title: instance.title,
-                    icon: instance.icon,
-                    html: instance.html,
-                    filePath: instance.filePath,
-                    command: instance.command,
-                    args: instance.args,
-                    port: instance.port,
-                    manifestJson: instance.manifestJson,
-                    scope: instance.scope ?? app.scope,
-                    updatedAt: now,
-                  }
-                : app
-            )
-          : [...state.apps, instance];
+      const nextApps = [...state.apps];
+      const previous = nextApps[existingIndex];
+      if (previous) {
+        instance.scope ??= previous.scope;
+        // 同目录的 app_render 热刷新保留运行态。不同来源的同名应用不共享进程。
+        if ((instance.scope ?? 'workspace') === (previous.scope ?? 'workspace')
+          && (!instance.appDir || !previous.appDir || instance.appDir === previous.appDir)) {
+          instance.createdAt = previous.createdAt;
+          instance.appDir ??= previous.appDir;
+          instance.pid = previous.pid;
+          instance.processScope = previous.processScope;
+          instance.url = previous.url;
+        } else {
+          clearAppPosters(input.appId);
+        }
+        nextApps[existingIndex] = instance;
+      } else {
+        nextApps.push(instance);
+      }
 
       const isPlugin = isPluginApp({ manifestJson: input.manifestJson });
       return {
         apps: nextApps,
         activeAppId: input.appId,
+        openedAppId: isPlugin && state.openedAppId === input.appId ? null : state.openedAppId,
+        pinnedPluginIds: !isPlugin && state.pinnedPluginIds.includes(input.appId)
+          ? state.pinnedPluginIds.filter(id => id !== input.appId)
+          : state.pinnedPluginIds,
         mountSignal: opts?.silent || isPlugin ? state.mountSignal : state.mountSignal + 1,
       };
     });
   },
 
   closeApp: (appId) => {
+    clearAppPosters(appId);
     diagStoreEvent(`closeApp(${appId})`);
     set((state) => {
       const nextApps = state.apps.filter((app) => app.appId !== appId);
@@ -287,7 +281,8 @@ export const useAppRuntimeStore = create<AppRuntimeState>()((set, get) => ({
 
   openAppModal: (appId) => {
     const app = get().apps.find((item) => item.appId === appId);
-    if (app && isPluginApp(app)) {
+    if (!app) return;
+    if (isPluginApp(app)) {
       diagStoreEvent(`openAppModal(${appId})→pinPlugin`);
       get().pinPlugin(appId);
       return;
@@ -301,7 +296,7 @@ export const useAppRuntimeStore = create<AppRuntimeState>()((set, get) => ({
     set({ openedAppId: null });
   },
 
-  enablePlugin: (appId) => {
+  enablePlugin: (appId, opts) => {
     let changed = false;
     set((state) => {
       const app = state.apps.find((item) => item.appId === appId);
@@ -317,7 +312,7 @@ export const useAppRuntimeStore = create<AppRuntimeState>()((set, get) => ({
         },
       };
     });
-    if (changed) get().persistPluginUi();
+    if (changed && !opts?.silent) get().persistPluginUi();
   },
 
   disablePlugin: (appId) => {
@@ -338,7 +333,7 @@ export const useAppRuntimeStore = create<AppRuntimeState>()((set, get) => ({
     if (changed) get().persistPluginUi();
   },
 
-  pinPlugin: (appId) => {
+  pinPlugin: (appId, opts) => {
     let changed = false;
     set((state) => {
       const next = pinPluginState(state, appId);
@@ -346,7 +341,7 @@ export const useAppRuntimeStore = create<AppRuntimeState>()((set, get) => ({
       changed = true;
       return next;
     });
-    if (changed) get().persistPluginUi();
+    if (changed && !opts?.silent) get().persistPluginUi();
   },
 
   unpinPlugin: (appId) => {
@@ -413,7 +408,13 @@ export const useAppRuntimeStore = create<AppRuntimeState>()((set, get) => ({
   },
 
   persistPluginUi: () => {
-    schedulePersist(get);
+    // 同步捕获项目和布局，避免微任务等到切换后才把空布局写入下一项目。
+    const workspacePath = useAgentStore.getState().workspacePath;
+    if (!workspacePath) return;
+    const { pluginChrome, apps } = get();
+    void queueSavePluginUi(workspacePath, {
+      chrome: chromeForPersist(pluginChrome, apps),
+    }).catch((error) => console.warn('[CodePapr] 插件布局保存失败:', error));
   },
 
   hydratePluginUi: (state) => {
@@ -440,28 +441,35 @@ export const useAppRuntimeStore = create<AppRuntimeState>()((set, get) => ({
     get().persistPluginUi();
   },
 
-  setAppRunning: (appId, pid, url) => {
+  setAppRunning: (appId, pid, url, processScope = appProcessScope(useAgentStore.getState().workspacePath)) => {
     set((state) => ({
       apps: state.apps.map((app) =>
-        app.appId === appId ? { ...app, pid, url } : app
+        app.appId === appId ? { ...app, pid, url, processScope } : app
       ),
     }));
   },
 
-  setAppStopped: (appId) => {
+  setAppStopped: (appId, options) => {
     diagStoreEvent(`setAppStopped(${appId})`);
-    void invoke('unregister_app_backend_port', { appId }).catch(() => {});
     set((state) => ({
       apps: state.apps.map((app) =>
-        app.appId === appId ? { ...app, pid: undefined, url: undefined } : app
+        app.appId === appId ? { ...app, pid: undefined, url: undefined, processScope: undefined } : app
       ),
     }));
+    if (!options?.portCleared) {
+      const lifetime = appWorkspaceSignal();
+      const stopped = get().apps.find((app) => app.appId === appId);
+      void queueAppOperation(appId, async () => {
+        if (lifetime.aborted || !stopped || !get().apps.includes(stopped)) return;
+        await invoke('unregister_app_backend_port', { appId }).catch(() => undefined);
+      });
+    }
   },
 
   reloadApp: (appId) => {
     set((state) => ({
       apps: state.apps.map((app) =>
-        app.appId === appId ? { ...app, updatedAt: Date.now() } : app
+        app.appId === appId ? { ...app, updatedAt: Math.max(Date.now(), app.updatedAt + 1) } : app
       ),
     }));
   },

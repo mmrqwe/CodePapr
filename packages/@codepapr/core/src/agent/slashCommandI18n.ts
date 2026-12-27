@@ -241,14 +241,14 @@ export const META_COMMAND_UI: Record<string, CommandUiCopy> = {
   },
   goal: {
     description: {
-      'zh-CN': '自主循环：Worker 执行 + Verifier 验收，直到验证条件通过',
-      'zh-TW': '自主迴圈：Worker 執行 + Verifier 驗收，直到驗證條件通過',
-      en: 'Autonomous loop: Worker executes, Verifier checks, until the condition passes',
+      'zh-CN': '让模型分轮执行任务并检查结果，直到通过验收或达到上限',
+      'zh-TW': '讓模型分輪執行任務並檢查結果，直到通過驗收或達到上限',
+      en: 'Run and verify a task in rounds until it passes or reaches the limit',
     },
     usage: {
-      'zh-CN': '启动 Goal 自主循环。\n客观验证: /goal exec:npm test\n主观验证: /goal 修复登录页样式\n严格模式: /goal --strict exec:npm test',
-      'zh-TW': '啟動 Goal 自主迴圈。\n客觀驗證: /goal exec:npm test\n主觀驗證: /goal 修復登入頁樣式\n嚴格模式: /goal --strict exec:npm test',
-      en: 'Start the Goal loop.\nObjective: /goal exec:npm test\nSubjective: /goal fix login styles\nStrict: /goal --strict exec:npm test',
+      'zh-CN': '/goal 修复失败的测试 | exec:npm test\n让模型分轮执行和验收。可以只写目标，或只写验证命令。\nAsk 不支持。Plan 等其他模式可能多次运行验证命令，无需逐轮确认。\n在目标前加 --strict 或 --loose 调整验收标准，--plan-first 让首轮先做规划。',
+      'zh-TW': '/goal 修復失敗的測試 | exec:npm test\n讓模型分輪執行與驗收。可以只寫目標，或只寫驗證指令。\nAsk 不支援。Plan 等其他模式可能多次執行驗證指令，無需逐輪確認。\n在目標前加 --strict 或 --loose 調整驗收標準，--plan-first 讓第一輪先做規劃。',
+      en: '/goal Fix failing tests | exec:npm test\nThe model works in rounds. You can give just a goal or just a check.\nUnavailable in Ask. Other modes, including Plan, may run the check repeatedly without asking again.\nUse --strict or --loose before the goal to adjust verification, or --plan-first to plan in the first round.',
     },
   },
 };

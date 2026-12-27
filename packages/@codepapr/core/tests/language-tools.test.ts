@@ -22,6 +22,8 @@ import type {
 interface MockHostOptions {
   files: Record<string, string>;
   truncatedPaths?: string[];
+  rangePaths?: string[];
+  locationPaths?: string[];
   failingWritePaths?: string[];
   languageServiceResult?: unknown;
   languageServiceError?: Error;
@@ -50,6 +52,8 @@ function createMockHost(options: MockHostOptions): MockHost {
         content,
         bytes: content.length,
         truncatedByBytes: truncated.has(opts.relativePath),
+        truncatedByRange: options.rangePaths?.includes(opts.relativePath),
+        locationLine: options.locationPaths?.includes(opts.relativePath) ? 1 : undefined,
       };
     },
     async runCommand() {
@@ -104,6 +108,23 @@ function makeRenameGraph() {
 }
 
 describe('performProjectGraphRename', () => {
+  it.each(['src/lib.ts', 'src/main.ts'])('never writes a partial document at %s', async (partial) => {
+    const host = createMockHost({
+      files: {
+        'src/lib.ts': 'export function helper() { return 1; }\n',
+        'src/main.ts': 'import { helper } from "./lib";\n',
+      },
+      rangePaths: [partial],
+    });
+    const result = await performProjectGraphRename(host, {
+      relativePath: 'src/lib.ts', line: 1, character: 17, newName: 'util', graph: makeRenameGraph(),
+    });
+
+    expect(host.written[partial]).toBeUndefined();
+    if (partial === 'src/lib.ts') expect(host.written).toEqual({});
+    expect(result.message).toContain('截断');
+  });
+
   it('renames the identifier at its real column, not the start of the line', async () => {
     const host = createMockHost({
       files: {
@@ -236,6 +257,53 @@ describe('performProjectGraphRename', () => {
 });
 
 describe('performWorkspaceRename (LSP path)', () => {
+  const renameArgs = {
+    relativePath: 'src/a.ts', languageId: 'typescript', line: 1, column: 1, newName: 'bar',
+  };
+  const edit = {
+    range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: 'bar',
+  };
+
+  it.each([
+    { rangePaths: ['src/a.ts'] },
+    { rangePaths: ['src/b.ts'] },
+    { locationPaths: ['src/b.ts'] },
+  ])('refuses edits based on a sliced source or destination %o', async (partial) => {
+    const host = createMockHost({
+      files: { 'src/a.ts': 'foo\n', 'src/b.ts': 'foo\n' },
+      ...partial,
+      languageServiceResult: { changes: { 'file:///proj/src/b.ts': [edit] } },
+    });
+    const result = await performWorkspaceRename(host, renameArgs);
+    expect(result.ok).toBe(false);
+    expect(host.written).toEqual({});
+  });
+
+  it.each(['\n', '\r\n'])('keeps following lines when a column exceeds line length (%j)', async (eol) => {
+    const host = createMockHost({
+      files: { 'src/a.ts': 'foo' + eol + 'keep' + eol },
+      languageServiceResult: { changes: { 'file:///proj/src/a.ts': [{
+        ...edit, range: { start: edit.range.start, end: { line: 0, character: 9999 } },
+      }] } },
+    });
+    await performWorkspaceRename(host, renameArgs);
+    expect(host.written['src/a.ts']).toBe('bar' + eol + 'keep' + eol);
+  });
+
+  it.each([
+    [edit, edit],
+    [{ ...edit, range: { start: edit.range.end, end: edit.range.start } }],
+    [{ ...edit, newText: undefined }],
+  ].map(edits => ({ edits })))('does not write overlapping or malformed edits ($edits)', async ({ edits }) => {
+    const host = createMockHost({
+      files: { 'src/a.ts': 'foo\n' },
+      languageServiceResult: { changes: { 'file:///proj/src/a.ts': edits } },
+    });
+    const result = await performWorkspaceRename(host, renameArgs);
+    expect(result.failedFiles).toEqual(['src/a.ts']);
+    expect(host.written).toEqual({});
+  });
+
   it('applies edits returned by the language server', async () => {
     const host = createMockHost({
       files: { 'src/a.ts': 'const foo = 1;\n' },

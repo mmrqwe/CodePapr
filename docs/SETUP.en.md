@@ -1,464 +1,313 @@
-# Installation, Verification & Operations
+# Installation, verification and operations
 
-Day-to-day use: docs/USAGE.en.md. Full architecture: docs/ARCHITECTURE.en.md.
+See the [usage guide](USAGE.en.md) for everyday tasks and the [architecture guide](ARCHITECTURE.en.md) for processes and data flow. Run the commands below from the repository root.
 
-## 2. Supported Environments
+## 1. Choose a startup command
 
-### 2.1 Development Machine Requirements
+Run `npm install` once, then choose the command that fits the task.
 
-- Node.js 20.19+
-- npm 9+
-- Rust toolchain and Cargo
+| Goal | Command | Result |
+| --- | --- | --- |
+| Work on the browser UI | `npm run dev` | Vite serves the sources at `http://localhost:24121` |
+| Debug the native app | `npm run debug` | Starts Tauri, the desktop host and the development UI |
+| Run an optimized local build | `npm run release` | Launches from Cargo's actual output directory and leaves `Release/` alone |
+| Produce a desktop installer | `npm run publish` | Runs verification and stages the new installer in `Release/` |
 
-**Rust is not optional.** The repository is a dual stack — an npm workspace plus a Cargo workspace:
+The browser dev server provides the UI only. Use `npm run debug` to exercise native file access, process management and desktop IPC.
 
-- `crates/codepapr-core`, `crates/codepapr-server`, `crates/codepapr-cli`, and `packages/@codepapr/ui/src-tauri` are all Rust crates (see the root `Cargo.toml`);
-- the CLI (`codepapr-cli`) is a Rust binary, not a Node script — build it with `cargo build -p codepapr-cli`;
-- even `npm run build` needs cargo: the `@codepapr/ui` build is `typecheck && build:host-server && build:sidecar && build:frontend`, and `build:host-server` runs `scripts/prepare-host-server.mjs`, which compiles `codepapr-server`.
+## 2. Supported environments
 
-Only narrow commands such as `npm run lint` or the pure-vitest part of `npm run test` avoid Rust entirely. Browser smoke tests need Chrome / Chromium.
+### 2.1 Development requirements
 
-### 2.2 Current Primary Development Environments
+- Node.js 20.19+ and npm 9+. The dev server, Vitest and standalone Agent sidecar builds can read internal package sources directly.
+- `npm run build`, desktop development and the CLI require Rust and Cargo. The [root workspace manifest](../Cargo.toml) lists the four Rust crates.
+- Playwright uses Chromium. Run `npm run test:e2e:ui:install` before the first browser test.
 
-- macOS arm64
-- Windows
+### 2.2 Desktop platforms
 
-### 2.3 External Dependencies
+The repository provides Windows MSI and macOS DMG build workflows. Validate each installer on its target platform. The Windows native smoke test requires WebView2.
 
-Depending on what you need to do, you may also need:
+### 2.3 External dependencies
 
-- DeepSeek, OpenAI, or Claude-compatible provider API key
-- An available browser binary for page interaction and screenshot workflows
-- VS Code for workspace tasks and debug configurations
-- **Python 3.10+** for TTS voice synthesis (GPT-SoVITS); voice features also require ffmpeg (macOS: install via Homebrew)
-- .NET SDK for release-packaged C# Roslyn analyzer, or `dotnet run` in dev mode; debug/test prefer source sidecar, release prefers packaged sidecar
-- Desktop multi-language LSP servers: official desktop release/publish builds bundle `typescript-language-server`, `vscode-langservers-extracted`, `yaml-language-server`, `pyright`, `bash-language-server`, Node.js runtime, Roslyn sidecar, `jdtls`, Temurin JRE, `clangd`, `rust-analyzer` into the installer. Users of default languages don't need additional downloads on first use. In dev mode or custom builds without these assets, the desktop will still perform on-demand managed installation; Go additionally reuses local `gopls`
+- Live model requests need a working model configuration. Browser interaction and screenshot tools need a detectable Chrome or Chromium installation.
+- Optional VS Code tasks start debugging, optimized local runs and packaging. GPT-SoVITS speech synthesis needs Python 3.10+ and ffmpeg.
+- Packaging the C# Roslyn analyzer requires .NET SDK 8 or later. Development builds can run the source with `dotnet run`.
+- Desktop installers bundle Node.js and common language tools for TypeScript, HTML/CSS/JSON, YAML, Python, Shell, C#, Java, C/C++ and Rust. Missing resources may trigger managed downloads during development. Set `CODEPAPR_DISABLE_MANAGED_LSP_DOWNLOAD=1` to disable managed downloads at runtime.
 
-Managed download/installation upstream tools and licenses: Eclipse JDTLS (EPL-2.0), Eclipse Temurin JRE (GPL-2.0 with Classpath Exception), clangd (Apache-2.0 with LLVM exception), rust-analyzer (MIT / Apache-2.0). Set `CODEPAPR_DISABLE_MANAGED_LSP_DOWNLOAD=1` to disable auto-managed downloads.
+Upstream licenses include Eclipse JDTLS (EPL-2.0), Eclipse Temurin JRE (GPL-2.0 with Classpath Exception), clangd (Apache-2.0 with LLVM exception) and rust-analyzer (MIT / Apache-2.0).
 
-## 3. Installation & Bootstrapping
+## 3. Installation and build
 
-### 3.1 Standard Installation
+### 3.1 Standard installation
 
 ```bash
 npm install
 npm run build
 ```
 
-The desktop build (`cargo check` / `npm run debug` / `release` / `publish`) pulls tree-sitter and language grammars from crates.io. `.cargo-vendor/*` git submodules are no longer required.
+The root build runs `build` in `@codepapr/ui`. It prepares three sets of outputs.
 
-`npm run build` already compiles `codepapr-server`, so after these two steps you have a working host binary on disk. If you plan to make commit-level changes to the repository, continue with full verification.
+1. The UI's `prebuild` runs `npm run build:desktop-deps` to compile `types`, `common`, `core`, `api` and `editor` in order. The UI build then checks types.
+2. `build:host-server` compiles Cargo's `codepapr-server`. It derives the target from the executable Cargo reports and stages `codepapr-host-<triple>` under `packages/@codepapr/ui/src-tauri/binaries/`. Windows adds `.exe`.
+3. `build:sidecar` and `build:frontend` produce `packages/@codepapr/ui/dist-sidecar/agent-runtime.mjs` and `packages/@codepapr/ui/dist/` respectively.
 
-### 3.2 Installation Acceptance
+The first build may fetch dependencies from npm and crates.io. Use the packaging commands in section 7 for installers.
 
-Minimum acceptance:
+### 3.2 Verify the installation
 
 ```bash
 npm run verify
 ```
 
-Passing verifies that your machine meets at least:
-- Node dependencies are correctly installed
-- Workspace build succeeds (including the codepapr-server compile)
-- Workspace tests pass
-- Tauri cargo check succeeds
+This covers lint, dependency audits, the build, workflow and workspace tests, and `check:tauri`. Section 5 describes the extended regression suite.
 
-### 3.3 Rust side only
+### 3.3 Build Rust components independently
 
 ```bash
-cargo check --workspace          # core + server + cli + desktop crate
-cargo build -p codepapr-server   # host daemon
-cargo build -p codepapr-cli      # CLI client
-cargo test -p codepapr-core      # domain library unit tests, no Tauri needed
+cargo build --locked -p codepapr-server -p codepapr-cli
+cargo test --locked -p codepapr-core
+cargo run -p codepapr-cli -- ping
 ```
 
-## 4. Configuration & Local Prerequisites
+You can build the host, CLI and core library separately. Before the first `cargo check --workspace`, `npm run check:tauri` or `npm run test:rust`, run `npm run build` to prepare the host and Agent script required by the desktop crate.
 
-### 4.1 Application-Level Configuration
+## 4. Configuration and local runtime
 
-CodePapr currently stores application-level configuration at:
+### 4.1 Application settings
 
-- ~/.codepapr/codepapr.sqlite
+The host uses `codepapr-core::db` to read and write provider, model, system prompt, language and sampling settings in `~/.codepapr/codepapr.sqlite`. The desktop calls `db/loadSettings` and `db/saveSettings`. The host stores recognized API key fields separately in a Stronghold vault.
 
-This includes provider, model, API key, system prompt, language, and sampling parameters.
+- Global .papr apps live in `~/.codepapr/apps/<appId>/`.
+- Character reference audio and voice models live in `~/.codepapr/voices` and `~/.codepapr/gpt-sovits` respectively.
 
-> Ownership note: this database is opened and written by `codepapr-core::db`, i.e. by the **host process (codepapr-server)**. The desktop reaches it through RPC methods such as `db/loadSettings` and `db/saveSettings`; it no longer holds a SQLite handle itself. API keys are the exception: plaintext lives only in the client-side Stronghold vault / keyring and is pushed one-way to the in-memory secret store of the host via `secrets/import` at startup.
+### 4.2 Project state
 
-Global apps (.papr plugins) are installed at:
+`<workspace>/.CodePapr` contains `project.sqlite`, project-level storage and skills. Legacy `state.json` and `project.json` are imported into SQLite on first open or save. Apps in `<workspace>/.CodePapr/apps/<appId>/` take precedence over global apps with the same ID.
 
-- ~/.codepapr/apps/&lt;appId&gt;/
+### 4.3 Models and network access
 
-Character reference audio and TTS voice model data are stored at:
+Live desktop conversations, CLI `chat` / `run` and `npm run smoke:agent-tools` need a working model configuration. `smoke:runtime` and the Windows `smoke:desktop-native` test use a mock service on loopback. They need no provider keys and send no conversations to external models. Dependency installation, fetching build resources and `npm run audit` may still need network access.
 
-- ~/.codepapr/voices
-- ~/.codepapr/gpt-sovits
+### 4.4 Host, clients and Agent
 
-### 4.2 Project-Level State
+| Component | Role |
+| --- | --- |
+| `codepapr-server` | Cargo's host executable. The CLI starts it over stdio by default |
+| `codepapr-host` | The desktop copy of the same host. Tauri strips the target suffix from the staged `externalBin` while preserving Cargo's original `codepapr-server` |
+| `agent-runtime.mjs` | Node.js Agent runtime bundled by esbuild. The desktop passes the resource directory to the host, which starts the script |
+| `codepapr` / `codepapr-cli` | The Tauri desktop client and the standalone CLI |
 
-When a workspace is opened, project-level state is stored at:
+The [desktop host client](../packages/@codepapr/ui/src-tauri/src/host.rs) connects to an external address when `CODEPAPR_SERVER_URL` is set. Otherwise, it manages a private host.
 
-- &lt;workspace&gt;/.CodePapr
+1. An explicit `CODEPAPR_SERVER_BIN` must point to a file. By default the client checks the application and resource directories for `codepapr-host`, then checks legacy `codepapr-server` locations, development `target/{debug,release}` directories and `PATH`.
+2. The desktop launches the host with `--port 0 --port-file … --auth-stdin --exit-on-stdin-close` and supplies a temporary token over a pipe. Each attempt waits up to 15 seconds for the port file or a listener message on stderr, then authenticates and calls `initialize`.
+3. If the private host disconnects, a subsequent call can trigger reconnection. Only a request confirmed as unsent is eligible for automatic retry. Users manage external hosts independently.
 
-This currently includes project.sqlite, project-level store, and skills; legacy state.json / project.json are auto-imported to SQLite on first open or save. Workspace-scoped apps live in `&lt;workspace&gt;/.CodePapr/apps/&lt;appId&gt;/` and take precedence over a global install of the same `appId`.
-
-### 4.3 Live Model Prerequisites
-
-The following scenarios depend on valid model configuration:
-
-- Desktop actual conversations and execution
-- CLI real chat / run calls
-- smoke:agent-tools
-
-Running test and verify:ci typically does not require live model credentials.
-
-### 4.4 The host process and the two sidecars
-
-Three executables are involved at runtime — do not confuse them:
-
-| Name | What it is | Who builds / who launches it |
-| --- | --- | --- |
-| `codepapr-server` | Rust host daemon, a Tauri `externalBin` sidecar | `scripts/prepare-host-server.mjs` (`npm run build:host-server`) compiles and stages it into `src-tauri/binaries`; at runtime the desktop `host.rs` launches it |
-| `agent-runtime.mjs` | Node ESM agent runtime, a Tauri `resources` entry | bundled by `packages/@codepapr/ui/scripts/build-sidecar.mjs` (esbuild); at runtime it is launched by the **host side**, `codepapr-core::agent_runtime` (the desktop only passes `resourceDir` in `agent/start`) |
-| `codepapr` (Tauri bin) / `codepapr-cli` | Clients | `cargo` |
-
-How the desktop brings up the host (`src-tauri/src/host.rs`):
-
-1. If `CODEPAPR_SERVER_URL` is set (e.g. `127.0.0.1:9090`) it connects to that address, **does not** spawn a child, and does not kill it on exit;
-2. otherwise it locates the binary: `CODEPAPR_SERVER_BIN` → next to the current executable → Tauri `resourceDir` (including `bin/` and `_up_/`) → `target/{debug,release}` → `../../../../target/{debug,release}` → `PATH`;
-3. it spawns `--port 0 --port-file <temp>/codepapr-server-<pid>.port` and reads the real port from the port file or from the stderr line `[codepapr-server] listening on <addr>` (15 s deadline, 40 ms poll);
-4. once connected it sends `initialize`.
-
-When the binary cannot be found the error is `Could not locate 'codepapr-server' binary. Build it with 'cargo build -p codepapr-server' or set CODEPAPR_SERVER_BIN.`
-
-To debug the host separately during development:
+To debug a separate TCP host, run the following in terminal A with your workspace path.
 
 ```bash
-# Terminal A: run the host by hand (with a default workspace)
 cargo run -p codepapr-server -- --port 9090 --workspace /absolute/path/to/workspace
+```
 
-# Terminal B: attach the desktop instead of letting it spawn its own
+The host logs `auth token written to …` on stderr. Open a separate terminal B and replace the example path with the actual token file path. Keep the token out of the repository and command history.
+
+```bash
+export CODEPAPR_AUTH_TOKEN="$(cat '/path/from/stderr/server.auth')"
+cargo run -p codepapr-cli -- --server 127.0.0.1:9090 server info
 CODEPAPR_SERVER_URL=127.0.0.1:9090 npm run debug
 ```
 
-Without `--port`, `codepapr-server` runs in stdio mode — the same shape `codepapr-cli` auto-spawns when no `--server` is given.
+For Windows PowerShell, use these commands in terminal B.
 
-## 5. Verification Strategy
+```powershell
+$env:CODEPAPR_AUTH_TOKEN = (Get-Content -Raw -LiteralPath 'C:\path\from\stderr\server.auth').Trim()
+$env:CODEPAPR_SERVER_URL = '127.0.0.1:9090'
+npm run debug
+```
 
-CodePapr's current verification pipeline can be understood in terms of "scope" and "cost".
+When finished, close terminal B and press Ctrl+C in terminal A to stop the external host. With both `--server` and `CODEPAPR_SERVER_URL` unset, the CLI uses stdio.
 
-### 5.1 Command Matrix
+## 5. Verification strategy
 
-| Command | Scope | Best For |
+### 5.1 Command matrix
+
+| Command | Coverage | Requirements |
 | --- | --- | --- |
-| npm run build | Full workspace build (includes the codepapr-server compile and agent sidecar bundle) | Confirming artifacts after source changes (UI package runs `tsc --noEmit` before build) |
-| npm run test | Full workspace tests | Daily main regression |
-| npm run test:e2e:ui | Playwright UI E2E | Changing desktop UI components, Toast, permissions dialog, code review panel |
-| npm run test:e2e:ui:install | Install Playwright Chromium | First-time UI E2E or CI environment prep |
-| npm run lint | Static analysis | Pre-commit quality gate |
-| npm run audit | Dependency security audit | Before release or after dependency changes |
-| cargo check --workspace | Type check for all four Rust crates | Changing core / server / cli / desktop crate |
-| cargo test -p codepapr-core | Domain library unit tests | Changing fs / git / shell / lsp / db / snapshot implementations |
-| CODEPAPR_EXTERNAL_WORKSPACE=/absolute/path/to/workspace npm run smoke:desktop-diagnostics | External workspace desktop smoke | Changing workbench project diagnostics, file tree, code preview, local marker fallback |
-| npm run smoke:lsp-preview | Real multi-language LSP smoke | Changing code preview hover, definition, background warmup, or external LSP / built-in fallback wiring |
-| npm run verify:ci | lint + audit + build + test | One-shot pre-commit local check |
-| npm run verify | verify:ci + check:tauri | Most complete local verification |
-| npm run smoke:agent-tools | Live model tool smoke | Changing tool selection, preview, shell, browser interaction, project diagnostics, or absolute path file reading |
+| `npm run test` | Vitest suites in each workspace | Installed npm dependencies |
+| `npm run test:workflows` | Desktop build scripts, TypeScript output swaps, smoke test isolation and evaluation scripts | Uses temporary directories or mocks and leaves real release files alone |
+| `npm run typecheck` | Builds internal dependencies, then checks workspace types | Installed npm dependencies |
+| `npm run test:rust` | Rust workspace tests | Run `npm run build` first |
+| `npm run smoke:runtime` | Builds the CLI, host and Agent, then runs `smoke:cli` and `harness:smoke` | Uses Git, real child processes and a local mock model |
+| `npm run test:e2e:ui` | Playwright tests against the dev UI | Chromium, default `http://localhost:24120` |
+| `npm run test:e2e:dist` | Playwright startup and onboarding tests against the production build | Run `npm run build` first, default `http://127.0.0.1:24122` |
+| `npm run smoke:desktop-diagnostics` | Workbench diagnostics, file tree and code preview | Defaults to the UI package. Set `CODEPAPR_EXTERNAL_WORKSPACE` to select another project |
+| `npm run smoke:desktop-native` | Native Windows startup, chat and recovery | Run `npm run build` first. Requires WebView2 |
+| `npm run smoke:lsp-preview` | Hover, definition and symbols using real language servers | Needs language tools and may trigger downloads |
+| `npm run smoke:agent-tools` | Tool selection and execution with a live model | Needs a model configuration, browser and desktop environment |
 
-> `npm run audit` now **fails by default** when the registry is unreachable (so a transient network issue can't silently pass dependencies with known vulnerabilities into the release path). To skip while offline, explicitly set `CODEPAPR_AUDIT_SKIP_ON_NETWORK_FAILURE=1`.
+`npm run verify:ci` runs `lint`, `audit`, `build`, `test:workflows` and `test` in order. `npm run verify` adds `check:tauri`. `npm run verify:full` follows that with `test:rust`, `smoke:runtime`, both Playwright suites and `smoke:desktop-diagnostics`.
 
-### 5.2 Recommended Regression Order
+`npm run audit` fails by default when the registry is unreachable. For offline work, explicitly set `CODEPAPR_AUDIT_SKIP_ON_NETWORK_FAILURE=1` to skip these network errors and note the incomplete audit in your verification record.
 
-Pre-commit recommended order:
+### 5.2 Recommended regression sequence
 
-1. npm run build
-2. npm run test
-3. npm run test:e2e:ui
-4. npm run verify
-
-Install browser dependencies before first UI E2E run:
+Install Chromium before the first run. The extended suite includes the build.
 
 ```bash
 npm run test:e2e:ui:install
+npm run verify:full
 ```
 
-If you changed the RPC router (`crates/codepapr-server/src/handler.rs`), the domain library, or the RPC proxies on the desktop side, add:
+Each Playwright configuration starts a separate server and refuses to reuse an existing process. If the port is busy, set `CODEPAPR_E2E_PORT` to an integer from 1 through 65535 for that command. The regular `npm run dev` server and Tauri debugging use port 24121 separately.
 
-```bash
-cargo check --workspace
-cargo test -p codepapr-core
+**Run the Windows native test separately.** You can skip the build below if `verify:full` just completed and the outputs are current.
+
+```powershell
+npm run build
+npm run smoke:desktop-native
 ```
 
-If you changed desktop native bridges, background commands, browser interaction, preview sessions, or tool selection, also run:
+The test starts seven hidden WebView2 desktop processes in sequence. They share one isolated project. All model requests go to a local mock service.
+
+| Launch | What the test checks |
+| --- | --- |
+| 1 | Onboarding, Unicode file I/O, host restart, file notifications and app updates |
+| 2 | A message sent from the composer, tool use, the reply and a checkpoint |
+| 3 | A locked file interrupts a restore after an earlier deletion. The conversation and a recovery point survive |
+| 4 | Reopen after releasing the lock, review and recover the missing file, then check the recovery entry was consumed |
+| 5 | Session recovery, a later disk edit, the preview and a reset of both files and messages |
+| 6 | The `/undo` command, restored conversation and file contents |
+| 7 | The consumed undo record, archive and restore, a second archive, canceling and confirming permanent deletion, then the session, checkpoints and compatibility snapshot |
+
+### 5.3 Isolate a failure
+
+- To check **CLI and host connectivity**, build `codepapr-server`, then run `cargo run -p codepapr-cli -- doctor` and `cargo run -p codepapr-cli -- ping`. The former can report on the environment even if the host is unreachable. Runtime smoke tests read `CARGO_TARGET_DIR` and `CARGO_BUILD_TARGET`. For paths specified only in Cargo configuration files, use `CODEPAPR_CLI_BIN` and `CODEPAPR_SERVER_BIN` to point the runtime smoke tests at specific binaries.
+- For **live model tool checks**, `npm run smoke:agent-tools` covers file search, remote downloads, browser interaction, persistent shell sessions, project diagnostics and an absolute-path read with a line anchor. Run it separately and record the result.
+- To check **language servers**, run `npm run smoke:lsp-preview`. It creates TypeScript, C#, Rust, Java, Python and C++ projects for hover, definition and `documentSymbol` checks. The C++ case needs a real `clangd`. For offline testing, prepare the tools first and set `CODEPAPR_DISABLE_MANAGED_LSP_DOWNLOAD=1`.
+
+### 5.4 Desktop LSP checks
+
+Code preview uses `lsp/*` RPCs to reach language servers managed by the host's `codepapr-core::lsp` module. A workspace can reuse a server for files in the same language family. After dependency or LSP bridge changes, run the following commands.
 
 ```bash
-npm run smoke:agent-tools
-```
-
-If you changed project diagnostics, file tree, or code preview in the desktop workbench, also run:
-
-```bash
-CODEPAPR_EXTERNAL_WORKSPACE=/absolute/path/to/workspace npm run smoke:desktop-diagnostics
-```
-
-If you changed LSP hover, definition, background warmup in code preview, or added new language servers, also run:
-
-```bash
-npm run smoke:lsp-preview
-```
-
-This smoke generates small TypeScript, C#, Rust, Java, Python, and C++ projects and checks LSP hover, definition, and `documentSymbol`. The C++ case requires `clangd` and verifies the exact definition location. Official desktop builds bundle the default language assets. For offline testing, provision the tools and set `CODEPAPR_DISABLE_MANAGED_LSP_DOWNLOAD=1`.
-
-### 5.3 Verification Item Descriptions
-
-#### Workspace Tests
-
-```bash
-npm run test
-```
-
-Covers core, api, ui and other primary path vitest tests. Most commonly used local regression entry point. Note it does not cover the Rust side — that is `cargo test`.
-
-#### Full Verification
-
-```bash
-npm run verify
-```
-
-Default local pre-release verification entry point for this repository (`verify:ci` plus `check:tauri`).
-
-#### Agent Tool Smoke
-
-```bash
-npm run smoke:agent-tools
-```
-
-Closer to real usage scenarios, but depends on:
-- Live model configuration
-- Browser environment
-- Current machine's desktop runtime conditions
-
-Currently smoke:agent-tools covers 5 required scenarios by default: file search, remote download, page interaction, persistent shell sessions, and "must call diagnostics + use absolute-path-anchored read".
-
-This is more of a local operations-level regression, not the most basic CI gate.
-
-#### Host connectivity self-check
-
-```bash
-cargo run -p codepapr-cli -- doctor
-cargo run -p codepapr-cli -- ping
-cargo run -p codepapr-cli -- --server 127.0.0.1:9090 server info
-```
-
-`doctor` still prints an environment report even when it cannot reach a host, which makes it the fastest way to tell whether a desktop startup failure is a frontend problem or a host problem.
-
-#### Desktop LSP Check
-
-Code preview launches per-language-family stdio LSP servers, reusing them within the same workspace by family. Those LSP processes are owned by the **host side** (`codepapr-core::lsp`); the desktop only drives them over `lsp/*` RPC. Default language families installed with `npm install` include:
-
-- TypeScript / TSX / JavaScript / JSX
-- HTML / CSS / SCSS / LESS
-- JSON / JSONC
-- YAML
-- Python
-
-Additionally, TypeScript/JavaScript, HTML/CSS/JSON, YAML, Python, ShellScript — this group of Node-based languages prefer the installer-bundled Node.js runtime and bundled language servers, falling back to local `node` or managed cache only if needed. C# tries system `csharp-ls` (dotnet tool), then the app-bundled `CodePapr.CSharp.Analyzer` (Roslyn sidecar), then `omnisharp -lsp`, all supporting cross-file and cross-`ProjectReference` resolution. Java/C/C++ first look for app-bundled resources, then try managed download of `jdtls`/`clangd`, then fall back to local PATH servers, then the app's built-in fallback. Rust prefers the installer-bundled `rust-analyzer`, falling back to rustup or system PATH. Go still prefers local `gopls`. Swift on macOS uses Xcode toolchain's `sourcekit-lsp`. SQL and Markdown use built-in `sqls` and `marksman` respectively. After dependency changes or LSP bridge modifications, at minimum confirm:
-
-```bash
+npm run build
 npm run check:tauri
-node ./scripts/run-module-bin.mjs typescript/bin/tsc -p packages/@codepapr/ui/tsconfig.json --noEmit
 ```
 
-When running the desktop, open at least one `.ts`/`.tsx`/`.js`/`.jsx`/`.html`/`.css`/`.json`/`.yaml`/`.py` file. The preview should quickly display file content; only the currently open file will then lazily load LSP, symbols, and diagnostics in the background. Workspace startup itself should not batch-trigger `lsp/openDocument`, lint, typecheck, or project diagnostics. Then open `.cs`, `.rs`, `.java`, `.c` or `.cpp`, `.sh` files to confirm: `.cs` tries system `csharp-ls`, then built-in Roslyn sidecar, then `omnisharp` by priority, and can cross-file/cross-project jump; `.rs` preferentially uses built-in or cached `rust-analyzer`; `.java`/`.c`/`.cpp` search for packaged resources first, then fall back to managed cache. The code area no longer permanently shows line count, LSP success status, static analysis, or project diagnostics; only prompts when LSP is unavailable, managed installation fails, installation is in progress, or issues are detected. If the upper-layer server is unavailable, CodePapr will continue to fall back to built-in symbol capabilities; for languages without built-in fallback, the preview explicitly notes which server is missing.
+Workspace warmup sends only complete sample files to `lsp/batchSymbols`. Check that opening a workspace avoids bulk `lsp/openDocument` requests, linting, type checks and project diagnostics. Opening a file should show its contents first, then load symbols and diagnostics asynchronously.
 
-## 6. Daily Development Operations
+Use `lsp/requestDocument` for temporary queries. Send `workspacePath`, a `document` containing `path`, `languageId` and `content`, plus `method` and `params`. For file diagnostics, pass the same workspace and document to `lsp/workspaceDiagnostics`. Omitting the document limits the summary to editor documents open on that connection in that workspace.
 
-### 6.1 Desktop Debugging
+Keep unsaved changes in an editor while querying the project graph and testing a cross-file rename. Verify that the editor still has its contents and a version conflict prevents every write. With a stalled analyzer, cancel diagnostics after a write and confirm the saved edits still have undo records. Check the affected languages below.
 
-```bash
-npm run debug
-```
+| Language | What to check |
+| --- | --- |
+| TypeScript / JavaScript, HTML / CSS, JSON, YAML, Python, Shell | Check bundled Node.js and language servers, then local Node.js and the managed cache if resources are missing |
+| C# | Check `csharp-ls`, the Roslyn analyzer or `omnisharp` and test navigation across files and `ProjectReference` boundaries |
+| Java, C/C++, Rust | Check bundled and cached copies of `jdtls`, `clangd` and `rust-analyzer` |
+| Go, SQL, Markdown | Check `gopls`, `sqls` and `marksman` |
+| Swift | Check for `sourcekit-lsp` in the macOS Xcode toolchain |
 
-From the current version, `debug / release / publish` all first run a unified desktop pre-check script:
+If a language server is unavailable, check for built-in symbol support or a preview message identifying the missing server.
 
-- Auto-runs `npm install` if workspace `node_modules` is missing
-- Auto-attempts to fix or install Rust toolchain if `cargo/rustc` is missing or broken
-- release / publish additionally checks for `.NET SDK` and auto-installs if missing
+## 6. Daily development
 
-`packages/@codepapr/ui/scripts/tauri-cli.mjs` calls `prepareHostServerBinary()` on both the `dev` and `build` paths, so dev mode also picks up a freshly compiled `codepapr-server` — after editing `crates/codepapr-*` a restart of `npm run debug` is enough, no manual `cargo build` needed.
+### 6.1 Desktop debugging
 
-If auto-install fails, it's typically network or proxy issues preventing access to official sources (e.g. `static.rust-lang.org` or `dot.net`). After resolving network issues, re-run the same command to continue.
+`npm run debug` starts Tauri development mode. The wrapper prepares a debug host, then `beforeDevCommand` builds the Agent sidecar and starts Vite. `npm run release:dev` uses optimized Rust code with the same dev UI. The VS Code workspace also provides `CodePapr: Debug`, `CodePapr: Release` and `CodePapr: Publish` tasks.
 
-The VS Code workspace provides three same-name tasks and debug configurations: `CodePapr: Debug`, `CodePapr: Release`, `CodePapr: Publish`.
+The [desktop workflow](../scripts/run-desktop-workflow.mjs) checks key npm packages and runs `npm install` if dependencies are missing or out of sync with the lockfile. It uses the active Rust toolchain when available. If no toolchain is pinned, it can use rustup to select or install stable for the current workflow. If a pinned toolchain fails, check `RUSTUP_TOOLCHAIN`, the project's toolchain files, `CARGO_HOME` and `PATH`.
 
-To compile with release profile and run the optimized desktop directly (without packaging an installer):
+Optimized runs and packaging also check the .NET SDK. On Windows and macOS the workflow can attempt to install missing tools. Initial setup may need access to Rust, .NET and language tooling download sites.
 
-```bash
-npm run release
-```
+### 6.2 Refresh after source changes
 
-`release` first runs root workspace `npm run build`, then builds and launches the current platform's optimized desktop program, ensuring the latest code is compiled after changes to shared packages, frontend, or Rust code, while preserving app icon and bundle resources. Roslyn release sidecar final artifacts are generated to `packages/@codepapr/ui/generated/lsp-tools`, dotnet intermediate artifacts are written to `packages/@codepapr/ui/src-tauri/target/csharp-analyzer-dotnet`. These generated artifacts and dotnet `bin/obj` directories should not be committed to Git; release or smoke processes regenerate them as needed.
+| Change | What to do |
+| --- | --- |
+| Shared TypeScript packages or browser UI | The Vite dev server and Vitest read sources directly. Rebuild for production or consumers that use `dist` |
+| Agent runtime | Run `npm run build:sidecar -w @codepapr/ui` and restart the runtime, or restart `npm run debug` |
+| Rust core or host | Restart `npm run debug` to rebuild, stage and launch the host. Restart a manually launched external host separately |
+| Production UI or native smoke test | Run `npm run build` again before testing |
 
-### 6.2 Build Principles After Source Changes
+### 6.3 Optimized local runs
 
-An important constraint of this repository: many packages participate in execution through their dist entry points during testing and referencing.
+`npm run release` uses Tauri's `beforeBuildCommand` to build shared packages, check types and build the Agent and frontend. The wrapper prepares the host for the selected profile and target before invoking Tauri. The nested build validates the staged file and stops if another build has replaced it.
 
-This means:
+Local runs use `--no-bundle` on Windows and `--bundles app` on macOS. The wrapper launches the new application from the location reported by Cargo, including custom `CARGO_TARGET_DIR` locations. It leaves `Release/` untouched. For cross-target builds, use packaging commands and run the output on the target system.
 
-- Source changes don't necessarily immediately reflect in all downstream verification
-- When results look like they "didn't take effect", suspect a missing build before suspecting a runtime anomaly
+Roslyn output goes to `packages/@codepapr/ui/generated/lsp-tools`. .NET intermediates go to `packages/@codepapr/ui/src-tauri/target/csharp-analyzer-dotnet`. Keep generated files and `bin/obj` directories out of version control.
 
-The same applies on the Rust side: after editing `crates/codepapr-core` or `crates/codepapr-server`, a running desktop will not hot-reload the host — restart it (or re-run `npm run debug`) so the new `codepapr-server` is staged and spawned.
+## 7. Release operations
 
-Recommended practice:
+### 7.1 Pre-release checks
 
-- Run build after changes
-- Then run affected tests
-- Then run broader verification
+`npm run release:prep` runs `npm run verify` followed by the [release readiness check](../scripts/release-readiness.mjs) for package versions, required scripts and key files.
 
-### 6.3 Workspace Run Methods
+### 7.2 npm package dry run
 
-CLI / Smoke tools launch:
+`npm run publish:dry-run` starts with `release:prep` and then runs `npm pack --dry-run --json` only for public workspace packages. All six workspaces are currently private, so the package list can be empty. Use the next section to build a desktop installer.
 
-```bash
-npm run smoke:agent-tools
-cargo run -p codepapr-cli -- chat
-```
-
-Common desktop launch:
-
-```bash
-npm run debug
-```
-
-Release native direct launch:
-
-```bash
-npm run release
-```
-
-Desktop release main entry:
+### 7.3 Build desktop installers
 
 ```bash
 npm run publish
 ```
 
-Desktop release scripts:
+The [Windows script](../publish-codepapr.cmd) and [macOS script](../publish-codepapr.command) both call this command and open `Release/` on success. `npm run publish` runs `verify` through `release:desktop` before invoking Tauri. After separate verification, use `npm run build:desktop` to build directly.
 
-- macOS: `./publish-codepapr.command`
-- Windows: `publish-codepapr.cmd`
+- The default output is a Windows `.msi` or macOS `.dmg`. Installers include `codepapr-host`, `agent-runtime.mjs`, Node.js and language tools. Explicitly selecting `--bundles app` can produce a complete `.app`. Copying just the desktop executable leaves the host and resources behind.
+- The script stages new installers from the current build, replacing matching names while preserving other versions and unrelated files. A failed swap triggers a rollback attempt. With `--no-bundle` the output stays in Cargo's directory.
+- On **macOS**, default local packaging builds the app and creates a DMG in a temporary directory. Finder arranges a 660 × 400 window with CodePapr on the left and Applications on the right. If Finder is unavailable or exceeds 25 seconds, the script uses a saved layout. It mounts the final image read-only to check the app, shortcut, `.DS_Store` and icon. For explicit native Tauri DMG builds, only conflicting images for the current build are moved aside, with restoration attempted on failure.
+- The **Windows MSI** includes language tools. The default installation downloads WebView2 when needed. For offline installation, pass the [Windows offline configuration](../packages/@codepapr/ui/src-tauri/tauri.windows-offline.conf.json) to Tauri's `--config` flag to include the WebView2 installer. The build machine still needs the corresponding resources.
 
-## 7. Release Operations
+`npm run audit` checks the workspace lockfile and the one in `packages/@codepapr/ui/lsp-node`. The installer uses the latter to install Node language tools and includes Node.js 22.24.0. Running `npm run prebuild:lsp -w @codepapr/ui` separately requires the system `tar` to unpack verified archives.
 
-### 7.1 Pre-Release Check
+### 7.4 Manual acceptance
 
-```bash
-npm run release:prep
-```
+Check documentation links and versions. Install the new package on the target system and verify first launch, model settings and session recovery. Record results for `verify:full`, platform-specific checks and tests that use external services, including any skipped tests.
 
-Runs:
-- npm run verify
-- node scripts/release-readiness.mjs
+## 8. Continuous integration
 
-### 7.2 Release Dry-Run
+`verify:ci` is an npm script you can run locally. For Rust, subprocess and browser coverage, install Chromium and run `npm run verify:full`. Run Windows native acceptance and live model tool tests separately.
 
-```bash
-npm run publish:dry-run
-```
+## 9. Operational notes
 
-Runs `release:prep` first, then `npm pack --dry-run --json` on all non-private workspace packages. The desktop UI package is private and excluded from npm pack dry-run.
+### 9.1 Synced folders
 
-### 7.3 Building Desktop Packages
+OneDrive and similar tools can alter links in `node_modules/.bin`. Repository scripts prefer [run-module-bin.mjs](../scripts/run-module-bin.mjs) to invoke Node CLIs.
 
-```bash
-npm run publish
-```
+### 9.2 Browser environment
 
-Or use root directory scripts directly:
+Playwright tests use Chromium. Live browser interaction and screenshot tools also need a locally detectable Chrome or Chromium-compatible browser.
 
-- macOS: `./publish-codepapr.command`
-- Windows: `publish-codepapr.cmd`
+### 9.3 Live model smoke tests
 
-In `tauri.conf.json`, `codepapr-server` is an `externalBin` and `agent-runtime.mjs` is a `resources` entry, so both ship inside the installer — end users need neither Rust nor Node to run the full host pipeline.
+`npm run smoke:agent-tools` contacts a live model and external resources. Start routine automated regression checks with `npm run smoke:runtime`.
 
-Desktop packaging now auto-cleans leftover `.dmg` / `rw.*.dmg` artifacts in `target/*/bundle/macos` and `target/*/bundle/dmg` before `tauri build`, preventing contamination from previous failed or interrupted builds. After a successful build, the final runtime files and installers are synced from Tauri's default target directory to the repo root `Release/` directory as the unified output directory.
+### 9.4 Host shutdown and cleanup
 
-On macOS, `npm run publish` and `npm run build:desktop` build the app and use Finder to arrange a 660 × 400 installer window with CodePapr on the left and Applications on the right. If Finder is unavailable or takes over 25 seconds, the build applies a saved copy of the same layout. The disk uses the default volume icon and the app retains its CodePapr icon.
+On normal exit the desktop closes the private host's stdin pipe and waits up to five seconds before attempting to terminate and reap the child. When the pipe closes, the host cleans up the Agent, LSP servers, shell sessions, background tasks, file watcher and MCP connections. Unexpected desktop exit also closes the pipe. External hosts attached via `CODEPAPR_SERVER_URL` stay running until their owner stops them.
 
-Before staging the release, the script mounts the finished DMG read-only. It checks that the root contains only `CodePapr.app`, a shortcut to `/Applications`, and the Finder layout file `.DS_Store`. It also compares the bundled app icon with the original `icon.icns`. Any mismatch stops the release.
+## 10. Troubleshooting
 
-`npm run audit` checks the workspace and the lockfile in `packages/@codepapr/ui/lsp-node`. The desktop installer uses that lockfile for the Node language tools and bundles Node.js 22.24.0 LTS. When run separately, `npm run prebuild:lsp --workspace=@codepapr/ui` uses the system `tar` to extract checksum-verified archives.
+### 10.1 Dependency errors and locked files
 
-The Windows MSI includes language tools and downloads WebView2 only when needed. For a fully offline package, pass the [Windows offline configuration](../packages/@codepapr/ui/src-tauri/tauri.windows-offline.conf.json) to `--config`.
+- If scripts fail after installation, check the Node.js version, workspace dependencies and `.bin` links in synced directories.
+- TypeScript builds briefly retry `EPERM`, `EBUSY` and `EACCES` errors. If the lock persists, close watchers using `dist` and check directory permissions. If automatic restoration also fails, recover the previous output from the reported `.tmp-tsc-*-previous` location.
+- If Windows reports that `codepapr.exe` is in use, save your work and close that instance or set `CARGO_TARGET_DIR` to another absolute path.
 
-### 7.4 Pre-Release Manual Check Suggestions
+### 10.2 Source changes are missing
 
-Before releasing, confirm:
-- README and docs contain no stale links
-- release-readiness passes
-- verify passes
-- If desktop toolchain was changed, smoke:agent-tools has also passed or the reason for skipping is documented
+Check the entry point in section 6.2. Production previews use `dist`, the Agent uses the bundled `agent-runtime.mjs` and the running host needs a restart.
 
-## 8. CI / CD
+### 10.3 Rust checks or desktop startup fail
 
-This repository does not currently configure automated CI workflows; all verification is run locally by hand:
+Check `cargo -V`, `rustc -vV` and the toolchain selection. On a fresh checkout, run `npm run build` before checking Tauri. For optimized builds, verify that `dotnet --version` reports SDK 8 or later.
 
-- `npm run verify` (= `verify:ci` + `check:tauri`) is the most complete local verification, covering lint, audit, build, test and the Tauri crate check.
-- `cargo check --workspace` / `cargo test -p codepapr-core` cover the four Rust crates.
-- `scripts/release-readiness.mjs` is the final static gate for doc and key resource integrity before release, invoked by `npm run release:prep`.
+### 10.4 The desktop cannot connect to the host
 
-If CI is added later, it should at least cover: a PR gate (lint + build + test + cargo check), periodic dependency security scans (audit / cargo audit), and pre-release validation on tag push.
+Check the file selected by `CODEPAPR_SERVER_BIN`, or run `npm run build:host-server -w @codepapr/ui -- --debug` to stage a new debug host and then `npm run debug`. For an external host, check the listening address and `CODEPAPR_AUTH_TOKEN`. If the private host fails to bind a port, inspect stderr around `[codepapr-server] listening on …`. The temporary port file is removed after port discovery.
 
-## 9. Operational Notes
+### 10.5 Agent tool smoke tests fail
 
-### 9.1 OneDrive Workspace Notes
-
-This repository is currently located under a OneDrive path. A known issue is that npm .bin shims may be flattened to plain text files by the sync layer. Repository scripts therefore prefer using scripts/run-module-bin.mjs or UI internal scripts to call Node CLIs rather than directly depending on .bin symlinks.
-
-### 9.2 Browser Environment Notes
-
-Browser interaction and screenshot tools currently depend on a detectable Chrome or Chromium-compatible browser on the local machine. If no compatible browser is available, the related tool chains will fail directly.
-
-### 9.3 Live Model Smoke Test Notes
-
-smoke:agent-tools is better suited for local regression, not as the most basic CI gate, because it depends on live model configuration and local environment.
-
-### 9.4 Leftover host processes
-
-On a clean desktop exit the client sends `lsp/stopAll`, `agent/stopAll`, `fs/stopWatcher`, `shell/stopAllBackground`, `mcp/disconnectAll`, then kills and reaps the `codepapr-server` it spawned. Force-killing the desktop (or attaching to an external host via `CODEPAPR_SERVER_URL`) skips that cleanup and can leave the host process plus the LSP / shell children it manages running — check manually.
-
-## 10. Troubleshooting Runbook
-
-### 10.1 Scripts still misbehaving after npm install
-
-First check:
-- Whether OneDrive has flattened .bin shims
-- Whether repo scripts still invoke Node CLI via run-module-bin.mjs
-
-### 10.2 Tests don't seem updated after source changes
-
-First check:
-- Whether affected packages have been rebuilt
-- Whether downstream tests use dist entry points
-- For Rust changes, whether the desktop was restarted (the host does not hot-reload)
-
-### 10.3 cargo check or desktop debugging fails
-
-First check:
-- Whether Rust toolchain is fully installed
-- Whether Cargo is in PATH
-
-### 10.4 Desktop reports that codepapr-server is not connected, or the binary cannot be located
-
-First check:
-- Whether `npm run build` has been run (or at least `npm run build:host-server --workspace=@codepapr/ui` / `cargo build -p codepapr-server`)
-- Whether the path in `CODEPAPR_SERVER_BIN` actually exists
-- Whether `CODEPAPR_SERVER_URL` is set but nothing is listening on that port
-- If the port never arrives within 15 s: look for `[codepapr-server] listening on ...` in the desktop stderr, and for `codepapr-server-<pid>.port` in the temp directory
-
-### 10.5 Agent tool smoke fails
-
-First check:
-- Whether API key is valid
-- Whether default model configuration is available
-- Whether a browser is detectable
-- Whether the failure is from an environment issue rather than a repository logic issue
+Check the model configuration, credentials and browser availability. Then use `npm run smoke:runtime` to isolate host, tool and session behavior with a local mock service.

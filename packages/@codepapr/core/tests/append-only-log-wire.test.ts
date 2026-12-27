@@ -76,6 +76,22 @@ describe('Session.replaceLog：死图片 base64 出清（B）', () => {
     });
   }
 
+  it('keeps the previous epoch and append capture if a replacement is invalid', async () => {
+    const session = makeSession();
+    const log = session.logStore;
+    await log.append(textMessage('existing', 'user', 'do not lose'));
+    const previous = log.createSnapshot();
+    const capture = log.startAppendCapture();
+    expect(() => session.replaceLog([
+      textMessage('new', 'assistant', 'summary'),
+      { ...textMessage('invalid', 'user', 'tail'), timestamp: 0 },
+    ])).toThrow();
+    expect(log.createSnapshot()).toEqual(previous);
+    expect(log.validate()).toBe(true);
+    expect(capture.replaced).toBe(false);
+    expect(capture.messages).toEqual([]);
+  });
+
   it('已被回复消费的图片只保留 path，仍在线的那张保留 data', async () => {
     const session = makeSession();
     await session.logStore.append(textMessage('u1', 'user', '开始'));

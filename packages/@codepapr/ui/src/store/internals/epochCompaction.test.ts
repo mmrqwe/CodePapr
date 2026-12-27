@@ -111,6 +111,22 @@ beforeEach(() => {
 });
 
 describe('applyEpochCompaction', () => {
+  it('charges an empty primary summary followed by a local fallback to the actual model', async () => {
+    const { state, set, get, messages: baseMessages } = makeStore();
+    await applyEpochCompaction(get, set, {
+      checkpoint: {
+        ...checkpoint(),
+        cacheStats: { calls: 1, newInputTokens: 30, cacheCreationTokens: 0, cacheReadTokens: 0, outputTokens: 0 },
+      },
+      baseMessages, trigger: 'manual', sessionId: 's1', strategy: 'destroy',
+      settings: { compactionModel: 'primary' } as never,
+      workspacePath: '/ws', commit: async () => true,
+    });
+    const usage = { primary: { calls: 1, totalInput: 30 }, fast: { calls: 0, totalInput: 0 } };
+    expect(state.conversationStats).toMatchObject(usage);
+    expect(state.sessionConversationStats).toMatchObject({ s1: usage });
+  });
+
   it('destroy：curator → 插 checkpoint → 销毁旧 agent → await commit', async () => {
     const destroy = vi.fn();
     const fakeAgent = { destroy, hasActiveAppAgentRequests: () => false };
@@ -242,7 +258,39 @@ describe('applyEpochCompaction', () => {
     expect(state._agent).toBe(fakeAgent);
   });
 
-  it('rebuild：重渲 Bootstrap 写回 config、就地重建 agent、commit 失败返回 committed=false', async () => {
+  it.each(['rollback', 'new-agent'] as const)('does not install a stale runtime after %s during commit', async (outcome) => {
+    const previous = { destroy: vi.fn() };
+    const replacement = { destroy: vi.fn() };
+    const { state, set, get, messages: baseMessages } = makeStore({
+      _agent: previous, _agentSessionId: 's1',
+    });
+    const runtimeAgentConfig = { sessionBootstrapPrompt: 'OLD', memorySection: 'original' };
+    const result = await applyEpochCompaction(get, set, {
+      checkpoint: checkpoint(), baseMessages, trigger: 'manual', sessionId: 's1',
+      workspacePath: '/ws', settings: {} as never,
+      commit: async () => {
+        if (outcome === 'new-agent') {
+          state._agent = replacement;
+          return true;
+        }
+        state.sessionMessages = { s1: baseMessages };
+        return false;
+      },
+      rebuild: {
+        skillDefinitions: [], mode: 'agent', route: { model: 'm' } as never,
+        runtimeSystemPrompt: 'SYS', runtimeAgentConfig,
+      },
+    });
+
+    expect(createAgentMock).not.toHaveBeenCalled();
+    expect(previous.destroy).not.toHaveBeenCalled();
+    expect(replacement.destroy).not.toHaveBeenCalled();
+    expect(state._agent).toBe(outcome === 'rollback' ? previous : replacement);
+    expect(runtimeAgentConfig).toEqual({ sessionBootstrapPrompt: 'OLD', memorySection: 'original' });
+    expect(result).toEqual({ applied: true, committed: outcome === 'new-agent', rebuiltAgent: null });
+  });
+
+  it('rebuild：确认提交成功后重渲 Bootstrap 写回 config、就地重建 agent', async () => {
     const prevDestroy = vi.fn();
     const prevAgent = { destroy: prevDestroy, hasActiveAppAgentRequests: () => false };
     const rebuilt = { id: 'rebuilt-agent' };
@@ -252,7 +300,11 @@ describe('applyEpochCompaction', () => {
       _agent: prevAgent,
       _agentSessionId: 's1',
     });
-    const commit = vi.fn(async () => false);
+    const commit = vi.fn(async () => {
+      expect(state._agent).toBe(prevAgent);
+      expect(runtimeAgentConfig.sessionBootstrapPrompt).toBe('OLD');
+      return true;
+    });
     const cp = checkpoint();
 
     const result = await applyEpochCompaction(get, set, {
@@ -281,7 +333,7 @@ describe('applyEpochCompaction', () => {
       'SYS\n\n--- session-bootstrap ---\n\nBOOT:## 项目记忆\n- 新条目'
     );
     expect(prevDestroy).toHaveBeenCalledTimes(1);
-    expect(result).toEqual({ applied: true, committed: false, rebuiltAgent: rebuilt });
+    expect(result).toEqual({ applied: true, committed: true, rebuiltAgent: rebuilt });
   });
 
   it('rebuild：目标会话不是当前查看会话时不动当前 agent 句柄（防误杀/泄漏）', async () => {

@@ -120,6 +120,16 @@ describe('computeProjectGraphInsights', () => {
     expect(insights.hubs[2].inDegree).toBe(2);
   });
 
+  it('模块、具名导入和调用指向同一文件时只计算一次文件依赖', () => {
+    const graph = buildGraph();
+    graph.edges.push(
+      edge('imports', 'file:src/index.ts', 'file:src/b.ts'),
+      edge('imports', 'file:src/index.ts', 'symbol:src/b.ts:usedFn'),
+    );
+    const insights = computeProjectGraphInsights(graph);
+    expect(insights.hubs.find(hub => hub.path === 'src/b.ts')?.inDegree).toBe(2);
+  });
+
   it('孤儿文件：仅无度数且非入口的源码文件', () => {
     const insights = computeProjectGraphInsights(buildGraph());
     expect(insights.orphans.map((n) => n.path)).toEqual(['src/orphan.ts']);
@@ -145,5 +155,17 @@ describe('computeProjectGraphInsights', () => {
   it('入口点来自 entryPoint 标记', () => {
     const insights = computeProjectGraphInsights(buildGraph());
     expect(insights.entryPoints.entries.map((e) => e.path)).toEqual(['src/index.ts']);
+  });
+
+  it('同一文件有多个入口时，按评分保留符号名和行号', () => {
+    const graph = buildGraph();
+    const main = graph.nodes.find(n => n.label === 'main')!;
+    Object.assign(main, { entryPoint: true, entryPointScore: 8 });
+    main.symbol!.line = 42;
+    const { entries } = computeProjectGraphInsights(graph).entryPoints;
+    expect(entries).toMatchObject([
+      { path: 'src/index.ts', kind: 'file' },
+      { path: 'src/index.ts', label: 'main', symbol: { line: 42 } },
+    ]);
   });
 });

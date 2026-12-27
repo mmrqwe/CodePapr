@@ -9,6 +9,7 @@ pub mod download_verification;
 pub mod events;
 pub mod git_operations;
 pub mod host_auth;
+pub mod host_rpc;
 pub mod lsp;
 pub mod lsp_fallback;
 pub mod lsp_managed_tools;

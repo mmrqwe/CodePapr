@@ -24,8 +24,12 @@ pub async fn load_app_settings(app: AppHandle) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn save_app_settings(app: AppHandle, settings_json: String) -> Result<Value, String> {
-    rpc(&app, "db/saveSettings", json!({ "settingsJson": settings_json })).await
+pub async fn save_app_settings(
+    app: AppHandle, settings_json: String, expected_revision: Option<String>,
+) -> Result<Value, String> {
+    rpc(&app, "db/saveSettings", json!({
+        "settingsJson": settings_json, "expectedRevision": expected_revision,
+    })).await
 }
 
 #[tauri::command]
@@ -34,8 +38,12 @@ pub async fn note_recent_workspace(app: AppHandle, path: String) -> Result<Value
 }
 
 #[tauri::command]
-pub async fn set_recent_workspaces(app: AppHandle, workspaces_json: String) -> Result<Value, String> {
-    rpc(&app, "db/setRecentWorkspaces", json!({ "workspacesJson": workspaces_json })).await
+pub async fn set_recent_workspaces(
+    app: AppHandle, workspaces_json: String, change: Option<Value>,
+) -> Result<Value, String> {
+    rpc(&app, "db/setRecentWorkspaces", json!({
+        "workspacesJson": workspaces_json, "change": change,
+    })).await
 }
 
 #[tauri::command]
@@ -142,8 +150,10 @@ pub async fn restore_session(app: AppHandle, workspace_path: String, session_id:
 }
 
 #[tauri::command]
-pub async fn delete_session(app: AppHandle, workspace_path: String, session_id: String) -> Result<(), String> {
-    rpc_ok(&app, "db/deleteSession", json!({ "workspacePath": workspace_path, "sessionId": session_id })).await
+pub async fn delete_session(app: AppHandle, workspace_path: String, session_id: String, guard: Value) -> Result<Value, String> {
+    rpc(&app, "db/deleteDesktopSession", json!({
+        "workspacePath": workspace_path, "sessionId": session_id, "guard": guard,
+    })).await
 }
 
 #[tauri::command]
@@ -154,13 +164,18 @@ pub async fn save_message_batch(
     session_json: String,
     messages_json: String,
     expected_revision: Value,
+    restore_history: Option<Value>,
 ) -> Result<Value, String> {
-    rpc(&app, "db/saveDesktopSession", json!({
+    // An older external server must reject the request instead of silently
+    // truncating the transcript and ignoring the undo entry.
+    let method = if restore_history.is_some() { "db/saveDesktopSessionWithRestore" } else { "db/saveDesktopSession" };
+    rpc(&app, method, json!({
         "workspacePath": workspace_path,
         "sessionId": session_id,
         "sessionJson": session_json,
         "messagesJson": messages_json,
         "expectedRevision": expected_revision,
+        "restoreHistory": restore_history,
     })).await
 }
 
@@ -189,7 +204,37 @@ pub async fn aggregate_session_runtime(app: AppHandle, workspace_path: String) -
 }
 
 #[tauri::command]
-pub async fn save_project_meta(app: AppHandle, workspace_path: String, key: String, value: String) -> Result<(), String> {
+pub async fn save_project_meta(
+    app: AppHandle,
+    workspace_path: String,
+    key: String,
+    value: Option<String>,
+    expected_restore_revision: Option<String>,
+    retry: Option<Value>,
+) -> Result<(), String> {
+    if let Some(retry) = retry {
+        if value.is_some() || expected_restore_revision.is_some() {
+            return Err("Unexpected project metadata retry arguments".into());
+        }
+        if key == "pending_restore_undos" {
+            return rpc_ok(&app, "db/saveRestoreHistory", json!({
+                "workspacePath": workspace_path, "restoreHistory": retry,
+            })).await;
+        }
+        return rpc_ok(&app, "db/retryProjectMeta", json!({
+            "workspacePath": workspace_path, "key": key, "retry": retry,
+        })).await;
+    }
+    let value = value.ok_or("Missing project metadata value")?;
+    if let Some(revision) = expected_restore_revision {
+        if key != "pending_restore_undos" {
+            return Err("Unexpected restore revision for this metadata key".into());
+        }
+        return rpc_ok(&app, "db/saveRestoreHistory", json!({
+            "workspacePath": workspace_path,
+            "restoreHistory": { "expectedRevision": revision, "value": value },
+        })).await;
+    }
     rpc_ok(&app, "db/saveProjectMeta", json!({ "workspacePath": workspace_path, "key": key, "value": value })).await
 }
 
@@ -378,6 +423,15 @@ pub async fn mcp_test_server(app: AppHandle, settings: codepapr_core::mcp_host::
 }
 
 #[tauri::command]
+pub async fn mcp_preview_draft(
+    app: AppHandle,
+    settings: codepapr_core::mcp_host::McpSettings,
+    server_id: String,
+) -> Result<Value, String> {
+    rpc(&app, "mcp/previewDraft", json!({ "settings": settings, "serverId": server_id })).await
+}
+
+#[tauri::command]
 pub async fn mcp_preview_server(
     app: AppHandle,
     url: String,
@@ -411,12 +465,14 @@ pub async fn list_workspace_files(
     relative_path: Option<String>,
     max_depth: Option<usize>,
     include_codepapr_apps: Option<bool>,
+    page: Option<codepapr_core::workspace_fs::list::DirectoryPage>,
 ) -> Result<Value, String> {
     rpc(&app, "fs/listFiles", json!({
         "workspacePath": workspace_path,
         "relativePath": relative_path,
         "maxDepth": max_depth,
         "includeCodepaprApps": include_codepapr_apps,
+        "page": page,
     })).await
 }
 
@@ -452,6 +508,11 @@ pub async fn clear_external_access_grants(app: AppHandle) -> Result<Value, Strin
 
 #[tauri::command]
 pub async fn ensure_default_project(app: AppHandle) -> Result<Value, String> {
+    // Windows known-folder APIs ignore USERPROFILE. Keep native tests out of
+    // the user's Documents folder even when the real app opens its first project.
+    #[cfg(test)]
+    let base = std::env::var_os("CODEPAPR_TEST_HOME").map(std::path::PathBuf::from);
+    #[cfg(not(test))]
     let base = app.path().document_dir().ok().or_else(|| app.path().app_local_data_dir().ok());
     rpc(&app, "fs/ensureDefaultProject", json!({
         "baseOverride": base.map(|p| p.to_string_lossy().to_string()),
@@ -533,9 +594,11 @@ pub async fn read_text_files_batch(
     workspace_path: String,
     relative_paths: Vec<String>,
     max_bytes: Option<usize>,
+    digest_only: Option<bool>,
 ) -> Result<Value, String> {
     rpc(&app, "fs/readTextFilesBatch", json!({
         "workspacePath": workspace_path, "relativePaths": relative_paths, "maxBytes": max_bytes,
+        "digestOnly": digest_only.unwrap_or(false),
     })).await
 }
 
@@ -574,16 +637,24 @@ pub async fn write_text_file(
     relative_path: String,
     content: String,
     expected_memory: Option<Value>,
+    expected_original: Option<Value>,
 ) -> Result<Value, String> {
     rpc(&app, "fs/writeTextFile", json!({
         "workspacePath": workspace_path, "relativePath": relative_path, "content": content,
-        "expectedMemory": expected_memory,
+        "expectedMemory": expected_memory, "expectedOriginal": expected_original,
     })).await
 }
 
 #[tauri::command]
-pub async fn delete_workspace_file(app: AppHandle, workspace_path: String, relative_path: String) -> Result<Value, String> {
-    rpc(&app, "fs/deleteFile", json!({ "workspacePath": workspace_path, "relativePath": relative_path })).await
+pub async fn delete_workspace_file(
+    app: AppHandle,
+    workspace_path: String,
+    relative_path: String,
+    expected_original: Option<Value>,
+) -> Result<Value, String> {
+    rpc(&app, "fs/deleteFile", json!({
+        "workspacePath": workspace_path, "relativePath": relative_path, "expectedOriginal": expected_original,
+    })).await
 }
 
 #[tauri::command]
@@ -604,8 +675,12 @@ pub async fn save_chat_image(
 }
 
 #[tauri::command]
-pub async fn load_chat_images(app: AppHandle, workspace_path: String, paths: Vec<String>) -> Result<Value, String> {
-    rpc(&app, "fs/loadChatImages", json!({ "workspacePath": workspace_path, "paths": paths })).await
+pub async fn load_chat_images(
+    app: AppHandle, workspace_path: String, paths: Vec<String>, max_bytes: Option<usize>,
+) -> Result<Value, String> {
+    rpc(&app, "fs/loadChatImages", json!({
+        "workspacePath": workspace_path, "paths": paths, "maxBytes": max_bytes,
+    })).await
 }
 
 #[tauri::command]
@@ -624,6 +699,7 @@ pub async fn search_workspace_text(
     include_ignored_dirs: Option<bool>,
     include_globs: Option<Vec<String>>,
     exclude_globs: Option<Vec<String>>,
+    cancel_token: Option<String>,
 ) -> Result<Value, String> {
     rpc(&app, "fs/search", json!({
         "workspacePath": workspace_path,
@@ -634,6 +710,7 @@ pub async fn search_workspace_text(
         "maxResults": max_results,
         "maxMatchesPerFile": max_matches_per_file,
         "maxBytesPerFile": max_bytes_per_file,
+        "cancelToken": cancel_token,
         "includeCodepaprApps": include_codepapr_apps,
         "includeIgnoredDirs": include_ignored_dirs,
         "includeGlobs": include_globs,
@@ -642,6 +719,7 @@ pub async fn search_workspace_text(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn search_workspace_paths(
     app: AppHandle,
     workspace_path: String,
@@ -653,6 +731,8 @@ pub async fn search_workspace_paths(
     include_ignored_dirs: Option<bool>,
     include_globs: Option<Vec<String>>,
     exclude_globs: Option<Vec<String>>,
+    files_only: Option<bool>,
+    cancel_token: Option<String>,
 ) -> Result<Value, String> {
     rpc(&app, "fs/searchPaths", json!({
         "workspacePath": workspace_path,
@@ -664,6 +744,8 @@ pub async fn search_workspace_paths(
         "includeIgnoredDirs": include_ignored_dirs,
         "includeGlobs": include_globs,
         "excludeGlobs": exclude_globs,
+        "filesOnly": files_only,
+        "cancelToken": cancel_token,
     })).await
 }
 
@@ -721,6 +803,10 @@ pub async fn run_workspace_shell_command(
 
 #[tauri::command]
 pub async fn cancel_running_command(app: AppHandle, token: String) -> Result<Value, String> {
+    // The app dependency installer is hosted here. Workspace commands run in codepapr-server.
+    if codepapr_core::shell::background::cancel_running_command(token.clone())? {
+        return Ok(Value::Bool(true));
+    }
     rpc(&app, "shell/cancel", json!({ "token": token })).await
 }
 
@@ -823,8 +909,16 @@ pub async fn background_process_exit_info(app: AppHandle, pid: u32) -> Result<Va
 }
 
 #[tauri::command]
-pub async fn stop_background_process(app: AppHandle, pid: u32, source: Option<String>) -> Result<Value, String> {
-    rpc(&app, "shell/stopBackground", json!({ "pid": pid, "source": source })).await
+pub async fn stop_background_process(
+    app: AppHandle,
+    pid: u32,
+    source: Option<String>,
+    workspace_path: Option<String>,
+    started_at: Option<i64>,
+) -> Result<Value, String> {
+    rpc(&app, "shell/stopBackground", json!({
+        "pid": pid, "source": source, "workspacePath": workspace_path, "startedAt": started_at,
+    })).await
 }
 
 #[tauri::command]
@@ -832,8 +926,13 @@ pub async fn stop_all_background_processes(
     app: AppHandle,
     workspace_path: Option<String>,
     source: Option<String>,
+    processes: Option<Vec<codepapr_core::shell::background::ProcessIdentity>>,
 ) -> Result<Value, String> {
-    rpc(&app, "shell/stopAllBackground", json!({ "workspacePath": workspace_path, "source": source })).await
+    let mut params = json!({ "workspacePath": workspace_path, "source": source });
+    if let Some(processes) = processes {
+        params["processes"] = json!(processes);
+    }
+    rpc(&app, "shell/stopAllBackground", params).await
 }
 
 #[tauri::command]
@@ -879,8 +978,17 @@ pub async fn git_status(app: AppHandle, workspace_path: String) -> Result<Value,
 }
 
 #[tauri::command]
-pub async fn git_diff(app: AppHandle, workspace_path: String, staged: Option<bool>, pathspecs: Option<Vec<String>>) -> Result<Value, String> {
-    rpc(&app, "git/diff", json!({ "workspacePath": workspace_path, "staged": staged, "pathspecs": pathspecs })).await
+pub async fn git_diff(
+    app: AppHandle,
+    workspace_path: String,
+    staged: Option<bool>,
+    pathspecs: Option<Vec<String>>,
+    literal_paths: Option<bool>,
+) -> Result<Value, String> {
+    rpc(&app, "git/diff", json!({
+        "workspacePath": workspace_path, "staged": staged, "pathspecs": pathspecs,
+        "literalPaths": literal_paths,
+    })).await
 }
 
 #[tauri::command]
@@ -935,18 +1043,36 @@ pub async fn git_branch_checkout(
 }
 
 #[tauri::command]
-pub async fn git_restore_files(
+pub async fn git_restore_files_plan(
     app: AppHandle,
     workspace_path: String,
     pathspecs: Option<Vec<String>>,
     source: Option<String>,
     include_untracked: Option<bool>,
 ) -> Result<Value, String> {
+    rpc(&app, "git/restoreFilesPlan", json!({
+        "workspacePath": workspace_path,
+        "pathspecs": pathspecs,
+        "source": source,
+        "includeUntracked": include_untracked,
+    })).await
+}
+
+#[tauri::command]
+pub async fn git_restore_files(
+    app: AppHandle,
+    workspace_path: String,
+    pathspecs: Option<Vec<String>>,
+    source: Option<String>,
+    include_untracked: Option<bool>,
+    expected_workspace_state: Option<String>,
+) -> Result<Value, String> {
     rpc(&app, "git/restoreFiles", json!({
         "workspacePath": workspace_path,
         "pathspecs": pathspecs,
         "source": source,
         "includeUntracked": include_untracked,
+        "expectedWorkspaceState": expected_workspace_state,
     })).await
 }
 
@@ -981,14 +1107,28 @@ pub async fn restore_plan(app: AppHandle, workspace_path: String, target_sha: St
 }
 
 #[tauri::command]
-pub async fn restore_execute(app: AppHandle, workspace_path: String, target_sha: String) -> Result<Value, String> {
-    rpc(&app, "snapshot/restoreExecute", json!({ "workspacePath": workspace_path, "targetSha": target_sha })).await
+pub async fn restore_execute(
+    app: AppHandle,
+    workspace_path: String,
+    target_sha: String,
+    expected_workspace_state: String,
+) -> Result<Value, String> {
+    rpc(&app, "snapshot/restoreExecute", json!({
+        "workspacePath": workspace_path, "targetSha": target_sha,
+        "expectedWorkspaceState": expected_workspace_state,
+    })).await
 }
 
 #[tauri::command]
-pub async fn restore_undo(app: AppHandle, workspace_path: String, expected_backup_sha: Option<String>) -> Result<(), String> {
+pub async fn restore_undo(
+    app: AppHandle,
+    workspace_path: String,
+    expected_backup_sha: Option<String>,
+    expected_workspace_state: String,
+) -> Result<(), String> {
     rpc_ok(&app, "snapshot/restoreUndo", json!({
         "workspacePath": workspace_path, "expectedBackupSha": expected_backup_sha,
+        "expectedWorkspaceState": expected_workspace_state,
     })).await
 }
 
@@ -1003,13 +1143,21 @@ pub async fn diff_snapshots(app: AppHandle, workspace_path: String, from_sha: St
 }
 
 #[tauri::command]
-pub async fn snapshot_file_content(app: AppHandle, workspace_path: String, sha: String, path: String) -> Result<Value, String> {
-    rpc(&app, "snapshot/fileContent", json!({ "workspacePath": workspace_path, "sha": sha, "path": path })).await
+pub async fn snapshot_file_content(
+    app: AppHandle, workspace_path: String, sha: String, path: String, max_bytes: Option<usize>,
+) -> Result<Value, String> {
+    rpc(&app, "snapshot/fileContent", json!({
+        "workspacePath": workspace_path, "sha": sha, "path": path, "maxBytes": max_bytes,
+    })).await
 }
 
 #[tauri::command]
-pub async fn snapshot_index_file_content(app: AppHandle, workspace_path: String, path: String) -> Result<Value, String> {
-    rpc(&app, "snapshot/indexFileContent", json!({ "workspacePath": workspace_path, "path": path })).await
+pub async fn snapshot_index_file_content(
+    app: AppHandle, workspace_path: String, path: String, max_bytes: Option<usize>,
+) -> Result<Value, String> {
+    rpc(&app, "snapshot/indexFileContent", json!({
+        "workspacePath": workspace_path, "path": path, "maxBytes": max_bytes,
+    })).await
 }
 
 #[tauri::command]
@@ -1040,6 +1188,11 @@ pub async fn enqueue_workspace_task(
 #[tauri::command]
 pub async fn poll_workspace_task(app: AppHandle, task_id: u64) -> Result<Value, String> {
     rpc(&app, "task/poll", json!({ "taskId": task_id })).await
+}
+
+#[tauri::command]
+pub async fn cancel_workspace_task(app: AppHandle, task_id: u64) -> Result<Value, String> {
+    rpc(&app, "task/cancel", json!({ "taskId": task_id })).await
 }
 
 #[tauri::command]
@@ -1174,8 +1327,28 @@ pub async fn lsp_get_diagnostics(
 }
 
 #[tauri::command]
-pub async fn lsp_stop_server(app: AppHandle, workspace_path: String, language_id: String) -> Result<Value, String> {
-    rpc(&app, "lsp/stopServer", json!({ "workspacePath": workspace_path, "languageId": language_id })).await
+pub async fn lsp_request_document(
+    app: AppHandle, workspace_path: String, document: Value, method: String, params: Value,
+) -> Result<Value, String> {
+    rpc(&app, "lsp/requestDocument", json!({
+        "workspacePath": workspace_path, "document": document, "method": method, "params": params,
+    })).await
+}
+
+#[tauri::command]
+pub async fn lsp_workspace_diagnostics(
+    app: AppHandle, workspace_path: String, document: Option<Value>,
+) -> Result<Value, String> {
+    rpc(&app, "lsp/workspaceDiagnostics", json!({
+        "workspacePath": workspace_path, "document": document,
+    })).await
+}
+
+#[tauri::command]
+pub async fn lsp_stop_server(app: AppHandle, workspace_path: String, language_id: String, only_if_idle: Option<bool>) -> Result<Value, String> {
+    rpc(&app, "lsp/stopServer", json!({
+        "workspacePath": workspace_path, "languageId": language_id, "onlyIfIdle": only_if_idle.unwrap_or(false),
+    })).await
 }
 
 #[tauri::command]

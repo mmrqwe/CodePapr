@@ -1,11 +1,104 @@
-import { describe, expect, it } from 'vitest';
+import { crc32, deflateSync } from 'node:zlib';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildCharacterCardSpec,
+  importCharacterCardFromFile,
   normalizeCharacterCard,
   selectCharacterCardPayload,
   tryParseCardJson,
 } from './characterCard';
 import { createEmptyCharacter } from './characterTypes';
+
+describe('character card files', () => {
+  function chunk(type: string, data: Buffer) {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    const length = Buffer.alloc(4);
+    const crc = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    crc.writeUInt32BE(crc32(body));
+    return Buffer.concat([length, body, crc]);
+  }
+
+  // A one-pixel PNG carrying the same text chunks as a desktop export.
+  function png(...chunks: Buffer[]) {
+    const bytes = Buffer.concat([
+      Buffer.from('89504e470d0a1a0a', 'hex'),
+      chunk('IHDR', Buffer.from('00000001000000010802000000', 'hex')),
+      ...chunks, chunk('IDAT', deflateSync(Buffer.alloc(4))), chunk('IEND', Buffer.alloc(0)),
+    ]);
+    return new File([new Uint8Array(bytes)], 'card.png');
+  }
+
+  it('round-trips a user-selected greeting and hidden avatar without exporting private fields', async () => {
+    const card = {
+      ...createEmptyCharacter(), name: '青竹', avatarPath: '/private/avatar.png', showAvatar: false,
+      alternateGreetings: ['早安', '晚安'], selectedGreetingIndex: 2,
+    };
+    const json = JSON.stringify(buildCharacterCardSpec(card));
+    expect(json).not.toContain(card.id);
+    expect(json).not.toContain('/private/');
+    const data = Buffer.from(json).toString('base64');
+    const imported = await importCharacterCardFromFile(png(
+      chunk('tEXt', Buffer.from('ccv3\0' + data)),
+      chunk('tEXt', Buffer.from('chara\0' + data)),
+    ));
+    expect(imported).toMatchObject({ name: '青竹', showAvatar: false, selectedGreetingIndex: 2 });
+    expect(imported.id).not.toBe(card.id);
+  });
+
+  it('can use an older valid payload when the preferred chunk is valid JSON but not a character', async () => {
+    const imported = await importCharacterCardFromFile(png(
+      chunk('tEXt', Buffer.from('ccv3\0{"data":{}}')),
+      chunk('tEXt', Buffer.from('chara\0{"name":"候选卡片"}')),
+    ));
+    expect(imported.name).toBe('候选卡片');
+  });
+
+  it.each([['utf8', '若葉'], ['latin1', 'Zoë']] as const)('preserves %s text names', async (encoding, name) => {
+    const payload = Buffer.from('chara\0' + JSON.stringify({ name }), encoding);
+    const imported = await importCharacterCardFromFile(png(chunk('tEXt', payload)));
+    expect(imported.name).toBe(name);
+  });
+
+  it('imports compressed international text and rejects incomplete metadata', async () => {
+    const payload = Buffer.concat([Buffer.from('ccv3\0\x01\0zh\0\0'), deflateSync('{"name":"长风"}')]);
+    await expect(importCharacterCardFromFile(png(chunk('iTXt', payload)))).resolves.toMatchObject({ name: '长风' });
+    const damaged = Buffer.from('ccv3\0\0\0{"name":"missing separators"}');
+    await expect(importCharacterCardFromFile(png(chunk('iTXt', damaged)))).rejects.toThrow();
+  });
+
+  it('keeps valid metadata but reports an undecodable portrait and rejects oversized files before allocation', async () => {
+    const bitmap = vi.fn().mockRejectedValue(new Error('Image decode failed'));
+    const warning = vi.fn();
+    vi.stubGlobal('createImageBitmap', bitmap);
+    try {
+      const file = png(chunk('tEXt', Buffer.from('ccv3\0{"name":"Ada"}')));
+      const card = await importCharacterCardFromFile(file, warning);
+      expect(card).toMatchObject({ name: 'Ada', avatarDataUrl: null });
+      expect(warning).toHaveBeenCalledWith(expect.objectContaining({ message: 'Image decode failed' }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const arrayBuffer = vi.fn();
+    const huge = { size: 1_000_000_000, arrayBuffer } as unknown as File;
+    await expect(importCharacterCardFromFile(huge)).rejects.toThrow();
+    expect(arrayBuffer).not.toHaveBeenCalled();
+  });
+
+  it('imports JSON from another app without activating audio or adopting local paths and ids', async () => {
+    const file = new File([JSON.stringify({
+      id: 'existing', name: 'Guest', avatarPath: '/private/path',
+      extensions: { codepapr: { selectedGreetingIndex: 7, voice: {
+        enabled: true, referenceSamplePath: '/private/voice', referenceText: 'ignored', modelName: 'private',
+      } } },
+    })], 'card.json');
+    const imported = await importCharacterCardFromFile(file);
+    expect(imported.id).not.toBe('existing');
+    expect(imported.selectedGreetingIndex).toBe(0);
+    expect(imported.voice?.enabled).toBe(false);
+    expect(JSON.stringify(imported)).not.toContain('private');
+  });
+});
 
 describe('character card interactionMode round-trip', () => {
   it('imports missing extensions as persona', () => {

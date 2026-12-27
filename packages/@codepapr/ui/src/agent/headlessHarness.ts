@@ -24,6 +24,7 @@ import {
   buildSessionBootstrapPrompt,
   buildMinimalToolSurfaceSection,
   buildSkillsSection,
+  clearConsumedImageData,
   applyTodoToolRequest,
   isReadOnlyMode,
   readOnlyModeBlockMessage,
@@ -32,10 +33,11 @@ import {
 } from '@codepapr/core';
 import type { IToolDefinition, IMessage, TodoListContext } from '@codepapr/types';
 import { parseMcpToolName } from '../utils/mcpTypes';
+import { isMemoryFilePath, MEMORY_WRITE_INTERCEPT_NOTE } from '../utils/memoryFile';
 import { shouldExposeReadImage } from '../utils/visionRouting';
 import { SESSION_BOOTSTRAP_MESSAGE_ID } from '../utils/contextSurface';
 import {
-  buildEffectiveContextMessages, repairOrphanedToolCalls, toCoreTailMessages,
+  buildEffectiveContextMessages, legacyContextMessages, repairOrphanedToolCalls, toCoreTailMessages,
   type ContextCheckpointPayload, type ContextMessageLike,
 } from '../utils/contextCompaction';
 import { createId } from '../utils/createId';
@@ -71,6 +73,28 @@ const ADDITIONAL_UI_BOUND_UNSUPPORTED: ReadonlySet<string> = new Set([
   'workspace_project_diagnostics',
   'ui_task',
 ]);
+
+function isUnavailableTool(name: string): boolean {
+  return HEADLESS_UI_BOUND_EXCLUDED.has(name)
+    || ADDITIONAL_UI_BOUND_UNSUPPORTED.has(name)
+    || parseMcpToolName(name) !== null;
+}
+
+// agent_runtime_tools::should_host_in_rust 将这类写入交给桌面拒绝，CLI 需在本地应答。
+const FILE_WRITE_TOOLS = new Set([
+  'write', 'edit', 'patch', 'workspace_write_file', 'workspace_apply_patch', 'workspace_apply_diff',
+]);
+
+function targetsMemoryFile(args: unknown): boolean {
+  if (!args || typeof args !== 'object') return false;
+  for (const key of ['relativePath', 'path', 'filePath', 'file_path', 'imagePath', 'image_path', 'file', 'src']) {
+    const value = (args as Record<string, unknown>)[key];
+    if (typeof value === 'string' && value.trim()) {
+      return isMemoryFilePath(value.trim().replace(/^(?:\.[/\\])+/, ''));
+    }
+  }
+  return false;
+}
 
 export interface HarnessMediatorDeps {
   /** 把帧注入 Agent 循环（等同 stdin 收到该帧）。 */
@@ -137,10 +161,13 @@ function modelRow(message: HistoryMessage): IMessage[] {
   const checkpoint = checkpointPayload(message);
   if (checkpoint) return buildEffectiveContextMessages([{ ...message, role: 'assistant', contextCheckpoint: checkpoint }]);
   if (message.role === 'user' && message.metadata?.contextCheckpoint === true) return [message];
-  if (message.contextCheckpoint || message.hidden || (message.synthetic && !message.carryForwardInContext)) return [];
-  if (message.role === 'assistant' && message.toolInvocations?.length) {
+  if (message.contextCheckpoint) return [];
+  // Desktop execution summaries are hidden in the transcript and explicitly
+  // carried forward. Use the same projection as desktop for synthetic assistants.
+  if (message.role === 'assistant' && (message.synthetic || (!message.hidden && message.toolInvocations?.length))) {
     return toCoreTailMessages([{ ...message, role: 'assistant' }]);
   }
+  if (message.hidden || message.synthetic) return [];
   if (message.role === 'user' && typeof message.promptContent === 'string') {
     return [{ ...message, content: message.promptContent }];
   }
@@ -151,13 +178,8 @@ function materializeHistory(mirror: SessionMirror): IMessage[] {
   // Older archives may already contain a structured checkpoint at the retention
   // boundary, even when they have no explicit surface yet.
   if (mirror.contextMessageIds === undefined) {
-    let index = mirror.messages.length - 1;
-    while (index >= 0 && !checkpointPayload(mirror.messages[index]!)) index -= 1;
-    const marker = mirror.messages[index];
-    if (!marker) return repairOrphanedToolCalls(mirror.messages.flatMap(modelRow));
-    const anchor = marker.contextCheckpoint?.retainedTailStartMessageId;
-    const anchorIndex = anchor ? mirror.messages.findIndex((message, offset) => offset > index && message.id === anchor) : -1;
-    const tail = [marker, ...mirror.messages.slice(anchorIndex >= 0 ? anchorIndex : index + 1)];
+    const tail = legacyContextMessages(mirror.messages, (row) => !!checkpointPayload(row));
+    if (!tail[0]?.contextCheckpoint) return repairOrphanedToolCalls(tail.flatMap(modelRow));
     const rows = tail.map((message) => ({ id: message.id, modelMessages: modelRow(message) }));
     mirror.contextMessageIds = rows.filter((row) => row.modelMessages.length > 0).map((row) => row.id);
     return repairOrphanedToolCalls(rows.flatMap((row) => row.modelMessages));
@@ -347,7 +369,7 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
       mirror.contextMessageIds = payload.contextMessageIds ?? undefined;
     }
     const history = payload.captureTranscript || mirror.contextMessageIds !== undefined
-      ? materializeHistory(mirror) : mirror.messages;
+      ? clearConsumedImageData(materializeHistory(mirror)) : mirror.messages;
     const lastUser = [...mirror.messages].reverse().find((item) => item.role === 'user' &&
       !item.synthetic && !item.hidden && !item.contextCheckpoint && !item.metadata?.contextCheckpoint && !isToolImageMessage(item));
     const projectMemoryScope = lastUser?.projectMemoryScope === 'roleplay' ? 'roleplay' : 'project';
@@ -374,6 +396,7 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
         sessionId: payload.sessionId,
         workspacePath: harness.workspacePath,
         messages: [bootstrapMessage, ...history],
+        ...(payload.requestContext ? { requestContext: payload.requestContext } : {}),
         ...(payload.captureTranscript ? { captureTranscript: true } : {}),
         userInput: payload.prompt,
         userMessageId,
@@ -524,17 +547,24 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
         return [];
       }
     }
-    if (
-      HEADLESS_UI_BOUND_EXCLUDED.has(toolName)
-      || ADDITIONAL_UI_BOUND_UNSUPPORTED.has(toolName)
-      || parseMcpToolName(toolName) !== null
-    ) {
+    if (FILE_WRITE_TOOLS.has(toolName) && (targetsMemoryFile(args)
+      || (Array.isArray(args.patches) && args.patches.some(targetsMemoryFile)))) {
+      respondTool(requestId, toolRequestId, false, undefined, MEMORY_WRITE_INTERCEPT_NOTE);
+      emitHarnessEvent('tool.blocked', requestId, sessionIdForRequest(requestId), {
+        toolName, reason: 'memoryFile',
+      });
+      return [];
+    }
+    const projectDiagnostics = toolName === 'diagnostics' && args.project === true;
+    if (projectDiagnostics || isUnavailableTool(toolName)) {
       respondTool(
         requestId,
         toolRequestId,
         false,
         undefined,
-        `uiBoundUnsupported: ${toolName} 不在 headless harness 能力面内（CLI 契约 §5）`
+        projectDiagnostics
+          ? 'uiBoundUnsupported: diagnostics(project:true) 仅桌面可用。请传 relativePath 查询单文件 LSP 诊断。'
+          : `uiBoundUnsupported: ${toolName} 不在 headless harness 能力面内（CLI 契约 §5）`
       );
       emitHarnessEvent('tool.unsupported', requestId, sessionIdForRequest(requestId), { toolName });
       return [];
@@ -559,7 +589,7 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
     const deltaMessages = message.deltaMessages.map(keepScope);
     const fullMessages = message.fullMessages?.map(keepScope);
     if (turn.captureTranscript) {
-      if (!message.archiveMessages) return { ...message, deltaMessages };
+      if (!message.archiveMessages?.length) return { ...message, deltaMessages };
       const archiveMessages = message.archiveMessages.filter((item) => item.id !== SESSION_BOOTSTRAP_MESSAGE_ID).map(keepScope);
       mirror.messages = [...mirror.messages, ...archiveMessages];
       if (message.compacted && fullMessages) {
@@ -569,7 +599,10 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
         mirror.contextMessageIds = [...new Set([...mirror.contextMessageIds, ...newIds])];
       }
       return {
-        ...message, deltaMessages, archiveMessages,
+        // The named-session archive keeps the original image. Avoid serializing it
+        // again in the model views once it has been consumed by an assistant turn.
+        ...message, archiveMessages, deltaMessages: clearConsumedImageData(deltaMessages),
+        ...(fullMessages ? { fullMessages: clearConsumedImageData(fullMessages) } : {}),
         ...(mirror.contextMessageIds !== undefined ? { contextMessageIds: mirror.contextMessageIds } : {}),
       };
     }
@@ -670,6 +703,14 @@ export function createHarnessMediator(deps: HarnessMediatorDeps): HarnessMediato
 
     handleOutgoing(message) {
       if (!assembled) return [message];
+      // Agent 在 IPC 前拒绝未声明工具，也应保留 CLI 的 tool.unsupported 事件。
+      // 已分派的失败有 durationMs，跳过的调用有 arguments，无需再次报告。
+      if (message.type === 'stream' && message.event.type === 'tool-call-end') {
+        const { toolName, success, durationMs, arguments: args } = message.event;
+        if (!success && durationMs === undefined && args === undefined && isUnavailableTool(toolName)) {
+          emitHarnessEvent('tool.unsupported', message.requestId, sessionIdForRequest(message.requestId), { toolName });
+        }
+      }
       if (message.type === 'tool-request') {
         const routed = routeOutgoingToolRequest(message);
         return routed ?? [message];

@@ -4,23 +4,25 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { PreviewSessionPanel } from './PreviewSessionPanel';
-import { usePreviewStore } from '../store/previewStore';
+import { usePreviewStore, type PreviewSession } from '../store/previewStore';
+import { useAppRuntimeStore } from '../store/appRuntimeStore';
 
 const { invokeMock } = vi.hoisted(() => ({
-  invokeMock: vi.fn(async () => ({ closed: true })),
+  invokeMock: vi.fn(async (_command: string): Promise<unknown> => ({ closed: true })),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: invokeMock,
 }));
 
-function openPreview() {
+function openPreview(overrides?: Partial<PreviewSession>) {
   usePreviewStore.getState().openPreviewSession({
     pid: 4242,
     url: 'http://localhost:5173/',
     title: 'preview',
     workspacePath: '/tmp/ws',
     openedAt: 1,
+    ...overrides,
   });
 }
 
@@ -29,16 +31,53 @@ describe('PreviewSessionPanel', () => {
   let root: Root;
 
   beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
     usePreviewStore.setState({ activePreviewSession: null });
+    useAppRuntimeStore.getState().clearApps();
+    invokeMock.mockReset();
+  });
+
+  async function clickClose() {
+    await act(async () => { container.querySelectorAll('button')[1]?.click(); });
+  }
+
+  it('keeps the next preview open if the previous close request resolves late', async () => {
+    openPreview();
+    act(() => root.render(<PreviewSessionPanel workspacePath="/tmp/ws" />));
+    invokeMock.mockImplementationOnce(async () => { openPreview({ pid: 4243, title: 'next' }); });
+    await clickClose();
+    expect(usePreviewStore.getState().activePreviewSession?.pid).toBe(4243);
+    expect(invokeMock).not.toHaveBeenCalledWith('stop_background_process', expect.anything());
+  });
+
+  it('does not claim a command on a similar port and reports an unsuccessful stop', async () => {
+    useAppRuntimeStore.getState().mountApp({ appId: 'demo', title: 'Demo', html: '', filePath: 'demo', port: 517 });
+    openPreview();
+    act(() => root.render(<PreviewSessionPanel workspacePath="/tmp/ws" lang="en" />));
+    invokeMock.mockImplementation(async (cmd) => cmd === 'stop_background_process'
+      ? { pid: 4242, stopped: false, reason: 'kill-failed' } : { closed: true });
+    expect(container.querySelector('iframe')?.getAttribute('sandbox')).not.toContain('allow-same-origin');
+    await clickClose();
+    expect(container.textContent).toContain('Process 4242');
+    expect(usePreviewStore.getState().activePreviewSession?.pid).toBe(4242);
+  });
+
+  it('leaves an app backend running after its preview closes, even before the app list is ready', async () => {
+    openPreview({ appDir: '/tmp/ws/.CodePapr/apps/demo' });
+    act(() => root.render(<PreviewSessionPanel workspacePath="/tmp/ws" />));
+    await clickClose();
+    expect(invokeMock).not.toHaveBeenCalledWith('stop_background_process', expect.anything());
+    expect(usePreviewStore.getState().activePreviewSession).toBeNull();
   });
 
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
-    vi.clearAllMocks();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   // 回归 #24：挂载时 iframe 只创建一次——旧实现挂载后立即 bump frameKey，

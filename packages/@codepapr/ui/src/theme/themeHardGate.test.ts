@@ -14,7 +14,7 @@ import { describe, expect, it } from 'vitest';
  *  - 中性灰 chip（bg-slate-xxx、text-slate-700+、border-slate-600 等）：自洽深浅通用
  *  - 白/浅色 chip（任意家族的 50/100/200 底色与对应的 600/700 深色文字）：自洽
  *  - 装饰性家族色（purple/rose/blue/green/yellow/teal/orange/violet 等）：市场卡片徽章
- *  - text-white：仅允许出现在实色 accent/ok/warn/danger/info 按钮上（由例外规则校验）
+ * 实色按钮使用 text-on-accent 等主题动态前景色。
  */
 
 const SRC_DIR = join(__dirname, '..');
@@ -64,9 +64,6 @@ const FORBIDDEN = [
   /(?:^|[\s'"])(?:[a-z-]+:)*text-white(?:[\s'"]|$)/,
 ];
 
-/** 实色语义底（accent/ok/warn/danger/info）上的 text-white 属于设计意图，允许。 */
-const SOLID_BG = /(?:^|[\s'"`])(?:hover:)?bg-(?:accent|ok|warn|danger|info)(?:[\s'"`]|$)/;
-
 describe('theme hard gate: no hard-coded theme colors in components', () => {
   it('scans a representative set of source files', () => {
     expect(files.length).toBeGreaterThan(50);
@@ -76,15 +73,15 @@ describe('theme hard gate: no hard-coded theme colors in components', () => {
     const violations = new Set<string>();
     for (const file of files) {
       const source = readFileSync(file, 'utf-8');
+      if (/\bplaceholder(?::text)?-(?:slate|gray|zinc|neutral)-\d+\b/.test(source)) {
+        violations.add(file + ' placeholder');
+      }
       for (const span of extractClassStrings(source)) {
         // 整段按空白拆成独立 token 后逐个判定，避免模板片段误报
         for (const token of span.split(/\s+/)) {
           if (!token) continue;
           const hit = FORBIDDEN.find((re) => re.test(` ${token} `));
           if (!hit) continue;
-          if (/^text-white$|^hover:text-white$/.test(token)) {
-            if (SOLID_BG.test(span)) continue;
-          }
           violations.add(`${file.replace(SRC_DIR + '/', '')}: ${token}`);
         }
       }

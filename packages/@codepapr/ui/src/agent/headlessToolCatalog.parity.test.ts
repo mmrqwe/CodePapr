@@ -2,7 +2,7 @@
  * Parity guard：headless harness 的工具目录必须与桌面注册表（
  * registerWorkspaceTools + todo，经 agentFactory 相同的
  * FilteringToolRegistry 包装）逐 mode 一致，仅差评测边界内明确豁免的
- * UI-bound 工具集。桌面新增/调整可见工具而未同步 catalog 时，本测试
+ * UI-bound 工具集和 diagnostics 的项目级分支。桌面新增/调整可见工具而未同步 catalog 时，本测试
  * 必须失败。
  */
 import { describe, expect, it, vi } from 'vitest';
@@ -14,6 +14,7 @@ import {
   isReadOnlyMode,
   applyMinimalToolProfile,
   MINIMAL_AGENT_TOOLS,
+  WORKSPACE_INTELLIGENCE_TOOL_DEFINITIONS,
 } from '@codepapr/core';
 
 const { invokeMock } = vi.hoisted(() => ({
@@ -46,6 +47,7 @@ const CASES: Case[] = [
   { mode: 'ask', multimodalEnabled: false },
   { mode: 'ask', multimodalEnabled: true },
   { mode: 'plan', multimodalEnabled: false },
+  { mode: 'plan', multimodalEnabled: true },
   { mode: 'agent', multimodalEnabled: false },
   { mode: 'agent', multimodalEnabled: true },
 ];
@@ -93,10 +95,19 @@ describe('headlessToolCatalog ↔ desktop registry parity', () => {
       expect(omitted).toEqual(
         desktop.filter((name) => HEADLESS_UI_BOUND_OMISSION_UNIVERSE.has(name)).sort()
       );
-      // 定义对象必须同源（名称一致还不够，description/parameters 也要一致）。
+      // 唯一按参数缩减的工具是 diagnostics，Rust 只接管 LSP 分支。
       const desktopTools = desktopVisibleTools(testCase);
       const catalogTools = buildHeadlessToolDefinitions(testCase);
       for (const tool of catalogTools) {
+        if (tool.name === 'diagnostics') {
+          const desktopDef = desktopTools.find((item) => item.name === 'diagnostics')!;
+          expect(Object.keys(desktopDef.parameters.properties).sort()).toEqual(['project', 'relativePath']);
+          const lsp = WORKSPACE_INTELLIGENCE_TOOL_DEFINITIONS.find((item) => item.name === 'workspace_lsp_diagnostics');
+          expect(tool).toEqual({ ...lsp, name: 'diagnostics' });
+          expect(tool.parameters.properties).not.toHaveProperty('project');
+          expect(tool.description).not.toMatch(/project:true|lint\/typecheck/);
+          continue;
+        }
         expect(desktopTools.find((item) => item.name === tool.name)).toEqual(tool);
       }
     });
@@ -111,6 +122,13 @@ describe('headlessToolCatalog ↔ desktop registry parity', () => {
     expect(fields('agent', 'webfetch')).toHaveProperty('save');
     expect(fields('agent', 'git').action).toMatchObject({ enum: expect.arrayContaining(['commit']) });
     expect(fields('agent', 'browser').action).toMatchObject({ enum: expect.arrayContaining(['screenshot']) });
+  });
+
+  it('a count alone cannot register task without agent definitions or handlers', () => {
+    const legacy = { mode: 'agent' as const, multimodalEnabled: true, agentDefinitionsCount: 1 };
+    const tools = buildHeadlessToolDefinitions(legacy);
+    expect(tools.map((tool) => tool.name)).not.toContain('task');
+    expect(tools).toEqual(buildHeadlessToolDefinitions({ mode: 'agent', multimodalEnabled: true }));
   });
 
   it('harness 永不暴露 app-only 工具（评测边界）', () => {

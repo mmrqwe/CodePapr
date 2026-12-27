@@ -11,29 +11,30 @@ import {
   IChatRequest,
   IChatResponse,
   IChatStreamEvent,
-  IToolCall,
 } from '@codepapr/types';
 import { Logger, sortedStringify } from '@codepapr/common';
-import { BaseLLMProvider, ProviderConfig, ProviderRequestError } from './ILLMProvider';
+import { BaseLLMProvider, ProviderConfig, ProviderRequestError, providerEndpoint } from './ILLMProvider';
 import {
   buildOpenAICompatibleMessages,
   isReasoningRoundTripError,
-  stripReasoningPlaceholderEchoes,
   withReasoningRoundTripFallback,
 } from './reasoningRoundTrip';
 import {
   applyStreamingToolCallDeltas,
-  finalizeStreamingToolCalls,
-  isRetriableStreamErrorType,
+  type StreamingToolCallState,
+  throwIfChatError,
   readSseStream,
-  safeParseToolArguments,
-  StreamIdleTimeoutError,
+  parseSseChunk,
+  rethrowStreamError,
   withStreamIdleRetry,
 } from './streaming';
+import { streamTextEvents } from './streamUnicode';
 import { DEFAULT_MAX_TOKENS } from '../tokenLimits';
 import { readTokenCount } from '../response/tokenCount';
+import { mergeOpenAIUsage, promptCacheBuckets, type OpenAICompatibleUsage } from './openAIUsage';
 import { shouldSendReasoningEffort, shouldSendThinkingType } from './thinkingPayload';
-import { getRequestOutputTokenLimit, reachedRequestOutputLimit } from './requestBodyOverrides';
+import { finalizeChatChoice, normalizeChatChoices, type ChatChoice } from './chatChoice';
+import { mergeFinishReason, readChatText, type ChatText } from './completionStatus';
 
 const log = new Logger('DeepSeekProvider');
 
@@ -53,12 +54,11 @@ interface DeepSeekUsageStats {
 function normalizeDeepSeekUsage(
   usage: DeepSeekResponse['usage'] | undefined
 ): DeepSeekUsageStats {
-  const promptCacheHitTokens =
-    readTokenCount(usage?.prompt_cache_hit_tokens) ?? readTokenCount(usage?.cache_hit_tokens) ?? 0;
-  const promptCacheMissTokens =
-    readTokenCount(usage?.prompt_cache_miss_tokens) ??
-    readTokenCount(usage?.cache_miss_tokens) ??
-    Math.max((readTokenCount(usage?.prompt_tokens) ?? 0) - promptCacheHitTokens, 0);
+  const { hit, miss } = promptCacheBuckets(usage);
+  const total = readTokenCount(usage?.prompt_tokens);
+  const nested = readTokenCount(usage?.prompt_tokens_details?.cached_tokens) ?? 0;
+  const promptCacheHitTokens = hit ?? Math.min(nested, total ?? nested);
+  const promptCacheMissTokens = miss ?? Math.max((total ?? 0) - promptCacheHitTokens, 0);
 
   return {
     promptCacheHitTokens,
@@ -72,28 +72,8 @@ function normalizeDeepSeekUsage(
 
 interface DeepSeekResponse {
   id: string;
-  choices: Array<{
-    message: {
-      role: 'assistant';
-      content: string;
-      reasoning_content?: string;
-      tool_calls?: Array<{
-        id: string;
-        type: 'function';
-        function: { name: string; arguments: string };
-      }>;
-    };
-    finish_reason: string;
-  }>;
-  usage?: {
-    prompt_tokens: number;
-    completion_tokens: number;
-    total_tokens: number;
-    prompt_cache_hit_tokens?: number;
-    prompt_cache_miss_tokens?: number;
-    cache_hit_tokens?: number;
-    cache_miss_tokens?: number;
-  };
+  choices: ChatChoice[];
+  usage?: OpenAICompatibleUsage;
   system_fingerprint?: string;
 }
 
@@ -101,8 +81,8 @@ interface DeepSeekStreamChunk {
   id?: string;
   choices?: Array<{
     index: number;
-    delta?: {
-      content?: string;
+    message?: ChatChoice['message'];
+    delta?: ChatText & {
       reasoning_content?: string;
       /** 兼容个别中继以下发思考内容的别名字段。 */
       reasoning?: string;
@@ -124,6 +104,7 @@ interface DeepSeekStreamChunk {
    *  官方 API 走 HTTP 4xx，此字段主要面向兼容中转——不分类会被当成
    *  「流提前结束」无限重连（见 streamChatCore 的处理注释）。 */
   error?: {
+    code?: string;
     message?: string;
     type?: string;
   };
@@ -135,8 +116,8 @@ export class DeepSeekProvider extends BaseLLMProvider {
 
   constructor(config: ProviderConfig) {
     super({
-      baseURL: 'https://api.deepseek.com/v1',
       ...config,
+      baseURL: config.baseURL ?? 'https://api.deepseek.com/v1',
     });
   }
 
@@ -148,11 +129,8 @@ export class DeepSeekProvider extends BaseLLMProvider {
     return withReasoningRoundTripFallback(
       request,
       (effective) => this.streamChatCore(effective, onEvent, signal),
-      (err) => {
-        log.warn(
-          'DeepSeek 400: reasoning_content round-trip rejected; retrying this request with thinking disabled',
-          { error: err.message.slice(0, 300) }
-        );
+      () => {
+        log.warn('DeepSeek 400: reasoning_content round-trip rejected; retrying this request with thinking disabled');
       },
       (err) => isReasoningRoundTripError(err) && request.thinking?.type === 'enabled' && !isLegacyReasonerModel(request.model)
     );
@@ -163,7 +141,7 @@ export class DeepSeekProvider extends BaseLLMProvider {
     onEvent: (event: IChatStreamEvent) => void,
     signal?: AbortSignal
   ): Promise<IChatResponse> {
-    const url = `${this.config.baseURL}/chat/completions`;
+    const url = providerEndpoint(this.config.baseURL, 'chat/completions');
     const payload = this.buildPayload(request, true);
     const body = this.applyRequestBodyOverrides(payload);
 
@@ -182,29 +160,17 @@ export class DeepSeekProvider extends BaseLLMProvider {
             Authorization: `Bearer ${this.config.apiKey}`,
           },
           body: sortedStringify(body),
-        }, signal, (attempt, maxRetries, err) => {
-          onEvent({
-            type: 'request-retry',
-            attempt,
-            maxRetries,
-          });
-          log.warn('LLM request failed, retrying', {
-            model: payload.model,
-            attempt,
-            maxRetries,
-            error: err.message,
-          });
-        });
+        }, signal, this.requestRetryEvents(onEvent));
 
+        const textEvents = streamTextEvents(this.name, onEvent);
         let responseId = '';
         let content = '';
         let reasoningContent = '';
-        let finishReason = 'stop';
+        let finishReason: string | undefined;
         let usage: DeepSeekResponse['usage'];
         let systemFingerprint: string | undefined;
         let sawDone = false;
-        let sawFinishReason = false;
-        const toolCallStates: Array<{ id: string; name: string; argumentsText: string }> = [];
+        const toolCallStates: StreamingToolCallState[] = [];
 
         try {
           await readSseStream(response, (payloadLine) => {
@@ -213,69 +179,44 @@ export class DeepSeekProvider extends BaseLLMProvider {
             let progress = false;
             if (payloadLine === '[DONE]') {
               sawDone = true;
-              return false;
+              return 'done';
             }
 
-            let chunk: DeepSeekStreamChunk;
-            try {
-              chunk = JSON.parse(payloadLine) as DeepSeekStreamChunk;
-            } catch {
-              log.warn('SSE chunk parse failed, skipping', { payloadLine: payloadLine.slice(0, 200) });
-              return false;
-            }
+            const chunk = parseSseChunk<DeepSeekStreamChunk>(this.name, payloadLine, toolCallStates.length > 0);
+            if (!chunk) return false;
             responseId = chunk.id ?? responseId;
             if (chunk.usage) {
-              usage = chunk.usage;
+              usage = mergeOpenAIUsage(usage, chunk.usage);
             }
             systemFingerprint = chunk.system_fingerprint ?? systemFingerprint;
 
-            // 流内 error 对象 = 确定性 API 错误（鉴权失败/欠费/上下文超限等），
-            // 不是网络断流：分类后立即抛出。与 OpenAIProvider/ClaudeProvider 对齐——
-            // 中转常以 SSE data 下发错误后干净关流，若不分类会被当成
-            // 「流提前结束」触发无限重连，永久卡死并持续烧请求。
-            // overloaded/rate_limit 之外一律不重试。
-            if (chunk.error) {
-              const errorType = chunk.error.type ?? '';
-              const errorMessage = chunk.error.message ?? '未知错误';
-              log.error(`${this.name} stream error event`, { errorType, errorMessage });
-              throw new ProviderRequestError({
-                provider: this.name,
-                message: `OpenAI-compatible API error (${errorType || 'unknown'}): ${errorMessage}`,
-                retriable: isRetriableStreamErrorType(errorType),
-              });
-            }
+            throwIfChatError(this.name, chunk, this.config);
 
-            for (const choice of chunk.choices ?? []) {
-              const delta = choice.delta;
-              if (!delta) {
-                if (choice.finish_reason) {
-                  finishReason = choice.finish_reason;
-                  sawFinishReason = true;
-                }
-                continue;
-              }
+            for (const [index, choice] of (chunk.choices ?? []).entries()) {
+              // Agent 只消费候选 0，不能拼入其它候选的文本或工具。
+              if ((choice.index ?? index) !== 0) continue;
+              finishReason = mergeFinishReason(finishReason, choice.finish_reason);
+              const delta = choice.delta ?? choice.message;
+              if (!delta) continue;
 
               const reasoningDelta = delta.reasoning_content ?? delta.reasoning;
               if (reasoningDelta) {
                 reasoningContent += reasoningDelta;
-                onEvent({ type: 'reasoning-delta', delta: reasoningDelta });
+                textEvents.emit({ type: 'reasoning-delta', delta: reasoningDelta });
                 progress = true;
               }
 
-              if (delta.content) {
-                content += delta.content;
-                onEvent({ type: 'content-delta', delta: delta.content });
+              const { text, refused } = readChatText(delta);
+              if (refused) finishReason = mergeFinishReason(finishReason, 'refusal');
+              if (text) {
+                content += text;
+                textEvents.emit({ type: 'content-delta', delta: text });
                 progress = true;
               }
 
               if (delta.tool_calls?.length) {
-                applyStreamingToolCallDeltas(toolCallStates, delta.tool_calls);
+                applyStreamingToolCallDeltas(toolCallStates, delta.tool_calls, this.name);
                 progress = true;
-              }
-
-              if (choice.finish_reason) {
-                finishReason = choice.finish_reason;
-                sawFinishReason = true;
               }
             }
 
@@ -286,31 +227,16 @@ export class DeepSeekProvider extends BaseLLMProvider {
             onWait: (waitMs) => onEvent({ type: 'stream-wait', waitMs }),
           });
         } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') {
-            throw err;
-          }
-          if (err instanceof StreamIdleTimeoutError) {
-            throw err;
-          }
-          // 流内 error 事件已分类的 ProviderRequestError 必须原样穿透：
-          // 否则确定性错误会被包成「流中断」(retriable: true) 被流层无限重连。
-          if (err instanceof ProviderRequestError) {
-            throw err;
-          }
-          throw new ProviderRequestError({
-            provider: this.name,
-            message: `Stream interrupted: ${err instanceof Error ? err.message : String(err)}`,
-            retriable: true,
-          });
+          rethrowStreamError(this.name, err, this.config);
         }
 
         // 流干净地结束但没有任何终止信号（[DONE]/finish_reason）：
         // 典型是中转/网关把响应截断后直接关闭连接。此时内容不完整，绝不能当
-        // 正常完成处理——抛可重试错误走流层无限重连。
+        // 正常完成处理，按流层预算重连。
         // 注意：usage 不算终止信号——截断流常常先发 usage 再掐断连接，
         // 若放行，部分内容会被当成正常完成返回，且 finish_reason 缺失导致
         // 输出截断绕过 Agent 侧的 length 守卫。
-        if (!sawDone && !sawFinishReason) {
+        if (!sawDone && !finishReason) {
           throw new ProviderRequestError({
             provider: this.name,
             message: 'Stream ended prematurely: no [DONE]/finish_reason received',
@@ -318,38 +244,16 @@ export class DeepSeekProvider extends BaseLLMProvider {
           });
         }
 
+        textEvents.finish();
         const normalizedUsage = normalizeDeepSeekUsage(usage);
 
-        // 部分中转只发 [DONE] 不发 finish_reason：绝不能默认按 'stop' 处理——
-        // 那会掩盖实际被截断的输出，绕过 Agent 侧针对 'length' 的续写守卫。
-        // 无 finish_reason 时以输出 token 达到 max_tokens 作为截断证据降级为
-        // 'length'；否则显式标记 'unknown'（Agent 按正常结束处理，但语义不再
-        // 被伪装成模型主动停止）。
-        const effectiveFinishReason = sawFinishReason
-          ? finishReason
-          : reachedRequestOutputLimit(body, normalizedUsage.outputTokens)
-            ? 'length'
-            : 'unknown';
-
+        const choice = finalizeChatChoice({
+          provider: this.name, stream: true,
+          content, reasoningContent, toolCallStates, finishReason,
+        }, body, normalizedUsage.outputTokens);
         const result: IChatResponse = {
           id: responseId,
-          choices: [
-            {
-              message: {
-                role: 'assistant',
-                content,
-                reasoningContent: stripReasoningPlaceholderEchoes(reasoningContent),
-                toolCalls: finalizeStreamingToolCalls(toolCallStates),
-              },
-              finishReason: effectiveFinishReason,
-              ...(effectiveFinishReason === 'length' ? {
-                outputTruncation: {
-                  reason: sawFinishReason ? finishReason : 'output_token_limit',
-                  maxOutputTokens: getRequestOutputTokenLimit(body),
-                },
-              } : {}),
-            },
-          ],
+          choices: [choice],
           usage: {
             prompt_cache_hit_tokens: normalizedUsage.promptCacheHitTokens,
             prompt_cache_miss_tokens: normalizedUsage.promptCacheMissTokens,
@@ -364,26 +268,14 @@ export class DeepSeekProvider extends BaseLLMProvider {
         log.info('LLM request completed', {
           model: payload.model,
           stream: true,
-          finishReason: effectiveFinishReason,
+          finishReason: choice.finishReason,
           inputTokens: result.usage?.input_tokens ?? 0,
           outputTokens: result.usage?.output_tokens ?? 0,
         });
 
         return result;
       },
-      {
-        signal,
-        maxRetries: this.config.streamMaxRetries,
-        retryDelayMs: this.config.streamRetryDelayMs,
-        onRetry: (attempt, err, maxRetries) => {
-          onEvent({ type: 'stream-restart', attempt, maxRetries });
-          log.warn('LLM stream interrupted, retrying', {
-            model: payload.model,
-            attempt,
-            error: err.message,
-          });
-        },
-      }
+      this.streamRetryOptions(onEvent, signal)
     );
   }
 
@@ -391,18 +283,15 @@ export class DeepSeekProvider extends BaseLLMProvider {
     return withReasoningRoundTripFallback(
       request,
       (effective) => this.chatCore(effective, signal),
-      (err) => {
-        log.warn(
-          'DeepSeek 400: reasoning_content round-trip rejected; retrying this request with thinking disabled',
-          { error: err.message.slice(0, 300) }
-        );
+      () => {
+        log.warn('DeepSeek 400: reasoning_content round-trip rejected; retrying this request with thinking disabled');
       },
       (err) => isReasoningRoundTripError(err) && request.thinking?.type === 'enabled' && !isLegacyReasonerModel(request.model)
     );
   }
 
   private async chatCore(request: IChatRequest, signal?: AbortSignal): Promise<IChatResponse> {
-    const url = `${this.config.baseURL}/chat/completions`;
+    const url = providerEndpoint(this.config.baseURL, 'chat/completions');
     const payload = this.buildPayload(request);
 
     log.info('LLM request started', {
@@ -413,37 +302,17 @@ export class DeepSeekProvider extends BaseLLMProvider {
       prefixHash: request.metadata?.prefixHash,
     });
 
-    // 非流式 body 读取必须保持在超时/取消保护之下（见 fetchWithRetry 注释）。
-    const protection: { release: () => void } = { release: () => undefined };
-    const response = await this.fetchWithRetry(url, {
+    const body = this.applyRequestBodyOverrides(payload);
+    const data = await this.fetchJson<DeepSeekResponse>(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${this.config.apiKey}`,
       },
-      body: sortedStringify(this.applyRequestBodyOverrides(payload)),
-    }, signal, undefined, protection);
+      body: sortedStringify(body),
+    }, signal);
 
-    let data: DeepSeekResponse;
-    try {
-      data = (await response.json()) as DeepSeekResponse;
-    } catch (err) {
-      // 超时/取消中止 body 读取时产生 AbortError：原样上抛，不得误归为
-      // 「响应不是合法 JSON」。
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        throw err;
-      }
-      // 200 但非 JSON 正文（代理 HTML 错误页等）：转成带 provider 上下文的
-      // 错误，而不是裸 SyntaxError。
-      throw new ProviderRequestError({
-        provider: this.name,
-        message: `响应不是合法 JSON: ${(err as Error).message}`,
-        retriable: false,
-      });
-    } finally {
-      protection.release();
-    }
-
+    throwIfChatError(this.name, data, this.config);
     log.info('LLM request completed', {
       model: payload.model,
       stream: false,
@@ -452,7 +321,7 @@ export class DeepSeekProvider extends BaseLLMProvider {
       cacheMiss: normalizeDeepSeekUsage(data.usage).promptCacheMissTokens,
     });
 
-    return this.transformResponse(data);
+    return this.transformResponse(data, body);
   }
 
   private buildPayload(request: IChatRequest, stream: boolean = false) {
@@ -512,26 +381,12 @@ export class DeepSeekProvider extends BaseLLMProvider {
   /**
    * 转换 DeepSeek 响应为统一格式
    */
-  private transformResponse(data: DeepSeekResponse): IChatResponse {
+  private transformResponse(data: DeepSeekResponse, body: Record<string, unknown>): IChatResponse {
     const normalizedUsage = normalizeDeepSeekUsage(data.usage);
 
     return {
       id: data.id,
-      choices: data.choices.map((c) => ({
-        message: {
-          role: 'assistant' as const,
-          content: c.message.content,
-          reasoningContent: stripReasoningPlaceholderEchoes(c.message.reasoning_content),
-          toolCalls: c.message.tool_calls?.map(
-            (tc): IToolCall => ({
-              id: tc.id,
-              name: tc.function.name,
-              arguments: safeParseToolArguments(tc.function.arguments),
-            })
-          ),
-        },
-        finishReason: c.finish_reason,
-      })),
+      choices: normalizeChatChoices(data.choices, body, normalizedUsage.outputTokens, this.name),
       usage: {
         prompt_cache_hit_tokens: normalizedUsage.promptCacheHitTokens,
         prompt_cache_miss_tokens: normalizedUsage.promptCacheMissTokens,

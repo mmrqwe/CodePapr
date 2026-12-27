@@ -4,14 +4,18 @@
 mod cuda;
 pub(crate) mod finetune;
 pub(crate) mod installer;
+mod job;
 pub(crate) mod player;
 mod reference;
+mod training_data;
 pub(crate) mod server;
 mod voice_storage;
 pub(crate) mod ws;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod http_tests;
 
 use std::io::Read;
 use std::net::SocketAddrV4;
@@ -38,7 +42,8 @@ static HTTP_CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
 /// call so we skip it when the speaker hasn't changed.
 static LAST_REFER_KEY: std::sync::OnceLock<Mutex<Option<String>>> = std::sync::OnceLock::new();
 /// Tracks the last model name sent via `/set_model`.
-static LAST_MODEL_NAME: std::sync::OnceLock<Mutex<Option<String>>> = std::sync::OnceLock::new();
+type LoadedModel = (SocketAddrV4, String);
+static LAST_MODEL_NAME: std::sync::OnceLock<Mutex<Option<LoadedModel>>> = std::sync::OnceLock::new();
 fn synthesis_generation() -> u64 {
     SYNTHESIS_GENERATION.load(Ordering::SeqCst)
 }
@@ -151,7 +156,7 @@ fn last_refer_lock() -> &'static Mutex<Option<String>> {
     LAST_REFER_KEY.get_or_init(|| Mutex::new(None))
 }
 
-fn last_model_lock() -> &'static Mutex<Option<String>> {
+fn last_model_lock() -> &'static Mutex<Option<LoadedModel>> {
     LAST_MODEL_NAME.get_or_init(|| Mutex::new(None))
 }
 
@@ -171,6 +176,29 @@ fn voices_dir() -> PathBuf {
 
 fn profile_voices_dir() -> Result<PathBuf, String> {
     Ok(codepapr_core::shared::home_dir()?.join(".codepapr").join("voices"))
+}
+
+fn character_directory(id: &str) -> Result<PathBuf, String> {
+    let root = profile_voices_dir()?;
+    std::fs::create_dir_all(&root).map_err(|e| format!("Cannot create voices directory: {e}"))?;
+    voice_storage::voice_root(&root)?.ok_or("Missing voices directory")?;
+    let directory = root.join(sanitize_character_id(id)?);
+    ensure_voice_subdirectory(&directory)?;
+    Ok(directory)
+}
+
+fn ensure_voice_subdirectory(path: &Path) -> Result<(), String> {
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+            if !meta.is_dir() || voice_storage::is_link(&meta) {
+                return Err("Invalid voice directory".into());
+            }
+            Ok(())
+        }
+        Err(err) => Err(format!("Cannot prepare voice directory: {err}")),
+    }
 }
 
 // ---- Server lifecycle ----
@@ -214,7 +242,7 @@ pub fn tts_server_start(
                         *refer = None;
                     }
                     if let Ok(mut model) = last_model_lock().lock() {
-                        *model = loaded_model;
+                        *model = server.address().zip(loaded_model);
                     }
                     // The warm-up indicator belongs to this particular Python process.
                     FIRST_SYNTH_COMPLETED.store(false, Ordering::SeqCst);
@@ -266,20 +294,14 @@ fn start_server(
     process.check_active()?;
     // Keep startup pending until /set_model is done so the first request
     // cannot race the selected fine-tuned model.
-    let loaded_model = fine_tuned_model_path.filter(|model| {
-        if model.is_empty() {
-            return false;
-        }
+    let loaded_model = fine_tuned_model_path.filter(|model| !model.is_empty());
+    if let Some(model) = &loaded_model {
         let _ = app.emit("tts-server-log", ServerLogEvent {
             stream: "system",
             line: format!("Loading fine-tuned model: {model}"),
         });
-        tts_client()
-            .get(format!("http://{address}/set_model"))
-            .query(&[("sovits_model_path", model)])
-            .send()
-            .is_ok_and(|response| response.status().is_success())
-    });
+        request_model_change(address, model)?;
+    }
     process.check_active()?;
     if !server.check_alive() {
         return Err("TTS server exited before startup completed".to_string());
@@ -443,6 +465,7 @@ pub async fn tts_warmup_gpu(
                 prompt_language,
                 4,   // minimum steps to warm up the synthesis path
                 1.0, // default speed
+                Sampling::default(),
             )?;
             let wav = read_response_to_end(&mut response, generation)?;
             if wav.len() <= 44 {
@@ -506,6 +529,31 @@ pub fn tts_check_installed() -> Result<TtsInstallStatus, String> {
 
 // ---- Model management ----
 
+fn request_model_change(address: SocketAddrV4, path: &str) -> Result<(), String> {
+    let response = tts_client()
+        .get(format!("http://{address}/set_model"))
+        .query(&[("sovits_model_path", path)])
+        .send()
+        .map_err(|e| format!("set_model request failed: {}", e.without_url()))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let mut body = String::new();
+        let _ = response.take(4096).read_to_string(&mut body);
+        return Err(format!("set_model failed ({status}): {body}"));
+    }
+    Ok(())
+}
+
+fn ensure_model(address: SocketAddrV4, model: Option<&str>) -> Result<(), String> {
+    let Some(path) = model.filter(|path| !path.is_empty()) else { return Ok(()) };
+    let selected = (address, path.to_owned());
+    if codepapr_core::shared::lock(last_model_lock()).as_ref() != Some(&selected) {
+        request_model_change(address, path)?;
+        *codepapr_core::shared::lock(last_model_lock()) = Some(selected);
+    }
+    Ok(())
+}
+
 /// Load a SoVITS model file (.pth) on the running server via `/set_model`.
 /// Used to preload the fine-tuned model right after server start so the
 /// first synthesis doesn't fall back to the default pretrained model.
@@ -528,20 +576,11 @@ pub async fn tts_set_model(model_name: String) -> Result<(), String> {
             };
             (address, path)
         };
-        let client = tts_client();
-        let resp = client
-            .get(format!("http://{address}/set_model"))
-            .query(&[("sovits_model_path", path.as_str())])
-            .send()
-            .map_err(|e| format!("set_model request failed: {e}"))?;
-        if !resp.status().is_success() {
-            let body = resp.text().unwrap_or_default();
-            return Err(format!("set_model failed: {body}"));
-        }
+        request_model_change(address, &path)?;
         // Update the model cache so the first synthesis doesn't redundantly
         // call /set_model again.
         if let Ok(mut g) = last_model_lock().lock() {
-            *g = (!reset).then_some(model_name);
+            *g = (!reset).then_some((address, model_name));
         }
         Ok(())
     })
@@ -549,6 +588,20 @@ pub async fn tts_set_model(model_name: String) -> Result<(), String> {
 }
 
 // ---- Synthesis ----
+
+#[derive(Clone, Copy, serde::Serialize)]
+struct Sampling {
+    top_k: u32,
+    top_p: f32,
+    temperature: f32,
+}
+
+impl Default for Sampling {
+    fn default() -> Self {
+        // Match get_tts_wav in the bundled HTTP and WS endpoints.
+        Self { top_k: 15, top_p: 0.6, temperature: 0.6 }
+    }
+}
 
 /// Playback strategy for synthesis. Mirrors the TypeScript `TtsPlaybackMode`
 /// union — kept as plain string matching at the Tauri boundary so the Rust
@@ -688,13 +741,16 @@ pub async fn tts_synthesize_batch_ws(
         return Ok(());
     }
 
+    let defaults = Sampling::default();
     let recovered = ws::synthesize(address, ws::Batch {
         texts,
         sample_steps: steps,
         speed_factor: speed.unwrap_or(1.0).clamp(0.5, 2.0),
-        top_k: top_k.unwrap_or(15).max(1),
-        top_p: top_p.unwrap_or(1.0).clamp(0.0, 1.0) as f32,
-        temperature: temperature.unwrap_or(1.0).clamp(0.0, 2.0) as f32,
+        sampling: Sampling {
+            top_k: top_k.unwrap_or(defaults.top_k).max(1),
+            top_p: top_p.map_or(defaults.top_p, |value| value.clamp(0.0, 1.0) as f32),
+            temperature: temperature.map_or(defaults.temperature, |value| value.clamp(0.0, 2.0) as f32),
+        },
         model_name,
         reference: ws::Reference {
             refer_wav_path: ref_audio_path,
@@ -726,7 +782,7 @@ fn synthesize_blocking(
     check_generation(generation)?;
     let mut resp = request_audio(
         address, text, model_name, ref_audio_path, prompt_text,
-        prompt_language, text_language, sample_steps, speed,
+        prompt_language, text_language, sample_steps, speed, Sampling::default(),
     )?;
 
     // Dispatch on playback mode.
@@ -769,37 +825,12 @@ fn request_audio(
     text_language: Option<String>,
     sample_steps: u32,
     speed: f32,
+    sampling: Sampling,
 ) -> Result<reqwest::blocking::Response, String> {
     let base_url = format!("http://{address}");
     let client = tts_client();
 
-    // /set_model — only when the model name actually changed.
-    if let Some(ref model) = model_name {
-        if !model.is_empty() {
-            let should_set = last_model_lock()
-                .lock()
-                .map(|g| g.as_ref() != Some(model))
-                .unwrap_or(true);
-            if should_set {
-                // Only record the model as "loaded" when the server actually
-                // accepted it. Caching a failed/errored request would poison
-                // the cache: every subsequent call would skip /set_model
-                // (believing the model is already loaded) and synthesis would
-                // silently run on the wrong model until a server restart.
-                let set_ok = client
-                    .get(format!("{base_url}/set_model"))
-                    .query(&[("sovits_model_path", model.as_str())])
-                    .send()
-                    .map(|r| r.status().is_success())
-                    .unwrap_or(false);
-                if set_ok {
-                    if let Ok(mut g) = last_model_lock().lock() {
-                        *g = Some(model.clone());
-                    }
-                }
-            }
-        }
-    }
+    ensure_model(address, model_name.as_deref())?;
 
     let sample_steps_str = sample_steps.to_string();
     let text_lang = normalize_lang_code(text_language.as_deref().unwrap_or("zh")).to_string();
@@ -808,7 +839,10 @@ fn request_audio(
         ("cut_punc", "?!。？！".to_string()),
         ("text_language", text_lang.clone()),
         ("sample_steps", sample_steps_str),
-        ("speed_factor", format!("{:.2}", speed)),
+        ("speed", speed.to_string()),
+        ("top_k", sampling.top_k.to_string()),
+        ("top_p", sampling.top_p.to_string()),
+        ("temperature", sampling.temperature.to_string()),
     ];
     if let Some(ref audio_path) = ref_audio_path {
         if !audio_path.is_empty() {
@@ -858,12 +892,13 @@ fn request_audio(
         .get(format!("{base_url}/"))
         .query(&query_params)
         .send()
-        .map_err(|e| format!("TTS request failed: {e}"))?;
+        .map_err(|e| format!("TTS request failed: {}", e.without_url()))?;
 
     if !resp.status().is_success() {
         // Try to extract the JSON error body the API returns on 400/500.
         let status = resp.status();
-        let body = resp.text().unwrap_or_default();
+        let mut body = String::new();
+        let _ = resp.take(4096).read_to_string(&mut body);
         return Err(format!("TTS API returned status {status}. Body: {body}"));
     }
 
@@ -1088,6 +1123,11 @@ fn parse_wav_header(buf: &[u8]) -> Option<ParsedWavHeader> {
             if body_end > buf.len() || size < 16 {
                 return None;
             }
+            if buf[body_start..body_start + 2] != 1u16.to_le_bytes()
+                || buf[body_start + 14..body_start + 16] != 16u16.to_le_bytes()
+            {
+                return None;
+            }
             // WAV fmt chunk body (canonical 16-byte PCM):
             //   +0: audio_format (u16) → should be 1 for PCM
             //   +2: num_channels (u16)
@@ -1102,13 +1142,13 @@ fn parse_wav_header(buf: &[u8]) -> Option<ParsedWavHeader> {
                 buf[body_start + 6],
                 buf[body_start + 7],
             ]));
-            pos = body_end;
+            pos = body_end.checked_add(size & 1)?;
         } else if id == b"data" {
             // Found the data chunk. Even if `size` extends past what we've
             // received so far (chunked transfer in flight), the OFFSET to
             // the start of the PCM payload is fixed.
             return match (sample_rate, channels) {
-                (Some(rate), Some(ch)) => Some(ParsedWavHeader {
+                (Some(rate), Some(ch)) if rate != 0 && ch != 0 => Some(ParsedWavHeader {
                     sample_rate: rate,
                     channels: ch,
                     data_offset: body_start,
@@ -1120,7 +1160,8 @@ fn parse_wav_header(buf: &[u8]) -> Option<ParsedWavHeader> {
             if body_end > buf.len() {
                 return None; // need more bytes to skip past it
             }
-            pos = body_end;
+            // RIFF chunks are word-aligned, excluding padding from the length.
+            pos = body_end.checked_add(size & 1)?;
         }
     }
     None
@@ -1131,7 +1172,9 @@ fn parse_wav_header(buf: &[u8]) -> Option<ParsedWavHeader> {
 /// when the server isn't running or has no logs yet.
 fn server_log_excerpt() -> String {
     let lock = tts_server_lock();
-    let Ok(guard) = lock.lock() else {
+    // Playback errors may hold the player lock. Stop takes the server lock
+    // first and then stops the player, so diagnostics must never wait here.
+    let Ok(guard) = lock.try_lock() else {
         return String::new();
     };
     let Some(srv) = guard.ready.as_ref() else {
@@ -1298,7 +1341,7 @@ pub async fn tts_delete_character_voices(character_id: String) -> Result<(), Str
     run_blocking_workspace_task(move || {
         let directory = profile_voices_dir()?;
         codepapr_core::db::with_character_voice_roster(None, |roster| {
-            voice_storage::prune(&directory, roster, &[], Some(&character_id)).map(|_| ())
+            voice_storage::prune(&directory, roster, &[], voice_storage::Cleanup::DeletedCharacter(&character_id)).map(|_| ())
         })
     })
     .await
@@ -1319,12 +1362,16 @@ pub async fn tts_voice_storage_summary(
 #[tauri::command]
 pub async fn tts_prune_voice_storage(
     expected_revision: i64,
+    expected_storage_state: String,
     protected_character_ids: Vec<String>,
 ) -> Result<serde_json::Value, String> {
     run_blocking_workspace_task(move || {
         let directory = profile_voices_dir()?;
         codepapr_core::db::with_character_voice_roster(Some(expected_revision), |roster| {
-            voice_storage::prune(&directory, roster, &protected_character_ids, None)
+            voice_storage::prune(
+                &directory, roster, &protected_character_ids,
+                voice_storage::Cleanup::Orphans { expected_state: &expected_storage_state },
+            )
         })
     })
     .await
@@ -1356,10 +1403,7 @@ pub fn tts_read_voice_file(file_path: String) -> Result<String, String> {
 
 #[tauri::command]
 pub fn tts_install(app_handle: tauri::AppHandle, source: Option<String>) -> Result<(), String> {
-    std::thread::spawn(move || {
-        installer::install(app_handle, source);
-    });
-    Ok(())
+    installer::start(app_handle, source)
 }
 
 #[tauri::command]
@@ -1413,11 +1457,10 @@ pub fn tts_finetune_status(character_id: String) -> Result<Option<String>, Strin
 #[tauri::command]
 pub fn tts_check_training_data_exists(character_id: String) -> Result<bool, String> {
     sanitize_character_id(&character_id)?;
-    let meta = voices_dir()
+    let train = profile_voices_dir()?
         .join(&character_id)
-        .join("train")
-        .join("metadata.list");
-    Ok(meta.exists())
+        .join("train");
+    Ok(training_data::cached_count(&train).is_some())
 }
 
 /// Resolve the SoVITS model path for a character.
@@ -1517,16 +1560,10 @@ pub fn tts_generate_training_data(
     force: Option<bool>,
 ) -> Result<(), String> {
     sanitize_character_id(&character_id)?;
-    let address = tts_server_address()?.ok_or("TTS server is not running.")?;
-
-    let train_dir = voices_dir().join(&character_id).join("train");
-    let meta_path = train_dir.join("metadata.list");
+    let train_dir = profile_voices_dir()?.join(&character_id).join("train");
 
     // Reuse existing training data unless force is set
-    if meta_path.exists() && !force.unwrap_or(false) {
-        let count = std::fs::read_to_string(&meta_path)
-            .map(|s| s.lines().count())
-            .unwrap_or(0);
+    if let Some(count) = training_data::cached_count(&train_dir).filter(|_| !force.unwrap_or(false)) {
         // Emit done immediately with existing data
         let app = app_handle.clone();
         let cid = character_id.clone();
@@ -1545,17 +1582,25 @@ pub fn tts_generate_training_data(
         return Ok(());
     }
 
-    let _ = std::fs::create_dir_all(&train_dir);
+    let (address, server) = {
+        let mut state = codepapr_core::shared::lock(tts_server_lock());
+        let address = state.live_server().and_then(GptSovitsServer::address)
+            .ok_or("TTS server is not running.")?;
+        (address, state.current.clone().ok_or("TTS server has stopped")?)
+    };
 
     // Use custom script if provided, otherwise default
     let script = custom_script.unwrap_or_else(|| TRAINING_SCRIPT.to_string());
 
     let text_lang = training_language.unwrap_or_else(|| "all_zh".to_string());
+    if text_lang.trim().is_empty() || text_lang.contains(['|', '\r', '\n']) {
+        return Err("训练语言代码无效".into());
+    }
 
     // Split script into sentences, preserving original punctuation.
     let sentences: Vec<String> = split_sentences(&script, &text_lang);
 
-    if !std::path::Path::new(&ref_audio_path).exists() {
+    if !std::path::Path::new(&ref_audio_path).is_file() {
         return Err(format!("参考音频文件不存在: {ref_audio_path}"));
     }
 
@@ -1564,10 +1609,13 @@ pub fn tts_generate_training_data(
         return Err("参考音频对应的文本不能为空，请在角色设置中填写".to_string());
     }
 
-    if sentences.is_empty() {
-        return Err("训练脚本中没有可用的句子".to_string());
+    if sentences.len() < training_data::MIN_SAMPLES {
+        return Err(format!("微调至少需要 {} 个句子", training_data::MIN_SAMPLES));
     }
 
+    let job = finetune::TRAINING.begin("training data generation")?;
+    let train_dir = character_directory(&character_id)?.join("train");
+    ensure_voice_subdirectory(&train_dir)?;
     let total = sentences.len();
     let cid = character_id.clone();
     let app = app_handle.clone();
@@ -1575,13 +1623,16 @@ pub fn tts_generate_training_data(
     let ref_prompt = ref_prompt_trimmed;
     let ref_lang = prompt_language.clone();
 
-    std::thread::spawn(move || {
+    std::thread::Builder::new().spawn(move || {
         let base_url = format!("http://{address}");
         let client = tts_client();
-        let mut metadata_lines: Vec<String> = Vec::new();
-        let mut failed_count: u32 = 0;
+        let mut samples = training_data::Samples::default();
+        let mut last_error = String::new();
 
         for (i, sentence) in sentences.iter().enumerate() {
+            if server.check_active().is_err() || job.process.check_active().is_err() {
+                break;
+            }
             let _ = app.emit(
                 "tts-generate-progress",
                 GenerateProgress {
@@ -1601,52 +1652,39 @@ pub fn tts_generate_training_data(
                     ("prompt_text", ref_prompt.as_str()),
                     ("prompt_language", ref_lang.as_str()),
                     ("sample_steps", "8"),
-                    ("speed_factor", "1.00"),
+                    ("speed", "1.00"),
                 ])
                 .send();
 
-            match resp {
-                Ok(mut r) if r.status().is_success() => {
-                    let mut bytes = Vec::new();
-                    if r.copy_to(&mut bytes).is_ok() && bytes.len() >= 44 {
-                        let filename = format!("{:03}.wav", i);
-                        let path = train_dir.join(&filename);
-                        let _ = std::fs::write(&path, &bytes);
-                        // metadata.list 以 | 分列：句子里的 | 会破坏训练数据
-                        // 格式，换成全角；控制字符一并剔除。
-                        let safe_sentence: String = sentence
-                            .chars()
-                            .map(|ch| if ch == '|' { '｜' } else { ch })
-                            .filter(|ch| !ch.is_control())
-                            .collect();
-                        metadata_lines.push(format!("{filename}|default|{text_lang}|{safe_sentence}"));
+            if let Ok(response) = resp {
+                if response.status().is_success() {
+                    if let Err(err) = samples.add(&train_dir, response, &text_lang, sentence) {
+                        last_error = err;
                     }
-                }
-                _ => {
-                    failed_count += 1;
                 }
             }
         }
 
-        if !metadata_lines.is_empty() {
-            let meta_path = train_dir.join("metadata.list");
-            let _ = std::fs::write(&meta_path, metadata_lines.join("\n"));
-        }
-
-        let actual_count = metadata_lines.len();
+        let count = samples.len();
+        let result = server.check_active()
+            .and_then(|_| job.process.check_active())
+            .and_then(|_| samples.publish(&train_dir));
+        let error = match result {
+            Ok(()) => String::new(),
+            Err(err) if last_error.is_empty() => err,
+            Err(err) => format!("{err} ({last_error})"),
+        };
         let _ = app.emit(
             "tts-generate-done",
             serde_json::json!({
                 "character_id": cid,
                 "train_dir": train_dir.to_string_lossy(),
-                "count": actual_count,
-                "failed_count": failed_count,
-                "error": if actual_count == 0 && failed_count > 0 {
-                    "所有句子合成失败，请检查参考音频和文本是否正确配置"
-                } else { "" },
+                "count": if error.is_empty() { count } else { 0 },
+                "failed_count": total - count,
+                "error": error,
             }),
         );
-    });
+    }).map_err(|err| format!("Cannot start TTS data generation: {err}"))?;
 
     Ok(())
 }

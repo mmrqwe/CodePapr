@@ -1,5 +1,3 @@
-use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -18,12 +16,7 @@ pub(super) fn migrate(conn: &Connection, workspace: &Path) -> Result<(), String>
     if version >= MIGRATION_VERSION {
         return Ok(());
     }
-    let has_column: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'active_character_id')",
-        [],
-        |row| row.get(0),
-    ).map_err(|err| format!("Could not inspect session character column: {err}"))?;
-    if !has_column {
+    if !super::connection::has_column(&tx, "sessions", "active_character_id")? {
         tx.execute_batch("ALTER TABLE sessions ADD COLUMN active_character_id TEXT;")
             .map_err(|err| format!("Could not add the session character column: {err}"))?;
         backfill(&tx, workspace)?;
@@ -34,7 +27,7 @@ pub(super) fn migrate(conn: &Connection, workspace: &Path) -> Result<(), String>
         .map_err(|err| format!("Could not commit session character migration: {err}"))
 }
 
-fn backfill(conn: &Connection, workspace: &Path) -> Result<(), String> {
+pub(super) fn backfill(conn: &Connection, workspace: &Path) -> Result<(), String> {
     let map = conn
         .query_row(
             "SELECT value FROM project_meta WHERE key = ?1",
@@ -96,22 +89,9 @@ fn backfill(conn: &Connection, workspace: &Path) -> Result<(), String> {
 }
 
 fn read_legacy_state_file(workspace: &Path) -> Option<String> {
-    let path = workspace.join(super::LEGACY_STATE_FILE);
-    let metadata = fs::symlink_metadata(&path).ok()?;
-    if !metadata.is_file() || metadata.len() > super::MAX_LEGACY_STATE_FILE_BYTES as u64 {
-        return None;
-    }
-    let resolved = path.canonicalize().ok()?;
-    if !crate::shared::path_is_same_or_child(&resolved, workspace) {
-        return None;
-    }
-    let mut content = String::new();
-    fs::File::open(resolved)
-        .ok()?
-        .take((super::MAX_LEGACY_STATE_FILE_BYTES + 1) as u64)
-        .read_to_string(&mut content)
-        .ok()?;
-    (content.len() <= super::MAX_LEGACY_STATE_FILE_BYTES).then_some(content)
+    super::legacy_project::read_file(&workspace.join(super::LEGACY_STATE_FILE))
+        .ok()
+        .flatten()
 }
 
 fn normalize_id(value: &str) -> Option<&str> {
@@ -161,6 +141,7 @@ mod tests {
     use crate::test_helpers::TestWorkspace;
     use serde_json::json;
     use std::collections::HashMap;
+    use std::fs;
 
     fn v10_database(workspace: &TestWorkspace) -> Connection {
         let (_, path) = db::project_db_path(&workspace.workspace_arg()).unwrap();

@@ -1,0 +1,37 @@
+/* Use pane width in rem so enlarged type and splitters trigger the same layout. */
+.agent-ops { container: agent-ops / inline-size; }
+.workbench-tabs { container: workbench-tabs / inline-size; }
+.process-panel { container: process-panel / inline-size; }
+.graph-short, .process-title-short { display: none; }
+.workbench-header { min-height: 60px; padding-block: 0.375rem; }
+
+@container agent-ops (max-width: 25rem) {
+  .agent-ops > div { gap: 0.2rem; }
+  .agent-ops > div > button { min-width: 24px; padding-inline: 0.25rem; }
+  .agent-ops .agent-activity { gap: 0.125rem; border: 0; padding-inline: 0; }
+  .agent-ops .conversation-search { min-width: 6rem; max-width: 10rem; }
+}
+
+@container agent-ops (max-width: 18rem) {
+  .agent-ops > div { gap: 2px; }
+  .agent-ops .agent-activity [aria-hidden],
+  .agent-ops .conversation-search > svg { display: none; }
+  .agent-ops .conversation-search { min-width: 4.5rem; }
+  .agent-ops .conversation-search input { padding-left: 0.5rem; }
+}
+
+@container workbench-tabs (max-width: 13rem) {
+  .workbench-tabs button { padding-inline: 0.25rem; }
+  .workbench-tabs .graph-full { display: none; }
+  .workbench-tabs .graph-short { display: inline; }
+}
+
+@container process-panel (max-width: 9.5rem) {
+  .process-panel .process-title { display: none; }
+  .process-panel .process-title-short { display: inline; }
+  .process-panel button { padding-block: 4px; padding-inline: 8px; }
+}
+
+@media (max-height: 540px) {
+  .workbench-header { min-height: 44px; padding-block: 4px; }
+}

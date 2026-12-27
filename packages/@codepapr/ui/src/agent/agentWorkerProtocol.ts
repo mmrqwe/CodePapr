@@ -1,5 +1,6 @@
-import type { AgentDefinition, AgentToolProfile, SkillDefinition } from '@codepapr/core';
+import type { AgentDefinition, AgentOptions, AgentToolProfile, SkillDefinition } from '@codepapr/core';
 import type { McpSettings } from '../utils/mcpTypes';
+import type { MeteredChatEvent, UsageByTier } from '../utils/agentUsage';
 import type {
   ContextCompactionIntent,
   IAgentResponse,
@@ -15,6 +16,8 @@ import type {
 import type { ContextCheckpointPayload } from '../utils/contextCompaction';
 import type { Lang } from '../utils/i18n';
 import type { ThinkingPayload } from '@codepapr/types';
+import { resolveToolIpcTimeoutMs, TOOL_IPC_TIMEOUT_MS } from './toolIpcTimeouts';
+import type { TaskModelRoute } from '../utils/modelRouting';
 
 export type WorkerApiMode = 'deepseek' | 'custom' | 'local';
 export type WorkerApiFormat = 'openai' | 'claude' | 'response';
@@ -39,6 +42,8 @@ export interface WorkerAgentSettings {
   fastApiFormat?: WorkerApiFormat;
   fastApiKey?: string;
   fastBaseURL?: string;
+  /** Runtime only. null means the selected profile has no headers. Older senders omit this field. */
+  fastExtraHeaders?: Record<string, string> | null;
   fastRequestBodyOverrides?: RequestBodyOverrides;
   temperature: number;
   maxTokens: number;
@@ -95,6 +100,8 @@ export interface WorkerAgentSettings {
   toolContextSummaryMaxChars: number;
   toolContextAutoThresholdChars: number;
   maxContextTokens: number;
+  /** Older senders only provide the primary window. */
+  subagentContextTokens?: Partial<Record<'fast' | 'mentor', number>>;
   compactionModel: 'fast' | 'primary';
   compactionMaxTokens: number;
   compactionTemperature: number;
@@ -111,6 +118,7 @@ export interface WorkerAgentParameters {
   temperature: number;
   topP: number;
   maxTokens: number;
+  maxContextTokens?: number;
   thinkingEnabled: boolean;
   reasoningEffort: string;
   thinkingBudgetTokens?: number;
@@ -118,6 +126,8 @@ export interface WorkerAgentParameters {
 }
 
 export interface WorkerAgentRuntimeConfig {
+  /** The selected slot remains authoritative when providers use the same model ID. */
+  chatTier?: TaskModelRoute['tier'];
   rulesSection?: string;
   customPrompt?: string;
   memorySection?: string;
@@ -137,6 +147,8 @@ export interface AgentWorkerChatPayload {
   messages: IMessage[];
   /** Named headless sessions retain raw appends even when the active log is rewritten. */
   captureTranscript?: boolean;
+  /** Legacy callers receive the snapshot and its JSON debug text. */
+  requestContext?: AgentOptions['requestContext'];
   /** When set, the worker reuses its cached log for `sessionId` instead of
    *  rebuilding from `messages` — avoiding a full-log structured clone each
    *  turn. `messages` is then empty. Absent => full sync from `messages`.
@@ -176,14 +188,22 @@ export interface AgentWorkerChatPayload {
   runtime: WorkerAgentRuntimeConfig;
 }
 
-/** Warms the worker's cached settings/tools/workspace/runtime before any chat
- *  turn runs. App agents (`run-app-agent`) rely on these caches and must work
- *  even when the user has not sent a chat message yet. */
+/** Warmup for dedicated workers and legacy App clients. Shared runtimes
+ * receive an explicit owner snapshot on each App request. */
 export interface AgentWorkerInitPayload {
   settings: WorkerAgentSettings;
   toolDefinitions: IToolDefinition[];
   workspacePath: string;
   runtime: WorkerAgentRuntimeConfig;
+}
+
+/** App prompts consume summaries. Native skill_load also needs disabled entries,
+ * but neither our model nor the host needs every skill body on every run. */
+export interface AppAgentRequestContext extends Omit<AgentWorkerInitPayload, 'runtime'> {
+  skillsSection: string;
+  runtime: Pick<WorkerAgentRuntimeConfig, 'mode' | 'rulesSection' | 'customPrompt'> & {
+    skillDefinitions?: Pick<SkillDefinition, 'name' | 'enabled' | 'id' | 'displayName' | 'sourcePath'>[];
+  };
 }
 
 export interface AgentWorkerToolResponse {
@@ -232,6 +252,8 @@ export interface HarnessRunPayload {
   requestId: string;
   sessionId: string;
   prompt: string;
+  /** Consumers that discard these events can opt out of generating them. */
+  requestContext?: AgentOptions['requestContext'];
   userMessageId?: string;
   /** Canonical prior history (no bootstrap) restored by the host so a fresh
    *  sidecar process can continue a multi-run session; seeds the session
@@ -301,6 +323,8 @@ export interface CommitContextCompactionResponse {
  * provenance 全部来自 checkpoint payload（message.contextCheckpoint）。
  */
 export interface MidLoopCompactionCommit {
+  /** Cumulative usage for this chat request. Not part of the persisted marker. */
+  subagentCacheStatsByTier?: UsageByTier;
   checkpointMessageId: string;
   /** UI 形状的 checkpoint 消息（含完整 payload），主线程插入 sessionMessages。 */
   checkpointMessage: {
@@ -322,6 +346,8 @@ export interface MidLoopCompactionCommit {
    * 用 user 消息 ID + source 区间内本回合 assistant 回合数做回合映射定位边界。
    */
   turnUserMessageId?: string;
+  /** A prior in-turn fold has replaced the user row in both model histories. */
+  turnCheckpointMessageId?: string;
   sourceAssistantRoundsInTurn?: number;
 }
 
@@ -419,6 +445,8 @@ export type MainToAgentWorkerMessage =
       type: 'run-app-agent';
       requestId: string;
       payload: AppAgentPayload;
+      /** Supplied by the owning desktop agent, separate from the App's task. */
+      context?: AppAgentRequestContext;
     }
   | {
       type: 'cancel-app-agent';
@@ -443,7 +471,25 @@ export const APP_AGENT_BASE_IDLE_TIMEOUT_MS = 300_000;
  *  timeout exceeds the base idle window, extend the window so one slow tool
  *  (e.g. a long bash run) is not killed mid-flight by the idle watchdog. */
 export function resolveAppAgentIdleTimeoutMs(toolIpcTimeoutMs: number | undefined): number {
-  return Math.max(APP_AGENT_BASE_IDLE_TIMEOUT_MS, (toolIpcTimeoutMs ?? 120_000) + 30_000);
+  return Math.max(APP_AGENT_BASE_IDLE_TIMEOUT_MS, (toolIpcTimeoutMs ?? TOOL_IPC_TIMEOUT_MS) + 30_000);
+}
+
+/** Keep the Worker, main thread and iframe on the same per-run deadline.
+ *  Bash runs serially. The next tool start or batch end restores the base
+ *  window, while permission changes and progress keep the current window. */
+export function createAppAgentIdleWindow(toolIpcTimeoutMs = TOOL_IPC_TIMEOUT_MS) {
+  const base = resolveAppAgentIdleTimeoutMs(toolIpcTimeoutMs);
+  let current = base;
+  return (event?: IChatStreamEvent) => {
+    if (event?.type === 'tool-call-start') {
+      current = resolveAppAgentIdleTimeoutMs(
+        resolveToolIpcTimeoutMs(event.toolName, event.arguments, toolIpcTimeoutMs),
+      );
+    } else if (event?.type === 'tool-call-end') {
+      current = base;
+    }
+    return current;
+  };
 }
 
 export interface AppAgentPayload {
@@ -481,7 +527,7 @@ export type AgentWorkerToMainMessage =
   | {
       type: 'stream';
       requestId: string;
-      event: IChatStreamEvent;
+      event: MeteredChatEvent;
     }
   | {
       type: 'harness-pong';
@@ -513,6 +559,8 @@ export type AgentWorkerToMainMessage =
       toolRequestId: string;
       toolName: string;
       arguments: Record<string, unknown>;
+      /** An app or subagent can consume the result on a different vision profile. */
+      modelTier?: WorkerAgentRuntimeConfig['chatTier'];
       /** Assistant tool-call id this execution fulfills; preferred for matching
        *  the pending call over name+arguments (robust for identical calls). */
       toolCallId?: string;
@@ -605,6 +653,8 @@ export type AgentWorkerToMainMessage =
         requestId?: string;
         responseBody?: string;
         retriable?: boolean;
+        attempts?: number;
+        maxRetries?: number;
       };
     }
   | {

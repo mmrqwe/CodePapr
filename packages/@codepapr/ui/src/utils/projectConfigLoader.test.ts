@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { RevertAction } from '@codepapr/core';
 import {
   applyRevertAction,
+  listCommandDefinitions,
   listCommandNames,
   loadAgentDefinitions,
   loadCommandDefinition,
@@ -90,6 +91,29 @@ function createInvoke(files: Record<string, string>): {
 }
 
 describe('projectConfigLoader', () => {
+  it.each([
+    { content: '## Verify', truncatedByBytes: true },
+    { content: '## Verify', truncatedByRange: true },
+    { content: '## Verify', locationLine: 1 },
+  ])('does not rewrite a partial AGENTS.md on workspace open %#', async result => {
+    const invoke = vi.fn().mockResolvedValueOnce({ entries: [] }).mockResolvedValueOnce(result);
+    await expect(ensureProjectAgentsFile(invoke, '/ws')).rejects.toThrow('AGENTS.md');
+    expect(invoke.mock.calls.some(([cmd]) => cmd === 'write_text_file')).toBe(false);
+  });
+
+  it.each(['路径不存在或无法访问: Access denied (os error 5)', 'command not found', 'I/O error'])(
+    'does not seed defaults on an ambiguous read error: %s',
+    async message => {
+      const invoke = vi.fn(async (cmd: string) => {
+        if (cmd === 'write_text_file') return true;
+        throw new Error(message);
+      });
+      await expect(ensureProjectAgentsFile(invoke as InvokeFn, '/ws')).rejects.toThrow(message);
+      await expect(ensureDefaultSearchSkill(invoke as InvokeFn, '/ws')).rejects.toThrow(message);
+      expect(invoke.mock.calls.some(([cmd]) => cmd === 'write_text_file')).toBe(false);
+    }
+  );
+
   it('只读取 AGENTS.md，忽略 rules.md', async () => {
     const { invoke } = createInvoke({
       '.CodePapr/AGENTS.md': '# 团队规则\n始终使用 TypeScript。',
@@ -130,6 +154,7 @@ describe('projectConfigLoader', () => {
     expect(write?.args).toMatchObject({
       workspacePath: '/ws',
       relativePath: '.CodePapr/AGENTS.md',
+      expectedOriginal: { content: null },
     });
     const content = String(write?.args?.content ?? '');
     expect(content).toContain('- 测试：npm test');
@@ -148,7 +173,9 @@ describe('projectConfigLoader', () => {
       'package.json': JSON.stringify({ scripts: { test: 'vitest', lint: 'eslint .' } }),
     });
     await expect(ensureProjectAgentsFile(invoke, '/ws')).resolves.toBe('updated');
-    const content = String(calls.find((call) => call.command === 'write_text_file')?.args?.content ?? '');
+    const write = calls.find((call) => call.command === 'write_text_file');
+    expect(write?.args?.expectedOriginal).toEqual({ content: custom });
+    const content = String(write?.args?.content ?? '');
     expect(content).toContain('- 测试：pytest');
     expect(content).toContain('- Lint：npm run lint');
 
@@ -295,6 +322,21 @@ describe('projectConfigLoader', () => {
     expect(await loadCommandDefinition(invoke, '/ws', 'a/b')).toBeNull();
   });
 
+  it('opens a listed slash command with its original Markdown extension', async () => {
+    const { invoke, calls } = createInvoke({
+      '.CodePapr/commands/audit.MD': 'Review the diff',
+      '.CodePapr/commands/ship.Md': 'Old deployment',
+      '.CodePapr/commands/ship.md': 'Ship the release',
+    });
+    const catalog = await listCommandDefinitions(invoke, '/ws');
+    expect(catalog.map(command => [command.name, command.template])).toEqual([
+      ['audit', 'Review the diff'], ['ship', 'Ship the release'],
+    ]);
+    expect(calls.filter(call => call.command === 'list_workspace_files')).toHaveLength(1);
+    expect((await loadCommandDefinition(invoke, '/ws', 'audit'))?.template).toBe('Review the diff');
+    expect((await loadCommandDefinition(invoke, '/ws', 'ship'))?.template).toBe('Ship the release');
+  });
+
   it('readWorkspaceTextFile 在文件缺失时抛错', async () => {
     const { invoke } = createInvoke({ 'a.txt': 'hi' });
     expect(await readWorkspaceTextFile(invoke, '/ws', 'a.txt')).toBe('hi');
@@ -317,22 +359,31 @@ describe('projectConfigLoader', () => {
     });
   });
 
+  it('does not report a successful revert after a concurrent edit', async () => {
+    const notify = vi.fn();
+    const invoke = vi.fn().mockRejectedValue(new Error('FILE_WRITE_CONFLICT'));
+    await expect(applyRevertAction(invoke, '/ws', { path: 'a.txt', content: 'old' }, 'new', notify))
+      .rejects.toThrow('FILE_WRITE_CONFLICT');
+    expect(invoke).toHaveBeenCalledWith('write_text_file', expect.objectContaining({ expectedOriginal: { content: 'new' } }));
+    expect(notify).not.toHaveBeenCalled();
+  });
+
   it('applyRevertAction 在 content 为 null 时删除文件', async () => {
     const { invoke, calls } = createInvoke({});
     const action: RevertAction = { path: 'src/new.ts', content: null };
 
-    await applyRevertAction(invoke, '/ws', action);
+    await applyRevertAction(invoke, '/ws', action, '');
 
     expect(calls).toHaveLength(1);
     expect(calls[0].command).toBe('delete_workspace_file');
-    expect(calls[0].args).toMatchObject({ workspacePath: '/ws', relativePath: 'src/new.ts' });
+    expect(calls[0].args).toMatchObject({ workspacePath: '/ws', relativePath: 'src/new.ts', expectedOriginal: { content: '' } });
   });
 
   it('applyRevertAction 在 content 非 null 时写回文件', async () => {
     const { invoke, calls } = createInvoke({});
     const action: RevertAction = { path: 'src/a.ts', content: 'export const a = 1;' };
 
-    await applyRevertAction(invoke, '/ws', action);
+    await applyRevertAction(invoke, '/ws', action, null);
 
     expect(calls).toHaveLength(1);
     expect(calls[0].command).toBe('write_text_file');
@@ -340,6 +391,7 @@ describe('projectConfigLoader', () => {
       workspacePath: '/ws',
       relativePath: 'src/a.ts',
       content: 'export const a = 1;',
+      expectedOriginal: { content: null },
     });
   });
 });
@@ -383,6 +435,7 @@ describe('ensureDefaultSearchSkill', () => {
 
     const write = calls.find((call) => call.command === 'write_text_file');
     expect(write?.args?.relativePath).toBe('.CodePapr/skills/search/SKILL.md');
+    expect(write?.args?.expectedOriginal).toEqual({ content: null });
     expect(String(write?.args?.content)).toContain('name: search');
   });
 

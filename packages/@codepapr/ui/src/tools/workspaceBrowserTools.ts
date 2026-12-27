@@ -21,17 +21,16 @@ import {
   type BrowserReadDomArgs,
   type BrowserScreenshotArgs,
   type BrowserClosePageArgs,
-  type StopBackgroundProcessResult,
   type BrowserPreviewStateResult,
   type BrowserClosePreviewResult,
   type BrowserPageSessionResult,
   type BrowserPageActionResult,
   type BrowserPageDomResult,
   type BrowserPageScreenshotResult,
-  type BrowserPageCloseResult,
 } from './workspaceToolHelpers';
 import { usePreviewStore, type PreviewSession } from '../store/previewStore';
-import { useBrowserViewStore } from '../store/browserViewStore';
+import { beginBrowserPageRequest } from '../store/browserViewStore';
+import { closeBrowserPreview } from '../utils/closeBrowserPreview';
 import { type WorkspaceToolContext } from './workspaceToolContext';
 import { assertAgentCodePaprAccess, effectiveCodePaprMode } from './codepaprAgentAccess';
 
@@ -41,6 +40,18 @@ export function registerWorkspaceBrowserTools(ctx: WorkspaceToolContext): void {
     workspace,
     options,
   } = ctx;
+
+  async function runPageAction<T extends Pick<BrowserPageSessionResult, 'url' | 'title'>>(
+    command: string,
+    params: Record<string, unknown>,
+    title?: string,
+  ): Promise<T> {
+    const workspacePath = workspace();
+    const isCurrent = beginBrowserPageRequest(workspacePath);
+    const result = await invoke<T>(command, { ...params, workspacePath });
+    if (isCurrent()) syncBrowserViewPage(workspacePath, result, title);
+    return result;
+  }
 
   registry.register(toolByName('browser_open_preview'), async (args: Record<string, unknown>) => {
     const parsed: BrowserOpenPreviewArgs = {
@@ -80,9 +91,10 @@ export function registerWorkspaceBrowserTools(ctx: WorkspaceToolContext): void {
       url: asHttpOrHttpsUrl(args.url, 'url'),
       title: asOptionalString(args.title),
     };
-    const current = usePreviewStore.getState().activePreviewSession;
+    const active = usePreviewStore.getState().activePreviewSession;
+    const current = active?.workspacePath === workspace() ? active : null;
     const session: PreviewSession = {
-      pid: current?.workspacePath === workspace() ? current.pid : null,
+      pid: current?.pid ?? null,
       url: parsed.url,
       title: parsed.title ?? current?.title ?? parsed.url,
       workspacePath: workspace(),
@@ -115,24 +127,10 @@ export function registerWorkspaceBrowserTools(ctx: WorkspaceToolContext): void {
       } satisfies BrowserClosePreviewResult;
     }
 
-    let stoppedLinkedProcess = false;
-    if ((parsed.stopLinkedProcess ?? true) && typeof session.pid === 'number') {
-      const result = await invoke<StopBackgroundProcessResult>('stop_background_process', {
-        pid: session.pid,
-        source: 'browser_close_preview-tool',
-      });
-      stoppedLinkedProcess = result.stopped;
-    }
-
-    await invoke<BrowserPageCloseResult>('close_browser_page', {
-      workspacePath: workspace(),
-    });
-
-    usePreviewStore.getState().closePreviewSession();
-    return {
-      closed: true,
-      stoppedLinkedProcess,
-    } satisfies BrowserClosePreviewResult;
+    const { stoppedLinkedProcess } = await closeBrowserPreview(
+      workspace(), parsed.stopLinkedProcess ?? true, 'browser_close_preview-tool',
+    );
+    return { closed: true, stoppedLinkedProcess } satisfies BrowserClosePreviewResult;
   });
 
 
@@ -143,13 +141,11 @@ export function registerWorkspaceBrowserTools(ctx: WorkspaceToolContext): void {
       timeoutSeconds: asOptionalNumber(args.timeoutSeconds),
     };
 
-    const result = await invoke<BrowserPageSessionResult>('open_browser_page', {
-      workspacePath: workspace(),
+    const result = await runPageAction<BrowserPageSessionResult>('open_browser_page', {
       url: parsed.url,
       timeoutSeconds: parsed.timeoutSeconds,
-    });
+    }, parsed.title);
     const session = syncPreviewWithPage(workspace(), result, parsed.title ?? result.title);
-    syncBrowserViewPage(workspace(), result, parsed.title ?? result.title);
     return { ...result, previewSession: session };
   });
 
@@ -160,23 +156,19 @@ export function registerWorkspaceBrowserTools(ctx: WorkspaceToolContext): void {
       timeoutSeconds: asOptionalNumber(args.timeoutSeconds),
     };
 
-    const result = await invoke<BrowserPageSessionResult>('navigate_browser_page', {
-      workspacePath: workspace(),
+    const result = await runPageAction<BrowserPageSessionResult>('navigate_browser_page', {
       url: parsed.url,
       timeoutSeconds: parsed.timeoutSeconds,
-    });
+    }, parsed.title);
     const session = syncPreviewWithPage(workspace(), result, parsed.title ?? result.title);
-    syncBrowserViewPage(workspace(), result, parsed.title ?? result.title);
     return { ...result, previewSession: session };
   });
 
   registry.register(toolByName('browser_reload_page'), async (args: Record<string, unknown>) => {
-    const result = await invoke<BrowserPageSessionResult>('reload_browser_page', {
-      workspacePath: workspace(),
+    const result = await runPageAction<BrowserPageSessionResult>('reload_browser_page', {
       timeoutSeconds: asOptionalNumber(args.timeoutSeconds),
     });
     const session = syncPreviewWithPage(workspace(), result);
-    syncBrowserViewPage(workspace(), result);
     return { ...result, previewSession: session };
   });
 
@@ -188,15 +180,13 @@ export function registerWorkspaceBrowserTools(ctx: WorkspaceToolContext): void {
       timeoutSeconds: asOptionalNumber(args.timeoutSeconds),
     };
 
-    const result = await invoke<BrowserPageActionResult>('click_browser_page_element', {
-      workspacePath: workspace(),
+    const result = await runPageAction<BrowserPageActionResult>('click_browser_page_element', {
       selector: parsed.selector,
       selectorType: parsed.selectorType,
       waitForNavigation: parsed.waitForNavigation,
       timeoutSeconds: parsed.timeoutSeconds,
     });
     const session = syncPreviewWithPage(workspace(), result);
-    syncBrowserViewPage(workspace(), result);
     return { ...result, previewSession: session };
   });
 
@@ -211,8 +201,7 @@ export function registerWorkspaceBrowserTools(ctx: WorkspaceToolContext): void {
       timeoutSeconds: asOptionalNumber(args.timeoutSeconds),
     };
 
-    const result = await invoke<BrowserPageActionResult>('input_browser_page_text', {
-      workspacePath: workspace(),
+    const result = await runPageAction<BrowserPageActionResult>('input_browser_page_text', {
       selector: parsed.selector,
       text: parsed.text,
       selectorType: parsed.selectorType,
@@ -222,7 +211,6 @@ export function registerWorkspaceBrowserTools(ctx: WorkspaceToolContext): void {
       timeoutSeconds: parsed.timeoutSeconds,
     });
     const session = syncPreviewWithPage(workspace(), result);
-    syncBrowserViewPage(workspace(), result);
     return { ...result, previewSession: session };
   });
 
@@ -234,14 +222,12 @@ export function registerWorkspaceBrowserTools(ctx: WorkspaceToolContext): void {
       timeoutSeconds: asOptionalNumber(args.timeoutSeconds),
     };
 
-    const result = await invoke<BrowserPageDomResult>('read_browser_page_dom', {
-      workspacePath: workspace(),
+    const result = await runPageAction<BrowserPageDomResult>('read_browser_page_dom', {
       selector: parsed.selector,
       selectorType: parsed.selectorType,
       contentType: parsed.contentType,
       timeoutSeconds: parsed.timeoutSeconds,
     });
-    syncBrowserViewPage(workspace(), result);
     return result;
   });
 
@@ -260,15 +246,13 @@ export function registerWorkspaceBrowserTools(ctx: WorkspaceToolContext): void {
       effectiveCodePaprMode(options.mode, context?.appAccess)
     );
 
-    const result = await invoke<BrowserPageScreenshotResult>('screenshot_browser_page', {
-      workspacePath: workspace(),
+    const result = await runPageAction<BrowserPageScreenshotResult>('screenshot_browser_page', {
       relativePath: parsed.relativePath,
       selector: parsed.selector,
       selectorType: parsed.selectorType,
       format: parsed.format,
       timeoutSeconds: parsed.timeoutSeconds,
     });
-    syncBrowserViewPage(workspace(), result);
 
     return result;
   });
@@ -277,38 +261,7 @@ export function registerWorkspaceBrowserTools(ctx: WorkspaceToolContext): void {
     const parsed: BrowserClosePageArgs = {
       stopLinkedProcess: asOptionalBoolean(args.stopLinkedProcess, 'stopLinkedProcess'),
     };
-    const current = usePreviewStore.getState().activePreviewSession;
-    let stoppedLinkedProcess = false;
-
-    if (
-      (parsed.stopLinkedProcess ?? false) &&
-      current?.workspacePath === workspace() &&
-      typeof current.pid === 'number'
-    ) {
-      const result = await invoke<StopBackgroundProcessResult>('stop_background_process', {
-        pid: current.pid,
-        source: 'browser-tool-linked-process',
-      });
-      stoppedLinkedProcess = result.stopped;
-    }
-
-    const result = await invoke<BrowserPageCloseResult>('close_browser_page', {
-      // 用会话捕获的工作区路径（而非实时路径）：预览会话可能属于上个工作区
-      // （切换工作区后关闭），按实时路径查找会 miss 并泄漏旧工作区的页面。
-      workspacePath: current?.workspacePath ?? workspace(),
-    });
-    if (current?.workspacePath === workspace()) {
-      usePreviewStore.getState().closePreviewSession();
-    }
-    const browserView = useBrowserViewStore.getState();
-    if (browserView.pageSession?.workspacePath === workspace()) {
-      browserView.setPageSession(null);
-    }
-
-    return {
-      ...result,
-      stoppedLinkedProcess,
-    };
+    return closeBrowserPreview(workspace(), parsed.stopLinkedProcess ?? false, 'browser-tool-linked-process');
   });
 
 }

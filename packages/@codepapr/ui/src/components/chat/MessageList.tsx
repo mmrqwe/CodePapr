@@ -1,4 +1,6 @@
-import { memo, useState } from 'react';
+import { memo } from 'react';
+import { copyText } from '../../utils/copyText';
+import type { ChatResetTarget } from './ChatResetDialog';
 import type { UIMessage } from '../../store/agentStore';
 import type { TaskChecklist as TaskChecklistType } from '../../utils/taskChecklistTypes';
 import { type Lang, getTranslation } from '../../utils/i18n';
@@ -10,18 +12,24 @@ import { MessageBubble } from './MessageBubble';
 import { ExecutionProcessPanel } from './ExecutionProcessPanel';
 import { TaskChecklist } from '../TaskChecklist';
 
-function subagentRunLabel(run: SubAgentRun): string {
-  if (run.agent === 'explore') return 'Explore 正在分析代码...';
-  if (run.agent === 'scout') return 'Scout 正在搜索网络...';
-  if (run.agent === 'mentor') return 'Mentor 正在思考...';
-  return `${run.agent} 正在执行...`;
+function subagentRunLabel(run: SubAgentRun, lang: Lang): string {
+  const tw = lang === 'zh-TW';
+  const en = lang === 'en';
+  switch (run.agent) {
+    case 'explore': return en ? 'Explore is analyzing code…' : tw ? 'Explore 正在分析程式碼…' : 'Explore 正在分析代码…';
+    case 'scout': return en ? 'Scout is searching the web…' : tw ? 'Scout 正在搜尋網路…' : 'Scout 正在搜索网络…';
+    case 'mentor': return en ? 'Mentor is thinking…' : 'Mentor 正在思考…';
+    default: return run.agent + (en ? ' is running…' : tw ? ' 正在執行…' : ' 正在执行…');
+  }
 }
 
 function SubagentRunPanels({
   runs,
+  lang,
   onToggle,
 }: {
   runs: SubAgentRun[];
+  lang: Lang;
   onToggle: (id: string) => void;
 }) {
   return (
@@ -35,11 +43,12 @@ function SubagentRunPanels({
           <button
             type="button"
             className="flex w-full items-center gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-base/50"
+            aria-expanded={!run.collapsed}
             onClick={() => onToggle(run.id)}
           >
             <span className="inline-block h-2 w-2 rounded-full flex-shrink-0 animate-pulse bg-info" />
             <span className="flex-1 min-w-0">
-              <span className="text-xs font-semibold text-info">{subagentRunLabel(run)}</span>
+              <span className="text-xs font-semibold text-info">{subagentRunLabel(run, lang)}</span>
               {run.prompt && (
                 <span className="block mt-0.5 text-[11px] text-fg-muted truncate">{run.prompt}</span>
               )}
@@ -73,13 +82,11 @@ function SubagentRunPanels({
   );
 }
 
-interface MessageListProps {
-  deferMessages: boolean;
+export interface MessageListProps {
   effectiveRoundWindow: RoundWindow;
   totalRounds: number;
   sessionMessagesLoading: boolean;
   visibleMessagesCount: number;
-  isConfigured: boolean;
   t: ReturnType<typeof getTranslation>;
   topSpacerHeight: number;
   bottomSpacerHeight: number;
@@ -101,12 +108,12 @@ interface MessageListProps {
   gitReady: boolean;
   onTtsReplay: (text: string) => void;
   ttsReplayEnabled?: boolean;
-  onRequestReset: (msgId: string) => void;
+  resetDisabled: boolean;
+  onRequestReset: (target: ChatResetTarget) => void;
   activeSessionId: string | null;
   taskChecklists: Record<string, TaskChecklistType | null>;
   isActiveLoading: boolean;
   hasStreamingMessage: boolean;
-  onShowSettings: (v: boolean) => void;
   onSlideWindow: (dir: 'up' | 'down') => void;
   onToggleSubagentCollapse: (target: number | string) => void;
 }
@@ -117,12 +124,10 @@ interface MessageListProps {
  * 放在内部，悬停只重渲染列表本身。
  */
 export const MessageList = memo(function MessageList({
-  deferMessages,
   effectiveRoundWindow,
   totalRounds,
   sessionMessagesLoading,
   visibleMessagesCount,
-  isConfigured,
   t,
   topSpacerHeight,
   bottomSpacerHeight,
@@ -145,22 +150,21 @@ export const MessageList = memo(function MessageList({
   onTtsReplay,
   ttsReplayEnabled = false,
   onRequestReset,
+  resetDisabled,
   activeSessionId,
   taskChecklists,
   isActiveLoading,
   hasStreamingMessage,
-  onShowSettings,
   onSlideWindow,
   onToggleSubagentCollapse,
 }: MessageListProps) {
-  const [hoveredActionMsgId, setHoveredActionMsgId] = useState<string | null>(null);
 
   return (
     <>
       {topSpacerHeight > 0 && (
         <div aria-hidden style={{ height: topSpacerHeight }} />
       )}
-      {!deferMessages && effectiveRoundWindow.lo > 0 && (
+      {effectiveRoundWindow.lo > 0 && (
         <div className="mb-3 flex justify-center">
           <button
             type="button"
@@ -171,30 +175,13 @@ export const MessageList = memo(function MessageList({
           </button>
         </div>
       )}
-      {!deferMessages && sessionMessagesLoading && visibleMessagesCount === 0 && (
+      {sessionMessagesLoading && visibleMessagesCount === 0 && (
         <div className="flex flex-col items-center justify-center h-full text-fg-dim select-none">
           <div className="h-5 w-5 mb-3 animate-spin rounded-full border-2 border-slate-700 border-t-indigo-400" />
           <p className="text-xs">{t.loadingSessionMessages}</p>
         </div>
       )}
-      {!deferMessages && !sessionMessagesLoading && visibleMessagesCount === 0 && (
-        <div className="flex flex-col items-center justify-center h-full text-fg-dim select-none">
-          <div className="text-4xl mb-3">⌘</div>
-          <p className="text-sm">CodePapr</p>
-          <p className="text-xs mt-1">
-            {isConfigured ? t.welcomeDescConfigured : t.confirmSettings}
-          </p>
-          {!isConfigured && (
-            <button
-              onClick={() => onShowSettings(true)}
-              className="mt-4 rounded-xl bg-accent px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-accent"
-            >
-              {t.toSettings}
-            </button>
-          )}
-        </div>
-      )}
-      {!deferMessages && renderedMessages.map((m) => {
+      {renderedMessages.map((m) => {
         const isUserMsg = m.role === 'user';
         const showUserActions = isUserMsg && !isLoading;
         const showReplay =
@@ -246,24 +233,24 @@ export const MessageList = memo(function MessageList({
 
         if (!showActionBar) {
           return (
-            <div key={m.id} data-window-item data-message-id={m.id}>
+            <div key={m.id} className="flow-root" data-window-item data-message-id={m.id}>
               {bubble}
             </div>
           );
         }
 
-        const hasCheckpoint = Boolean(messageCheckpoints[m.id]);
-        const canReset = gitReady;
-        const isHover = hoveredActionMsgId === m.id;
+        const entry = messageCheckpoints[m.id];
+        const targetSha = entry?.sessionId === activeSessionId ? entry.sha || null : null;
+        const canReset = !resetDisabled && !sessionMessagesLoading && !!activeSessionId;
         const resetLabel = lang === 'en' ? 'Reset to here' : lang === 'zh-TW' ? '重設到此' : '重置到此点';
-        const copyLabel = lang === 'en' ? 'Copy' : '复制';
-        const resetTip = !gitReady
+        const copyLabel = lang === 'en' ? 'Copy' : lang === 'zh-TW' ? '複製' : '复制';
+        const resetTip = !gitReady && (targetSha || resetDisabled)
           ? (lang === 'en'
               ? 'Code reset is initializing or unavailable for this workspace.'
               : lang === 'zh-TW'
               ? '程式碼重設正在初始化，或目前工作區不可用。'
               : '代码重置正在初始化，或当前工作区不可用。')
-          : !hasCheckpoint
+          : !targetSha
             ? (lang === 'en'
                 ? 'No code snapshot for this message; only the conversation will be reset.'
                 : lang === 'zh-TW'
@@ -272,16 +259,13 @@ export const MessageList = memo(function MessageList({
             : undefined;
 
         return (
-          <div key={m.id} data-window-item data-message-id={m.id}>
+          <div key={m.id} className="group/message flow-root" data-window-item data-message-id={m.id}>
             {bubble}
             <div
               className={`mb-4 flex ${showUserActions ? 'justify-end' : 'justify-start'}`}
-              onMouseEnter={() => setHoveredActionMsgId(m.id)}
-              onMouseLeave={() => setHoveredActionMsgId((prev) => (prev === m.id ? null : prev))}
             >
               <div
-                className="flex items-center gap-1 mr-1 transition-opacity duration-150"
-                style={{ opacity: isHover ? 1 : 0, pointerEvents: isHover ? 'auto' : 'none' }}
+                className="mr-1 flex items-center gap-1 opacity-0 transition-opacity duration-150 pointer-events-none group-hover/message:pointer-events-auto group-hover/message:opacity-100 group-focus-within/message:pointer-events-auto group-focus-within/message:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100"
               >
                 {showReplay && (
                   <button
@@ -298,19 +282,14 @@ export const MessageList = memo(function MessageList({
                       className="rounded-md border border-line bg-base px-2.5 py-1 text-[10px] text-fg-muted transition-colors enabled:hover:border-accent-soft enabled:hover:bg-accent-soft enabled:hover:text-accent-text disabled:cursor-not-allowed disabled:opacity-50"
                       disabled={!canReset}
                       title={resetTip}
-                      onClick={() => onRequestReset(m.id)}
+                      onClick={() => onRequestReset({ message: m, targetSha })}
                     >
                       {resetLabel}
                     </button>
                     <button
                       className="rounded-md border border-line bg-base px-2.5 py-1 text-[10px] text-fg-muted transition-colors hover:border-line-strong/40 hover:bg-slate-500/10 hover:text-fg-soft"
-                      onClick={async () => {
-                        try {
-                          await navigator.clipboard.writeText(m.content);
-                        } catch {
-                          // 复制失败静默忽略
-                        }
-                      }}
+                      onClick={() => void copyText(m.content, lang)}
+                      disabled={!m.content}
                     >
                       {copyLabel}
                     </button>
@@ -321,7 +300,7 @@ export const MessageList = memo(function MessageList({
           </div>
         );
       })}
-      {!deferMessages && effectiveRoundWindow.hi < totalRounds && (
+      {effectiveRoundWindow.hi < totalRounds && (
         <div className="mb-3 flex justify-center">
           <button
             type="button"
@@ -336,8 +315,8 @@ export const MessageList = memo(function MessageList({
         <div aria-hidden style={{ height: bottomSpacerHeight }} />
       )}
       {/* 钉在当前回合底部：空欢迎页不画，避免新任务/切会话时顶着上一轮标签。 */}
-      {!deferMessages && (sessionMessagesLoading || visibleMessagesCount > 0) && (
-        <SubagentRunPanels runs={subagentRuns} onToggle={onToggleSubagentCollapse} />
+      {(sessionMessagesLoading || visibleMessagesCount > 0) && (
+        <SubagentRunPanels lang={lang} runs={subagentRuns} onToggle={onToggleSubagentCollapse} />
       )}
       {activeSessionId && taskChecklists[activeSessionId] ? (
         <div className="mx-3 mb-4 rounded-2xl border border-line bg-base">

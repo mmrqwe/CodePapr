@@ -120,7 +120,11 @@ pub fn load_manifest(apps_dir: &Path, app_id: &str) -> Result<PaprManifest, Stri
 /// 读取并校验 manifest，同时返回磁盘原文。scan 等对外通道应透传原文，
 /// 避免结构体未覆盖的字段（inbox、description 等）在反/重序列化中被剥离。
 pub fn load_manifest_with_raw(apps_dir: &Path, app_id: &str) -> Result<(PaprManifest, String), String> {
-    let manifest_path = apps_dir.join(app_id).join("manifest.json");
+    read_app_manifest(&apps_dir.join(app_id))
+}
+
+pub fn read_app_manifest(dir: &Path) -> Result<(PaprManifest, String), String> {
+    let manifest_path = dir.join("manifest.json");
     let content = fs::read_to_string(&manifest_path).map_err(|err| {
         format!(
             "读取 manifest {} 失败: {err}",

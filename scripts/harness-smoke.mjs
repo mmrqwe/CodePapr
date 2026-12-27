@@ -14,26 +14,30 @@
  * Run: node scripts/harness-smoke.mjs [scenario label substring]   (from the repo root)
  */
 import { spawn, spawnSync } from 'node:child_process';
+import { error as reportError, log } from 'node:console';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import process from 'node:process';
+import { setTimeout } from 'node:timers';
 import { fileURLToPath } from 'node:url';
+import listenForFetch from './smoke-http.mjs';
+import { transportScenarios } from './harness-transport.mjs';
+import { reopenDesktopAfterCli } from './harness-desktop-projection.mjs';
+import { smokeBinary, smokeEnv } from './smoke-env.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const binName = process.platform === 'win32' ? 'codepapr-cli.exe' : 'codepapr-cli';
-const cliPath = process.env.CODEPAPR_CLI_BIN ?? path.join(repoRoot, 'target', 'debug', binName);
+const cliPath = smokeBinary('codepapr-cli');
 
 if (!fs.existsSync(cliPath)) {
-  console.error(`missing CLI binary at ${cliPath}; run: cargo build -p codepapr-cli`);
+  reportError(`missing CLI binary at ${cliPath}; run: cargo build -p codepapr-cli`);
   process.exit(1);
 }
 
 // A stale target/debug/codepapr-server silently changes behaviour (observed:
 // a fixed once-grant bug re-appeared as regressions against the old binary).
 // Refuse to run when Rust sources are newer than the CLI/host binaries.
-const serverBinName = process.platform === 'win32' ? 'codepapr-server.exe' : 'codepapr-server';
-const serverPath = process.env.CODEPAPR_SERVER_BIN
-  ?? path.join(repoRoot, 'target', 'debug', serverBinName);
+const serverPath = smokeBinary('codepapr-server');
 function newestSourceMtime(dir) {
   let newest = 0;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -45,14 +49,15 @@ function newestSourceMtime(dir) {
   return newest;
 }
 {
-  const srcMtime = newestSourceMtime(path.join(repoRoot, 'crates'));
+  const coreMtime = newestSourceMtime(path.join(repoRoot, 'crates', 'codepapr-core', 'src'));
   for (const [label, binPath] of [['codepapr-cli', cliPath], ['codepapr-server', serverPath]]) {
+    const srcMtime = Math.max(coreMtime, newestSourceMtime(path.join(repoRoot, 'crates', label, 'src')));
     if (!fs.existsSync(binPath)) {
-      console.error(`missing ${label} binary at ${binPath}; run: cargo build -p codepapr-cli -p codepapr-server`);
+      reportError(`missing ${label} binary at ${binPath}; run: cargo build -p codepapr-cli -p codepapr-server`);
       process.exit(1);
     }
     if (fs.statSync(binPath).mtimeMs + 1000 < srcMtime) {
-      console.error(`${label} at ${binPath} is older than sources in crates/; run: cargo build -p codepapr-cli -p codepapr-server`);
+      reportError(`${label} at ${binPath} is older than sources in crates/; run: cargo build -p codepapr-cli -p codepapr-server`);
       process.exit(1);
     }
   }
@@ -66,7 +71,7 @@ const fixtureRoot = fs.mkdtempSync(path.join(fixtureParent, 'harness-smoke-'));
 
 let failures = 0;
 const check = (label, ok, detail = '') => {
-  console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? `  (${detail})` : ''}`);
+  log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? `  (${detail})` : ''}`);
   if (!ok) failures += 1;
 };
 
@@ -97,48 +102,45 @@ function sseContent(text, usage) {
   });
 }
 
-function startMockProvider(turns, delayMs = 0, responseGate) {
-  return new Promise((resolve) => {
-    let turn = 0;
-    const requests = [];
-    let recordFirstRequest;
-    const firstRequest = new Promise((record) => { recordFirstRequest = record; });
-    const server = http.createServer((req, res) => {
-      let body = '';
-      req.on('data', (chunk) => { body += chunk; });
-      req.on('end', async () => {
-        const request = JSON.parse(body || '{}');
-        requests.push(request);
-        recordFirstRequest(request);
-        const requestIndex = turn;
-        const script = turns[Math.min(turn, turns.length - 1)] ?? sseContent('done');
-        turn += 1;
-        const send = () => {
-          if (typeof script !== 'string') {
-            res.writeHead(script.status, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify(script.body));
-            return;
-          }
-          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-          res.write(`data: ${script}\n\n`);
-          res.write('data: [DONE]\n\n');
-          res.end();
-        };
-        if (typeof responseGate === 'function') await responseGate(requestIndex);
-        else if (responseGate) await responseGate;
-        if (delayMs > 0) setTimeout(send, delayMs);
-        else send();
-      });
-    });
-    server.listen(0, '127.0.0.1', () => {
-      resolve({
-        url: `http://127.0.0.1:${server.address().port}/v1`,
-        requests,
-        firstRequest,
-        close: () => server.close(),
-      });
+async function startMockProvider(turns, delayMs = 0, responseGate) {
+  let turn = 0;
+  const requests = [];
+  let recordFirstRequest;
+  const firstRequest = new Promise((record) => { recordFirstRequest = record; });
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', async () => {
+      const request = JSON.parse(body || '{}');
+      requests.push(request);
+      recordFirstRequest(request);
+      const requestIndex = turn;
+      const script = turns[Math.min(turn, turns.length - 1)] ?? sseContent('done');
+      turn += 1;
+      const send = () => {
+        if (typeof script !== 'string') {
+          res.writeHead(script.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(script.body));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`data: ${script}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+      };
+      if (typeof responseGate === 'function') await responseGate(requestIndex);
+      else if (responseGate) await responseGate;
+      if (delayMs > 0) setTimeout(send, delayMs);
+      else send();
     });
   });
+  const port = await listenForFetch(server);
+  return {
+    url: `http://127.0.0.1:${port}/v1`,
+    requests,
+    firstRequest,
+    close: () => server.close(),
+  };
 }
 
 function makeWorkspace(files) {
@@ -152,26 +154,19 @@ function makeWorkspace(files) {
 }
 
 function runCli(workspace, extraArgs, envOverrides = {}) {
-  return new Promise((resolve) => {
-    const fixtureHome = envOverrides.HOME ?? process.env.HOME_FAKE ?? fs.mkdtempSync(path.join(fixtureRoot, 'home-'));
+  return new Promise((resolve, reject) => {
+    const fixtureHome = envOverrides.HOME ?? fs.mkdtempSync(path.join(fixtureRoot, 'home-'));
     const child = spawn(cliPath, ['-C', workspace, ...extraArgs], {
       cwd: repoRoot,
+      timeout: 180_000,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        // Isolate the app db (external-access policy, settings) from the real
-        // user profile so denial/timeout scenarios stay deterministic.
-        HOME: fixtureHome,
-        USERPROFILE: fixtureHome,
-        CODEPAPR_SETTINGS_VAULT_DIR: path.join(fixtureHome, 'vault'),
-        CODEPAPR_SERVER_URL: undefined,
-        CODEPAPR_SERVER_BIN: process.env.CODEPAPR_SERVER_BIN
-          ?? path.join(repoRoot, 'target', 'debug', process.platform === 'win32' ? 'codepapr-server.exe' : 'codepapr-server'),
-        ...envOverrides,
-      },
+      env: smokeEnv(fixtureHome, { CODEPAPR_SERVER_BIN: serverPath, ...envOverrides }),
     });
     let stdout = '';
     let stderr = '';
+    child.once('error', reject);
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     child.stdout.on('data', (d) => { stdout += d; });
     child.stderr.on('data', (d) => { stderr += d; });
     child.on('close', (code) => resolve({ code, stdout, stderr }));
@@ -243,6 +238,37 @@ async function scenarioAskCannotWrite() {
   const wrote = fs.existsSync(path.join(ws, 'evil.txt'));
   check('ask mode: write never lands on disk', !wrote);
   check('ask mode: run still completes (tool error, not crash)', code === 0, `code=${code}`);
+}
+
+async function scenarioWriteConflict() {
+  const relativePath = '草稿 draft.md';
+  const workspace = makeWorkspace({ [relativePath]: 'original' });
+  const file = path.join(workspace, relativePath);
+  const userEdit = '用户修改 🦊';
+  const provider = await startMockProvider([
+    sseToolCall('read', { relativePath }),
+    sseToolCall('write', { relativePath, content: 'stale' }),
+    sseToolCall('read', { relativePath }),
+    sseToolCall('write', { relativePath, content: userEdit + ' + model' }),
+    sseContent('done'),
+  ], 0, index => {
+    if (index === 1) fs.writeFileSync(file, userEdit);
+  });
+  try {
+    const { code, stdout, stderr } = await runCli(workspace, [
+      '--json', 'run', '--mode', 'agent', '-p', 'openai', '-m', 'mock-model',
+      '--api-key', 'k', '--base-url', provider.url, '--timeout-ms', '20000', 'update the draft',
+    ], explicitProviderFixtureEnv());
+    const calls = JSON.parse(stdout).toolCalls;
+    const lastTool = index => provider.requests[index]?.messages?.filter(row => row.role === 'tool').at(-1)?.content;
+    check('write conflict: a stale rewrite fails and the next read sees the external edit',
+      code === 0 && calls.length === 4 && calls[1].ok === false && lastTool(2)?.includes('FILE_WRITE_CONFLICT')
+      && lastTool(3)?.includes(userEdit), stderr);
+    check('write conflict: a fresh read allows the next rewrite',
+      calls[3]?.ok === true && fs.readFileSync(file, 'utf8') === userEdit + ' + model');
+  } finally {
+    provider.close();
+  }
 }
 
 async function scenarioPermissionDenied() {
@@ -353,7 +379,7 @@ async function scenarioSessionIdMultiTurn() {
   // run must carry the first run's canonical history into the LLM request.
   const sentBody = p2.requests.length ? JSON.stringify(p2.requests[0]) : '';
   p2.close();
-  check('multi-turn: second run exits 0', r2.code === 0, `code=${r2.code}`);
+  check('multi-turn: second run exits 0', r2.code === 0, `code=${r2.code} ${r2.stderr.slice(0, 200)} address=${p2.url}`);
   check('multi-turn: second run request carries first run history',
     sentBody.includes('purple banana') && sentBody.includes('what was the passphrase?'),
     `body=${sentBody.slice(0, 160)}...`);
@@ -391,10 +417,7 @@ function fixtureRpc(workspace, method, params) {
   const host = spawnSync(serverPath, ['-C', workspace], {
     input: `${JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })}\n`,
     encoding: 'utf8', timeout: 15_000,
-    env: {
-      ...process.env, HOME: fixtureRoot, USERPROFILE: fixtureRoot,
-      CODEPAPR_SETTINGS_VAULT_DIR: path.join(fixtureRoot, 'fixture-vault'),
-    },
+    env: smokeEnv(fixtureRoot, { CODEPAPR_SETTINGS_VAULT_DIR: path.join(fixtureRoot, 'fixture-vault') }),
   });
   if (host.error || host.status !== 0) throw new Error(`Fixture host failed: ${host.error ?? host.stderr}`);
   const reply = host.stdout.trim().split('\n').map(JSON.parse).find((message) => message.id === 1);
@@ -463,6 +486,11 @@ async function scenarioNamedSessionDesktopCheckpoint() {
         && restored.filter((row) => row.content === 'desktop-reopen-response-mark').length === 1);
     } finally {
       provider.close();
+    }
+    if (surface === 'active surface') {
+      await reopenDesktopAfterCli({
+        fixtureRoot, fixtureRpc, workspace, sessionId, run, startMockProvider, sseContent, check,
+      });
     }
   }
 }
@@ -560,6 +588,38 @@ async function scenarioNamedSessionCompaction() {
     first.close();
     reopened.close();
   }
+
+  // Folding the greeting alone would make the request larger. The retry
+  // must use the next shrinking boundary without losing either read pair.
+  const brief = makeNamedSession();
+  const greeting = [
+    { id: 'greeting', role: 'user', content: 'Hi', timestamp: 1 },
+    { id: 'reply', role: 'assistant', content: 'Hello', timestamp: 2 },
+    ...original.slice(0, 10), // Four rounds including the archived tool pair.
+  ];
+  fixtureRpc(brief.workspace, 'db/saveDesktopSession', {
+    sessionId: brief.sessionId, expectedRevision: null,
+    sessionJson: JSON.stringify({ id: brief.sessionId, name: 'Short greeting', createdAt: 1 }),
+    messagesJson: JSON.stringify(greeting),
+  });
+  const filename = '记录 🦊.txt';
+  fs.writeFileSync(path.join(brief.workspace, filename), liveToolText);
+  const retry = await startMockProvider([
+    sseToolCall('read', { relativePath: filename }, liveCallId), overflow, sseContent('已恢复'),
+  ]);
+  try {
+    const result = await brief.run(retry, '读取记录', 'short-intro');
+    const after = retry.requests[2];
+    const saved = JSON.parse(fixtureRpc(brief.workspace, 'db/loadSessionSnapshot', { sessionId: brief.sessionId }).messagesJson);
+    check('named session: short greeting does not waste the only overflow retry', result.code === 0
+      && result.doc?.sessionPersistence?.status === 'saved' && retry.requests.length === 3
+      && messageContents(after).some(text => hasCompactedPair(text) && text.includes('Hi'))
+      && hasWireToolPair(after, liveCallId, liveToolText) && !JSON.stringify(after).includes(oldCallId)
+      && hasSavedToolPair(saved, oldCallId, oldToolText) && hasSavedToolPair(saved, liveCallId, liveToolText),
+    'exit=' + result.code + ' requests=' + retry.requests.length);
+  } finally {
+    retry.close();
+  }
 }
 
 async function scenarioConcurrentNamedSession() {
@@ -637,18 +697,16 @@ async function scenarioUnreadableNamedSession() {
 async function scenarioProvider4xx() {
   const ws = makeWorkspace({ 'a.txt': 'x' });
   let requests = 0;
-  const server = await new Promise((resolve) => {
-    const srv = http.createServer((req, res) => {
-      requests += 1;
-      req.resume();
-      req.on('end', () => {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'bad model' } }));
-      });
+  const server = http.createServer((req, res) => {
+    requests += 1;
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'bad model' } }));
     });
-    srv.listen(0, '127.0.0.1', () => resolve(srv));
   });
-  const url = `http://127.0.0.1:${server.address().port}/v1`;
+  const port = await listenForFetch(server);
+  const url = `http://127.0.0.1:${port}/v1`;
   const result = path.join(ws, 'out.json');
   const { code } = await runCli(ws, [
     'run', '--mode', 'agent', '--yolo',
@@ -810,7 +868,7 @@ async function scenarioMinimalPromptHygiene() {
   ]);
   const body = JSON.stringify(provider.requests[0] ?? {});
   provider.close();
-  const stale = ['`todo`', '`diagnostics(', '委派 **Explore**', '`question`', 'read/graph/lsp', '[git]', '[lsp]', '[graph]', '[todo]', 'TodoList'];
+  const stale = ['`todo`', '`diagnostics(', '`question`', 'read/graph/lsp', '[git]', '[lsp]', '[graph]', '[todo]', '[task]', '[question]', '[diagnostics]', 'TodoList'];
   const leaks = stale.filter((token) => body.includes(token));
   check('minimal: prompt mentions no removed tools', leaks.length === 0, `leaks=${JSON.stringify(leaks)}`);
   check('minimal: prompt keeps allowed tool guidance', body.includes('[bash]') && body.includes('你处于 Agent 模式'));
@@ -818,19 +876,31 @@ async function scenarioMinimalPromptHygiene() {
     `tools=${provider.requests[0]?.tools?.map((t) => t.function?.name ?? t.name)?.join(',')}`);
 }
 
-async function scenarioDefaultPromptUnchanged() {
+async function scenarioDefaultPrompt(mode) {
   const ws = makeWorkspace({ 'a.txt': 'x' });
   const provider = await startMockProvider([sseContent('done')]);
   await runCli(ws, [
-    'run', '--mode', 'agent', '--yolo',
+    'run', '--mode', mode, '--yolo',
     '-p', 'openai', '-m', 'mock-model', '--api-key', 'k', '--base-url', provider.url,
     '--timeout-ms', '60000',
     'noop',
   ]);
-  const body = JSON.stringify(provider.requests[0] ?? {});
+  const request = provider.requests[0];
+  const prompt = request?.messages
+    ?.filter(message => ['system', 'developer'].includes(message.role))
+    .map(message => message.content).join('\n') ?? '';
   provider.close();
-  check('default: prompt still carries full guidance (git/todo/delegation)',
-    body.includes('[git]') && body.includes('`todo`') && body.includes('委派 **Explore**'));
+  const tools = new Set(request?.tools?.map(tool => tool.function?.name ?? tool.name));
+  const missing = ['git', 'todo', 'lsp', 'bash', 'diagnostics'].filter(name =>
+    !tools.has(name) || !prompt.includes(`[${name}]`));
+  check(`${mode}: system prompt guides the tools actually offered to the model`,
+    missing.length === 0, `missing=${JSON.stringify(missing)}`);
+  check(`${mode}: question and its guidance appear only in plan mode`,
+    tools.has('question') === (mode === 'plan') && prompt.includes('[question]') === (mode === 'plan'));
+  // CLI sessions without agent definitions cannot delegate work.
+  check(`${mode}: optional graph and delegation guidance match the available tools`,
+    ['task', 'graph'].every(name => prompt.includes(`[${name}]`) === tools.has(name))
+      && prompt.includes('Explore') === tools.has('task'));
 }
 
 async function scenarioSidecarExit() {
@@ -1039,14 +1109,19 @@ async function scenarioNamedRoleplayMemory() {
 }
 
 const scenarios = [
+  ...transportScenarios({
+    makeWorkspace, runCli, check, startMockProvider, sseContent, explicitProviderFixtureEnv, serverPath,
+  }),
   ['completed run', scenarioCompletedRun],
   ['ask cannot write', scenarioAskCannotWrite],
+  ['write conflict', scenarioWriteConflict],
   ['permission denied', scenarioPermissionDenied],
   ['tools-preset minimal', scenarioToolsPresetMinimal],
   ['tools-preset minimal rejects non-allowlist', scenarioToolsPresetMinimalRejectsNonAllowlist],
   ['tools-preset default surface', scenarioToolsPresetDefaultSurface],
   ['minimal prompt hygiene', scenarioMinimalPromptHygiene],
-  ['default prompt unchanged', scenarioDefaultPromptUnchanged],
+  ['default prompt in agent mode', () => scenarioDefaultPrompt('agent')],
+  ['default prompt in plan mode', () => scenarioDefaultPrompt('plan')],
   ['allowlist grant', scenarioAllowlistGrant],
   ['session-id multi turn', scenarioSessionIdMultiTurn],
   ['named session: concurrent commits', scenarioConcurrentNamedSession],
@@ -1068,11 +1143,11 @@ const scenarios = [
 const filter = process.argv[2];
 const selectedScenarios = filter ? scenarios.filter(([label]) => label.includes(filter)) : scenarios;
 if (selectedScenarios.length === 0) {
-  console.error(`No harness scenario matches: ${filter}`);
+  reportError(`No harness scenario matches: ${filter}`);
   process.exit(1);
 }
 for (const [label, scenario] of selectedScenarios) {
-  console.log(`\n── ${label} ──`);
+  log(`\n── ${label} ──`);
   try {
     await scenario();
   } catch (error) {
@@ -1080,5 +1155,10 @@ for (const [label, scenario] of selectedScenarios) {
   }
 }
 
-console.log(`\nharness-smoke: ${failures === 0 ? 'ALL PASS' : `${failures} FAILURES`}`);
+log(`\nharness-smoke: ${failures === 0 ? 'ALL PASS' : `${failures} FAILURES`}`);
+if (failures === 0) {
+  fs.rmSync(fixtureRoot, { recursive: true, force: true, maxRetries: 5 });
+} else {
+  reportError(`Fixtures retained at ${fixtureRoot}`);
+}
 process.exit(failures === 0 ? 0 : 1);

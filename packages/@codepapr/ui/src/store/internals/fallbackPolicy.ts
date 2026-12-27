@@ -12,7 +12,7 @@ export function shouldFallbackToPrimaryModel(
   }
 
   const primaryModel = settings.model.trim();
-  if (!primaryModel || route.model === primaryModel) {
+  if (!primaryModel || (route.model === primaryModel && settings.fastProfileId === settings.primaryProfileId)) {
     return false;
   }
 

@@ -1,68 +1,11 @@
-import { errorMessage } from '@codepapr/common';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { useMemo, useState } from 'react';
+import { useProjectStats, type ProjectLanguageStat, type CodeRatio, type DirectoryStat, type FileSizeBucket } from '../hooks/useProjectStats';
+import { useSettingsDialog } from './settings/useSettingsDialog';
 import { getTranslation, type Lang } from '../utils/i18n';
 import { AgentContribution } from './AgentContribution';
 import { ToolUsageStats } from './ToolUsageStats';
 
-export interface ProjectLanguageStat {
-  id: string;
-  label: string;
-  files: number;
-  lines: number;
-  code: number;
-  blank: number;
-  comment: number;
-}
-
-interface DirectoryStat {
-  name: string;
-  files: number;
-  lines: number;
-}
-
-interface FileSizeBucket {
-  label: string;
-  files: number;
-  lines: number;
-}
-
-interface CodeRatio {
-  code: number;
-  config: number;
-  doc: number;
-  lockfile?: number;
-}
-
-interface AverageMetrics {
-  avgLinesPerFile: number;
-  medianLinesPerFile: number;
-  maxLinesPerFile: number;
-  totalTextFiles: number;
-}
-
-interface ProjectStatsResult {
-  totalFiles: number;
-  totalDirectories: number;
-  textFiles: number;
-  codeFiles: number;
-  skippedFiles: number;
-  totalLines: number;
-  codeLines: number;
-  blankLines: number;
-  commentLines: number;
-  languages: ProjectLanguageStat[];
-  largestFile: {
-    path: string;
-    lines: number;
-  } | null;
-  truncated: boolean;
-  directoryBreakdown: DirectoryStat[];
-  fileSizeDistribution: FileSizeBucket[];
-  codeRatio: CodeRatio;
-  avgMetrics: AverageMetrics;
-}
+export { resetProjectStatsCache, type ProjectLanguageStat } from '../hooks/useProjectStats';
 
 interface ProjectStatsModalProps {
   workspacePath: string;
@@ -125,66 +68,6 @@ function resolveLanguageColor(language: string): string {
     ?? LANGUAGE_COLORS[key]
     ?? LANGUAGE_COLORS[key.replace(/-/g, '_')]
     ?? '#4a5568';
-}
-
-function formatLanguageLabel(language: string): string {
-  switch (language) {
-    case 'typescript': return 'TypeScript';
-    case 'javascript': return 'JavaScript';
-    case 'csharp': return 'C#';
-    case 'cpp': return 'C/C++';
-    case 'shell': return 'Shell';
-    case 'ini': return 'INI/TOML';
-    case 'json': return 'JSON';
-    case 'markdown': return 'Markdown';
-    case 'plaintext': return 'Plain Text';
-    case 'xml': return 'XML';
-    case 'yaml': return 'YAML';
-    case 'objective-c': return 'Objective-C';
-    case 'fsharp': return 'F#';
-    case 'pgsql': return 'PostgreSQL';
-    case 'mysql': return 'MySQL';
-    default: return language.charAt(0).toUpperCase() + language.slice(1);
-  }
-}
-
-interface RawLanguageStat {
-  id: string;
-  files: number;
-  lines: number;
-  code: number;
-  blank: number;
-  comment: number;
-}
-
-interface RawProjectStats {
-  totalFiles: number;
-  totalDirectories: number;
-  textFiles: number;
-  codeFiles: number;
-  skippedFiles: number;
-  totalLines: number;
-  codeLines: number;
-  blankLines: number;
-  commentLines: number;
-  languages: RawLanguageStat[];
-  largestFile: { path: string; lines: number } | null;
-  truncated: boolean;
-  directoryBreakdown: DirectoryStat[];
-  fileSizeDistribution: FileSizeBucket[];
-  codeRatio: CodeRatio;
-  avgMetrics: AverageMetrics;
-}
-
-async function loadProjectStats(workspacePath: string): Promise<ProjectStatsResult> {
-  const raw = await invoke<RawProjectStats>('compute_project_stats', { workspacePath });
-  return {
-    ...raw,
-    languages: raw.languages.map((lang) => ({
-      ...lang,
-      label: formatLanguageLabel(lang.id),
-    })),
-  };
 }
 
 function StackedBar({ segments, height = 12, unit = '' }: { segments: { color: string; width: number; label?: string }[]; height?: number; unit?: string }) {
@@ -501,12 +384,15 @@ function LanguageTable({
     return (
       <th
         key={col.key}
-        onClick={() => onSort(col.key)}
+        scope="col"
+        aria-sort={active ? sortDir === 'asc' ? 'ascending' : 'descending' : undefined}
         className={`cursor-pointer select-none whitespace-nowrap px-2 py-1.5 font-medium transition-colors hover:text-accent-text ${
           col.numeric ? 'text-right' : 'text-left'
         } ${active ? 'text-accent-text' : 'text-fg-muted'}`}
       >
-        {col.label} {arrow}
+        <button type="button" className="w-full text-inherit" onClick={() => onSort(col.key)}>
+          {col.label} <span aria-hidden="true">{arrow}</span>
+        </button>
       </th>
     );
   };
@@ -543,141 +429,25 @@ function formatClock(ts: number): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-const statsCache = new Map<string, { stats: ProjectStatsResult; at: number }>();
-
-export function resetProjectStatsCache(): void {
-  statsCache.clear();
+export function ProjectStatsModal(props: ProjectStatsModalProps) {
+  return <ProjectStatsView key={props.workspacePath} {...props} />;
 }
 
-export function ProjectStatsModal({
+function ProjectStatsView({
   workspacePath,
   lang,
   onClose,
   embedded = false,
 }: ProjectStatsModalProps) {
   const t = getTranslation(lang);
-  const initialCached = workspacePath ? statsCache.get(workspacePath) : undefined;
-  const [stats, setStats] = useState<ProjectStatsResult | null>(initialCached?.stats ?? null);
-  const [isLoading, setIsLoading] = useState(Boolean(workspacePath));
-  const [error, setError] = useState('');
-  const [statsAt, setStatsAt] = useState<number | null>(initialCached?.at ?? null);
+  const { titleId, dialogProps } = useSettingsDialog(() => onClose?.(), !embedded);
+  const { stats, isLoading, error, scanFiles, statsAt, refreshStats } = useProjectStats(workspacePath);
   const [langSortKey, setLangSortKey] = useState<LangSortKey>('lines');
   const [langSortDir, setLangSortDir] = useState<'asc' | 'desc'>('desc');
   const [langFilter, setLangFilter] = useState('');
-  const [scanFiles, setScanFiles] = useState(0);
-  const requestIdRef = useRef(0);
-  const dialogRef = useRef<HTMLDivElement>(null);
   const scanningLabel = scanFiles > 0
     ? t.projectStatsScanning.replace('{{count}}', scanFiles.toLocaleString())
     : t.projectStatsLoading;
-
-  const refreshStats = useCallback(async () => {
-    const requestId = ++requestIdRef.current;
-    if (!workspacePath) {
-      setStats(null);
-      setError('');
-      setStatsAt(null);
-      setIsLoading(false);
-      return;
-    }
-    const cached = statsCache.get(workspacePath);
-    if (cached) {
-      setStats(cached.stats);
-      setStatsAt(cached.at);
-    } else {
-      setStats(null);
-      setStatsAt(null);
-    }
-    setIsLoading(true);
-    setScanFiles(0);
-    setError('');
-    try {
-      const result = await loadProjectStats(workspacePath);
-      if (requestId !== requestIdRef.current) return;
-      const now = Date.now();
-      statsCache.set(workspacePath, { stats: result, at: now });
-      setStats(result);
-      setStatsAt(now);
-    } catch (err) {
-      if (requestId !== requestIdRef.current) return;
-      if (String(errorMessage(err)).toLowerCase().includes('cancel')) return;
-      if (!statsCache.get(workspacePath)) {
-        setStats(null);
-        setError(errorMessage(err));
-      }
-    } finally {
-      if (requestId === requestIdRef.current) {
-        setIsLoading(false);
-      }
-    }
-  }, [workspacePath]);
-
-  useEffect(() => {
-    const path = workspacePath;
-    void refreshStats();
-    return () => {
-      requestIdRef.current += 1;
-      if (path) {
-        void invoke('cancel_project_stats', { workspacePath: path }).catch(() => undefined);
-      }
-    };
-  }, [refreshStats, workspacePath]);
-
-  useEffect(() => {
-    if (!workspacePath || typeof listen !== 'function') return;
-    let active = true;
-    let unlisten: UnlistenFn | undefined;
-    void listen<{ workspacePath: string; files: number }>('project-stats-progress', (event) => {
-      if (!active) return;
-      if (event.payload.workspacePath !== workspacePath) return;
-      setScanFiles(event.payload.files);
-    }).then((fn) => {
-      if (!active) {
-        fn();
-        return;
-      }
-      unlisten = fn;
-    }).catch(() => undefined);
-    return () => {
-      active = false;
-      unlisten?.();
-    };
-  }, [workspacePath]);
-
-  useEffect(() => {
-    if (embedded) return;
-    const node = dialogRef.current;
-    const previous = document.activeElement as HTMLElement | null;
-    node?.focus();
-    return () => previous?.focus?.();
-  }, [embedded]);
-
-  useEffect(() => {
-    if (embedded || !onClose) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onClose();
-        return;
-      }
-      if (event.key !== 'Tab' || !dialogRef.current) return;
-      const focusable = [...dialogRef.current.querySelectorAll<HTMLElement>(
-        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
-      )].filter((el) => !el.hasAttribute('disabled'));
-      if (focusable.length === 0) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [embedded, onClose]);
 
   const handleLangSort = (key: LangSortKey) => {
     if (langSortKey === key) {
@@ -718,7 +488,7 @@ export function ProjectStatsModal({
         <div className={`flex items-center justify-between gap-3 border-b border-line px-5 ${embedded ? 'py-3' : 'py-4'}`}>
           <div className="min-w-0">
             {!embedded && (
-              <h2 id="project-stats-title" className="text-sm font-semibold text-fg">{t.projectStatsTitle}</h2>
+              <h2 id={titleId} className="text-sm font-semibold text-fg">{t.projectStatsTitle}</h2>
             )}
             <p className={`text-xs text-fg-muted ${embedded ? '' : 'mt-1'}`}>
               {t.projectStatsAnalysisDepth}
@@ -735,7 +505,7 @@ export function ProjectStatsModal({
           <div className="flex flex-shrink-0 items-center gap-2">
             <button
               type="button"
-              onClick={() => void refreshStats()}
+              onClick={refreshStats}
               title={t.projectStatsTip}
               disabled={isLoading || !workspacePath}
               className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium text-fg-soft transition-colors hover:border-accent-soft hover:text-fg disabled:cursor-not-allowed disabled:opacity-50"
@@ -746,7 +516,8 @@ export function ProjectStatsModal({
               <button
                 type="button"
                 onClick={onClose}
-                title={t.cancel}
+                aria-label={t.appModalClose}
+                title={t.appModalClose}
                 className="text-lg leading-none text-fg-muted transition-colors hover:text-fg"
               >
                 ×
@@ -762,9 +533,9 @@ export function ProjectStatsModal({
             </div>
           )}
 
-          {error && !stats && (
-            <div className="rounded-xl border border-danger-bg bg-danger-bg px-4 py-3 text-sm text-danger">
-              {t.projectStatsUnavailable}: {error}
+          {error && (
+            <div role="alert" className="rounded-xl border border-danger-bg bg-danger-bg px-4 py-3 text-sm text-danger break-words">
+              {t.projectStatsUnavailable} {error}
             </div>
           )}
 
@@ -801,10 +572,11 @@ export function ProjectStatsModal({
                     <p className="text-xs font-semibold text-fg">{t.projectStatsLanguages}</p>
                     <input
                       type="text"
+                      aria-label={t.projectStatsFilterPlaceholder}
                       value={langFilter}
                       onChange={(e) => setLangFilter(e.target.value)}
                       placeholder={t.projectStatsFilterPlaceholder}
-                      className="w-32 rounded-lg border border-line bg-deep px-2.5 py-1 text-[11px] text-fg-soft placeholder-slate-600 transition-colors focus:border-accent-soft focus:outline-none"
+                      className="w-32 rounded-lg border border-line bg-deep px-2.5 py-1 text-[11px] text-fg-soft placeholder:text-fg-muted transition-colors focus:border-accent-soft focus:outline-none"
                     />
                   </div>
                   <LanguageBar
@@ -825,7 +597,7 @@ export function ProjectStatsModal({
                 </div>
 
                 <div className="stats-reveal rounded-xl border border-line bg-base p-4" style={{ animationDelay: '90ms' }}>
-                  <ToolUsageStats lang={lang} />
+                  <ToolUsageStats lang={lang} workspacePath={workspacePath} refreshKey={statsAt ?? 0} />
                 </div>
               </div>
 
@@ -953,11 +725,7 @@ export function ProjectStatsModal({
       onClick={onClose}
     >
       <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="project-stats-title"
-        tabIndex={-1}
+        {...dialogProps}
         className="flex h-[90vh] w-[min(96vw,1280px)] flex-col overflow-hidden rounded-2xl border border-line bg-base shadow-2xl outline-none"
         onClick={(event) => event.stopPropagation()}
       >

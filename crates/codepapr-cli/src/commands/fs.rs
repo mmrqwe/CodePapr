@@ -1,5 +1,6 @@
 use crate::rpc_client::RpcClient;
 use serde_json::json;
+use std::io::{IsTerminal, Write};
 
 #[derive(clap::Subcommand, Debug)]
 pub enum FsSubcommand {
@@ -102,14 +103,20 @@ pub async fn run(
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
                 let content = res.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                let line_count = res.get("lineCount").and_then(|v| v.as_u64());
+                let line_count = res.get("totalLines").and_then(|v| v.as_u64());
                 if let Some(lc) = line_count {
                     eprintln!("# [{path}] (total lines: {lc})");
                 }
-                print!("{content}");
-                if !content.ends_with('\n') {
-                    println!();
+                if res["truncatedByBytes"] == true {
+                    eprintln!("Warning: output truncated at the byte limit.");
                 }
+                // A redirected read must round-trip even empty and unterminated files.
+                let mut out = std::io::stdout().lock();
+                out.write_all(content.as_bytes())?;
+                if out.is_terminal() && !content.ends_with('\n') {
+                    writeln!(out)?;
+                }
+                out.flush()?;
             }
         }
         FsSubcommand::Search { query, case_sensitive, regex, max_results } => {
@@ -127,9 +134,12 @@ pub async fn run(
                 println!("Search results for \"{query}\" ({} matches):", matches.len());
                 for m in matches {
                     let file = m.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                    let line = m.get("lineNumber").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let line_content = m.get("lineContent").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let line = m.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let line_content = m.get("preview").and_then(|v| v.as_str()).unwrap_or("").trim();
                     println!("  {file}:{line}: {line_content}");
+                }
+                if let Some(note) = res["note"].as_str() {
+                    eprintln!("{note}");
                 }
             }
         }

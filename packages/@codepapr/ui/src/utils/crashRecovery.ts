@@ -1,33 +1,74 @@
-/**
- * 崩溃恢复辅助：页面解冻等待与延迟。
- *
- * WKWebView 在显示器关闭/窗口被遮挡时会冻结页面；解冻后的一段时间内
- * JS 仍可能被节流。崩溃重建前先等页面恢复可见，避免新 Worker 在节流期
- * 被再次误判/击杀。
- */
+import { WorkerCrashError } from '../agent/WorkerBackedAgent';
+import type { Lang } from './i18n';
 
-/** 页面已可见则立即返回；否则等待 visibilitychange→visible，超时兜底返回。 */
-export function waitForPageVisible(timeoutMs: number): Promise<void> {
-  if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-    return Promise.resolve();
-  }
-  return new Promise<void>((resolve) => {
-    const timer = setTimeout(() => {
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      resolve();
-    }, timeoutMs);
-    const onVisibilityChange = () => {
-      if (document.visibilityState !== 'visible') return;
+const RETRY_DELAYS = [200, 500, 1000];
+const VISIBLE_WAIT = 30_000;
+
+/** A page can be frozen while the worker is restarting. Stop must release
+ * the send lock without waiting for the next visibility event or timeout. */
+function wait(ms: number, signal: AbortSignal, page?: Document): Promise<void> {
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(finish, ms);
+    function cleanup() {
       clearTimeout(timer);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      page?.removeEventListener('visibilitychange', onVisible);
+      signal.removeEventListener('abort', onAbort);
+    }
+    function finish() {
+      cleanup();
       resolve();
-    };
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    function onVisible() {
+      if (page?.visibilityState === 'visible') finish();
+    }
+    function onAbort() {
+      cleanup();
+      reject(signal.reason);
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    page?.addEventListener('visibilitychange', onVisible);
   });
 }
 
-export function delay(ms: number): Promise<void> {
-  return new Promise<void>((resolve) => {
-    setTimeout(resolve, ms);
-  });
+interface RecoveryOptions<T> {
+  signal: AbortSignal;
+  lang: Lang;
+  run: () => Promise<T>;
+  startedTools: () => boolean;
+  usesSidecar: () => boolean;
+  prepareHistory: () => Promise<void>;
+  rebuild: (useMainThread: boolean) => Promise<void>;
+}
+
+/** Retry only a worker crash before tool execution. A sidecar runs independently
+ * of WebView visibility. The final main-thread attempt is never replayed. */
+export async function recoverWorker<T>(options: RecoveryOptions<T>): Promise<T> {
+  const { signal, lang } = options;
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    try {
+      return await options.run();
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof WorkerCrashError) || attempt > RETRY_DELAYS.length) throw error;
+      if (options.startedTools()) {
+        const message = lang === 'en'
+          ? 'A tool had already started. Check its result before continuing.'
+          : lang === 'zh-TW'
+            ? '已有工具開始執行，請確認執行結果後繼續。'
+            : '已有工具开始执行，请确认执行结果后继续。';
+        throw new WorkerCrashError(message, error.detail ?? error.message);
+      }
+    }
+
+    if (attempt === 0) await options.prepareHistory();
+    if (!options.usesSidecar() && typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+      await wait(VISIBLE_WAIT, signal, document);
+    }
+    const backoff = RETRY_DELAYS[attempt];
+    if (backoff !== undefined) await wait(backoff, signal);
+    signal.throwIfAborted();
+    await options.rebuild(backoff === undefined);
+  }
 }

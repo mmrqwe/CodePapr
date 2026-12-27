@@ -1,12 +1,12 @@
-import { errorMessage } from '@codepapr/common';
 import { filePathFromFileUri, relativePathFromFileUri, workspaceFileUri } from '@codepapr/core';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { invoke, convertFileSrc } from '@tauri-apps/api/core';
-import { join } from '@tauri-apps/api/path';
+import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useAgentStore } from '../store/agentStore';
 import { MonacoDiffEditor } from './MonacoDiffEditor';
 import { MonacoTextEditor } from './MonacoTextEditor';
+import type { PreviewTabView } from './usePreviewTab';
+import './monacoPreviewActions';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import {
   type MonacoEditorNavigationLocation,
@@ -14,12 +14,7 @@ import {
   type MonacoLspHoverResult,
 } from '@codepapr/editor';
 import { languageFromPath, lspLanguageFromPath } from '../utils/editorLanguage';
-import {
-  parseDeclaredModuleNames,
-  parseWorkspacePackageJsonPaths,
-} from '../utils/editorWorkspaceModules';
 import { getTranslation, type Lang } from '../utils/i18n';
-import { computeLineDiffStats } from '../utils/lineDiffStats';
 import {
   describeLspSupport,
   isLikelyMissingLspServer,
@@ -31,22 +26,12 @@ import {
   subscribeLanguageIntelligence,
   type LspServerDetails,
 } from '../utils/languageIntelligence';
-import {
-  buildGitDiffContentPlan,
-  type GitDiffContentSource,
-  type GitFileSelection,
-} from '../utils/workspaceGitPanel';
-import { snapshotFileContent, snapshotIndexFileContent } from '../utils/snapshot';
+import type { GitFileSelection } from '../utils/workspaceGitPanel';
+import { isLspFamilyEnabled } from '../utils/lspFamilies';
+import { isImagePath, useFilePreview } from './useFilePreview';
+import { useGitPreview } from './useGitPreview';
 import type { PreviewLocation } from '../utils/projectDiagnosticLocations';
-
-interface ReadFileResult {
-  path: string;
-  content: string;
-  bytes: number;
-  /** 内容超过 maxBytes 被截断（Rust 侧返回）。预览必须提示用户，
-   *  否则把不完整的文件当全文展示（#7）。 */
-  truncatedByBytes: boolean;
-}
+import { createPreviewFileCache } from './previewFileCache';
 
 interface LspRequestEnvelope<T> {
   message: {
@@ -105,15 +90,6 @@ interface LspLocationLike {
   targetSelectionRange?: LspRange;
 }
 
-interface GitDiffViewState {
-  originalContent: string;
-  modifiedContent: string;
-  isLoading: boolean;
-  error: string;
-}
-
-type PreviewView = 'code' | 'diff';
-
 interface LspStatusState {
   status: 'idle' | 'starting' | 'ready' | 'unavailable';
   diagnostics: number;
@@ -124,6 +100,7 @@ interface LspStatusState {
 
 interface CodePreviewPanelProps {
   workspacePath: string;
+  tabView?: PreviewTabView;
   selectedPath: string | null;
   selectedGitFile: GitFileSelection | null;
   selectedLocation?: PreviewLocation | null;
@@ -132,27 +109,11 @@ interface CodePreviewPanelProps {
   prewarmPaths?: readonly string[];
 }
 
-const PREVIEW_MAX_BYTES = 300_000;
+const NO_PREWARM_PATHS: readonly string[] = [];
 const PREVIEW_PREWARM_LIMIT = 12;
 const PREVIEW_PREWARM_START_DELAY_MS = 80;
 const PREVIEW_PREWARM_GAP_MS = 24;
 const SELECTED_FILE_LSP_WARMUP_DELAY_MS = 120;
-
-interface PreviewFileContent {
-  content: string;
-  truncated: boolean;
-}
-
-const previewContentCache = new Map<string, PreviewFileContent>();
-const previewWarmPromises = new Map<string, Promise<PreviewFileContent | null>>();
-
-function previewCacheKey(workspacePath: string, relativePath: string): string {
-  return `${workspacePath}\u0000${relativePath}`;
-}
-
-function getCachedPreviewContent(workspacePath: string, relativePath: string): PreviewFileContent | null {
-  return previewContentCache.get(previewCacheKey(workspacePath, relativePath)) ?? null;
-}
 
 function formatCodeCheckProblemMessage(lang: Lang, count: number): string {
   if (lang === 'en') {
@@ -162,82 +123,6 @@ function formatCodeCheckProblemMessage(lang: Lang, count: number): string {
     return `代碼檢測發現 ${count} 個問題。`;
   }
   return `代码检测发现 ${count} 个问题。`;
-}
-
-function clearPreviewCacheForWorkspace(workspacePath: string): void {
-  if (!workspacePath) {
-    return;
-  }
-
-  const prefix = `${workspacePath}\u0000`;
-  for (const key of previewContentCache.keys()) {
-    if (key.startsWith(prefix)) {
-      previewContentCache.delete(key);
-    }
-  }
-  for (const key of previewWarmPromises.keys()) {
-    if (key.startsWith(prefix)) {
-      previewWarmPromises.delete(key);
-    }
-  }
-}
-
-async function warmPreviewFile(
-  workspacePath: string,
-  relativePath: string
-): Promise<PreviewFileContent | null> {
-  const cacheKey = previewCacheKey(workspacePath, relativePath);
-  const cachedContent = previewContentCache.get(cacheKey);
-  if (cachedContent !== undefined) {
-    return cachedContent;
-  }
-
-  const pending = previewWarmPromises.get(cacheKey);
-  if (pending) {
-    const content = await pending;
-    return previewContentCache.get(cacheKey) ?? content;
-  }
-
-  const promise = (async () => {
-    const result = await invoke<ReadFileResult>('read_text_file', {
-      workspacePath,
-      relativePath,
-      maxBytes: PREVIEW_MAX_BYTES,
-    });
-
-    const entry: PreviewFileContent = { content: result.content, truncated: result.truncatedByBytes === true };
-    if (!previewContentCache.has(cacheKey)) {
-      previewContentCache.set(cacheKey, entry);
-    }
-
-    return entry;
-  })()
-    .finally(() => {
-      previewWarmPromises.delete(cacheKey);
-    });
-
-  previewWarmPromises.set(cacheKey, promise);
-  return promise;
-}
-
-async function readPreviewFileNow(workspacePath: string, relativePath: string): Promise<PreviewFileContent> {
-  const result = await invoke<ReadFileResult>('read_text_file', {
-    workspacePath,
-    relativePath,
-    maxBytes: PREVIEW_MAX_BYTES,
-  });
-  const entry: PreviewFileContent = { content: result.content, truncated: result.truncatedByBytes === true };
-  previewContentCache.set(previewCacheKey(workspacePath, relativePath), entry);
-  return entry;
-}
-
-function createEmptyGitDiffViewState(): GitDiffViewState {
-  return {
-    originalContent: '',
-    modifiedContent: '',
-    isLoading: false,
-    error: '',
-  };
 }
 
 function createIdleLspStatus(): LspStatusState {
@@ -358,6 +243,7 @@ function normalizeDefinitionLocations(result: unknown): MonacoEditorNavigationLo
   const seen = new Set<string>();
   const locations: MonacoEditorNavigationLocation[] = [];
   for (const rawLocation of rawLocations) {
+    if (!rawLocation || typeof rawLocation !== 'object') continue;
     const location = rawLocation as LspLocationLike;
     const uri = typeof location.targetUri === 'string'
       ? location.targetUri
@@ -411,37 +297,26 @@ function buildManagedLspActivityMessage(
   }
 }
 
-const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.ico']);
-
-function isImagePath(path: string): boolean {
-  const ext = path.slice(path.lastIndexOf('.')).toLowerCase();
-  return IMAGE_EXTENSIONS.has(ext);
-}
-
-async function buildImagePreviewUrl(workspacePath: string, relativePath: string, version = 0): Promise<string> {
-  const fullPath = await join(workspacePath, relativePath);
-  // asset 协议 scope 默认空，工作区打开时由 grant_workspace_asset_scope 授权
-  // （见 utils/workspaceAssetScope.ts）。外置盘/自定义目录的工作区同样被按
-  // 路径显式授权，不受 $HOME 限制。风险面受 CSP 约束：asset: 仅出现在
-  // img-src（script/style/media/font 均不含），外部页面无法借 asset 协议
-  // 执行脚本，注入面也被限制在"用户实际打开过的工作区"内。
-  // N4：同名文件内容被改写后 URL 不变，WebView 可能命中图片缓存；
-  // 追加版本 query 强制换缓存键（asset 协议按 path 解析，query 无影响）。
-  const url = convertFileSrc(fullPath);
-  return version > 0 ? `${url}?v=${version}` : url;
-}
-
 export function CodePreviewPanel({
   workspacePath,
+  tabView,
   selectedPath,
   selectedGitFile,
   selectedLocation,
   onNavigateToLocation,
   lang,
-  prewarmPaths = [],
+  prewarmPaths = NO_PREWARM_PATHS,
 }: CodePreviewPanelProps) {
   const settings = useAgentStore((state) => state.settings);
   const workspaceMutationVersion = useAgentStore((state) => state.workspaceMutationVersion) ?? 0;
+  const activeGitSelection = selectedGitFile && selectedPath === selectedGitFile.path ? selectedGitFile : null;
+  // A comparison can see a newer worktree than a previously opened source
+  // file. Suspend prewarming and drop that source cache until comparison ends.
+  const previewWorkspace = activeGitSelection ? '' : workspacePath;
+  const previewFiles = useMemo(
+    () => createPreviewFileCache(previewWorkspace, workspaceMutationVersion),
+    [previewWorkspace, workspaceMutationVersion],
+  );
   const activeLang: Lang = lang ?? settings.lang ?? 'zh-CN';
   const t = getTranslation(activeLang);
   const lspMissingServerSummaryText =
@@ -490,14 +365,6 @@ export function CodePreviewPanel({
     (activeLang === 'en' ? 'Currently using the built-in symbol fallback.' : '当前已回退到内建符号能力。');
   const lspManagedCachePathText =
     t.lspManagedCachePath || (activeLang === 'en' ? 'Cache path' : '缓存目录');
-  const [activeView, setActiveView] = useState<PreviewView>('code');
-  const [previewContent, setPreviewContent] = useState('');
-  const [previewContentPath, setPreviewContentPath] = useState<string | null>(null);
-  const [declaredModuleNames, setDeclaredModuleNames] = useState<string[]>([]);
-  const [gitDiffView, setGitDiffView] = useState<GitDiffViewState>(createEmptyGitDiffViewState());
-  const [isReadingFile, setIsReadingFile] = useState(false);
-  const [previewError, setPreviewError] = useState('');
-  const [previewTruncated, setPreviewTruncated] = useState(false);
   const [lspStatus, setLspStatus] = useState<LspStatusState>(createIdleLspStatus());
   const [managedLspActivity, setManagedLspActivity] = useState<ManagedLspActivityState>(
     createIdleManagedLspActivity()
@@ -505,20 +372,25 @@ export function CodePreviewPanel({
   const [lspMarkers, setLspMarkers] = useState<MonacoExternalMarker[]>([]);
   const [lspServerDetails, setLspServerDetails] = useState<LspServerDetails | null>(null);
   const [showLspProblems, setShowLspProblems] = useState(false);
-  const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
   const [mdPreviewMode, setMdPreviewMode] = useState(false);
 
   const isMarkdownPath = (selectedPath ?? '').toLowerCase().endsWith('.md');
 
-  const activeGitSelection = selectedGitFile && selectedPath === selectedGitFile.path ? selectedGitFile : null;
-  const diffStats = useMemo(
-    () => computeLineDiffStats(gitDiffView.originalContent, gitDiffView.modifiedContent),
-    [gitDiffView.modifiedContent, gitDiffView.originalContent]
-  );
-  const lspLanguageId = useMemo(
-    () => (selectedPath ? lspLanguageFromPath(selectedPath) : null),
-    [selectedPath]
-  );
+  const activeView = activeGitSelection ? 'diff' : 'code';
+  const gitDiffView = useGitPreview(workspacePath, activeGitSelection, workspaceMutationVersion, t);
+  const target = selectedLocation?.path === selectedPath ? selectedLocation : undefined;
+  const {
+    previewContent, previewTruncated, previewError, isReadingFile, hasPreviewContent,
+    imagePreviewUrl, failImage, firstLine, missingTarget, retryPreview,
+  } = useFilePreview(workspacePath, activeGitSelection ? null : selectedPath, previewFiles, target);
+  const lineNumberOffset = (firstLine ?? 1) - 1;
+  const reveal = missingTarget ? undefined : target;
+  const diffStats = gitDiffView.stats;
+  const lspLanguageId = useMemo(() => {
+    if (!selectedPath || activeGitSelection || previewError || isReadingFile || previewTruncated) return null;
+    const language = lspLanguageFromPath(selectedPath);
+    return isLspFamilyEnabled(settings.lspDisabledFamilies, language) ? language : null;
+  }, [activeGitSelection, isReadingFile, previewError, previewTruncated, selectedPath, settings.lspDisabledFamilies]);
   const lspFileUri = useMemo(
     () => (workspacePath && selectedPath ? workspaceFileUri(workspacePath, selectedPath) : null),
     [selectedPath, workspacePath]
@@ -529,7 +401,7 @@ export function CodePreviewPanel({
 
     for (const candidate of prewarmPaths) {
       const relativePath = candidate.trim();
-      if (!relativePath || seen.has(relativePath)) {
+      if (!relativePath || relativePath === selectedPath || isImagePath(relativePath) || seen.has(relativePath)) {
         continue;
       }
       seen.add(relativePath);
@@ -540,7 +412,7 @@ export function CodePreviewPanel({
     }
 
     return nextPaths;
-  }, [prewarmPaths]);
+  }, [prewarmPaths, selectedPath]);
   const managedLspActivityMessage = useMemo(
     () =>
       buildManagedLspActivityMessage(managedLspActivity, {
@@ -573,10 +445,8 @@ export function CodePreviewPanel({
   }, [lspMarkers]);
   useEffect(() => {
     setShowLspProblems(false);
-  }, [selectedPath]);
-  useEffect(() => {
-    clearPreviewCacheForWorkspace(workspacePath);
-  }, [workspaceMutationVersion, workspacePath]);
+    setMdPreviewMode(false);
+  }, [selectedPath, workspacePath, target]);
 
   useEffect(() => {
     setManagedLspActivity(createIdleManagedLspActivity());
@@ -636,8 +506,7 @@ export function CodePreviewPanel({
         column: location.column,
       });
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- D-4 ratchet：接入插件时的存量欠账，勿新增
-    [handleNavigateToPreviewLocation]
+    [handleNavigateToPreviewLocation, workspacePath]
   );
 
   const provideLspHover = useCallback(
@@ -689,54 +558,7 @@ export function CodePreviewPanel({
   );
 
   useEffect(() => {
-    let cancelled = false;
-
-    const loadWorkspaceModules = async () => {
-      if (!workspacePath) {
-        setDeclaredModuleNames([]);
-        return;
-      }
-
-      try {
-        const result = await invoke<ReadFileResult>('read_text_file', {
-          workspacePath,
-          relativePath: 'package.json',
-          maxBytes: 100_000,
-        });
-
-        const workspacePackageJsonPaths = parseWorkspacePackageJsonPaths(result.content);
-        const workspacePackageJsonResults = await Promise.allSettled(
-          workspacePackageJsonPaths.map((relativePath) =>
-            invoke<ReadFileResult>('read_text_file', {
-              workspacePath,
-              relativePath,
-              maxBytes: 40_000,
-            })
-          )
-        );
-        const workspacePackageJsonContents = workspacePackageJsonResults.flatMap((entry) =>
-          entry.status === 'fulfilled' ? [entry.value.content] : []
-        );
-
-        if (!cancelled) {
-          setDeclaredModuleNames(parseDeclaredModuleNames(result.content, workspacePackageJsonContents));
-        }
-      } catch {
-        if (!cancelled) {
-          setDeclaredModuleNames([]);
-        }
-      }
-    };
-
-    void loadWorkspaceModules();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [workspacePath]);
-
-  useEffect(() => {
-    if (!workspacePath || normalizedPrewarmPaths.length === 0) {
+    if (!previewWorkspace || normalizedPrewarmPaths.length === 0) {
       return;
     }
 
@@ -748,7 +570,7 @@ export function CodePreviewPanel({
             return;
           }
 
-          await warmPreviewFile(workspacePath, relativePath).catch(() => undefined);
+          await previewFiles.read(relativePath, true).catch(() => undefined);
 
           if (cancelled) {
             return;
@@ -772,112 +594,10 @@ export function CodePreviewPanel({
         startTimer = null;
       }
     };
-  }, [normalizedPrewarmPaths, workspaceMutationVersion, workspacePath]);
+  }, [normalizedPrewarmPaths, previewFiles, previewWorkspace]);
 
   useEffect(() => {
-    setActiveView(activeGitSelection ? 'diff' : 'code');
-  }, [activeGitSelection]);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    const readSelectedFile = async () => {
-      setMdPreviewMode(false);
-      if (!workspacePath || !selectedPath) {
-        setIsReadingFile(false);
-        setPreviewContent('');
-        setPreviewContentPath(null);
-        setPreviewError('');
-        setPreviewTruncated(false);
-        setImagePreviewUrl(null);
-        return;
-      }
-
-      if (activeGitSelection) {
-        setIsReadingFile(false);
-        setPreviewContent('');
-        setPreviewContentPath(null);
-        setPreviewError('');
-        setPreviewTruncated(false);
-        setImagePreviewUrl(null);
-        return;
-      }
-
-      if (isImagePath(selectedPath)) {
-        setIsReadingFile(false);
-        setPreviewContent('');
-        setPreviewContentPath(selectedPath);
-        setPreviewError('');
-        setPreviewTruncated(false);
-        const url = await buildImagePreviewUrl(workspacePath, selectedPath, workspaceMutationVersion);
-        if (!cancelled) {
-          setImagePreviewUrl(url);
-        }
-        return;
-      }
-
-      const cachedContent = getCachedPreviewContent(workspacePath, selectedPath);
-      if (cachedContent !== null) {
-        setIsReadingFile(false);
-        setPreviewContent(cachedContent.content);
-        setPreviewContentPath(selectedPath);
-        setPreviewError('');
-        setPreviewTruncated(cachedContent.truncated);
-        setImagePreviewUrl(null);
-        return;
-      }
-
-      setIsReadingFile(true);
-      setPreviewContent('');
-      setPreviewContentPath(null);
-      setPreviewError('');
-      setPreviewTruncated(false);
-      setImagePreviewUrl(null);
-      try {
-        const loaded = await readPreviewFileNow(workspacePath, selectedPath);
-        if (!cancelled) {
-          setPreviewContent(loaded.content);
-          setPreviewContentPath(selectedPath);
-          setPreviewError('');
-          setPreviewTruncated(loaded.truncated);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setPreviewContent('');
-          setPreviewContentPath(null);
-          setPreviewError(errorMessage(err));
-          setPreviewTruncated(false);
-        }
-      } finally {
-        if (!cancelled) {
-          setIsReadingFile(false);
-        }
-      }
-    };
-
-    void readSelectedFile();
-
-    return () => {
-      cancelled = true;
-    };
-    // N4：依赖 workspaceMutationVersion——agent 写入/回退等文件变更后，
-    // 已打开文件必须重读刷新（此前只清缓存不重读，预览保持旧内容）。
-    // effect 声明顺序保证清缓存（mutation 版本 effect 在前）先于本读取执行。
-  }, [activeGitSelection, selectedPath, workspaceMutationVersion, workspacePath]);
-
-  useEffect(() => {
-    if (
-      !workspacePath ||
-      !selectedPath ||
-      !lspLanguageId ||
-      previewError ||
-      isReadingFile ||
-      previewContentPath !== selectedPath ||
-      isImagePath(selectedPath)
-    ) {
-      return;
-    }
-
+    if (!workspacePath || !selectedPath || !lspLanguageId) return;
     scheduleLanguageIntelligenceRefresh({
       invoke,
       workspacePath,
@@ -886,26 +606,11 @@ export function CodePreviewPanel({
       maxFiles: 1,
       disabledFamilies: settings.lspDisabledFamilies,
     });
-  }, [
-    isReadingFile,
-    lspLanguageId,
-    previewContentPath,
-    previewError,
-    selectedPath,
-    settings.lspDisabledFamilies,
-    workspacePath,
-  ]);
+  }, [lspLanguageId, selectedPath, settings.lspDisabledFamilies, workspacePath, workspaceMutationVersion]);
 
   useEffect(() => {
     const applyCachedLanguageIntelligence = () => {
-      if (
-        !workspacePath ||
-        !selectedPath ||
-        !lspLanguageId ||
-        previewError ||
-        isReadingFile ||
-        previewContentPath !== selectedPath
-      ) {
+      if (!workspacePath || !selectedPath || !lspLanguageId) {
         setLspStatus(createIdleLspStatus());
         setManagedLspActivity(createIdleManagedLspActivity());
         setLspMarkers([]);
@@ -970,89 +675,7 @@ export function CodePreviewPanel({
         applyCachedLanguageIntelligence();
       }
     });
-  }, [
-    isReadingFile,
-    lspLanguageId,
-    previewContentPath,
-    previewError,
-    selectedPath,
-    t.lspConnected,
-    lspMissingServerSummaryText,
-    workspacePath,
-  ]);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    const loadDiffSource = async (source: GitDiffContentSource): Promise<string> => {
-      if (source.kind === 'empty') {
-        return '';
-      }
-
-      if (source.kind === 'workspace') {
-        const result = await invoke<ReadFileResult>('read_text_file', {
-          workspacePath,
-          relativePath: source.path,
-          maxBytes: 300_000,
-        });
-        return result.content ?? '';
-      }
-
-      // 从 shadow repo（.CodePapr/git）读取：旧实现以 cwd=workspace 跑
-      // `git show`，命中的是用户自己的 .git——工作区不是 git 仓库时直接报错，
-      // 是 git 仓库时读到用户仓库的 HEAD，与面板/检查点的 shadow repo
-      // 语义完全脱节。
-      if (source.revision === 'INDEX') {
-        return await snapshotIndexFileContent(workspacePath, source.path);
-      }
-      return await snapshotFileContent(workspacePath, source.revision ?? 'HEAD', source.path);
-    };
-
-    const loadGitDiffView = async () => {
-      if (!workspacePath || !activeGitSelection) {
-        setGitDiffView(createEmptyGitDiffViewState());
-        return;
-      }
-
-      setGitDiffView((current) => ({
-        ...current,
-        isLoading: true,
-        error: '',
-      }));
-
-      try {
-        const plan = buildGitDiffContentPlan(activeGitSelection);
-        const [originalContent, modifiedContent] = await Promise.all([
-          loadDiffSource(plan.original),
-          loadDiffSource(plan.modified),
-        ]);
-
-        if (!cancelled) {
-          setGitDiffView({
-            originalContent,
-            modifiedContent,
-            isLoading: false,
-            error: '',
-          });
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setGitDiffView({
-            originalContent: '',
-            modifiedContent: '',
-            isLoading: false,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-    };
-
-    void loadGitDiffView();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [activeGitSelection, workspacePath]);
+  }, [lspLanguageId, selectedPath, t.lspConnected, lspMissingServerSummaryText, workspacePath, workspaceMutationVersion]);
 
   if (!selectedPath) {
     return (
@@ -1062,22 +685,30 @@ export function CodePreviewPanel({
     );
   }
 
+  const retry = (
+    <button type="button" disabled={isReadingFile} onClick={retryPreview} className="ml-2 underline disabled:opacity-50">
+      {t.onboardingRetry}
+    </button>
+  );
   return (
     <section className="flex h-full min-h-0 flex-col overflow-hidden bg-base">
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-3">
         <div className="flex min-h-0 flex-1 flex-col gap-3">
+          {isReadingFile && <div role="status" className="text-xs text-fg-muted">{t.readingFile}</div>}
           {activeView === 'code' && previewError && (
-            <div className="rounded-xl border border-danger-bg bg-danger-bg px-3 py-2 text-xs leading-relaxed text-danger">
-              {t.previewUnavailable}: {previewError}
+            <div role="alert" className="overflow-auto break-words rounded-xl border border-danger-bg bg-danger-bg px-3 py-2 text-xs leading-relaxed text-danger">
+              {t.previewUnavailable}: {previewError}{retry}
             </div>
           )}
-          {activeView === 'code' && !previewError && previewTruncated && (
-            <div className="rounded-xl border border-warn-bg bg-warn-bg px-3 py-2 text-xs leading-relaxed text-warn">
-              {t.previewTruncated}
+          {activeView === 'code' && !previewError && (previewTruncated || missingTarget) && (
+            <div role="status" className="rounded-xl border border-warn-bg bg-warn-bg px-3 py-2 text-xs leading-relaxed text-warn">
+              {missingTarget && target
+                ? formatTemplate(t.previewTargetMissing, { line: String(target.line), column: String(target.column) })
+                : firstLine ? formatTemplate(t.previewLineWindow, { line: String(firstLine) }) : t.previewTruncated}
+              {missingTarget && retry}
             </div>
           )}
-          {activeView === 'code' &&
-            !previewError &&
+          {lspLanguageId &&
             ['checking', 'downloading', 'extracting'].includes(managedLspActivity.phase) && (
               <div className="rounded-xl border border-info-bg bg-info-bg px-3 py-2 text-xs leading-relaxed text-info">
                 <div className="font-semibold text-info">{managedLspActivityMessage}</div>
@@ -1088,8 +719,7 @@ export function CodePreviewPanel({
                 )}
               </div>
             )}
-          {activeView === 'code' &&
-            !previewError &&
+          {lspLanguageId &&
             managedLspActivity.phase === 'failed' && (
               <div className="rounded-xl border border-warn-bg bg-warn-bg px-3 py-2 text-xs leading-relaxed text-warn">
                 <div className="font-semibold text-warn">{managedLspActivityMessage}</div>
@@ -1108,8 +738,7 @@ export function CodePreviewPanel({
                 )}
               </div>
             )}
-          {activeView === 'code' &&
-            !previewError &&
+          {lspLanguageId &&
             lspStatus.status === 'unavailable' &&
             lspStatus.installHint && (
               <div className="rounded-xl border border-warn-bg bg-warn-bg px-3 py-2 text-xs leading-relaxed text-warn">
@@ -1137,8 +766,7 @@ export function CodePreviewPanel({
                 )}
               </div>
             )}
-          {activeView === 'code' &&
-            !previewError &&
+          {lspLanguageId &&
             lspStatus.status === 'unavailable' &&
             !lspStatus.installHint &&
             lspStatus.detail && (
@@ -1146,8 +774,7 @@ export function CodePreviewPanel({
                 {t.lspUnavailable}: {lspStatus.detail}
               </div>
             )}
-          {activeView === 'code' &&
-            !previewError &&
+          {lspLanguageId &&
             lspStatus.status === 'ready' &&
             lspStatus.diagnostics > 0 && (
               <div>
@@ -1241,38 +868,36 @@ export function CodePreviewPanel({
               </button>
             </div>
           )}
-          {activeView === 'code' && !previewError && mdPreviewMode && isMarkdownPath && (
+          {activeView === 'code' && hasPreviewContent && mdPreviewMode && isMarkdownPath && (
             <div className="min-h-0 flex-1 overflow-y-auto scrollbar-thin scrollbar-stable rounded-xl border border-line bg-base px-5 py-4">
-              <MarkdownRenderer content={previewContent} copyLabel={t.copy} className="text-fg" />
+              <MarkdownRenderer content={previewContent} lang={activeLang} className="text-fg" />
             </div>
           )}
           {activeView === 'code' && !previewError && isImagePath(selectedPath) && imagePreviewUrl && (
             <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto rounded-xl border border-line bg-base/70">
               <img
+                key={imagePreviewUrl}
                 src={imagePreviewUrl}
                 alt={selectedPath}
                 className="max-h-full max-w-full object-contain"
                 style={{ imageRendering: 'auto' }}
                 // #8：损坏/不支持的图片此前只显示空白区域、无任何提示。
-                onError={() => {
-                  setImagePreviewUrl(null);
-                  setPreviewError(t.imagePreviewLoadFailed);
-                }}
+                onError={() => failImage(t.imagePreviewLoadFailed)}
               />
             </div>
           )}
-          {activeView === 'code' && !previewError && !mdPreviewMode && !isImagePath(selectedPath) && (
-            <div className="min-h-0 flex-1">
+          {activeView === 'code' && hasPreviewContent && !mdPreviewMode && !isImagePath(selectedPath) && (
+            <div className="min-h-0 flex-1" aria-busy={isReadingFile}>
               <MonacoTextEditor
+                tabView={tabView}
                 value={previewContent}
                 language={languageFromPath(selectedPath)}
-                declaredModuleNames={declaredModuleNames}
-                minHeight={220}
+                minHeight={0}
                 readOnly
                 ariaLabel={t.codePreview}
                 modelPath={selectedPath}
-                revealLineNumber={selectedLocation?.path === selectedPath ? selectedLocation.line : undefined}
-                revealColumn={selectedLocation?.path === selectedPath ? selectedLocation.column : undefined}
+                revealLocation={reveal}
+                lineNumberOffset={lineNumberOffset}
                 externalMarkers={lspMarkers}
                 externalMarkerOwner="codepapr-lsp"
                 excludedDiagnosticMarkerOwners={["codepapr-lsp"]}
@@ -1282,24 +907,31 @@ export function CodePreviewPanel({
               />
             </div>
           )}
-          {activeView === 'diff' && activeGitSelection && gitDiffView.error && (
-            <div className="rounded-xl border border-danger-bg bg-danger-bg px-3 py-2 text-xs leading-relaxed text-danger">
+          {activeGitSelection && (gitDiffView.isLoading || gitDiffView.refreshing) && (
+            <div role="status" className="text-xs text-fg-muted">{t.workspaceGitFileDiffLoading}</div>
+          )}
+          {activeGitSelection && gitDiffView.error && (
+            <div role="alert" className="overflow-auto break-words rounded-xl border border-danger-bg bg-danger-bg px-3 py-2 text-xs leading-relaxed text-danger">
               {t.workspaceGitFileDiffUnavailable}: {gitDiffView.error}
+              <button type="button" onClick={gitDiffView.retry} className="ml-2 underline">{t.onboardingRetry}</button>
             </div>
           )}
-          {activeView === 'diff' && activeGitSelection && !gitDiffView.error && (
+          {activeGitSelection && !gitDiffView.isLoading && !gitDiffView.error && (
             <>
-              <div className="flex flex-wrap items-center gap-2 text-[11px] text-fg-muted">
-                <span className="rounded-md border border-line px-2 py-1">
-                  {t.workspaceGitDiffStat}: +{diffStats.added}/-{diffStats.deleted}
-                </span>
-              </div>
-              <div className="min-h-0 flex-1">
+              {diffStats !== null && (
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-fg-muted">
+                  <span className="rounded-md border border-line px-2 py-1">
+                    {t.workspaceGitDiffStat}: +{diffStats.added}/-{diffStats.deleted}
+                  </span>
+                </div>
+              )}
+              <div className="min-h-0 flex-1" aria-busy={gitDiffView.refreshing}>
                 <MonacoDiffEditor
+                  tabView={tabView}
                   originalValue={gitDiffView.originalContent}
                   modifiedValue={gitDiffView.modifiedContent}
                   language={languageFromPath(selectedPath)}
-                  minHeight={220}
+                  minHeight={0}
                   ariaLabel={t.codeDiffTab}
                 />
               </div>

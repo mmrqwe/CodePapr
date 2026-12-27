@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { MINIMAL_AGENT_TOOLS } from '@codepapr/core';
 import { LicenseModal } from '../LicenseModal';
 import type { Lang } from '../../utils/i18n';
@@ -8,14 +8,17 @@ import { SettingsArchivedSessions } from './SettingsArchivedSessions';
 
 export function SettingsGeneralTab({ local, update, t, currentLang }: SettingsTabProps) {
   const [showLicense, setShowLicense] = useState(false);
+  const langId = useId();
+  const toolsId = useId();
 
   return (
     <div className="space-y-5">
       <FieldCard>
-        <label className="mb-2 block text-xs font-semibold uppercase tracking-[0.18em] text-fg-muted">
+        <label htmlFor={langId} className="mb-2 block text-xs font-semibold uppercase tracking-[0.18em] text-fg-muted">
           {t.langSelect}
         </label>
         <select
+          id={langId}
           value={local.lang}
           onChange={(e) => update({ lang: e.target.value as Lang })}
           title={t.langSelect}
@@ -28,10 +31,11 @@ export function SettingsGeneralTab({ local, update, t, currentLang }: SettingsTa
       </FieldCard>
 
       <FieldCard>
-        <label className="mb-2 block text-xs font-semibold uppercase tracking-[0.18em] text-fg-muted">
+        <label htmlFor={toolsId} className="mb-2 block text-xs font-semibold uppercase tracking-[0.18em] text-fg-muted">
           {t.agentToolProfile}
         </label>
         <select
+          id={toolsId}
           value={local.agentToolProfile}
           onChange={(e) => update({ agentToolProfile: e.target.value as 'default' | 'minimal' })}
           title={t.agentToolProfile}
@@ -95,7 +99,7 @@ export function SettingsGeneralTab({ local, update, t, currentLang }: SettingsTa
         </div>
       </FieldCard>
 
-      {showLicense && <LicenseModal onClose={() => setShowLicense(false)} />}
+      {showLicense && <LicenseModal lang={currentLang} onClose={() => setShowLicense(false)} />}
     </div>
   );
 }

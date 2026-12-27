@@ -2,31 +2,22 @@
 
 ## Quick Start
 
-### Prerequisites
+Have a local project and a model provider ready. For a source build, follow the [README](../README.md) to install the dependencies and Rust desktop toolchain, then run `npm run debug` from the repository root.
 
-- Dependencies installed and built (`npm install && npm run build`)
-- At least one usable model provider
-- Corresponding API key
-- A local project directory you intend to analyze or modify
-
-### Three Steps
-
-1. API key, provider, and model in settings
-2. Open a project folder
-3. Ask / Plan / Agent / App
+1. On first launch, enter a DeepSeek API key, select a model and click **Save & start**. Choose **Set up OpenAI, Claude or a local model** to open **Settings → LLM**, or skip setup and configure it later.
+2. Open a project folder to load its sessions and project settings.
+3. Choose Ask, Plan, Agent or App and send your task.
 
 ## Four Working Modes
 
 | Mode | Best For | Behavior |
 |------|------|------|
-| **Ask** | Explanation, analysis, suggestions | Read-only; no file modifications or command execution |
-| **Plan** | Complex task decomposition | Output a plan with options, execute after confirmation |
+| **Ask** | Explanations and analysis | Read files, Git status, diffs and history |
+| **Plan** | Breaking down complex tasks | Ask questions with `question`, edit files and run commands |
 | **Agent** | Bug fixes, feature implementation | Autonomous execution: search → modify → verify |
 | **App** | Data visualization, interactive apps | Instantly generates interactive apps; supports Papr SDK (`window.papr`) for Agent/storage/HTTP/filesystem |
 
-In Plan mode, when requirements are ambiguous, the Agent will call the `question` tool to ask you instead of guessing.
-
-Ask is a read-only mode: mutating tools (write/edit/patch/bash/git/app_*, etc.) are **blocked at the tool-registration layer** — neither exposed to the model nor executable — preventing accidental file changes by construction, not by prompt alone. Plan mode enables the `question` interactive decision tool to clarify requirements before execution.
+Choose **Ask** for a proposal or review without edits. It blocks `write`, `edit`, `patch`, `bash` and other mutating tools. The only allowed `git` actions are `status`, `diff` and `log`. **Plan** allows writes and may proceed without asking for confirmation.
 
 ## Papr App Development
 
@@ -34,7 +25,7 @@ Papr is CodePapr's application runtime. AI-generated apps run directly in the de
 
 ### .papr Format
 
-An app is a small source tree under `.CodePapr/apps/<appId>/` (once papr.db is used, a `db.sqlite` appears holding app data):
+A project app lives in `.CodePapr/apps/<appId>/`. Using `papr.db` creates `db.sqlite` in the installation directory.
 
 ```
 .CodePapr/apps/my-app/
@@ -70,15 +61,16 @@ manifest.json example:
 `window.papr` is auto-injected into the HTML — no manual import needed:
 
 ```javascript
-// Key-value storage (per-app isolation, stored in .CodePapr/apps/<appId>/db.sqlite)
+// Each installation has its own database. Workspaces share a global installation's database.
 await papr.db.set('theme', 'dark');
 const theme = await papr.db.get('theme');
 
 // AI Agent invocation (with progress callback)
-const result = await papr.agent.run(
+const run = papr.agent.run(
   { agent: 'assistant', task: 'Analyze the data' },
   (event) => { console.log(event.type); }
 );
+const result = await run;
 // → { content: "...", steps: [{name:'read', status:'success'}, ...] }
 
 // HTTP requests
@@ -105,11 +97,13 @@ const off = papr.events.on('cards', (evt) => {
 const history = await papr.db.get('inbox:cards');
 ```
 
-**`papr.agent.run` round & timeout limits:**
+**How `papr.agent.run` works**
 
-- **Tool rounds**: bounded by the manifest `agents[].maxToolRounds` (defaults to 50 when omitted, and any declared value is capped at 50). Search calls such as websearch/webfetch count toward the total — there is no separate search-round limit.
-- **Timeout**: a **300-second idle timeout** (consistent across all three layers: iframe SDK, main thread, Worker). As long as the Agent keeps emitting progress events (streaming output, tool calls) the run continues uninterrupted; only 300s of total silence is treated as a timeout. Multi-round search / long analysis tasks no longer hit a fixed 5-minute ceiling.
-- **Workspace** — Each App Agent run reads current project memory from its workspace. Switching workspaces during startup ends the request. You can retry in the current workspace.
+- The `model` option overrides `agents[].model` in the manifest. Omit both to use the App Agent default. Choose `primary`, `fast`, or `mentor`. A disabled or unnamed fast or mentor profile falls back to primary. An explicit model ID must match exactly one enabled profile. Unknown or ambiguous IDs return `MODEL_ERROR`.
+- The tool round limit is the lowest of the manifest's `agents[].maxToolRounds` if set, the App Agent limit (50 by default), and the global limit. Search counts toward the same limit as other tools.
+- The **idle timeout** is the greater of 300 seconds and the current tool IPC timeout plus 30 seconds. Progress resets the timer. Waiting for approval pauses it. With default settings, a `bash` command requesting 600 seconds gets a 645-second idle window. The usual limit returns when the command finishes.
+- To cancel, call `await papr.agent.cancel(run.reqId)` from the stop button's handler. After cancellation, the original `await run` throws an error with `code` set to `CANCELLED`. If the run has already ended, the cancel call fails with `NOT_FOUND`.
+- The agent reads the latest project memory only when the manifest sets `inheritContext.projectMemory` to `true` and current settings allow it. Switching workspaces ends the request. You can retry in the current workspace.
 
 ### Creating Apps
 
@@ -136,7 +130,7 @@ For "Agent works, App displays" scenarios — kanban boards, progress panels, ar
 ```
 
 2. **The app subscribes** — `papr.events.on('cards', cb)` receives live events; on startup, replay history with `papr.db.get('inbox:cards')` (an array of `{seq, ts, payload}`, last 200 kept).
-3. **The Agent pushes** — from any writable mode (Agent/Plan/App), call `app_publish({ appId, channel, payload })`. The coding Agent does **not** call `app_list` first: session context "## Enabled plugins" lists only **enabled targets that declared `inbox`** (plus fullscreen apps that declared inbox). Push using that `appId` / channel / example. Self-refreshing widgets without inbox stay out of context — do not publish to them.
+3. **Publish from the Agent.** Call `app_publish({ appId, channel, payload })` in Agent, Plan or App mode. Use the channels and examples for enabled plugins in the session context. If the target is missing, use `app_list` to check available apps, status and `inbox` channels.
 
 Properties:
 
@@ -155,59 +149,48 @@ App access is declared by two orthogonal axes in the manifest:
 | `local` | `none` | Pure compute; only `papr.db` / `papr.fs` (app-owned sandbox, always available) |
 | `local` | `read` | + read project files (Agent read tools: read/grep/list/lsp/diagnostics, etc.) |
 | `local` | `write` | + modify project files and execute commands (Agent write/edit/patch/bash, writing project files directly) |
-| `network` | `true` | + access the public internet (papr.http + Agent websearch/webfetch + remote MCP servers; **stdio/local MCP servers count as a local capability and require `local ≥ read`**) |
-| `network` | `false` | fully offline (enforced by iframe CSP + backend sandbox; JS cannot bypass — **process-level bash/backend isolation is macOS-only**, see below) |
+| `network` | `true` | Allows `papr.http`, web search and MCP tools. Stdio MCP servers also require at least `local: "read"` |
+| `network` | `false` | Disables those capabilities and restricts external resources in the iframe |
 
-> **Platform limit (C-5)**: the `sandbox-exec` process sandbox is currently enforced on **macOS only**. On Windows / Linux, an app declaring `network: false` / `local ≤ read` still has its **bash tool and backend processes** outside those two axes (iframe-side CSP/storage isolation still applies); a warning is pushed to the debug log when such an app launches or its agent runs. A cross-platform process sandbox is a separate work item.
+A backend requires `command`, `port` and at least read access. Plugins cannot declare a backend or `local: "write"`. Process sandboxing is available only on macOS. Run only trusted backends and commands on Windows and Linux.
 
-- `papr.db` / `papr.fs` are app-owned sandbox and always available — no permission needed
-- Backend services (`command`) require `local` to be at least `read`
-- Recommended combos: calculator `{none, off}`, Todo/notes `{none, off}`, data dashboard `{read, on}`, refactoring tool `{write, off}`
 - The legacy `level` field (0-3) still works: 0→`{none,off}`, 1→`{read,off}`, 2→`{read,on}`, 3→`{write,on}`
 
-Agent tool whitelist (declare in `agents[].tools`, must fall within the access profile): `read`, `grep`, `list`, `lsp`, `diagnostics`, `read_image`, `skill_load`, `todo`, `local_time_now` (built-in), `websearch`, `webfetch` (require network), `write`, `edit`, `patch`, `bash` (require local=write). Note: `todo` is accepted by validation for backward compatibility but is no longer mounted for app agents at runtime (its host session is invisible to users — see audit D-12); stdio MCP servers count on the local axis and cannot be called with `local: none` (see D-11).
+Declare tools in `agents[].tools`. The built-in `local_time_now` needs no file access. Read access allows `read`, `grep`, `list`, `lsp`, `diagnostics`, `read_image` and `skill_load`. Write access adds `write`, `edit`, `patch` and `bash`. Network access enables `websearch` and `webfetch`. App Agents ignore legacy `todo` declarations.
 
-Settings → **App Tab** sets the **default when undeclared** (local × network) and per-app overrides (overrides can only narrow a declared profile). Apps that already declare `local`/`network` in their manifest are **not** capped or granted by this fallback.
+**Settings → App** supplies defaults for apps that omit their access profile. Per-app overrides can narrow access. Saving a change to effective permissions stops the managed backend and attempts to restart it with the new permissions. With `local: "none"`, the backend stays stopped.
 
 ### Application Management Panel
 
-The right panel's **Apps Tab** shows all registered .papr apps:
+In the **Apps** panel, click to select an item and double-click or choose **Open**. Opening an app starts its backend if needed. For a plugin, choose **Pin** or **Hide**. The panel also supports starting, stopping, deleting and exporting apps.
 
-- **Green dot** = backend running, **Red dot** = backend stopped, **Gray dot** = frontend-only (no backend; always openable)
-- Click to select, double-click to open
-- Bottom button bar: ▶ Start / Open / ■ Stop / 🗑 Delete
-- Backend apps must be "started" before "open"
+When two installations share an `appId`, the project copy takes precedence in that workspace. Deleting an app removes that copy and its data. Deleting a global copy affects other projects that use it. To retain data, uninstall from the marketplace with **Keep app data (papr.db)** selected. Exported ZIPs omit `db.sqlite` and `data/`.
 
-### App Agent Management Tools
+### App tools
 
-LLM manages apps via 4 tools (App mode only):
-
-- `app_list` — list all apps (duplicate check before create; not how the coding Agent discovers publish contracts)
-- `app_start <appId>` — start backend
-- `app_stop <appId>` — stop backend
-- `app_delete <appId>` — full delete
+With the default tool profile, all modes can use `app_list` for discovery. Every mode except Ask can publish with `app_publish`. Only App mode offers `app_render`, `app_start`, `app_stop` and `app_delete` to mount, start, stop and delete apps.
 
 ## Configuration
 
-### Configuration Storage Locations
+**Settings** has nine tabs.
 
-| Level | Path | Purpose |
-| --- | --- | --- |
-| Application | `~/.codepapr/codepapr.sqlite` | provider, model, API key, sampling parameters, language |
-| Project | `<workspace>/.CodePapr` | Project state, session messages, cache stats, rules, Agents, Skills, commands |
+- **General** and **Appearance** cover language, tool profiles, archived sessions, themes and accent colors.
+- **LLM** lets you add or edit profiles, test a connection and assign the primary, fast and mentor models. After editing a profile, click **Save** in the Settings window.
+- **Search** and **MCP** configure SearXNG, MCP servers and the tools available to the Agent.
+- **Sub-Agents** and **LSP** configure Explore, Scout and Mentor, and enable language servers by language.
+- **Advanced** and **App** cover compaction, Goal, the project graph, plugin visibility and app permissions.
 
-### Settings
+For the official OpenAI endpoint, open **LLM → Edit Profile → Quick Template Preset** and choose the [GPT‑6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) or [GPT‑6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) Responses template. Astra always reasons and defaults to `medium` when you turn off custom effort. CodePapr maps legacy Astra values `none` and `minimal` to `low`, and Chat Completions `max` to `xhigh`. See [OpenAI reasoning effort](https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort). Luna uses `none` for Chat Completions with tools. Choose Responses to combine reasoning with tools. Templates keep the default context budget and leave role assignments unchanged.
 
-- **General**: language, agent tools (Default/Minimal), experimental features, license
-- **LLM**: models, sampling, thinking
-- **Search**: SearXNG; falls back to built-in aggregation
-- **Sub-agents**: Explore / Scout / Mentor
-- **Advanced**: compaction, Goal, ProjectGraph, tool context
-- **App**: default access for undeclared apps
+If an older DeepSeek setup stored only a non-official endpoint, CodePapr keeps its address and credentials in an inactive custom profile called **Legacy address (review)**. Check the endpoint, model and key before assigning roles to it. Select another primary model before deleting its profile. Confirming deletion of an active Fast or Mentor profile disables the affected roles. Choose a replacement and enable each role again.
 
-**Agent tools** (Settings → General): "Default" = the current full desktop tool set (still filtered by Ask/Plan/Agent/App mode); "Minimal" = only 7 tools exposed — `read / edit / write / grep / bash / websearch / webfetch` — fewer tools, closer to a minimal coding harness (note: bash can still run arbitrary commands; minimal ≠ sandbox). Combinations take mode ∩ profile (Minimal+Ask also drops write/bash; app-specific tools are gone under Minimal, so App mode needs the Default profile). Web capability rules: under **Default**, enabling MCP search replaces the native `websearch`/`webfetch` with MCP search tools; under **Minimal no MCP is loaded at all**, so native `websearch`/`webfetch` are always kept (never a search-less surface). Takes effect on the next message after saving; does not interrupt the running stream. On the CLI, `codepapr run --tools-preset minimal` shares one allowlist (`MINIMAL_AGENT_TOOLS`) with the UI.
+Resetting permissions in **App** affects the current project only. Other projects and global defaults stay unchanged. Review the result before confirming, as a reset can lift existing restrictions.
 
-Voice lives on the character panel. Full parameter list: `packages/@codepapr/core/docs/CONFIGURATION.md`.
+For connection failures, temporary rate limits or an unavailable service, the default is up to six attempts including the initial request. The waits are 1, 2, 4, 8 and 16 seconds. On HTTP 429 or 503, a longer valid `Retry-After` takes precedence. A wait above 30 seconds stops automatic retries and displays an error. An interrupted stream that has already started uses a separate reconnection policy.
+
+A failed save leaves your edits in the window with an error message. If app permissions were saved separately, retry the remaining changes. If existing settings could not be loaded, retry loading before saving. Configure voices in the character panel.
+
+Under **General**, the Default tool profile follows the selected mode. Minimal offers only `read`, `edit`, `write`, `grep`, `bash`, `websearch` and `webfetch`, subject to mode restrictions. It omits MCP and App tools. The `bash` tool can still run commands. Changes apply to the next message. The CLI equivalent is `codepapr-cli run --tools-preset minimal`.
 
 ## Built-in Sub-Agents
 
@@ -226,26 +209,33 @@ The main Agent dispatches sub-agents via the `task` tool. Each sub-agent has an 
 
 > Context compaction (Compactor) is likewise a built-in internal agent (`internal: true`) with zero tools — pure reasoning, since the compaction input (transcript) already contains all facts. It is invoked directly by the runtime compaction pipeline (between-turn and mid-loop compaction), never exposed via the `task` tool; model tier and parameters reuse the compaction settings (`compactionModel` / `compactionTemperature` / `compactionMaxTokens`; when the fast tier is selected but the fast model is disabled, the LLM call is skipped in favor of rule-based fallback). The wall-clock budget keeps the sub-agent default of 20 minutes.
 
-Sub-agents have a **5-minute overall wall-clock timeout** (auto-cancels on timeout), individual tool calls have a **90-second timeout**, and Worker IPC has a **120-second timeout**. Timeouts return errors to the LLM instead of hanging indefinitely.
+Sub-agents started through `task` have a **20-minute** overall time limit by default. Ordinary tool calls have a 270-second limit and Worker tool IPC has a 120-second limit. The first deadline reached takes effect. Waiting for approval pauses the IPC timer. Commands and graph builds adjust the IPC limit to reflect their own timeout settings.
 
-## TodoList Task Planning
+## Sessions and task lists
 
-In Agent mode, complex tasks automatically create a TodoList:
-
-- Agent calls the `todo` tool to initialize a task list (2-8 atomic tasks)
-- Tasks are marked running → completed/failed
-- Failed tasks auto-retry (configurable count, default 3)
-- If the plan is wrong, the entire list can be rewritten (re-plan)
-- Auto-collapses to a one-line summary when all done; auto-expands on new tasks
-
-**Cooperation with the task tool**: `todo` maintains the plan, `task` delegates single tasks to sub-agents. The main Agent's prompt proactively determines which tasks should be delegated.
+- You can send follow-ups with attachments while a turn is running. Each session queues up to 20 messages in order. All queues in a project share an estimated 256 MiB limit, based on UTF-16 text and Base64 image sizes. When a message would exceed either limit, its text and attachments stay in the input.
+- Drafts, unsent attachments and queues live in memory. Switching sessions leaves the original queue waiting for your return. Finish pending work before changing projects.
+- Closing the main window or quitting pauses the queues. For unsent messages or unsaved edits to settings, project rules, project memory or characters, choose **Keep editing** to return to the app. Choose **Resume** in the relevant session to continue sending. **Discard and quit** discards these drafts.
+- Clearing multiple entries pauses the queue for confirmation. If the current turn ends while you decide, choose **Resume** after canceling.
+- Text attachments support UTF-8, UTF-16 with a byte order mark, and common GBK and GB18030 files. Unmarked UTF-16 detection uses byte patterns. Ambiguous text defaults to UTF-8. Each message accepts up to 20 text files of 1,000,000 bytes each and 8 images of 8 MiB each.
+- If an image fails to save, the message marks it as unsaved. Its preview may disappear when you reopen the session. Keep a local copy and attach it again once the disk is writable.
+- **Pause** holds follow-ups while the current turn runs. Stopping a turn, a failed send, a question from the agent or an unfinished `/goal` also pauses the queue. Choose **Resume** after answering or resolving the issue. Remove individual messages, clear the queue, or use the pencil to move an entry and its attachments back to the input. **Restore draft** brings back the text and files that were in the input.
+- In Plan mode, answer all questions in a message together. An explicit single choice shows **Approve and start execution** before you send. Multiple selections, notes and answers to several questions only refine the plan.
+- Send and reset wait until file reads finish. **Cancel** stops pending reads and keeps attachments that already loaded. A selection times out after 30 seconds. Local commands such as `/help` and `/compact` leave attachments ready for your next message.
+- Archive a conversation and restore it in the same project under **Settings → General → Archived sessions**. Empty sessions can be deleted directly.
+- The Agent can create a session task list with `todo` once per user turn and update its progress afterwards. The `task` tool delegates work to sub-agents.
 
 ## Conversation Reset
 
-Hover any user message → "Reset to here" and "Copy" buttons appear below:
+Stop any running turn. Hover over a user message, choose **Reset to here** and confirm. The conversation returns to the point **before** that message was sent, and its text returns to the input box.
 
-- **Reset to here**: Rolls back all conversation and code changes after that message. Auto-snapshot created on every user message (excluding `node_modules/`, `dist/`, etc.). Reset shows a restore plan preview (files to restore/delete/unchanged), then executes after confirmation (auto-creates backup reference, supports undo).
-- **Copy**: One-click copy of the message text to clipboard.
+After reopening a project, wait for file history to load before resetting. If the history is unavailable, choose **Retry file history** to read the saved checkpoints again.
+
+If a checkpoint exists, preview the affected files or select **Conversation only**. Ignored files stay unchanged. Without a code snapshot, only the conversation resets. Enter `/undo` or choose **Undo reset**, review the preview and confirm. Resetting to a plan reply reopens the question and requires a new choice.
+
+A file lock or an edit by another program may interrupt a restore after some files have changed. The conversation stays intact. Choose **Review backup** to inspect the project as it was before the operation. Release any locks, save a separate copy of later edits, then choose **Restore backup**. You can also check **Keep current files** and confirm to remove this recovery entry. The project keeps the recovery entry across restarts.
+
+Include the hidden `.CodePapr` folder when moving or copying a project. New undo records travel with the project, and the original and its copy can be restored independently. Older records are available only when CodePapr can verify which project they belong to. It keeps up to 20 unverified records separately without reducing the current project's undo capacity. Clearing or permanently deleting a session also removes its undo records.
 
 ## Round Navigation Indicator
 
@@ -259,18 +249,37 @@ A compact **round indicator bar** sits on the right-middle edge of the chat area
 
 Ideal for quickly jumping between questions and context in long conversations.
 
-## Code Review Panel
+## Code Comparison
 
-Click **Review** in the desktop toolbar to open the visual Code Review panel:
+Expand **Git Delta** on the left. Use the arrow keys to switch between **Changes**, **History** and **Branch**. Home and End select the first and last tabs. Each tab keeps its own scroll position.
 
-- Default comparison is `HEAD~1..HEAD` diff
-- Left file list shows added/modified/deleted/renamed status
-- Center Monaco diff editor displays original / modified sides
-- Click line number gutter to add line-level comments on either side
-- Comments support "unresolved / resolved" status
-- Overall approval status can be set: pending / approved / changes requested / commented
+**Changes** shows 24 files at a time and initially selects visible files. Once you start writing the commit message or adjust the selection, refreshing or loading more files leaves additional paths unchecked. Review the list and choose **Commit Selected** to create a local commit. A rename includes both paths.
 
-> Code review state is stored in-memory in `reviewStore`, grouped by `baseRef..headRef`, not persisted to disk.
+Expand a commit in **History** to see up to 60 files at a time. Choose **Load more** to continue. If history fails to load, local changes stay accessible. Choose **Retry** to read the history again.
+
+**Compare with current** shows changes between that commit and the working tree. **Compare with previous** compares the commit with its parent and is unavailable for the initial commit. Select a file on the left to view its read-only diff. These comparisons use CodePapr’s own version history.
+
+### Working in a repository subdirectory
+
+Before CodePapr initializes its own version history, Git tools can discover an enclosing repository. Status entries, file differences and staging paths are scoped to the open workspace. Both staged-only commits and **Commit all** leave staged changes in other directories intact. Switching branches, discarding files and rolling back require CodePapr’s own version history for the project.
+
+### Checkpoints and staged changes
+
+An automatic checkpoint records the files on disk. If you edit or delete a file after staging it, the Git panel keeps the staged version for a staged-only commit. If the staged version matches the file on disk, that change is already in the checkpoint and no longer appears as a difference. A read error stops checkpoint creation. If another application locked a file, release the lock and try again.
+
+While another window creates or restores a checkpoint, the Git panel retains the last status and commit draft. Refresh after the operation finishes, then retry any unfinished action. Writes such as commits are never replayed automatically.
+
+CodePapr’s version history preserves the original file bytes, including mixed line endings. Your project’s Git repository still follows its own `.gitattributes`. An older checkpoint that normalized line endings or other content can only restore the bytes it actually stored. After upgrading, create a fresh checkpoint from the files on disk.
+
+### Switching branches
+
+Branches in the Git panel use CodePapr’s own version history. Creating a branch at the current commit keeps both staged changes and working files. When switching to a different commit, local changes carry over if they do not conflict. CodePapr stops if the switch would overwrite staged changes, other edits, untracked files or ignored files. Commit or move the affected files before trying again.
+
+If an edit or a file lock interrupts a switch, CodePapr tries to undo the files it has already written. It keeps edits made after those writes. If automatic recovery is incomplete, save your edits first, then check the paths and original commit ID in the error message. Switching branches keeps your previous restore backup.
+
+### Discarding changes
+
+**Discard Local Changes** restores tracked files to the latest commit and leaves untracked files alone. To remove one untracked file, open its diff and choose **Discard file**. The preview lists restorations and deletions separately. If the workspace changes before confirmation, reload the preview and review the paths again. CodePapr takes a backup first. Choose **Undo rollback** to preview and undo the operation.
 
 ## Global Search
 
@@ -326,7 +335,13 @@ On Windows or macOS, name the app you want the Agent to operate and confirm the 
 
 LLM-facing code intelligence is provided by the `lsp` tool and `list` (directory tree + per-file lightweight symbols).
 
-**lsp navigation (9 actions, LSP-first with AST project-graph fallback, results tagged with source/confidence)**: `goToDefinition` (jump to definition), `findReferences` (find references), `hover` (type/documentation info), `documentSymbol` (file symbol outline), `workspaceSymbol` (workspace symbol search), `goToImplementation` (jump to implementation), `prepareCallHierarchy` (call hierarchy item), `incomingCalls` (incoming calls), `outgoingCalls` (outgoing calls). When LSP is unavailable or returns nothing, it automatically degrades to the AST project graph; results are tagged with `source` (lsp/ast) and `confidence` (high/medium/low).
+**Code navigation** supports `goToDefinition`, `findReferences`, `hover`, `documentSymbol`, `workspaceSymbol`, `goToImplementation`, `prepareCallHierarchy`, `incomingCalls` and `outgoingCalls`. The desktop uses the language server's response even when empty. Some operations can use the AST project graph when the language server is unavailable. Results include `source` and `confidence`.
+
+Navigation takes one-based lines and columns. Columns count UTF-16 code units. Offline call hierarchies show immediate callers or callees. References report the first call per direct caller, using the caller’s declaration if the use site is unknown. Pass `includeDeclaration: false` to omit the target declaration. Provide a full project-relative path and column to distinguish namesakes.
+
+`diagnostics` summarizes open files in the active workspace. Pass `relativePath` to check one file. Retry if diagnostics are pending or skipped. Canceling diagnostics after a write leaves the saved changes in place.
+
+When `lsp_edit` renames a symbol or applies a code action, a version conflict in any target file stops the entire edit. Compare the editor text with the file on disk, save the changes you want to keep and reread the affected files before retrying.
 
 **Project structure**: `list` browses the directory tree and automatically attaches lightweight per-file symbols (top-level symbols per code file, AST-based, no LSP needed).
 
@@ -359,7 +374,7 @@ You are a reviewer, a read-only code-review sub-agent.
 
 Omitting `tools` inherits every tool available to that sub-agent; an empty `tools:` block disables all tools (pure reasoning). A one-line form is also accepted: `tools: read, grep`.
 
-`model` accepts `fast` / `mentor` or a concrete model name; when `mentor` has no dedicated API Key configured, it falls back to the main API Key.
+`model` accepts `fast`, `mentor`, or a specific model name. If you leave the `mentor` API key blank, it uses the primary key only when the API mode, API format, and effective base URL all match the primary profile. Set a separate key for `mentor` when using another gateway.
 
 ### Skills
 
@@ -380,7 +395,7 @@ Type `/` to open the command autocomplete palette.
 
 **Fast model built-in commands:** `/search` `/lint` `/clean` `/commit` `/summary`
 
-**Local commands (zero tokens):** `/help` `/commands` `/compact` `/undo`
+**Local commands** include `/help`, `/commands`, `/compact` and `/undo`. Generating a summary with `/compact` may call a model and consume tokens.
 
 ### Custom Chat Commands
 
@@ -393,15 +408,19 @@ Declare prompt templates in `.CodePapr/commands/<name>.md` to register them as s
 description: Short command description (displayed in / autocomplete menu and /help)
 usage: Usage hint (e.g. /mycmd <args>)
 example: Example usage (e.g. /mycmd fix animation lag)
-model: fast | primary | mentor | <custom-model-id>  # Optional: fast routes to fast model, primary to primary model
-agent: <subagent-name>  # Optional: automatically delegate task to specified subagent
+model: fast
 ---
 Prompt template body supporting dynamic placeholders:
 - $ARGUMENTS  : Replaced with all arguments entered after the command
 - $1, $2 ...  : Replaced with the 1st, 2nd positional argument
-- @path       : Automatically reads workspace relative file content and embeds it as an inline code block
-- !`cmd`      : Executes simple shell command and embeds output into the prompt (simple commands only, no compound operators)
+- @path       : Reads a workspace file and embeds its contents in a code block
+- @$1         : Reads the path given as the first argument. Quote paths with spaces when invoking the command
+- !`cmd`      : Runs a simple command and embeds its output. Pipes and compound commands are unsupported
 ```
+
+The optional `model` field accepts `fast`, `primary`, `mentor` or a model ID. To delegate, add `agent: Scout` on its own line in the header, replacing Scout with an enabled project subagent. Leave inline comments off field values.
+
+Template directives expand once from left to right. Markers inside arguments, file contents and command output stay literal. Ask mode reads referenced files and shows a notice when it skips an inline command. Plan mode asks the model to propose changes first and retains its usual tool permissions.
 
 #### 2. Practical Examples
 
@@ -469,13 +488,9 @@ Focus area: $ARGUMENTS
 
 ## External Path Permissions
 
-The desktop app requires explicit authorization for reading/listing absolute paths outside the project:
+The desktop checks external absolute paths used for reads, writes, directory listings and commands. Existing grants can be reused. Protected directories are blocked. Depending on the operation and whether the path exists, you can deny access, allow one existing file or allow a folder and its descendants.
 
-- When Agent invokes `read` / `list` with an absolute path outside the workspace, a **PermissionDialog** appears
-- Options: **Deny**, **Allow this file**, **Allow this folder**
-- Authorizations are added to an allowlist; subsequent accesses to the same path don't re-prompt
-- For a file directly under the filesystem root (e.g. `/secret.txt`), choosing "Allow this folder" is automatically downgraded to granting that single file only, so one click can never grant the entire filesystem root
-- Write, edit, and command execution are still restricted to the workspace regardless
+Path grants are saved in an application-wide allowlist and can affect later access from other projects. For one file, choose the single-file option (允许此文件). A one-time confirmation for a risky command is separate from a path grant. Some commands are blocked outright.
 
 ## macOS Command Sandbox
 
@@ -575,84 +590,81 @@ Go straight to Agent mode with a clear objective and affected file scope.
 Switch to App mode to let the Agent explore data and generate an interactive app — perfect for database analysis, relationship diagrams, dashboards, and more.
 
 ### 4. Conversation Reset Rollback
-If the Agent goes off track, hover the previous correct user message and click "Reset to here" to continue from that state.
+To redo a turn, choose **Reset to here** on its user message. Check whether a code snapshot is available, confirm the reset and revise the restored input.
 
 ## Data Locations
 
 | Path | Purpose |
 | --- | --- |
-| `~/.codepapr/codepapr.sqlite` | Application-level settings |
-| `<workspace>/.CodePapr/project.sqlite` | Project-level state, chat history, cache stats |
-| `<workspace>/.CodePapr/MEMORY.md` | Cross-session project memory (maintained by the memory curator; editable in the panel; injected into Session Bootstrap every turn) |
-| `<workspace>/.CodePapr/store` | Project-level text records |
-| `<workspace>/.CodePapr/skills` | Project-level skill files |
-| `<workspace>/.CodePapr/agents` | Project-level custom sub-agents |
-| `<workspace>/.CodePapr/commands` | Project-level custom commands |
-| `<workspace>/.CodePapr/apps` | Papr app directory (one subdirectory per app) |
+| `~/.codepapr/codepapr.sqlite` | Global settings, model profiles and external path grants |
+| `<workspace>/.CodePapr/project.sqlite` | Project state, conversations and cache |
+| `<workspace>/.CodePapr/chat-images/` | Images referenced by conversations |
+| `<workspace>/.CodePapr/git/` | CodePapr version history and checkpoints |
+| `<workspace>/.CodePapr/MEMORY.md` | Project memory shared across sessions |
+| `<workspace>/.CodePapr/skills/`, `agents/`, `commands/` | Project skills, sub-agents and commands |
+| `<workspace>/.CodePapr/apps/<appId>/` | Project app installations and project-specific app files |
+| `~/.codepapr/apps/<appId>/` | Global app installations |
 | `~/.codepapr/voices` | Character reference audio files |
 | `~/.codepapr/gpt-sovits` | GPT-SoVITS installation and models |
 
-## External Harness (`codepapr run`)
+**Model credentials.** The desktop and standalone host share a Stronghold vault. Model API keys live in `com.codepapr.desktop/` under the local application data directory. Its parent defaults to `%LOCALAPPDATA%` on Windows, `~/Library/Application Support/` on macOS and `$XDG_DATA_HOME` or `~/.local/share/` on Linux. Set `CODEPAPR_SETTINGS_VAULT_DIR` to override the vault directory. Protect `vault.hold`, `vault.key`, `salt.txt` and the settings database. Custom headers and other settings can also contain sensitive information.
 
-External eval scripts / CI harnesses run tasks through the **same Agent runtime** as
-the desktop: the same Node sidecar (`@codepapr/ui/dist-sidecar/agent-runtime.mjs`,
-produced by `npm run build:sidecar`), the same agent loop and context pipeline, and
-the same Rust tool host (fs/shell/git/lsp/web). The CLI itself only does argv,
-event persistence and process lifecycle — it never maintains a second tool table
-or prompt.
+**App data.** `papr.db` and the inbox use `db.sqlite` in the active installation. Projects using the same global copy share this database. With a project open, `papr.fs` uses `<workspace>/.CodePapr/apps/<appId>/data/` even for global apps. Without a project it uses the global installation’s `data/` directory. A project directory containing only data and no `manifest.json` does not shadow the global app.
+
+## CLI and standalone host
+
+`codepapr-cli run` sends the prompt as plain text. Desktop chat slash commands and project templates are not expanded.
+
+Use `codepapr-cli chat` for a single prompt or an interactive conversation. It uses a fixed tool set and Agent mode. Its `--json` response contains only `response` and `user`. Use `codepapr-cli run` for automation. It shares the desktop’s Node Agent runtime and Rust tool host and supports modes, permission policies, event traces and result files.
+
+Use UTF-8 for piped input. Without a prompt, an empty pipe makes `chat` exit with code 1. A read error also stops the request so the instruction is never sent without its input. An explicit `run` prompt takes precedence over stdin. `chat --raw` prints individual JSON frames. Combining it with `--json` causes a usage error with exit code 2.
+
+Redirected `fs read` output preserves the returned text’s final newline. Check truncation notices when using byte limits or line ranges. When a snapshot operation is busy, `status` and `git status` exit with code 1 and keep the structured response in `--json` mode. Retry when the other window finishes.
 
 ### Prerequisite builds
 
 ```bash
-cargo build -p codepapr-cli -p codepapr-server   # CLI + host daemon
-npm run build:sidecar -w @codepapr/ui            # shared agent runtime (sidecar)
+cargo build --locked -p codepapr-cli -p codepapr-server
+npm run build:sidecar -w @codepapr/ui
 ```
 
-Without `--server` the CLI auto-spawns `codepapr-server` in stdio mode (lookup:
-`CODEPAPR_SERVER_BIN` → next to the CLI binary → `target/{debug,release}` → PATH).
+### Connecting to the host
 
-### Usage
+- By default the CLI starts a child process over stdio. The desktop binds an ephemeral port on `127.0.0.1` and passes a temporary token through a pipe. The temporary file `codepapr-server-<desktop PID>.port` contains only the port and is removed after startup.
+- To start a separate host from the repository root, run `./target/debug/codepapr-server --port 0`. Stderr reports the bound address and token file. The default token file is `codepapr-server-<host PID>.auth` in the system temporary directory. With `--port-file <path>`, the server writes the port to that file and the generated token to `<path>.auth`. Use `--auth-token-file` to supply an existing token file.
+- In the client terminal, set `CODEPAPR_SERVER_URL=127.0.0.1:<actual port>` without a URL scheme and **set `CODEPAPR_AUTH_TOKEN` to the contents of the token file**. The CLI can override these with `--server` and `--auth-token`. Only loopback connections are supported. See the [setup guide](SETUP.en.md) for shell commands.
+- Each TCP connection has its own Agent runtime. MCP confirmations go to the requesting connection. Clients can share a host. Use different session IDs for concurrent tasks and avoid simultaneous edits to the same files.
+
+### Example run
+
+Run from the repository root and replace the project path. This example uses a saved model profile.
 
 ```bash
-codepapr-cli -C /path/to/workspace run \
-  --mode agent \
-  -m deepseek-flash -p deepseek --api-key "$DEEPSEEK_API_KEY" \
-  --yolo --timeout-ms 300000 \
+./target/debug/codepapr-cli -C /path/to/workspace run \
+  --mode agent --timeout-ms 300000 \
   --events-jsonl ./run.jsonl --result-json ./out.json \
   "add unit tests for src/util.ts"
 ```
 
-`chat` is the legacy REPL path (kept, but not a harness interface; `chat --json`
-is deprecated and emits only the `{response, user}` subset). Harness flows use `run`.
+Use `-p`, `-m` and `--base-url` to select a provider, model and endpoint. A saved key is reused only for a matching provider and endpoint. Official endpoints can also use `DEEPSEEK_API_KEY`, `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. Save a separate profile for a custom gateway.
 
 ### Exit codes
 
 | code | meaning |
 |---|---|
 | 0 | finished normally (exitReason=completed) |
-| 1 | agent/runtime error (including an old sidecar lacking harness frames — hard failure, no fallback) |
-| 2 | `--timeout-ms` exceeded (started tools still get end/cancel events) |
-| 3 | permission not approved (no `--yolo` and no allowlist match) |
-| 130 | interrupted by signal |
+| 1 | Configuration, runtime, session restore/save or output error |
+| 2 | Run exceeded `--timeout-ms` |
+| 3 | Permission denied. Earlier actions are not automatically rolled back |
+| 130 | Interrupted by Ctrl+C |
 
 ### Key flags
 
-- `--mode ask|plan|agent`: desktop-parity mode filtering (same core `isPromptToolVisible` /
-  `MUTATING / PLAN_ONLY / APP_ONLY` sources). Under `ask`, `write/edit/patch/bash` never
-  appear in the tool surface; `git` stays but is execution-gated to
-  `GIT_READ_ONLY_ACTIONS` (matching the desktop `FilteringToolRegistry`).
-- `--yolo` / `--permission allowlist.json`: unattended permission policy. The allowlist
-  is a JSON array of rules (`tool` / `operation` / `pathGlob` / `pathContains`); a rule
-  matches only when every field it sets matches. Otherwise deny → exit 3 (secure
-  default; only external-path access triggers permission requests, same as the host
-  path policy).
-- `--question-auto` / `--question-answers answers.json`: plan-mode question policy.
-  Default `skip`: the question tool fails fast and a `question.skipped` event is
-  recorded — answers are never silently fabricated.
-- `--session-id <id>` saves the full conversation to the project DB (`<workspace>/.CodePapr`).
-  Reuse the ID to continue across processes. After compaction, the model resumes from the
-  checkpoint and retained messages. Omit the flag for a temporary session.
-- `--events-jsonl` / `--result-json`: machine-readable outputs below.
+- `--mode ask|plan|agent` defaults to `agent`. App mode is desktop-only. `--tools-preset default|minimal` overrides the saved tool profile.
+- `--permission allowlist.json` approves matching requests for external paths and commands requiring confirmation. Supply a JSON array. Each rule needs at least one of `tool`, `operation`, `pathGlob` or `pathContains`. All specified fields within a rule must match. Unmatched requests are denied by default. `--yolo` approves requests automatically. Paths already allowed by the host may bypass a new prompt.
+- In Plan mode, unanswered `question` calls are skipped by default and logged as `question.skipped`. Use `--question-auto` to pick the first option. `--question-answers answers.json` enables automatic answers and gives priority to a JSON map of question text to answers.
+- `--session-id <id>` resumes a conversation in the same project and saves history after a successful run. If another process saved first, the run reports a conflict and exits with code 1, preserving the first writer’s history. Omit the flag for a temporary session.
+- `--events-jsonl` appends events and `--result-json` writes the result. Protect these files as they can contain commands, arguments, model output and project content. When the final line lacks a newline, the CLI validates that line before appending. If it is invalid or exceeds 32 MiB, the file is left intact. Continue with a new path.
 
 ### Event line protocol (`--events-jsonl`, v1)
 
@@ -660,13 +672,15 @@ One JSON object per line with common fields `{"v":1,"ts":<epoch ms>,"sessionId":
 
 | type | extra fields |
 |---|---|
-| `run.start` | `mode,model,provider,workspace` |
+| `run.start` | `mode,model,provider,workspace,tools` |
+| `message.restart` | `attempt,maxRetries` |
 | `tool.start` | `toolCallId,toolName,arguments` |
 | `tool.end` | `toolCallId,toolName,success,errorPreview?,outputPreview?` (truncated to 2048 chars) |
-| `message.delta` | `channel:"content"|"reasoning",delta` |
+| `message.delta` | `channel,delta` with channel `content` or `reasoning` |
 | `message.end` | `round,hasToolCalls,contentChars` |
-| `permission` | `operation,toolName?,path,approved` |
-| `harness` | `name:"question.answered"|"question.skipped"|"tool.unsupported"|"tool.blocked"|"todo.updated",payload` |
+| `permission` | `kind,operation,toolName,path,command,reason,approved` |
+| `harness` | `name,payload` with names such as `question.answered`, `tool.unsupported` and `todo.updated` |
+| `session.persistence` | `status` for runs with an explicit session ID |
 | `error` | `error` |
 | `run.end` | `exitReason,exitCode` |
 
@@ -678,32 +692,26 @@ One JSON object per line with common fields `{"v":1,"ts":<epoch ms>,"sessionId":
   "workspace": "...", "finalText": "...",
   "toolCalls": [{ "name": "read", "ok": true, "ms": 8 }],
   "usage": { "newInputTokens": 0, "cacheReadTokens": 0, "outputTokens": 0 },
-  "exitReason": "completed|error|timeout|denied|cancelled"
+  "exitReason": "completed"
 }
 ```
 
-### Headless boundary (P0)
+With `--session-id`, check `sessionPersistence.status` for `saved`, `conflict`, `restore-failed`, `write-failed` or `not-attempted`.
 
-These UI-bound capabilities are **explicitly unavailable** in the harness (fail fast +
-`tool.unsupported` event, never left to hang on the IPC timeout; also absent from the
-tool surface so the model cannot see them): app
-lifecycle/overlay (`app_render/app_publish/...`), project graph, and the WebView
-browser. `todo` (in-memory) and `question` (policy-driven) are the only locally
-answered interactive tools.
-Concurrency note: `agent/start` reuses the server's single live runtime — one server
-supports one active run at a time (until eval / multi-runtime lands, run one server
-per concurrent task).
+### Headless limits
+
+`run` omits the desktop browser, computer control, App management and publishing, `graph` and `task` delegation. Use `diagnostics` for a specific file or open files. Project-wide `project: true` is unavailable. The `todo` list stays in memory during the run.
 
 ### Smoke verification
 
 ```bash
-node scripts/harness-smoke.mjs   # drives completed / ask-cannot-write / permission-denied / timeout acceptance via a mock provider
+npm run harness:smoke   # Exercise runs, permissions, timeouts and sessions with a mock provider
 ```
 
 ## FAQ
 
 ### No API key on startup
-Check that desktop settings are saved and environment variables are set.
+Check the primary profile’s provider, endpoint and key in **Settings → LLM**, test the connection and save. For a custom CLI gateway, use a matching profile. `CODEPAPR_AUTH_TOKEN` authenticates only the local host.
 
 ### Tests still show old results after code changes
 Rebuild affected packages before retesting. Many packages participate in tests through their dist entry points.

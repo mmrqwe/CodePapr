@@ -5,7 +5,14 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppListingCard } from './AppMarketModalViews';
 import { copy } from './AppMarketModalCopy';
-import type { PaprAppListing } from '../utils/marketAppTypes';
+import { APP_LOCK_WARNING, APP_REFRESH_WARNING, type PaprAppListing } from '../utils/marketAppTypes';
+
+it('区分资产下载、版本锁和应用列表刷新异常', () => {
+  const format = copy('zh-CN').partialInstallWarning;
+  expect(format([APP_LOCK_WARNING])).not.toContain('下载失败');
+  expect(format([APP_REFRESH_WARNING])).toContain('重新打开项目');
+  expect(format(['icon.png', APP_LOCK_WARNING])).toContain('1 个可选文件');
+});
 
 Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
 

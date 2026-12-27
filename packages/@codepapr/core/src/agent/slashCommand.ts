@@ -59,22 +59,23 @@ export function resolveCommandText(value: LocalizedCommandText | undefined, lang
   return value[key] ?? value['zh-CN'] ?? Object.values(value)[0];
 }
 
-export function resolveCommandDescription(command: CommandDefinition, lang?: string): string | undefined {
-  const key = langKey(lang);
-  const overlay = BUILTIN_COMMAND_UI[command.name] ?? META_COMMAND_UI[command.name];
-  if (overlay?.description[key]) {
-    return overlay.description[key];
+function commandLabel(command: CommandDefinition, field: 'description' | 'usage', lang?: string) {
+  // A project override owns its help, even when it omits a field. The built-in
+  // command with the same name can describe an entirely different operation.
+  if (!('source' in command && command.source === 'project')) {
+    const overlay = BUILTIN_COMMAND_UI[command.name] ?? META_COMMAND_UI[command.name];
+    const translated = overlay?.[field]?.[langKey(lang)];
+    if (translated) return translated;
   }
-  return resolveCommandText(command.description, lang);
+  return resolveCommandText(command[field], lang);
+}
+
+export function resolveCommandDescription(command: CommandDefinition, lang?: string): string | undefined {
+  return commandLabel(command, 'description', lang);
 }
 
 export function resolveCommandUsage(command: CommandDefinition, lang?: string): string | undefined {
-  const key = langKey(lang);
-  const overlay = BUILTIN_COMMAND_UI[command.name] ?? META_COMMAND_UI[command.name];
-  if (overlay?.usage[key]) {
-    return overlay.usage[key];
-  }
-  return resolveCommandText(command.usage, lang);
+  return commandLabel(command, 'usage', lang);
 }
 
 /** Unix/Windows 路径不当 slash 命令，避免 /Users/foo 被当成 name=Users/foo。 */
@@ -86,7 +87,9 @@ export function wrapAskModeCommandTemplate(template: string, lang?: string): str
   const prefix =
     langKey(lang) === 'en'
       ? 'This session is read-only. Do not modify files or run commands that change repository state. Analyze and propose a patch in markdown only.\n\n'
-      : '当前是只读模式：不要修改文件，不要运行会改变仓库状态的命令。只分析并给出方案/补丁建议（用 markdown 展示）。\n\n';
+      : langKey(lang) === 'zh-TW'
+        ? '目前為唯讀模式。請勿修改檔案，也不要執行會改變儲存庫狀態的指令。請僅分析並用 Markdown 提供修改建議。\n\n'
+        : '当前是只读模式：不要修改文件，不要运行会改变仓库状态的命令。只分析并给出方案/补丁建议（用 markdown 展示）。\n\n';
   return `${prefix}${template}`;
 }
 
@@ -385,6 +388,7 @@ export function tokenizeQuotedLine(
     unclosedQuotes?: 'throw' | 'include';
     disallowedBareChars?: ReadonlySet<string>;
     disallowedError?: string;
+    slashArguments?: boolean;
   } = {}
 ): string[] {
   const unclosedQuotes = options.unclosedQuotes ?? 'include';
@@ -392,17 +396,24 @@ export function tokenizeQuotedLine(
   let current = '';
   let quote: 'single' | 'double' | null = null;
   let escaped = false;
+  let quoted = false;
 
   const pushCurrent = () => {
-    if (!current) {
-      return;
+    if (current || (quoted && options.slashArguments && tokens.length)) {
+      tokens.push(current);
     }
-    tokens.push(current);
     current = '';
+    quoted = false;
   };
 
   for (const ch of input) {
     if (escaped) {
+      // Slash arguments often contain Windows paths. Only consume escapes
+      // for delimiters and literal backslashes, preserving a leading UNC pair.
+      if (options.slashArguments && tokens.length &&
+          (!/[\s'"\\]/.test(ch) || (ch === '\\' && !current))) {
+        current += '\\';
+      }
       current += ch;
       escaped = false;
       continue;
@@ -433,11 +444,13 @@ export function tokenizeQuotedLine(
 
     if (ch === "'") {
       quote = 'single';
+      quoted = true;
       continue;
     }
 
     if (ch === '"') {
       quote = 'double';
+      quoted = true;
       continue;
     }
 
@@ -476,7 +489,11 @@ export function parseSlashInput(input: string): ParsedSlashInput | null {
     return null;
   }
 
-  const tokens = tokenizeQuotedLine(trimmed.slice(1));
+  // /goal 自行解析命令和正则，通用分词会提前移除引号及反斜杠。
+  const goal = /^\/(goal)(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (goal) return { name: goal[1], args: goal[2] ? [goal[2]] : [], prefix: '/' };
+
+  const tokens = tokenizeQuotedLine(trimmed.slice(1), { slashArguments: true });
   const name = tokens[0];
   if (!name) {
     return null;
@@ -595,68 +612,48 @@ export function parseInlineCommandLine(input: string): ParsedInlineCommandLine {
 
   return { command, args };
 }
+// Identify directives before substituting arguments. An argument, file body or
+// command result is text and is never scanned again as another directive.
+const INLINE_SOURCE = /!`([^`]+)`|(^|\s)@([^\s]+)/g;
 
-const SHELL_PATTERN = /!`([^`]+)`/g;
-const FILE_PATTERN = /(^|\s)@([^\s]+)/g;
+function fencedFile(content: string): string {
+  let length = 3;
+  for (const match of content.matchAll(/`{3,}/g)) length = Math.max(length, match[0].length + 1);
+  const fence = '`'.repeat(length);
+  return `\n${fence}\n${content}${content.endsWith('\n') ? '' : '\n'}${fence}`;
+}
 
-/**
- * 展开命令模板：替换参数占位符，并按需内联执行 shell、读取文件。
- */
 export async function expandCommandTemplate(
   template: string,
   args: string[],
   context: CommandExpandContext = {}
 ): Promise<string> {
-  let result = template;
-
-  // 参数占位符：$ARGUMENTS 与 $N 单遍展开。函数形式的替换保证用户输入里的
-  // $& / $' / $` / $$ 按字面量处理（旧实现把输入当替换串，$ 序列被展开）；
-  // 单遍保证插入的参数文本不会被 $N 规则二次扫描（$1 被再次替换）。
-  result = result.replace(/\$ARGUMENTS\b|\$(\d+)/g, (_match, index?: string) => {
-    if (index === undefined) {
-      return args.join(' ');
-    }
-    const value = args[Number(index) - 1];
-    return value ?? '';
-  });
-
-  // 内联命令：!`cmd`
-  if (context.runShell) {
-    const runShell = context.runShell;
-    const shellMatches = [...result.matchAll(SHELL_PATTERN)];
-    for (let i = shellMatches.length - 1; i >= 0; i--) {
-      const match = shellMatches[i];
-      const [token, command] = match;
-      const start = match.index!;
-      let replacement: string;
+  const interpolate = (text: string) => text.replace(/\$ARGUMENTS\b|\$(\d+)/g, (_match, index?: string) =>
+    index === undefined ? args.join(' ') : args[Number(index) - 1] ?? ''
+  );
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const match of template.matchAll(INLINE_SOURCE)) {
+    const [token, command, lead, path] = match;
+    parts.push(interpolate(template.slice(cursor, match.index)));
+    cursor = match.index! + token.length;
+    if (command && context.runShell) {
       try {
-        const output = await runShell(command.trim());
-        replacement = output.trim();
+        parts.push((await context.runShell(interpolate(command).trim())).trim());
       } catch (error) {
-        replacement = `[命令执行失败: ${(error as Error).message}]`;
+        parts.push(`[命令执行失败: ${error instanceof Error ? error.message : String(error)}]`);
       }
-      result = result.slice(0, start) + replacement + result.slice(start + token.length);
+    } else if (path && context.readFile) {
+      parts.push(lead);
+      try {
+        parts.push(fencedFile(await context.readFile(interpolate(path))));
+      } catch (error) {
+        parts.push(`[文件读取失败: ${error instanceof Error ? error.message : String(error)}]`);
+      }
+    } else {
+      parts.push(interpolate(token));
     }
   }
-
-  // 内联文件：@path
-  if (context.readFile) {
-    const readFile = context.readFile;
-    const fileMatches = [...result.matchAll(FILE_PATTERN)];
-    for (let i = fileMatches.length - 1; i >= 0; i--) {
-      const match = fileMatches[i];
-      const [token, lead, path] = match;
-      const start = match.index!;
-      let replacement: string;
-      try {
-        const content = await readFile(path);
-        replacement = `${lead}\n\`\`\`\n${content.trim()}\n\`\`\``;
-      } catch (error) {
-        replacement = `${lead}[文件读取失败: ${(error as Error).message}]`;
-      }
-      result = result.slice(0, start) + replacement + result.slice(start + token.length);
-    }
-  }
-
-  return result.trim();
+  parts.push(interpolate(template.slice(cursor)));
+  return parts.join('').trim();
 }

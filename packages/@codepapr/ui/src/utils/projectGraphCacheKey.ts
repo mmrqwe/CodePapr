@@ -1,3 +1,5 @@
+import { sha256 } from '@codepapr/common';
+
 export interface InsightCacheSettings {
   insightMaxDepth: number;
   insightMaxSourceFiles: number;
@@ -5,6 +7,7 @@ export interface InsightCacheSettings {
   insightMaxSymbols: number;
   insightMaxEdges: number;
   insightMaxTreeEntries: number;
+  disabledFamilies?: string;
 }
 
 export interface InsightCacheEntry {
@@ -12,14 +15,6 @@ export interface InsightCacheEntry {
   isDir: boolean;
   bytes: number;
   mtimeMs?: number;
-}
-
-export function hash32(str: string): string {
-  let h = 0;
-  for (let i = 0; i < str.length; i++) {
-    h = ((h << 5) - h + str.charCodeAt(i)) | 0;
-  }
-  return (h >>> 0).toString(16);
 }
 
 export function computeInsightCacheKey(
@@ -33,7 +28,9 @@ export function computeInsightCacheKey(
     .sort()
     .join('\n');
   return [
+    'graph-v5',
     workspacePath,
+    settings.disabledFamilies ?? '',
     String(entries.length),
     String(settings.insightMaxDepth),
     String(settings.insightMaxSourceFiles),
@@ -41,7 +38,7 @@ export function computeInsightCacheKey(
     String(settings.insightMaxSymbols),
     String(settings.insightMaxEdges),
     String(settings.insightMaxTreeEntries),
-    hash32(entrySummary),
-    hash32(contentFingerprint),
+    sha256(entrySummary),
+    sha256(contentFingerprint),
   ].join('|');
 }

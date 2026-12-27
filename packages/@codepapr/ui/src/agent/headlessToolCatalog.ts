@@ -8,7 +8,7 @@
  *
  * 与桌面 `registerWorkspaceTools` 组装的注册表等价，减去评测边界内
  * 明确不暴露的 UI-bound 工具（HEADLESS_UI_BOUND_EXCLUDED，见 ADR 讨论文档
- * §5 的 headless 策略）。等价性由 headlessToolCatalog.parity.test.ts 强制。
+ * §5 的 headless 策略）及项目级诊断。等价性由 headlessToolCatalog.parity.test.ts 强制。
  */
 import {
   buildTodoToolDefinition,
@@ -30,6 +30,9 @@ import { toolByName } from '../tools/workspaceToolDefinitions';
  * 并接入应答器。
  */
 export const HEADLESS_UI_BOUND_EXCLUDED: ReadonlySet<string> = new Set([
+  // CLI 没有桌面的图服务，也没有给 worker 注入可委派的 agentDefinitions。
+  'graph',
+  'task',
   'browser',
   DESKTOP_CONTROL_TOOL_NAME,
   'app_render',
@@ -43,8 +46,6 @@ export const HEADLESS_UI_BOUND_EXCLUDED: ReadonlySet<string> = new Set([
 export interface HeadlessToolCatalogOptions {
   mode: PromptMode;
   multimodalEnabled: boolean;
-  /** task 工具依赖子代理定义；P0 harness 不加载自定义 agents，缺省不暴露。 */
-  agentDefinitionsCount?: number;
   /** 工具面档位：与桌面共用 MINIMAL_AGENT_TOOLS 单源（mode ∩ profile）。 */
   toolProfile?: AgentToolProfile;
 }
@@ -52,12 +53,11 @@ export interface HeadlessToolCatalogOptions {
 export function buildHeadlessToolDefinitions(
   options: HeadlessToolCatalogOptions
 ): IToolDefinition[] {
-  const { mode, multimodalEnabled, agentDefinitionsCount = 0, toolProfile = 'default' } = options;
+  const { mode, multimodalEnabled, toolProfile = 'default' } = options;
   const minimal = toolProfile === 'minimal';
   const definitions: IToolDefinition[] = [];
   for (const name of DEFAULT_PROMPT_TOOL_NAMES) {
     if (HEADLESS_UI_BOUND_EXCLUDED.has(name)) continue;
-    if (name === 'task' && agentDefinitionsCount === 0) continue;
     if (!isPromptToolVisible(name, mode, { multimodalEnabled, mcpSearchEnabled: false })) continue;
     if (minimal && !isMinimalAgentToolName(name)) continue;
     definitions.push(toolDefinitionForMode(resolveToolDefinition(name), mode));
@@ -74,10 +74,9 @@ function resolveToolDefinition(name: string): IToolDefinition {
     }
     return definition;
   }
-  if (name === 'task') {
-    // 仅在 agentDefinitionsCount > 0 时到达这里；调用方必须经
-    // buildTaskToolDefinition 注入真实代理清单，P0 不走该分支。
-    throw new Error('task 工具定义需由调用方经 buildTaskToolDefinition 提供');
+  if (name === 'diagnostics') {
+    // 与 agent_runtime_lsp::diagnostics 一致：指定文件或汇总已打开文件的 LSP 诊断。
+    return { ...toolByName('workspace_lsp_diagnostics'), name };
   }
   return toolByName(name);
 }

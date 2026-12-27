@@ -1,5 +1,5 @@
 import type { ProjectGraphNode, WorkspaceProjectGraphResult } from '../../projectGraph';
-import { clamp } from './graphUtils';
+import { clamp, normalizeGraphPath } from './graphUtils';
 import { graphSymbolNodes, normalizeText, toGraphSymbolMatch, type WorkspaceGraphSymbolMatch } from './graphSymbols';
 
 export type { WorkspaceGraphSymbolMatch };
@@ -19,41 +19,42 @@ export interface WorkspaceSymbolLookupResult {
   truncated: boolean;
 }
 
-function matchesSymbolQuery(node: ProjectGraphNode, options: WorkspaceSymbolLookupOptions): boolean {
-  const query = normalizeText(options.query);
-  const queryTerms = query ? query.split(/\s+/).filter(Boolean) : [];
+function symbolMatcher(options: WorkspaceSymbolLookupOptions) {
+  const queryTerms = normalizeText(options.query).split(/\s+/).filter(Boolean);
   const kind = normalizeText(options.symbolKind);
   const language = normalizeText(options.language);
-  const path = normalizeText(options.relativePath);
+  const path = normalizeGraphPath(normalizeText(options.relativePath)).replace(/\/$/, '');
+  return (node: ProjectGraphNode): boolean => {
+    if (kind && normalizeText(node.symbol?.kind) !== kind) {
+      return false;
+    }
+    if (language && normalizeText(node.language) !== language) {
+      return false;
+    }
+    if (path && path !== '.') {
+      const candidate = normalizeText(node.path);
+      if (candidate !== path && !candidate.startsWith(path + '/')) return false;
+    }
+    if (typeof options.exported === 'boolean' && Boolean(node.symbol?.exported) !== options.exported) {
+      return false;
+    }
+    if (queryTerms.length === 0) {
+      return true;
+    }
 
-  if (kind && normalizeText(node.symbol?.kind) !== kind) {
-    return false;
-  }
-  if (language && normalizeText(node.language) !== language) {
-    return false;
-  }
-  if (path && !normalizeText(node.path).includes(path)) {
-    return false;
-  }
-  if (typeof options.exported === 'boolean' && Boolean(node.symbol?.exported) !== options.exported) {
-    return false;
-  }
-  if (queryTerms.length === 0) {
-    return true;
-  }
+    const haystack = [
+      node.label,
+      node.qualifiedName,
+      node.path,
+      node.symbol?.signature,
+      node.symbol?.containerName,
+    ]
+      .filter((value): value is string => Boolean(value))
+      .map((value) => normalizeText(value))
+      .join(' ');
 
-  const haystack = [
-    node.label,
-    node.qualifiedName,
-    node.path,
-    node.symbol?.signature,
-    node.symbol?.containerName,
-  ]
-    .filter((value): value is string => Boolean(value))
-    .map((value) => normalizeText(value))
-    .join(' ');
-
-  return queryTerms.every((term) => haystack.includes(term));
+    return queryTerms.every((term) => haystack.includes(term));
+  };
 }
 
 export function lookupWorkspaceSymbols(
@@ -62,7 +63,7 @@ export function lookupWorkspaceSymbols(
 ): WorkspaceSymbolLookupResult {
   const limit = clamp(options.limit, 20, 1, 100);
   const matches = graphSymbolNodes(graph)
-    .filter((node) => matchesSymbolQuery(node, options))
+    .filter(symbolMatcher(options))
     .sort((left, right) => {
       const leftScore = left.entryPointScore ?? 0;
       const rightScore = right.entryPointScore ?? 0;

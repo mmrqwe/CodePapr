@@ -1,206 +1,156 @@
-import { useState, useEffect } from 'react';
-import type { RestorePlan, RestoreResult } from '../utils/snapshot';
-import { restorePlan, restoreExecute } from '../utils/snapshot';
+import { useLayoutEffect, type ReactNode } from 'react';
+import { getTranslation, type Lang } from '../utils/i18n';
+import { restoreExecute, type RestoreResult } from '../utils/snapshot';
+import { RestorePlanDetails, restoreText, useRestorePlan } from './RestorePlanDetails';
+import { useSettingsDialog } from './settings/useSettingsDialog';
+import { interruptedBackup, isSnapshotBusy } from '../utils/restoreBackup';
+import { withGitRecovery } from './gitRecovery';
+import { useGitAction } from './useGitAction';
 
 interface RestoreConfirmDialogProps {
   workspacePath: string;
   targetSha: string;
   targetLabel: string;
-  lang: 'zh-CN' | 'zh-TW' | 'en';
+  lang: Lang;
   onConfirm: (result: RestoreResult) => void;
   onCancel: () => void;
 }
 
-export function RestoreConfirmDialog({
-  workspacePath,
-  targetSha,
-  targetLabel,
-  lang,
-  onConfirm,
-  onCancel,
-}: RestoreConfirmDialogProps) {
-  const [plan, setPlan] = useState<RestorePlan | null>(null);
-  const [planError, setPlanError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [executing, setExecuting] = useState(false);
-  const [showDetails, setShowDetails] = useState(false);
+export function restoreError(error: string, lang: Lang): string {
+  const tr = restoreText(lang);
+  const partial = interruptedBackup(error);
+  if (partial) return tr('File restore interrupted. Review the backup before continuing.',
+    '文件恢复中断。请先核对操作前的备份。', '檔案還原中斷。請先核對操作前的備份。') + ' ' + partial.detail;
+  if (error.includes('SNAPSHOT_BRANCH_CHANGED')) return tr(
+    'The branch has changed. Switch back to the original branch before restoring files.',
+    '分支已变更。请先切回原分支再恢复文件。', '分支已變更。請先切回原分支再恢復檔案。',
+  );
+  if (error.includes('SNAPSHOT_HISTORY_CHANGED')) return tr(
+    'New commits would be lost. The workspace was left unchanged.',
+    '撤销会丢失新提交。工作区未变动。', '撤銷會遺失新提交。工作區未變動。',
+  );
+  if (error.includes('SNAPSHOT_BACKUP_CHANGED')) return tr(
+    'A newer operation replaced this backup. The workspace was left unchanged.',
+    '新的操作已替换这次备份，工作区未变动。', '新的操作已替換這次備份，工作區未變動。',
+  );
+  if (error.includes('SNAPSHOT_WORKSPACE_CHANGED')) return tr(
+    'Files changed since this preview. Review the latest changes before trying again.',
+    '预览后文件发生了变化。请重新查看受影响的文件后再试。',
+    '預覽後檔案發生了變化。請重新查看受影響的檔案後再試。',
+  );
+  return isSnapshotBusy(error) ? getTranslation(lang).workspaceGitBusy : error;
+}
 
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    restorePlan(workspacePath, targetSha)
-      .then((p) => {
-        if (!cancelled) {
-          setPlan(p);
-          setPlanError(null);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setPlanError(err instanceof Error ? err.message : String(err));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => { cancelled = true; };
-  }, [workspacePath, targetSha]);
+export function RestoreConfirmDialog({ targetLabel, onConfirm, ...props }: RestoreConfirmDialogProps) {
+  const { workspacePath, targetSha, lang } = props;
+  const tr = restoreText(lang);
+  return (
+    <RestorePreviewDialog
+      {...props}
+      title={tr('Restore to checkpoint', '恢复到检查点', '恢復到檢查點')}
+      confirm={tr('Confirm Restore', '确认恢复', '確認恢復')}
+      request={(state) => withGitRecovery(workspacePath, () => restoreExecute(workspacePath, targetSha, state))}
+      onSuccess={(result) => onConfirm(result.error ? { ...result, error: restoreError(result.error, lang) } : result)}
+      onFailure={(error) => onConfirm({ ok: false, filesRestored: 0, filesDeleted: 0, backupRef: null, error })}
+    >
+      <p className="truncate text-xs text-fg-muted" title={targetLabel}>{targetLabel}</p>
+    </RestorePreviewDialog>
+  );
+}
 
-  const handleConfirm = async () => {
-    setExecuting(true);
-    try {
-      const result = await restoreExecute(workspacePath, targetSha);
-      onConfirm(result);
-    } catch (err) {
-      onConfirm({
-        ok: false,
-        filesRestored: 0,
-        filesDeleted: 0,
-        backupRef: null,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setExecuting(false);
-    }
-  };
+export function MessagesOnlyChoice({
+  lang, checked, onChange,
+}: { lang: Lang; checked: boolean; onChange: (value: boolean) => void }) {
+  return (
+    <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-fg">
+      <input type="checkbox" checked={checked} onChange={(event) => onChange(event.currentTarget.checked)} />
+      {restoreText(lang)('Conversation only', '仅处理对话', '僅處理對話')}
+    </label>
+  );
+}
 
-  const t = {
-    title: lang === 'en' ? 'Restore to checkpoint' : lang === 'zh-TW' ? '恢復到檢查點' : '恢复到检查点',
-    loading: lang === 'en' ? 'Loading restore plan...' : lang === 'zh-TW' ? '正在計算恢復計劃...' : '正在计算恢复计划...',
-    error: lang === 'en' ? 'Failed to load plan' : lang === 'zh-TW' ? '載入計劃失敗' : '加载计划失败',
-    willRestore: lang === 'en' ? 'Files to restore' : lang === 'zh-TW' ? '將恢復的檔案' : '将恢复的文件',
-    willDelete: lang === 'en' ? 'Files to delete' : lang === 'zh-TW' ? '將刪除的檔案' : '将删除的文件',
-    willDeleteUntracked: lang === 'en' ? 'Untracked files to delete' : lang === 'zh-TW' ? '將刪除的未追蹤檔案' : '将删除的未跟踪文件',
-    dirtyOverwritten: lang === 'en' ? 'Uncommitted changes overwritten' : lang === 'zh-TW' ? '將被覆蓋的未提交改動' : '将被覆盖的未提交改动',
-    unchanged: lang === 'en' ? 'Unchanged' : lang === 'zh-TW' ? '不變' : '不变',
-    details: lang === 'en' ? 'Show details' : lang === 'zh-TW' ? '查看詳情' : '查看详情',
-    hide: lang === 'en' ? 'Hide' : lang === 'zh-TW' ? '收起' : '收起',
-    warning: lang === 'en'
-      ? 'This will roll back code to the snapshot state: uncommitted changes are overwritten, and untracked files not present in the snapshot (unless git-ignored) are deleted. A backup of the current state is taken first — you can undo via the backup reference.'
-      : lang === 'zh-TW'
-      ? '這將回滾程式碼到快照狀態：未提交的改動會被覆蓋，快照中不存在的未追蹤檔案（未被 .gitignore 忽略的）會被刪除。執行前會先備份當前狀態——可通過備份引用撤銷。'
-      : '这将回滚代码到快照状态：未提交的改动会被覆盖，快照中不存在的未跟踪文件（未被 .gitignore 忽略的）会被删除。执行前会先备份当前状态——可通过备份引用撤销。',
-    cancel: lang === 'en' ? 'Cancel' : lang === 'zh-TW' ? '取消' : '取消',
-    confirm: lang === 'en' ? 'Confirm Restore' : lang === 'zh-TW' ? '確認恢復' : '确认恢复',
-    executing: lang === 'en' ? 'Restoring...' : lang === 'zh-TW' ? '恢復中...' : '恢复中...',
-  };
+interface PreviewProps<T> {
+  workspacePath: string;
+  /** Conversation-only reset skips the filesystem entirely. */
+  targetSha: string | null;
+  lang: Lang;
+  title: string;
+  confirm: string;
+  children: ReactNode;
+  disabled?: boolean;
+  request: (workspaceState?: string) => Promise<T>;
+  onSuccess: (result: T) => void;
+  onFailure: (message: string) => void;
+  onCancel: () => void;
+}
 
-  if (loading) {
-    return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-overlay">
-        <div className="mx-4 w-full max-w-md rounded-2xl border border-line bg-base p-6 shadow-2xl">
-          <p className="text-sm text-fg-muted">{t.loading}</p>
-        </div>
-      </div>
-    );
-  }
+export function RestorePreviewDialog<T>(props: PreviewProps<T>) {
+  return <Preview key={JSON.stringify([props.workspacePath, props.targetSha])} {...props} />;
+}
 
-  if (planError) {
-    return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-overlay" onClick={onCancel}>
-        <div className="mx-4 w-full max-w-md rounded-2xl border border-danger-bg bg-base p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-          <p className="mb-3 text-sm text-danger">{t.error}</p>
-          <p className="mb-4 text-xs text-fg-muted">{planError}</p>
-          <div className="flex justify-end">
-            <button onClick={onCancel} className="rounded-lg border border-line px-4 py-2 text-xs text-fg-muted hover:border-line-strong hover:text-fg">
-              {t.cancel}
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  const restoreCount = plan?.filesToRestore.length ?? 0;
-  const deleteCount = plan?.filesToDelete.length ?? 0;
-  const unchangedCount = plan?.filesUnchanged ?? 0;
-  const untrackedDeleteList = plan?.untrackedToDelete ?? [];
-  const dirtyCount = plan?.dirtyOverwritten ?? 0;
+function Preview<T>({
+  workspacePath, targetSha, lang, title, confirm, children, disabled, request, onSuccess, onFailure, onCancel,
+}: PreviewProps<T>) {
+  const tr = restoreText(lang);
+  const preview = useRestorePlan(workspacePath, targetSha);
+  const plan = preview && 'plan' in preview ? preview.plan : null;
+  const { activeGitActionKey, runGitAction } = useGitAction((error) => onFailure(restoreError(error, lang)));
+  const executing = activeGitActionKey !== null;
+  const close = () => { if (!executing) onCancel(); };
+  const { titleId, dialogProps } = useSettingsDialog(close);
+  const { ref } = dialogProps;
+  useLayoutEffect(() => {
+    if (executing) ref.current?.focus({ preventScroll: true });
+  }, [executing, ref]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-overlay" onClick={() => !executing && onCancel()}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-overlay" onClick={close}>
       <div
-        className="mx-4 w-full max-w-lg rounded-2xl border border-line bg-base p-6 shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
+        {...dialogProps}
+        aria-busy={executing || (!!targetSha && !preview)}
+        className="mx-4 flex max-h-[90vh] w-full max-w-lg flex-col gap-4 rounded-2xl border border-line bg-base p-6 shadow-2xl outline-none"
+        onClick={(event) => event.stopPropagation()}
       >
-        <h3 className="mb-1 text-sm font-medium text-fg">{t.title}</h3>
-        <p className="mb-4 truncate text-xs text-fg-muted">{targetLabel}</p>
-
-        <div className="mb-4 space-y-1.5 text-xs">
-          <div className="flex items-center gap-2 text-ok">
-            <span>↻</span>
-            <span>{t.willRestore}: <span className="font-medium">{restoreCount}</span></span>
-          </div>
-          {deleteCount > 0 && (
-            <div className="flex items-center gap-2 text-danger">
-              <span>✗</span>
-              <span>{t.willDelete}: <span className="font-medium">{deleteCount}</span></span>
+        <h3 id={titleId} className="text-sm font-semibold text-fg">{title}</h3>
+        <div className="space-y-3 overflow-y-auto text-sm text-fg-soft">
+          <fieldset className="min-w-0 space-y-3" disabled={executing}>{children}</fieldset>
+          {targetSha && !preview && (
+            <p role="status" className="text-xs text-fg-muted">
+              {tr('Loading restore plan...', '正在计算恢复计划…', '正在計算恢復計劃…')}
+            </p>
+          )}
+          {preview && 'error' in preview && (
+            <div role="alert" className="break-words text-xs text-danger">
+              <p>{tr('Failed to load plan', '加载计划失败', '載入計劃失敗')}</p>
+              <p>{restoreError(preview.error, lang)}</p>
             </div>
           )}
-          {untrackedDeleteList.length > 0 && (
-            <div className="flex items-center gap-2 text-danger">
-              <span>✗</span>
-              <span>{t.willDeleteUntracked}: <span className="font-medium">{untrackedDeleteList.length}</span></span>
-            </div>
-          )}
-          {dirtyCount > 0 && (
-            <div className="flex items-center gap-2 text-warn">
-              <span>!</span>
-              <span>{t.dirtyOverwritten}: <span className="font-medium">{dirtyCount}</span></span>
-            </div>
-          )}
-          <div className="flex items-center gap-2 text-fg-muted">
-            <span>-</span>
-            <span>{t.unchanged}: <span className="font-medium">{unchangedCount}</span></span>
-          </div>
+          {plan && <RestorePlanDetails plan={plan} lang={lang} />}
         </div>
-
-        <button
-          onClick={() => setShowDetails(!showDetails)}
-          className="mb-3 text-[10px] text-accent hover:text-accent-text"
-        >
-          {showDetails ? t.hide : t.details}
-        </button>
-
-        {showDetails && plan && (
-          <div className="mb-4 max-h-48 overflow-y-auto rounded-lg border border-line bg-base p-3">
-            {plan.filesToRestore.map((f, i) => (
-              <div key={i} className="flex items-center gap-2 py-0.5 text-[10px]">
-                <span className={`w-4 ${f.status === 'A' ? 'text-ok' : f.status === 'D' ? 'text-danger' : 'text-warn'}`}>
-                  {f.status}
-                </span>
-                <span className="truncate text-fg-muted">{f.path}</span>
-                {(f.additions > 0 || f.deletions > 0) && (
-                  <span className="ml-auto text-fg-dim">+{f.additions} -{f.deletions}</span>
-                )}
-              </div>
-            ))}
-            {untrackedDeleteList.map((path) => (
-              <div key={`untracked:${path}`} className="flex items-center gap-2 py-0.5 text-[10px]">
-                <span className="w-4 text-danger">✗</span>
-                <span className="truncate text-fg-muted" title={path}>{path}</span>
-              </div>
-            ))}
-          </div>
+        {executing && targetSha && (
+          <p role="status" className="text-xs text-fg-muted">
+            {tr('Backing up the workspace and restoring files. Large projects can take a while.',
+              '正在备份工作区并恢复文件。大型项目可能需要一些时间。',
+              '正在備份工作區並還原檔案。大型專案可能需要一些時間。')}
+          </p>
         )}
-
-        <p className="mb-4 text-[10px] leading-relaxed text-warn">{t.warning}</p>
-
         <div className="flex justify-end gap-3">
           <button
-            onClick={onCancel}
-            disabled={executing}
+            type="button" onClick={close} disabled={executing}
             className="rounded-lg border border-line px-4 py-2 text-xs text-fg-muted transition-colors hover:border-line-strong hover:text-fg disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {t.cancel}
+            {lang === 'en' ? 'Cancel' : '取消'}
           </button>
-          <button
-            onClick={handleConfirm}
-            disabled={executing}
-            className="rounded-lg bg-danger px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-danger disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            {executing ? t.executing : t.confirm}
-          </button>
+          {(targetSha === null || plan) && (
+            <button
+              type="button"
+              onClick={() => void runGitAction('restore', () => request(plan?.workspaceState), onSuccess)}
+              disabled={executing || disabled}
+              className="rounded-lg bg-danger px-4 py-2 text-xs font-medium text-on-danger transition-colors disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {executing ? tr('Restoring...', '恢复中…', '恢復中…') : confirm}
+            </button>
+          )}
         </div>
       </div>
     </div>

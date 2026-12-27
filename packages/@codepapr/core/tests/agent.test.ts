@@ -387,7 +387,7 @@ describe('Agent', () => {
     expect(endEvent?.contextSummary).toContain('[read_file]');
   });
 
-  it('attaches a staged context snapshot to the request-context event', async () => {
+  it.each([undefined, 'snapshot', 'off'] as const)('emits only the requested context diagnostics (%s)', async requestContext => {
     const toolRegistry = new ToolRegistry();
     toolRegistry.register(
       {
@@ -414,6 +414,7 @@ describe('Agent', () => {
     };
 
     const agent = new Agent({
+      requestContext,
       session: new Session({
         sessionId: 'session-snapshot',
         prefix: new ImmutablePrefix({
@@ -468,12 +469,27 @@ describe('Agent', () => {
     });
 
     let snapshot: IContextSnapshot | undefined;
-    await agent.chat('你好', (event) => {
+    let debugText: string | undefined;
+    const events: string[] = [];
+    const response = await agent.chat('你好', (event) => {
+      events.push(event.type);
       if (event.type === 'request-context') {
+        debugText = event.content;
         snapshot = event.snapshot;
       }
     });
 
+    expect(response.content).toBe('完成');
+    expect(events).toContain('assistant-round-complete');
+    expect(provider.chat).toHaveBeenCalledWith(expect.objectContaining({
+      messages: expect.arrayContaining([expect.objectContaining({ role: 'user', content: '你好' })]),
+    }), expect.any(AbortSignal));
+    if (requestContext === 'off') {
+      expect(events).not.toContain('request-context');
+      return;
+    }
+    if (requestContext === 'snapshot') expect(debugText).toBe('');
+    else expect(JSON.parse(debugText!)).toMatchObject({ model: 'test-model', round: 1 });
     expect(snapshot).toBeDefined();
     expect(snapshot!.round).toBe(1);
     expect(snapshot!.messages).toHaveLength(3);
@@ -1196,14 +1212,14 @@ describe('Agent completion-quality guards (no silent stops)', () => {
     }));
   });
 
-  it('retries an empty completion instead of silently ending the turn', async () => {
+  it.each(['', ' \t\r\n'])('retries an empty or blank completion instead of silently ending the turn (%j)', async blank => {
     const provider: ILLMProvider = {
       name: 'openai',
       models: ['test-model'],
       validate: () => true,
       chat: vi
         .fn<(_: IChatRequest) => Promise<IChatResponse>>()
-        .mockResolvedValueOnce(emptyResponse())
+        .mockResolvedValueOnce(stopResponse(blank))
         .mockResolvedValueOnce(emptyResponse())
         .mockResolvedValueOnce(stopResponse('最终答案')),
     };
@@ -1237,9 +1253,43 @@ describe('Agent completion-quality guards (no silent stops)', () => {
     };
     const agent = createGuardedAgent(provider, 'openai', () => undefined);
 
-    await expect(agent.chat('请回答')).rejects.toThrow(/空完成/);
+    const events: IChatStreamEvent[] = [];
+    await expect(agent.chat('请回答', (event) => events.push(event))).rejects.toThrow(/空完成/);
     // 重试上限次请求后抛错，而不是无限继续
     expect(chatMock).toHaveBeenCalledTimes(MAX_EMPTY_COMPLETION_RETRIES_PER_ROUND + 1);
+    expect(events.filter((event) => event.type === 'round-retry')).toHaveLength(MAX_EMPTY_COMPLETION_RETRIES_PER_ROUND);
+    expect(events.filter((event) => event.type === 'request-usage')).toEqual([{
+      type: 'request-usage',
+      cumulativeCacheStats: expect.objectContaining({
+        calls: chatMock.mock.calls.length, newInputTokens: chatMock.mock.calls.length,
+      }),
+    }]);
+    expect(events.some((event) => event.type === 'assistant-round-complete')).toBe(false);
+  });
+
+  it('reports measured usage before rejecting an invalid response, without reporting a completed round', async () => {
+    const provider: ILLMProvider = {
+      name: 'openai', models: ['test-model'], validate: () => true,
+      chat: async () => ({ ...emptyResponse(), choices: [] }),
+    };
+    const agent = createGuardedAgent(provider, 'openai', () => undefined);
+    const events: IChatStreamEvent[] = [];
+    await expect(agent.chat('请回答', (event) => events.push(event))).rejects.toThrow('No choices');
+    expect(events.at(-1)).toMatchObject({ type: 'request-usage', cumulativeCacheStats: { calls: 1 } });
+    expect(events.some((event) => event.type === 'assistant-round-complete')).toBe(false);
+  });
+
+  it('does not send the retry snapshot twice when the next request fails', async () => {
+    const provider: ILLMProvider = {
+      name: 'openai', models: ['test-model'], validate: () => true,
+      chat: vi.fn().mockResolvedValueOnce(emptyResponse()).mockRejectedValueOnce(new Error('offline')),
+    };
+    const agent = createGuardedAgent(provider, 'openai', () => undefined);
+    const events: IChatStreamEvent[] = [];
+    await expect(agent.chat('请回答', (event) => events.push(event))).rejects.toThrow('offline');
+    expect(events.filter((event) => 'cumulativeCacheStats' in event)).toEqual([
+      expect.objectContaining({ type: 'round-retry', cumulativeCacheStats: expect.objectContaining({ calls: 1 }) }),
+    ]);
   });
 
   it('retries a reasoning-only completion instead of silently ending the turn', async () => {

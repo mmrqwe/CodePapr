@@ -77,12 +77,13 @@ describe('SettingsModal', () => {
 
     const save = container.querySelector<HTMLButtonElement>('button[title^="保存当前设置"]');
     expect(save).not.toBeNull();
+    await act(async () => { container.querySelector<HTMLInputElement>('input[title="主界面显示语音控件。"]')!.click(); });
     await act(async () => { save?.click(); });
 
     const persisted = invokeMock.mock.calls.find(([command]) => command === 'save_app_settings');
     expect(persisted).toBeDefined();
     expect(JSON.parse(persisted![1].settingsJson)).toMatchObject({
-      primaryProfileId: profile.id, modelProfiles: [profile],
+      primaryProfileId: profile.id, modelProfiles: [profile], experimentalVoice: true,
     });
   });
 
@@ -295,7 +296,7 @@ describe('SettingsModal', () => {
       importButton!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
 
-    expect(container.innerHTML).toContain('已导入并应用');
+    expect(container.textContent).toContain('已导入。请保存设置以保留此主题。');
     expect(container.innerHTML).toContain('My Theme');
   });
 
@@ -318,9 +319,16 @@ describe('SettingsModal', () => {
     expect(container.textContent).toContain('自定义 API (Custom)');
     expect(container.textContent).toContain('新建模型配置');
 
-    // 槽位区只选择+展示：编辑入口只存在于模型配置池卡片（与「复制」按钮同数）。
+    // 每张配置卡片都有一个编辑和复制入口。槽位中的快捷入口按角色另行命名。
+    expect(container.querySelector('button[aria-label="主模型 (Primary) · 编辑配置"]')).not.toBeNull();
+    for (const selector of container.querySelectorAll<HTMLSelectElement>('select[aria-label]')) {
+      const name = selector.getAttribute('aria-label') ?? '';
+      if (/^(快速模型|导师模型)/.test(name)) {
+        expect(container.querySelector(`button[aria-label="${name} · 编辑配置"]`)).not.toBeNull();
+      }
+    }
     const editButtons = Array.from(container.querySelectorAll('button')).filter(
-      (b) => b.textContent?.trim() === '编辑配置'
+      (b) => b.getAttribute('aria-label')?.startsWith('编辑配置 · ')
     );
     const duplicateButtons = Array.from(container.querySelectorAll('button')).filter(
       (b) => b.textContent?.trim() === '复制配置'
@@ -423,7 +431,7 @@ describe('SettingsModal', () => {
     });
 
     const editButton = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === '编辑配置'
+      (b) => b.getAttribute('aria-label')?.startsWith('编辑配置 · ')
     );
     expect(editButton).toBeDefined();
     await act(async () => {
@@ -480,7 +488,7 @@ describe('SettingsModal', () => {
     });
 
     const localEditButton = Array.from(container.querySelectorAll('button'))
-      .filter((b) => b.textContent?.trim() === '编辑配置')
+      .filter((b) => b.getAttribute('aria-label')?.startsWith('编辑配置 · '))
       .find((b) => b.closest('div.rounded-2xl')?.textContent?.includes('本地模型 (Local)'));
     expect(localEditButton).toBeDefined();
     await act(async () => {

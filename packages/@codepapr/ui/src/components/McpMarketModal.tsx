@@ -1,307 +1,25 @@
 import { useEffect, useState, useCallback, useRef, useMemo } from 'react';
+import { errorMessage } from '@codepapr/common';
 import { useAgentStore } from '../store/agentStore';
-import {
-  fetchMarketServers,
-  filterListings,
-  formatTransportHeaders,
-  type FetchMarketOptions,
-} from '../tools/mcpMarketApi';
-import {
-  type MarketMCPListing,
-  type RegistryEnvVar,
-} from '../utils/mcpMarketTypes';
-import {
-  normalizeMcpServer,
-  sanitizeMcpToolPart,
-  type McpServerConfig,
-  type McpSettings,
-} from '../utils/mcpTypes';
-import { previewMcpServer, disconnectMcpServer, type McpPreviewResult } from '../tools/mcpTools';
-import type { Lang } from '../utils/i18n';
+import { filterListings } from '../tools/mcpMarketApi';
+import { findInstalledServer, listingToServerConfig } from '../tools/mcpMarketConfig';
+import type { MarketMCPListing, RegistryEnvVar } from '../utils/mcpMarketTypes';
+import type { McpServerConfig, McpSettings } from '../utils/mcpTypes';
+import { getTranslation } from '../utils/i18n';
+import { DangerConfirmDialog } from './DangerConfirmDialog';
+import { previewMcpServer, type McpPreviewResult } from '../tools/mcpTools';
+import { queueSettingsFormSave } from '../utils/settingsFormStorage';
+import { saveSettingsAndSyncMcp } from './settings/mcpSettingsDraft';
+import { useMcpMarketCatalog } from './useMcpMarketCatalog';
+import { mcpMarketCopy as copy } from './settings/mcpMarketCopy';
+import { useSettingsDialog } from './settings/useSettingsDialog';
 
-function copy(lang: Lang | undefined) {
-  if (lang === 'en') {
-    return {
-      title: 'MCP Market',
-      search: 'Search servers...',
-      transport: 'Transport',
-      runtime: 'Runtime',
-      category: 'Category',
-      all: 'All',
-      install: 'Install',
-      installing: 'Installing...',
-      installed: 'Installed',
-      loadMore: 'Load More',
-      loading: 'Loading servers...',
-      empty: 'No servers found.',
-      error: 'Failed to load servers.',
-      retry: 'Retry',
-      close: 'Close',
-      detail: 'Details',
-      envVars: 'Environment Variables',
-      required: 'Required',
-      optional: 'Optional',
-      secret: 'Secret',
-      packages: 'Packages',
-      repository: 'Repository',
-      website: 'Website',
-      back: 'Back to results',
-      byCount: 'uses',
-      verifiedBadge: 'Verified',
-      installedBadge: 'Installed',
-      addToMyServers: 'Add to My Servers',
-      added: 'Server added to MCP settings',
-      serverAdded: 'added to your MCP servers. Configure it in MCP Settings.',
-      howToUse: 'How to use',
-      guideRemoteReady1: 'Click "Add to My Servers" below — the server is auto-enabled.',
-      guideRemoteReady2: 'Send any message in chat — tools load automatically.',
-      guideRemoteReady3: 'The agent will offer to call MCP tools when relevant.',
-      guideRemoteAuth1: 'Click "Add to My Servers" below.',
-      guideRemoteAuth2: 'Open MCP Settings → select this server.',
-      guideRemoteAuth3: 'Fill in required environment variables (marked Required).',
-      guideRemoteAuth4: 'Enable the server checkbox → click Save.',
-      guideRemoteAuth5: 'Send any message in chat — tools load automatically.',
-      guideStdio1: 'Click "Add to My Servers" below.',
-      guideStdio2: 'Open MCP Settings → select this server.',
-      guideStdio3: 'Ensure the command is correct (for example npx -y @package/name).',
-      guideStdio4: 'Fill in required environment variables if any.',
-      guideStdio5: 'Enable the server checkbox → click Save.',
-      guideStdio6: 'Send any message in chat — tools load automatically.',
-      previewChecking: 'Checking availability...',
-      previewAvailable: 'Available — {count} tools',
-      previewAuthRequired: 'Requires authentication — not usable without credentials',
-      previewFailed: 'Connection failed',
-      authInstallWarning: 'This server requires authentication. Installing it will fail at tool discovery unless you provide credentials in MCP Settings.',
-      manualConfigFallback: 'This server requires manual configuration after adding.',
-      installEnabledToast: '✓ {name} installed and enabled. Send a message to use its tools.',
-      installDisabledToast: '✓ {name} installed. Open MCP Settings → enable the server → send a message.',
-      alreadyInstalledToast: 'Already installed — a server matching "{name}" already exists.',
-      uninstall: 'Remove',
-      uninstalling: 'Removing...',
-      uninstalledToast: 'Removed {name}',
-      remote: 'Remote',
-      remoteLabel: 'remote',
-      categorySearch: 'Search',
-      categoryDatabase: 'Database',
-      categoryCustom: 'Custom',
-      defaultLabel: 'Default',
-    };
-  }
-  if (lang === 'zh-TW') {
-    return {
-      title: 'MCP 市場',
-      search: '搜尋服務...',
-      transport: '傳輸',
-      runtime: '執行環境',
-      category: '分類',
-      all: '全部',
-      install: '安裝',
-      installing: '安裝中...',
-      installed: '已安裝',
-      loadMore: '載入更多',
-      loading: '載入中...',
-      empty: '沒有找到服務。',
-      error: '載入失敗。',
-      retry: '重試',
-      close: '關閉',
-      detail: '詳情',
-      envVars: '環境變數',
-      required: '必須',
-      optional: '可選',
-      secret: '密鑰',
-      packages: '套件',
-      repository: '倉庫',
-      website: '網站',
-      back: '返回結果',
-      byCount: '次使用',
-      verifiedBadge: '已驗證',
-      installedBadge: '已安裝',
-      addToMyServers: '加入我的服務',
-      added: '已加入 MCP 設定',
-      serverAdded: '已加入你的 MCP 服務。在 MCP 設定中進行配置。',
-      howToUse: '使用方式',
-      guideRemoteReady1: '點擊下方「加入我的服務」——伺服器會自動啟用。',
-      guideRemoteReady2: '在對話中發送任意訊息——工具會自動載入。',
-      guideRemoteReady3: '相關時 Agent 會提議呼叫 MCP 工具。',
-      guideRemoteAuth1: '點擊下方「加入我的服務」。',
-      guideRemoteAuth2: '開啟 MCP 設定 → 選取此服務。',
-      guideRemoteAuth3: '填寫必填環境變數（標示為必須）。',
-      guideRemoteAuth4: '勾選啟用 → 點擊保存。',
-      guideRemoteAuth5: '在對話中發送任意訊息——工具會自動載入。',
-      guideStdio1: '點擊下方「加入我的服務」。',
-      guideStdio2: '開啟 MCP 設定 → 選取此服務。',
-      guideStdio3: '確認命令正確（例如 npx -y @package/name）。',
-      guideStdio4: '如有必填環境變數請填寫。',
-      guideStdio5: '勾選啟用 → 點擊保存。',
-      guideStdio6: '在對話中發送任意訊息——工具會自動載入。',
-      previewChecking: '正在檢查可用性...',
-      previewAvailable: '可用 — {count} 個工具',
-      previewAuthRequired: '需要驗證——沒有憑證無法使用',
-      previewFailed: '連線失敗',
-      authInstallWarning: '此服務需要驗證。除非你在 MCP 設定中提供憑證，否則安裝後工具發現會失敗。',
-      manualConfigFallback: '此服務加入後需要手動配置。',
-      installEnabledToast: '{name} 已安裝並啟用。發送訊息即可使用其工具。',
-      installDisabledToast: '{name} 已安裝。請開啟 MCP 設定 → 啟用服務 → 再發送訊息。',
-      alreadyInstalledToast: '已安裝——列表中已存在同名服務「{name}」。',
-      uninstall: '移除',
-      uninstalling: '移除中...',
-      uninstalledToast: '已移除 {name}',
-      remote: '遠端',
-      categorySearch: '搜尋',
-      categoryDatabase: '資料庫',
-      categoryCustom: '自訂',
-      remoteLabel: '遠端',
-      defaultLabel: '預設',
-    };
-  }
-  return {
-    title: 'MCP 市场',
-    search: '搜索服务...',
-    transport: '传输',
-    runtime: '运行环境',
-    category: '分类',
-    all: '全部',
-    install: '安装',
-    installing: '安装中...',
-    installed: '已安装',
-    loadMore: '加载更多',
-    loading: '加载中...',
-    empty: '没有找到服务。',
-    error: '加载失败。',
-    retry: '重试',
-    close: '关闭',
-    detail: '详情',
-    envVars: '环境变量',
-    required: '必须',
-    optional: '可选',
-    secret: '密钥',
-    packages: '包',
-    repository: '仓库',
-    website: '网站',
-    back: '返回结果',
-    byCount: '次使用',
-    verifiedBadge: '已验证',
-    installedBadge: '已安装',
-    addToMyServers: '加入我的服务',
-    added: '已加入 MCP 设置',
-    serverAdded: '已加入你的 MCP 服务。在 MCP 设置中进行配置。',
-    howToUse: '使用方式',
-    guideRemoteReady1: '点击下方「加入我的服务」——服务器会自动启用。',
-    guideRemoteReady2: '在对话中发送任意消息——工具会自动加载。',
-    guideRemoteReady3: '相关时 Agent 会提议调用 MCP 工具。',
-    guideRemoteAuth1: '点击下方「加入我的服务」。',
-    guideRemoteAuth2: '打开 MCP 设置 → 选择此服务。',
-    guideRemoteAuth3: '填写必填环境变量（标示为必须）。',
-    guideRemoteAuth4: '勾选启用 → 点击保存。',
-    guideRemoteAuth5: '在对话中发送任意消息——工具会自动加载。',
-    guideStdio1: '点击下方「加入我的服务」。',
-    guideStdio2: '打开 MCP 设置 → 选择此服务。',
-    guideStdio3: '确认命令正确（例如 npx -y @package/name）。',
-    guideStdio4: '如有必填环境变量请填写。',
-    guideStdio5: '勾选启用 → 点击保存。',
-    guideStdio6: '在对话中发送任意消息——工具会自动加载。',
-    previewChecking: '正在检查可用性...',
-    previewAvailable: '可用 — {count} 个工具',
-    previewAuthRequired: '需要验证——没有凭据无法使用',
-    previewFailed: '连接失败',
-    authInstallWarning: '此服务需要验证。除非你在 MCP 设置中提供凭据，否则安装后工具发现会失败。',
-    manualConfigFallback: '此服务加入后需要手动配置。',
-    installEnabledToast: '{name} 已安装并启用。发送消息即可使用其工具。',
-    installDisabledToast: '{name} 已安装。请打开 MCP 设置 → 启用服务 → 再发送消息。',
-    alreadyInstalledToast: '已安装——列表中已存在同名服务「{name}」。',
-    uninstall: '移除',
-    uninstalling: '移除中...',
-    uninstalledToast: '已移除 {name}',
-    remote: '远程',
-    categorySearch: '搜索',
-    categoryDatabase: '数据库',
-    categoryCustom: '自定义',
-    remoteLabel: '远程',
-    defaultLabel: '默认',
-  };
-}
+export { isListingInstalled, findInstalledServer, listingToServerConfig } from '../tools/mcpMarketConfig';
 
 interface McpMarketModalProps {
   onClose: () => void;
   mcp?: McpSettings;
   onMcpChange?: (mcp: McpSettings) => void;
-}
-
-/** 与安装判定同口径的列表项判定。 */
-export function isListingInstalled(installedIds: Set<string>, listing: MarketMCPListing): boolean {
-  if (listing.id && installedIds.has(listing.id)) return true;
-  if (listing.id && installedIds.has(sanitizeMcpToolPart(listing.id).toLowerCase())) return true;
-  return installedIds.has(sanitizeMcpToolPart(listing.name).toLowerCase());
-}
-
-export function findInstalledServer(
-  servers: McpServerConfig[],
-  listing: MarketMCPListing,
-): McpServerConfig | undefined {
-  return servers.find((server) => {
-    const ids = new Set<string>([
-      server.id,
-      sanitizeMcpToolPart(server.id).toLowerCase(),
-    ]);
-    if (server.name) ids.add(sanitizeMcpToolPart(server.name).toLowerCase());
-    return isListingInstalled(ids, listing);
-  });
-}
-
-export function listingToServerConfig(listing: MarketMCPListing): McpServerConfig {
-  // N20：id 消毒统一交给 normalizeMcpServer（sanitizeMcpToolPart + lowercase），
-  // 与已安装判定同源，杜绝特殊字符服务安装后仍显示"未安装"。
-  const baseId = listing.id || listing.name;
-
-  const envLines: string[] = [];
-  for (const ev of listing.envVars) {
-    if (ev.default !== undefined && ev.default !== '') {
-      envLines.push(`${ev.name}=${ev.default}`);
-    } else if (ev.isRequired) {
-      envLines.push(`${ev.name}=YOUR_${ev.name.toUpperCase()}_HERE`);
-    }
-  }
-
-  const desc = listing.needsManualConfig
-    ? `${listing.description}\n\n⚠ ${listing.manualConfigNote}`
-    : listing.description;
-
-  const hasCommand = !!(listing.command && listing.command.trim());
-  const hasUrl = !!(listing.url && listing.url.trim());
-  const derivedTransport = listing.transport?.type === 'sse' || listing.transport?.type === 'streamable-http'
-    ? listing.transport.type
-    : 'stdio';
-
-  // For manual-config servers with no command and no URL, use streamable-http as
-  // placeholder to avoid "stdio command is required" on Test. User changes it in MCP Settings.
-  const transport = listing.needsManualConfig && !hasCommand && !hasUrl
-    ? 'streamable-http'
-    : derivedTransport;
-
-  const isRemote = transport === 'streamable-http' || transport === 'sse';
-  const hasRequiredEnv = envLines.some((l) => l.includes('YOUR_') && l.includes('_HERE'));
-  const needsAuth = listing.envVars.some((ev) => ev.isRequired && (ev.isSecret || /key|token|secret|password|auth/i.test(ev.name)));
-  const isSearch = listing.categories.includes('search');
-
-  return normalizeMcpServer({
-    id: baseId,
-    name: listing.title || listing.name.split('/').pop() || listing.name,
-    description: desc,
-    // 搜索类不自动 enable：hasEnabledMcpSearch 会关掉内置 websearch。
-    enabled: isRemote && hasUrl && !listing.needsManualConfig && !hasRequiredEnv && !needsAuth && !isSearch,
-    category: listing.categories[0] || 'custom',
-    transport,
-    command: listing.command || '',
-    args: listing.args || '',
-    url: listing.url || '',
-    env: envLines.join('\n'),
-    headers: formatTransportHeaders(listing.transport?.headers),
-    // 空 = 发现全部工具；read-only 仍拦截变更。不要用 *，那会被当成显式放行写工具。
-    allowedTools: '',
-    deniedTools: '',
-    permissionMode: 'read-only',
-    timeoutSeconds: 60,
-  });
 }
 
 function TransportIcon({ type }: { type: string }) {
@@ -345,9 +63,7 @@ function ListingCard({
   const cardGlow = 'hover:border-info-bg';
 
   return (
-    <button
-      type="button"
-      onClick={() => onSelect(listing)}
+    <article
       className={`group relative flex flex-col gap-3 rounded-2xl border border-line bg-base p-4 text-left transition-all ${cardGlow} hover:bg-base`}
     >
       <div className="flex items-start gap-3">
@@ -359,7 +75,11 @@ function ListingCard({
           )}
         </div>
         <div className="min-w-0 flex-1">
-          <h3 className="truncate text-sm font-semibold text-fg">{listing.title}</h3>
+          <h3 className="truncate text-sm font-semibold text-fg">
+            <button type="button" className="after:absolute after:inset-0" onClick={() => onSelect(listing)}>
+              {listing.title}
+            </button>
+          </h3>
           <p className="mt-0.5 truncate text-[11px] text-fg-muted">
             {hostname || listing.name}
           </p>
@@ -394,7 +114,7 @@ function ListingCard({
         ))}
       </div>
 
-      <div className="mt-auto flex items-center justify-between border-t border-line pt-2.5">
+      <div className="relative mt-auto flex items-center justify-between border-t border-line pt-2.5">
         {listing.useCount > 0 && (
           <span className="text-[10px] text-fg-dim">{listing.useCount.toLocaleString()} {c.byCount}</span>
         )}
@@ -410,19 +130,16 @@ function ListingCard({
             {c.installing}
           </span>
         ) : (
-          <span
-            role="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onInstall(listing);
-            }}
+          <button
+            type="button"
+            onClick={() => onInstall(listing)}
             className="rounded-lg bg-info-bg px-3 py-1.5 text-[10px] font-semibold text-info transition-colors hover:bg-info-bg"
           >
             {c.install}
-          </span>
+          </button>
         )}
       </div>
-    </button>
+    </article>
   );
 }
 
@@ -453,27 +170,31 @@ function ListingDetail({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewResult, setPreviewResult] = useState<McpPreviewResult | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const previewPending = useRef(false);
 
   const handlePreview = useCallback(async () => {
-    if (!listing.url || !listing.transport) return;
+    if (!listing.url || !listing.transport || previewPending.current) return;
+    previewPending.current = true;
     setPreviewLoading(true);
     setPreviewError(null);
     setPreviewResult(null);
     try {
       const result = await previewMcpServer(listing.url, listing.transport.type, 30);
-      setPreviewResult(result);
+      if (result.success) setPreviewResult(result);
+      else setPreviewError(result.message || c.previewFailed);
     } catch (e) {
       setPreviewError(e instanceof Error ? e.message : String(e));
     } finally {
+      previewPending.current = false;
       setPreviewLoading(false);
     }
-  }, [listing.url, listing.transport]);
+  }, [listing.url, listing.transport, c.previewFailed]);
 
   useEffect(() => {
-    if (isRemote && listing.url) {
+    if (isRemote && listing.url && !listing.needsManualConfig) {
       void handlePreview();
     }
-  }, [listing.id, isRemote, listing.url, handlePreview]);
+  }, [listing.id, isRemote, listing.url, listing.needsManualConfig, handlePreview]);
 
   const isAuthRequired = previewError && /auth required|unauthorized|401/i.test(previewError);
   const previewDone = !previewLoading && (previewResult || previewError);
@@ -491,7 +212,7 @@ function ListingDetail({
           </svg>
           {c.back}
         </button>
-        <button onClick={onCloseModal} title={c.close} className="text-2xl leading-none text-fg-muted hover:text-fg-soft">×</button>
+        <button onClick={onCloseModal} title={c.close} aria-label={c.close} className="text-2xl leading-none text-fg-muted hover:text-fg-soft">×</button>
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
@@ -626,13 +347,13 @@ function ListingDetail({
         {/* Configuration Guide */}
         <div className="mt-4 rounded-xl border border-line bg-base p-4">
           <h4 className="mb-2 text-[10px] font-semibold uppercase tracking-[0.18em] text-fg-muted">{c.howToUse}</h4>
-          {isRemote && !listing.envVars.some(e => e.isRequired) ? (
+          {isRemote && !isAuthRequired && listingToServerConfig(listing).enabled ? (
             <ol className="space-y-1.5 text-[11px] leading-relaxed text-fg-muted">
               <li><span className="text-info">1.</span> {c.guideRemoteReady1}</li>
               <li><span className="text-info">2.</span> {c.guideRemoteReady2}</li>
               <li><span className="text-info">3.</span> {c.guideRemoteReady3}</li>
             </ol>
-          ) : isRemote && listing.envVars.some(e => e.isRequired) ? (
+          ) : isRemote ? (
             <ol className="space-y-1.5 text-[11px] leading-relaxed text-fg-muted">
               <li><span className="text-info">1.</span> {c.guideRemoteAuth1}</li>
               <li><span className="text-info">2.</span> {c.guideRemoteAuth2}</li>
@@ -687,9 +408,9 @@ function ListingDetail({
                     )}
                   </div>
                   {ev.description && <p className="mt-1 text-[11px] text-fg-muted">{ev.description}</p>}
-                  {ev.default !== undefined && ev.default !== '' && (
+                  {!ev.isSecret && (ev.value ?? ev.default) && (
                     <p className="mt-1 text-[10px] text-fg-dim">
-                      {c.defaultLabel}: <code className="text-fg-muted">{ev.default}</code>
+                      {c.defaultLabel}: <code className="text-fg-muted">{ev.value ?? ev.default}</code>
                     </p>
                   )}
                 </div>
@@ -749,7 +470,7 @@ function ListingDetail({
         ) : (
           <button
             type="button"
-            onClick={() => onInstall(listing)}
+            onClick={() => onInstall(isAuthRequired ? { ...listing, needsManualConfig: true, manualConfigNote: c.authInstallWarning } : listing)}
             className="flex w-full items-center justify-center rounded-xl border border-info-bg bg-info-bg py-3 text-sm font-semibold text-info transition-colors hover:bg-info-bg"
           >
             {c.addToMyServers}
@@ -783,37 +504,23 @@ function SkeletonCard() {
 }
 
 export function McpMarketModal({ onClose, mcp: mcpProp, onMcpChange }: McpMarketModalProps) {
-  const settings = useAgentStore((s) => s.settings);
-  const setSettings = useAgentStore((s) => s.setSettings);
-  const c = copy(settings.lang);
-  const mcp = mcpProp ?? settings.mcp;
-  const installedIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const server of mcp.servers) {
-      // N20：安装时 normalizeMcpServer 用 sanitizeMcpToolPart 消毒 id——
-      // 判定"已安装"必须用同一消毒函数，否则含特殊字符的服务（@scope/name
-      // 等）永远对不上号、始终显示未安装。
-      ids.add(server.id);
-      ids.add(sanitizeMcpToolPart(server.id).toLowerCase());
-      if (server.name) {
-        ids.add(sanitizeMcpToolPart(server.name).toLowerCase());
-      }
-    }
-    return ids;
-  }, [mcp.servers]);
+  const saving = useRef(false);
+  const close = () => { if (!saving.current) onClose(); };
+  const { titleId, dialogProps } = useSettingsDialog(close);
+  const lang = useAgentStore(s => s.settings.lang);
+  const mcp = useAgentStore(s => mcpProp ?? s.settings.mcp);
+  const c = copy(lang);
+  const t = getTranslation(lang);
 
-  const [listings, setListings] = useState<MarketMCPListing[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [transportFilter, setTransportFilter] = useState('');
   const [runtimeFilter, setRuntimeFilter] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [officialCursor, setOfficialCursor] = useState<string | undefined>();
-  const [hasMoreOfficial, setHasMoreOfficial] = useState(false);
-  const [selectedListing, setSelectedListing] = useState<MarketMCPListing | null>(null);
+  const { listings, error, isLoading, hasMore, loadPage } = useMcpMarketCatalog(searchQuery);
+  const [selectedName, setSelectedName] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
+  const [saveError, setSaveError] = useState('');
+  const mounted = useRef(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // 与 SkillMarketModal 一致的 toast 统一入口：旧实现裸 setTimeout 无卸载清理，
@@ -830,53 +537,12 @@ export function McpMarketModal({ onClose, mcp: mcpProp, onMcpChange }: McpMarket
   }, []);
 
   useEffect(() => {
+    mounted.current = true;
     return () => {
-      if (toastTimerRef.current) {
-        clearTimeout(toastTimerRef.current);
-      }
+      mounted.current = false;
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
   }, []);
-
-  const loadServers = useCallback(async (options: FetchMarketOptions = {}) => {
-    setIsLoading(true);
-    setError(null);
-    try {
-      const result = await fetchMarketServers({
-        cursor: options.cursor,
-        search: options.search,
-      });
-      setListings((prev) => (options.cursor ? [...prev, ...result.listings] : result.listings));
-      setOfficialCursor(result.pagination.nextCursor);
-      setHasMoreOfficial(result.pagination.hasMore);
-    } catch (err: unknown) {
-      if (!options.cursor) setListings([]);
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setIsLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    const query = searchQuery.trim();
-    const delay = query ? 350 : 0;
-    const handle = window.setTimeout(() => {
-      setListings([]);
-      setOfficialCursor(undefined);
-      setHasMoreOfficial(false);
-      setSelectedListing(null);
-      void loadServers({ search: query || undefined });
-    }, delay);
-    return () => window.clearTimeout(handle);
-  }, [searchQuery, loadServers]);
-
-  const handleLoadMore = useCallback(() => {
-    if (hasMoreOfficial) {
-      void loadServers({
-        cursor: officialCursor,
-        search: searchQuery.trim() || undefined,
-      });
-    }
-  }, [hasMoreOfficial, officialCursor, loadServers, searchQuery]);
 
   const filteredListings = useMemo(() => {
     return filterListings(listings, {
@@ -888,67 +554,81 @@ export function McpMarketModal({ onClose, mcp: mcpProp, onMcpChange }: McpMarket
 
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [uninstallingId, setUninstallingId] = useState<string | null>(null);
+  const [removal, setRemoval] = useState<{ listing: MarketMCPListing; server: McpServerConfig }>();
 
-  const persistMcp = useCallback((next: McpSettings) => {
-    setSettings({ mcp: next });
-    onMcpChange?.(next);
-  }, [onMcpChange, setSettings]);
-
-  const handleInstall = useCallback(async (listing: MarketMCPListing) => {
-    setInstallingId(listing.id);
+  const selectedListing = filteredListings.find(item => item.name === selectedName);
+  const installed = useMemo(() => new Map(listings.map(listing => [
+    listing.name, findInstalledServer(mcp.servers, listing),
+  ])), [listings, mcp.servers]);
+  const apply = async (listing: MarketMCPListing, remove: boolean) => {
+    if (saving.current) return;
+    const match = installed.get(listing.name);
+    if (remove && !match) return;
+    if (!remove && match) return showToast(c.alreadyInstalledToast.replace('{name}', () => match.name));
+    const config = listingToServerConfig(listing);
+    const applyTo = (current: McpSettings) => remove
+      ? { ...current, servers: current.servers.filter(server => server.id !== match!.id) }
+      : {
+          ...current, servers: [...current.servers, config],
+          enabled: current.enabled || config.enabled,
+          exposeTools: current.exposeTools || config.enabled,
+        };
+    saving.current = true;
+    const setPending = remove ? setUninstallingId : setInstallingId;
+    setPending(listing.id);
+    setSaveError('');
+    setToastMessage(null);
     try {
-      const config = listingToServerConfig(listing);
-
-      const exists = mcp.servers.find(
-        (s) => s.id === config.id || s.name.toLowerCase() === config.name.toLowerCase(),
-      );
-      if (!exists) {
-        const newServers = [...mcp.servers, config];
-        persistMcp({ ...mcp, servers: newServers, enabled: true, exposeTools: true });
-        if (config.enabled) {
-          showToast(c.installEnabledToast.replace('{name}', listing.title));
-        } else {
-          showToast(c.installDisabledToast.replace('{name}', listing.title));
-        }
+      // 设置面板拥有草稿，在父级保存前不可写全局配置或断开当前连接。
+      if (onMcpChange) {
+        await onMcpChange(applyTo(mcp));
+        if (mounted.current) showToast(c.draftToast.replace('{name}', () => listing.title));
       } else {
-        showToast(c.alreadyInstalledToast.replace('{name}', exists.name));
+        let warning = '';
+        await queueSettingsFormSave(async () => {
+          const current = useAgentStore.getState().settings.mcp;
+          const latest = findInstalledServer(current.servers, listing);
+          if (JSON.stringify(latest) !== JSON.stringify(match)) throw new Error(c.serverChanged);
+          warning = await saveSettingsAndSyncMcp({ mcp: applyTo(current) });
+        });
+        if (!mounted.current) return;
+        if (warning) return setSaveError(warning);
+        const message = remove ? c.uninstalledToast : config.enabled ? c.installEnabledToast : c.installDisabledToast;
+        showToast(message.replace('{name}', () => listing.title));
       }
+    } catch (err) {
+      if (mounted.current) setSaveError(errorMessage(err));
     } finally {
-      setInstallingId(null);
+      saving.current = false;
+      if (mounted.current) setPending(null);
     }
-  }, [c, mcp, persistMcp, showToast]);
-
-  const handleUninstall = useCallback(async (listing: MarketMCPListing) => {
-    const match = findInstalledServer(mcp.servers, listing);
-    if (!match) return;
-    setUninstallingId(listing.id);
-    try {
-      await disconnectMcpServer(mcp, match.id);
-      persistMcp({
-        ...mcp,
-        servers: mcp.servers.filter((server) => server.id !== match.id),
-      });
-      showToast(c.uninstalledToast.replace('{name}', listing.title));
-    } finally {
-      setUninstallingId(null);
+  };
+  const handleInstall = (listing: MarketMCPListing) => void apply(listing, false);
+  const handleUninstall = (listing: MarketMCPListing) => {
+    const server = installed.get(listing.name);
+    if (!server) return;
+    setToastMessage(null);
+    setRemoval({ listing, server });
+  };
+  const confirmRemoval = () => {
+    if (!removal) return;
+    setRemoval(undefined);
+    if (JSON.stringify(installed.get(removal.listing.name)) !== JSON.stringify(removal.server)) {
+      setSaveError(c.serverChanged);
+      return;
     }
-  }, [c, mcp, persistMcp, showToast]);
-
-  const handleSearchChange = useCallback((value: string) => {
-    setSearchQuery(value);
-  }, []);
-
-  const hasMore = hasMoreOfficial;
+    void apply(removal.listing, true);
+  };
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-overlay backdrop-blur-sm">
+    <div {...dialogProps} className="fixed inset-0 z-[60] flex items-center justify-center bg-overlay backdrop-blur-sm">
       <div className="flex h-[90vh] w-[min(96vw,1100px)] flex-col rounded-3xl border border-line bg-raised shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-line px-6 py-4">
           <div className="flex items-center gap-3">
-            <h2 className="text-lg font-semibold text-fg">{c.title}</h2>
+            <h2 id={titleId} className="text-lg font-semibold text-fg">{c.title}</h2>
           </div>
-          <button onClick={onClose} title={c.close} className="text-2xl leading-none text-fg-muted hover:text-fg-soft">×</button>
+          <button onClick={close} disabled={!!(installingId || uninstallingId)} title={c.close} aria-label={c.close} className="text-2xl leading-none text-fg-muted hover:text-fg-soft">×</button>
         </div>
 
         {/* Search + Filters */}
@@ -960,16 +640,17 @@ export function McpMarketModal({ onClose, mcp: mcpProp, onMcpChange }: McpMarket
                 <path d="M21 21l-4.35-4.35" />
               </svg>
               <input
-                ref={searchRef}
                 type="text"
                 value={searchQuery}
-                onChange={(e) => handleSearchChange(e.target.value)}
+                aria-label={c.search}
+                onChange={(e) => { setSearchQuery(e.target.value); setSelectedName(null); }}
                 placeholder={c.search}
-                className="w-full rounded-xl border border-line bg-base py-2 pl-9 pr-3 text-sm text-fg placeholder-slate-600 focus:border-info focus:outline-none"
+                className="w-full rounded-xl border border-line bg-base py-2 pl-9 pr-3 text-sm text-fg placeholder:text-fg-muted focus:border-info focus:outline-none"
               />
             </div>
             <select
               value={transportFilter}
+              aria-label={c.transport}
               onChange={(e) => setTransportFilter(e.target.value)}
               className="rounded-xl border border-line bg-base px-3 py-2 text-xs text-fg-soft focus:border-info focus:outline-none"
             >
@@ -980,6 +661,7 @@ export function McpMarketModal({ onClose, mcp: mcpProp, onMcpChange }: McpMarket
             </select>
             <select
               value={runtimeFilter}
+              aria-label={c.runtime}
               onChange={(e) => setRuntimeFilter(e.target.value)}
               className="rounded-xl border border-line bg-base px-3 py-2 text-xs text-fg-soft focus:border-info focus:outline-none"
             >
@@ -990,6 +672,7 @@ export function McpMarketModal({ onClose, mcp: mcpProp, onMcpChange }: McpMarket
             </select>
             <select
               value={categoryFilter}
+              aria-label={c.category}
               onChange={(e) => setCategoryFilter(e.target.value)}
               className="rounded-xl border border-line bg-base px-3 py-2 text-xs text-fg-soft focus:border-info focus:outline-none"
             >
@@ -1001,6 +684,7 @@ export function McpMarketModal({ onClose, mcp: mcpProp, onMcpChange }: McpMarket
           </div>
         </div>
 
+        {saveError && <p role="alert" className="break-words px-6 py-3 text-xs text-danger">{saveError}</p>}
         {/* Content: Grid + Detail (slide-out) */}
         <div className="relative min-h-0 flex-1 overflow-hidden">
           {/* Main grid */}
@@ -1013,13 +697,13 @@ export function McpMarketModal({ onClose, mcp: mcpProp, onMcpChange }: McpMarket
               </div>
             )}
 
-            {error && listings.length === 0 && (
-              <div className="flex h-64 flex-col items-center justify-center gap-4">
+            {error && (
+              <div role="alert" className="flex flex-col items-center justify-center gap-2 py-4">
                 <p className="text-sm text-danger">{c.error}</p>
                 <p className="text-xs text-fg-dim">{error}</p>
                 <button
                   type="button"
-                  onClick={() => loadServers()}
+                  onClick={loadPage}
                   className="rounded-xl border border-danger-bg px-4 py-2 text-xs font-medium text-danger transition-colors hover:bg-danger-bg"
                 >
                   {c.retry}
@@ -1027,13 +711,7 @@ export function McpMarketModal({ onClose, mcp: mcpProp, onMcpChange }: McpMarket
               </div>
             )}
 
-            {!isLoading && !error && filteredListings.length === 0 && listings.length > 0 && (
-              <div className="flex h-64 items-center justify-center">
-                <p className="text-sm text-fg-muted">{c.empty}</p>
-              </div>
-            )}
-
-            {!isLoading && !error && filteredListings.length === 0 && listings.length === 0 && (
+            {!isLoading && !error && filteredListings.length === 0 && (
               <div className="flex h-64 items-center justify-center">
                 <p className="text-sm text-fg-muted">{c.empty}</p>
               </div>
@@ -1043,23 +721,23 @@ export function McpMarketModal({ onClose, mcp: mcpProp, onMcpChange }: McpMarket
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {filteredListings.map((listing) => (
                   <ListingCard
-                    key={listing.id}
+                    key={listing.name}
                     listing={listing}
-                    isInstalled={isListingInstalled(installedIds, listing)}
+                    isInstalled={!!installed.get(listing.name)}
                     isInstalling={installingId === listing.id}
                     onInstall={handleInstall}
-                    onSelect={setSelectedListing}
+                    onSelect={item => setSelectedName(item.name)}
                     c={c}
                   />
                 ))}
               </div>
             )}
 
-            {hasMore && filteredListings.length > 0 && (
+            {hasMore && !error && (
               <div className="mt-5 flex justify-center pb-4">
                 <button
                   type="button"
-                  onClick={handleLoadMore}
+                  onClick={loadPage}
                   disabled={isLoading}
                   className="rounded-xl border border-line px-6 py-2.5 text-xs font-medium text-fg-muted transition-colors hover:border-info-bg hover:text-info disabled:opacity-50"
                 >
@@ -1073,14 +751,15 @@ export function McpMarketModal({ onClose, mcp: mcpProp, onMcpChange }: McpMarket
           {selectedListing && (
             <div className="absolute right-0 top-0 h-full w-[400px] border-l border-line bg-base">
               <ListingDetail
+                key={selectedListing.name}
                 listing={selectedListing}
-                isInstalled={isListingInstalled(installedIds, selectedListing)}
+                isInstalled={!!installed.get(selectedListing.name)}
                 isInstalling={installingId === selectedListing.id}
                 isUninstalling={uninstallingId === selectedListing.id}
                 onInstall={handleInstall}
                 onUninstall={handleUninstall}
-                onClose={() => setSelectedListing(null)}
-                onCloseModal={onClose}
+                onClose={() => setSelectedName(null)}
+                onCloseModal={close}
                 c={c}
               />
             </div>
@@ -1094,6 +773,13 @@ export function McpMarketModal({ onClose, mcp: mcpProp, onMcpChange }: McpMarket
           </div>
         )}
       </div>
+      {removal && (
+        <DangerConfirmDialog title={c.uninstall} confirmLabel={c.uninstall} cancelLabel={t.cancel}
+          warning={(onMcpChange ? t.settingsRemoveMcp : t.settingsRemoveMcpNow)
+            .replace('{name}', () => removal.server.name.trim() || removal.server.id)}
+          onCancel={() => setRemoval(undefined)} onConfirm={confirmRemoval}
+        />
+      )}
     </div>
   );
 }

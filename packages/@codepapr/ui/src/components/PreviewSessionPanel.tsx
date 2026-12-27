@@ -1,21 +1,12 @@
 import { errorMessage } from '@codepapr/common';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
 import { usePreviewStore } from '../store/previewStore';
 import { useAppRuntimeStore } from '../store/appRuntimeStore';
 import { getTranslation } from '../utils/i18n';
 import type { Lang } from '../utils/i18n';
 import { APP_IFRAME_SANDBOX, PREVIEW_IFRAME_SANDBOX } from '../papr/appIframe';
-
-interface StopBackgroundProcessResult {
-  pid: number;
-  stopped: boolean;
-}
-
-interface BrowserPageCloseResult {
-  workspacePath: string;
-  closed: boolean;
-}
+import { findPreviewOwner } from '../utils/loopbackPreview';
+import { closeBrowserPreview } from '../utils/closeBrowserPreview';
 
 interface PreviewSessionPanelProps {
   workspacePath: string;
@@ -36,19 +27,10 @@ export function PreviewSessionPanel({ workspacePath, lang }: PreviewSessionPanel
       ? activePreviewSession
       : null;
 
-  // 应用后端判定：pid 匹配是主守卫；URL 匹配必须用前缀——旧实现精确等于
-  // `http://localhost:${port}/`，URL 带路径（/health、/api 等）即不匹配，
-  // 关闭预览时会把 app 后端当普通后台进程误杀。
-  const isAppBackend = Boolean(
-    activePreview &&
-      typeof activePreview.pid === 'number' &&
-      useAppRuntimeStore.getState().apps.some(
-        (app) =>
-          app.pid === activePreview.pid ||
-          (app.port &&
-            activePreview.url.startsWith(`http://localhost:${app.port}`)),
-      ),
-  );
+  const apps = useAppRuntimeStore((state) => state.apps);
+  const isAppBackend = Boolean(activePreview && findPreviewOwner(apps, {
+    pid: activePreview.pid, appDir: activePreview.appDir, previewUrl: activePreview.url,
+  }));
 
   useEffect(() => {
     if (activePreviewSession && activePreviewSession.workspacePath !== workspacePath) {
@@ -67,7 +49,8 @@ export function PreviewSessionPanel({ workspacePath, lang }: PreviewSessionPanel
     }
     setFrameKey((value) => value + 1);
     setError('');
-  }, [activePreview?.openedAt, activePreview?.pid, activePreview?.url]);
+    setIsStopping(false);
+  }, [activePreview]);
 
   const reloadPreview = useCallback(() => {
     setError('');
@@ -82,31 +65,15 @@ export function PreviewSessionPanel({ workspacePath, lang }: PreviewSessionPanel
 
     setIsStopping(true);
     setError('');
+    const current = () => usePreviewStore.getState().activePreviewSession === activePreview;
     try {
-      await invoke<BrowserPageCloseResult>('close_browser_page', {
-        workspacePath,
-      });
-
-      // 应用后端的生命周期归应用面板管（app_start/app_stop）：关闭预览只解除
-      // 关联，不顺手杀进程——否则用户关个预览窗口就把 app 后端停了。
-      const isAppBackendForClose = typeof activePreview.pid === 'number'
-        && useAppRuntimeStore.getState().apps.some(
-          (app) => app.pid === activePreview.pid
-            || (app.port && activePreview.url.startsWith(`http://localhost:${app.port}`)),
-        );
-      if (typeof activePreview.pid === 'number' && !isAppBackendForClose) {
-        await invoke<StopBackgroundProcessResult>('stop_background_process', {
-          pid: activePreview.pid,
-          source: 'preview-session-panel-close',
-        });
-      }
-      closePreviewSession();
+      await closeBrowserPreview(workspacePath, true, 'preview-session-panel-close', lang);
     } catch (err) {
-      setError(errorMessage(err));
+      if (current()) setError(errorMessage(err));
     } finally {
-      setIsStopping(false);
+      if (current()) setIsStopping(false);
     }
-  }, [activePreview, closePreviewSession, workspacePath]);
+  }, [activePreview, closePreviewSession, lang, workspacePath]);
 
   if (!activePreview) {
     return (

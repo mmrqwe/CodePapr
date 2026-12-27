@@ -1,113 +1,41 @@
-use crate::snapshot::types::GitOperationResult;
-use super::{open_repo, validate_git_ref};
+use crate::shared::{run_blocking_workspace_task, with_workspace_git_write_lock};
+use crate::snapshot::{GitOperationResult, GitRestoreFilesPlan, RestoreEngine};
+use std::path::Path;
 
 pub fn git_restore_files_impl(
-    workspace: &std::path::Path,
+    workspace: &Path,
     pathspecs: &[String],
     source: Option<&str>,
     include_untracked: Option<bool>,
 ) -> GitOperationResult {
-    let repo = match open_repo(workspace) {
-        Ok(r) => r,
-        Err(e) => return GitOperationResult {
-            ok: false, action: "restore".to_string(), message: e, backup_ref: None,
-        },
-    };
+    RestoreEngine::new(workspace)
+        .checkout_files(
+            pathspecs,
+            source.unwrap_or("HEAD"),
+            include_untracked.unwrap_or(false),
+            None,
+        )
+        .unwrap_or_else(|error| super::operation_result("restore", Err(error)))
+}
 
-    let source_ref = source.unwrap_or("HEAD");
-    if let Err(e) = validate_git_ref(source_ref, "source") {
-        return GitOperationResult {
-            ok: false, action: "restore".to_string(), message: e, backup_ref: None,
-        };
-    }
-    // 优先用 revparse_single 解析 ref，支持 "HEAD"、分支名、tag、SHA 等所有 git 引用语法。
-    // 旧实现只尝试 Oid::from_str + refs/heads/{name}，导致默认 "HEAD" 会去找
-    // refs/heads/HEAD（不存在），使整个 restore 功能在默认参数下一直报错。
-    let target_oid = match repo.revparse_single(source_ref) {
-        Ok(obj) => match obj.as_commit() {
-            Some(commit) => commit.id(),
-            None => match obj.id() {
-                oid if oid.is_zero() => {
-                    return GitOperationResult {
-                        ok: false, action: "restore".to_string(),
-                        message: format!("source {} 解析为空对象", source_ref), backup_ref: None,
-                    };
-                }
-                oid => oid,
-            },
-        },
-        Err(e) => return GitOperationResult {
-            ok: false, action: "restore".to_string(),
-            message: format!("resolve source {}: {}", source_ref, e.message()), backup_ref: None,
-        },
-    };
-
-    let target_commit = match repo.find_commit(target_oid) {
-        Ok(c) => c,
-        Err(e) => return GitOperationResult {
-            ok: false, action: "restore".to_string(),
-            message: format!("find commit: {}", e.message()), backup_ref: None,
-        },
-    };
-
-    // 验证 commit 有有效树（防止恢复到损坏的提交）。
-    let _target_tree = match target_commit.tree() {
-        Ok(t) => t,
-        Err(e) => return GitOperationResult {
-            ok: false, action: "restore".to_string(),
-            message: format!("tree: {}", e.message()), backup_ref: None,
-        },
-    };
-
-    // force checkout 会直接覆盖工作区文件：恢复前先备份当前状态到
-    // BACKUP_REF，使被覆盖的本地改动可通过 restore_undo 找回。备份失败且
-    // 工作区确有可快照文件时中止（fail-closed，防无安全网覆盖）。
-    let backup_ref = match crate::snapshot::RestoreEngine::new(workspace).backup_current_state() {
-        Ok(oid) => Some(oid),
-        Err(e) => {
-            if crate::snapshot::SnapshotEngine::new(workspace).has_snapshotable_files() {
-                return GitOperationResult {
-                    ok: false, action: "restore".to_string(),
-                    message: format!("恢复前备份工作区失败，已中止以防数据丢失: {e}"),
-                    backup_ref: None,
-                };
-            }
-            None
-        }
-    };
-
-    let mut checkout = git2::build::CheckoutBuilder::new();
-    checkout.force();
-    // 恢复时是否一并处理未跟踪文件（默认 false）：true 时删除 checkout 路径
-    // 范围内挡路的未跟踪文件，与 git2 CheckoutBuilder::remove_untracked 语义一致。
-    if include_untracked.unwrap_or(false) {
-        checkout.remove_untracked(true);
-    }
-    if !pathspecs.is_empty() {
-        // 仅恢复指定路径，避免误伤工作区其它未提交改动。
-        // git2 0.21 的 CheckoutBuilder::path() 每次添加一个 pathspec（无 paths() 批量方法）。
-        for spec in pathspecs.iter().filter(|s| !s.trim().is_empty()) {
-            checkout.path(spec);
-        }
-    }
-
-    let target_object = target_commit.as_object();
-    if let Err(e) = repo.checkout_tree(target_object, Some(&mut checkout)) {
-        return GitOperationResult {
-            ok: false, action: "restore".to_string(),
-            message: format!("checkout: {}", e.message()), backup_ref,
-        };
-    }
-
-    GitOperationResult {
-        ok: true, action: "restore".to_string(),
-        message: if pathspecs.is_empty() {
-            format!("已从 {} 恢复工作区文件（改动已备份，可撤销恢复）", source_ref)
-        } else {
-            format!("已从 {} 恢复 {} 个路径（改动已备份，可撤销恢复）", source_ref, pathspecs.len())
-        },
-        backup_ref,
-    }
+pub async fn git_restore_files_plan(
+    workspace_path: String,
+    pathspecs: Option<Vec<String>>,
+    source: Option<String>,
+    include_untracked: Option<bool>,
+) -> Result<GitRestoreFilesPlan, String> {
+    run_blocking_workspace_task(move || {
+        let pathspecs = super::requested_paths(pathspecs)?;
+        let workspace = Path::new(&workspace_path);
+        with_workspace_git_write_lock(workspace, || {
+            RestoreEngine::new(workspace).plan_files(
+                &pathspecs,
+                source.as_deref().unwrap_or("HEAD"),
+                include_untracked.unwrap_or(false),
+            )
+        })
+    })
+    .await
 }
 
 pub async fn git_restore_files(
@@ -115,28 +43,26 @@ pub async fn git_restore_files(
     pathspecs: Option<Vec<String>>,
     source: Option<String>,
     include_untracked: Option<bool>,
+    expected_workspace_state: Option<String>,
 ) -> GitOperationResult {
-    // git2 恢复是重阻塞操作，放阻塞线程池，别卡 tokio 共享 runtime。
-    // 写锁：备份→force checkout 是多步流程，必须独占。
-    crate::shared::run_blocking_workspace_task(move || -> Result<GitOperationResult, String> {
-        let workspace = std::path::PathBuf::from(workspace_path);
-        Ok(crate::shared::with_workspace_git_write_lock(&workspace, || {
-            git_restore_files_impl(
-                &workspace,
-                &pathspecs.unwrap_or_default(),
-                source.as_deref(),
-                include_untracked,
+    run_blocking_workspace_task(move || {
+        let pathspecs = super::requested_paths(pathspecs)?;
+        let workspace = Path::new(&workspace_path);
+        with_workspace_git_write_lock(workspace, || {
+            RestoreEngine::new(workspace).checkout_files(
+                &pathspecs,
+                source.as_deref().unwrap_or("HEAD"),
+                include_untracked.unwrap_or(false),
+                expected_workspace_state.as_deref(),
             )
-        }))
+        })
     })
     .await
-    .unwrap_or_else(|err| GitOperationResult {
-        ok: false,
-        action: "restore".to_string(),
-        message: err,
-        backup_ref: None,
-    })
+    .unwrap_or_else(|error| super::operation_result("restore", Err(error)))
 }
+
+#[cfg(test)]
+mod preview_tests;
 
 #[cfg(test)]
 mod tests {
@@ -156,6 +82,106 @@ mod tests {
         path.push(unique);
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn restore_rejects_blank_pathspecs_without_checking_out_everything() {
+        let ws = crate::test_helpers::TestWorkspace::new("restore-blank-paths");
+        let engine = SnapshotEngine::new(&ws.path);
+        assert!(engine.ensure().ready);
+        fs::write(ws.file_path("keep.txt"), "checkpoint").unwrap();
+        engine.create("checkpoint").unwrap();
+        fs::write(ws.file_path("keep.txt"), "unsaved").unwrap();
+
+        let result = git_restore_files_impl(&ws.path, &["  ".into()], None, None);
+        assert!(!result.ok);
+        assert_eq!(fs::read(ws.file_path("keep.txt")).unwrap(), b"unsaved");
+    }
+
+    #[tokio::test]
+    async fn explicit_empty_path_lists_do_not_default_to_the_entire_workspace() {
+        let ws = crate::test_helpers::TestWorkspace::new("git-empty-selection");
+        let path = ws.path.to_string_lossy().to_string();
+        let stage = crate::git_operations::stage::git_stage(path.clone(), None, Some(vec![])).await;
+        let commit = crate::git_operations::commit::git_commit(
+            path.clone(), "test".into(), None, Some(vec![]), None,
+        ).await;
+        let restore = git_restore_files(path, Some(vec![]), None, None, None).await;
+        for result in [stage, commit, restore] {
+            assert!(!result.ok);
+            assert!(result.message.contains("pathspecs"));
+        }
+    }
+
+    #[test]
+    fn restore_refuses_when_the_only_original_is_too_large_to_back_up() {
+        let ws = crate::test_helpers::TestWorkspace::new("restore-oversize-only");
+        let engine = SnapshotEngine::new(&ws.path);
+        assert!(engine.ensure().ready);
+        let path = ws.file_path("sample.bin");
+        fs::write(&path, "checkpoint").unwrap();
+        engine.create("checkpoint").unwrap();
+        let huge = 100 * 1024 * 1024 + 1;
+        fs::File::create(&path).unwrap().set_len(huge).unwrap();
+        let result = git_restore_files_impl(&ws.path, &[], None, None);
+        assert!(!result.ok, "must not replace data missing from the backup");
+        assert_eq!(fs::metadata(&path).unwrap().len(), huge);
+    }
+
+    #[test]
+    fn restore_peels_annotated_tags_to_their_commits() {
+        let ws = crate::test_helpers::TestWorkspace::new("restore-annotated-tag");
+        let engine = SnapshotEngine::new(&ws.path);
+        assert!(engine.ensure().ready);
+        fs::write(ws.file_path("note.txt"), "tagged").unwrap();
+        engine.create("tagged").unwrap();
+        let repo = crate::git_operations::open_repo(&ws.path).unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        let signature = crate::git_operations::ensure_signature(&repo).unwrap();
+        repo.tag("v1", head.as_object(), &signature, "annotated", false).unwrap();
+        fs::write(ws.file_path("note.txt"), "later").unwrap();
+        engine.create("later").unwrap();
+        let result = git_restore_files_impl(&ws.path, &["note.txt".into()], Some("v1"), None);
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(fs::read(ws.file_path("note.txt")).unwrap(), b"tagged");
+    }
+
+    #[test]
+    fn restore_checks_only_selected_files_for_unbacked_changes() {
+        let ws = crate::test_helpers::TestWorkspace::new("restore-ignored-selected");
+        let engine = SnapshotEngine::new(&ws.path);
+        assert!(engine.ensure().ready);
+        fs::write(ws.file_path("local.txt"), "checkpoint").unwrap();
+        fs::write(ws.file_path("other.txt"), "other").unwrap();
+        engine.create("checkpoint").unwrap();
+        fs::write(ws.file_path(".gitignore"), "local.txt\n").unwrap();
+        fs::write(ws.file_path("local.txt"), "only copy").unwrap();
+        fs::write(ws.file_path("other.txt"), "dirty").unwrap();
+
+        let result = git_restore_files_impl(&ws.path, &["other.txt".into()], None, None);
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(fs::read(ws.file_path("other.txt")).unwrap(), b"other");
+        let result = git_restore_files_impl(&ws.path, &["local.txt".into()], None, None);
+        assert!(!result.ok);
+        assert_eq!(fs::read(ws.file_path("local.txt")).unwrap(), b"only copy");
+    }
+
+    #[test]
+    fn removing_untracked_files_keeps_files_excluded_from_the_backup() {
+        let ws = crate::test_helpers::TestWorkspace::new("restore-untracked-ignored");
+        let engine = SnapshotEngine::new(&ws.path);
+        assert!(engine.ensure().ready);
+        fs::write(ws.file_path(".ignore"), "local.log\n").unwrap();
+        engine.create("checkpoint").unwrap();
+        fs::write(ws.file_path("local.log"), "only copy").unwrap();
+        fs::write(ws.file_path("scratch.txt"), "temporary").unwrap();
+        let result = git_restore_files_impl(&ws.path, &[], None, Some(true));
+        assert!(result.ok, "{}", result.message);
+        assert!(!ws.file_path("scratch.txt").exists());
+        assert_eq!(fs::read(ws.file_path("local.log")).unwrap(), b"only copy");
+        crate::snapshot::RestoreEngine::new(&ws.path).undo(result.backup_ref.as_deref()).unwrap();
+        assert_eq!(fs::read(ws.file_path("scratch.txt")).unwrap(), b"temporary");
+        assert_eq!(fs::read(ws.file_path("local.log")).unwrap(), b"only copy");
     }
 
     /// 回归 #2：带 pathspecs 的 restore 必须只恢复指定文件，不得覆盖其它文件改动。

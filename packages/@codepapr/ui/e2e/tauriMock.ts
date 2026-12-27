@@ -1,3 +1,19 @@
+// Only the Playwright fixtures see these globals. Keep them out of the desktop build.
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__: {
+      invoke<T = unknown>(cmd: string, args?: unknown): Promise<T>;
+      convertFileSrc?: (filePath: string, protocol?: string) => string;
+    };
+    __CODEPAPR_E2E__: {
+      setHandler(cmd: 'save_app_settings', handler: (args: { settingsJson: string; expectedRevision?: string }) => unknown): void;
+      setHandler<Args = Record<string, unknown>>(cmd: string, handler: (args: Args) => unknown): void;
+      clearHandler(cmd: string): void;
+      listHandlers(): string[];
+    };
+  }
+}
+
 /**
  * Stub the Tauri runtime API surface so the SPA can boot inside a regular
  * Chromium tab driven by Playwright. The real Tauri webview injects
@@ -26,6 +42,9 @@ export const tauriMockInitScript = String.raw`
     handlers.set('plugin:http|fetch', () => ({ status: 200, body: '' }));
     // Boot-time stores expect shaped payloads; null would throw and surface an
     // error toast, breaking the "clean boot" invariant of the e2e suite.
+    handlers.set('load_checkpoint_records', () => []);
+    handlers.set('snapshot_list', () => []);
+    handlers.set('load_app_settings', () => ({ settingsJson: null, dbPath: '' }));
     handlers.set('load_app_characters', () => ({ charactersJson, revision: characterRevision, dbPath: '' }));
     handlers.set('save_app_characters', ({ charactersJson: next, expectedRevision }) => {
       if (expectedRevision !== characterRevision) throw new Error('character-library-conflict');

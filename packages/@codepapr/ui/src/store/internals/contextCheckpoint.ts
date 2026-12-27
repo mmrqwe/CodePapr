@@ -1,13 +1,12 @@
 import type { ICacheStatistics } from '@codepapr/types';
-import { estimateTokens } from '@codepapr/common';
 import {
   COMPACT_TRIGGER_RATIO,
   CONTEXT_COMPACTION_VERSION_V4,
   SUMMARY_INPUT_RATIO,
-  deterministicSummary,
-  renderCompactedBlock,
+  describeLogWireMeta,
+  prepareCompactionSource,
+  renderCompactionBody,
   planSkeletonCompaction,
-  roundsFromCoreMessages,
   SKELETON_SUMMARY_SYSTEM_PROMPTS,
   type CompactionEngineLang,
   type SkeletonEntry,
@@ -18,8 +17,10 @@ import {
 } from '../../utils/contextSurface';
 import {
   getLatestCheckpoint,
+  measureWireMetaTokens,
   measureWireTokens,
   renderContextCheckpointContent,
+  toCoreCheckpointMessage,
   toCoreTailMessages,
   type ContextCheckpointPayload,
   type ContextMessageLike,
@@ -36,6 +37,8 @@ import { resolveProviderName } from './settingsNormalizer';
 import type { CompactionSettings, UIMessage } from './types';
 
 export interface ContextCheckpointProvenanceOptions {
+  /** Costs from the running agent that are not in its append-only message log. */
+  reservedTokens?: number;
   /** 触发来源；缺省 token-limit（force → manual 由调用方传入）。 */
   trigger?: import('@codepapr/types').CompactionTrigger;
   /** 目标 generation（主线程可在生成前读取最新 surface 得出）。 */
@@ -74,21 +77,28 @@ export async function maybeGenerateContextCheckpoint(
   sessionId?: string
 ): Promise<ContextCheckpointResult> {
   const hardBudget = effectiveMaxContextTokens(settings, resolveProviderName(settings));
-  const triggerTokens = Math.floor(hardBudget * COMPACT_TRIGGER_RATIO);
+  const triggerTokens = Math.max(0, Math.floor(hardBudget * COMPACT_TRIGGER_RATIO) - (provenance?.reservedTokens ?? 0));
 
-  const priorCheckpoint = getLatestCheckpoint(messages as readonly ContextMessageLike[]);
+  const contextMessages = messages as readonly ContextMessageLike[];
+  const priorCheckpoint = getLatestCheckpoint(contextMessages);
   const tailStart = priorCheckpoint ? priorCheckpoint.index + 1 : 0;
-  const tailUI = (messages as readonly ContextMessageLike[]).slice(tailStart);
+  const tailUI = contextMessages.slice(tailStart);
   // worker log 注入的 session-bootstrap：前缀缓存资产，不计入压缩源，只算固定开销。
   const bootstrapUI = tailUI.filter((m) => m.sessionBootstrap);
+  if (priorCheckpoint && contextMessages[0]?.sessionBootstrap) bootstrapUI.unshift(contextMessages[0]);
   const compactableUI = tailUI.filter((m) => !m.sessionBootstrap);
-  const priorFoldedText = priorCheckpoint
-    ? (priorCheckpoint.payload.renderedContent || priorCheckpoint.payload.summary || '').trim()
-    : '';
-  const priorTokens = estimateTokens(priorFoldedText);
+  // Carry the summary body, then render the current instructions and live task list once.
+  // The previous wire cost still includes its full preamble and frozen task list.
+  const prior = priorCheckpoint?.payload;
+  const priorText = prior?.renderedContent || prior?.summary || '';
+  const priorFoldedText = (prior?.version === CONTEXT_COMPACTION_VERSION_V4 ? prior.summary || priorText : priorText).trim();
+  const priorTokens = priorCheckpoint ? measureWireTokens([toCoreCheckpointMessage(
+    priorCheckpoint.message.id, priorCheckpoint.message.timestamp, priorCheckpoint.payload,
+  )]) : 0;
   const coreTail = toCoreTailMessages(compactableUI);
+  const tailMeta = coreTail.map(message => describeLogWireMeta(message));
   const bootstrapTokens = measureWireTokens(toCoreTailMessages(bootstrapUI));
-  const effectiveTokens = priorTokens + measureWireTokens(coreTail) + bootstrapTokens;
+  const effectiveTokens = priorTokens + measureWireMetaTokens(tailMeta) + bootstrapTokens;
   if (!force && effectiveTokens < triggerTokens) {
     return null;
   }
@@ -99,56 +109,50 @@ export async function maybeGenerateContextCheckpoint(
       ? todoDigest?.trim() || undefined
       : undefined;
 
-  // 固定开销：前言/标题模板 + pinned todo digest + bootstrap（文本估算口径）。
+  // Include the serialized checkpoint wrapper, preamble, pinned todos and bootstrap.
   const overheadText = renderContextCheckpointContent('', settings.lang, resumableTodoDigest);
-  const fixedOverheadTokens = estimateTokens(overheadText) + bootstrapTokens;
-
+  const checkpointId = createId();
+  const checkpointSize = (renderedContent: string, modelName: string, generatedAt: number, taskLineStart?: number) =>
+    measureWireTokens([toCoreCheckpointMessage(checkpointId, generatedAt, {
+      renderedContent, generatedAt, modelName, taskLineStart,
+    })]);
+  const fixedOverheadTokens = checkpointSize(overheadText, 'local-checkpoint', Date.now(), triggerTokens * 4) +
+    bootstrapTokens;
+  const source = prepareCompactionSource(coreTail, priorFoldedText, prior?.taskLineStart, tailMeta);
   const plan = planSkeletonCompaction({
-    rounds: roundsFromCoreMessages(coreTail),
-    priorFoldedText,
+    ...source,
+    acceptsRoundPlan: ({ estimatedTokensAfter }) => estimatedTokensAfter < effectiveTokens,
     fixedOverheadTokens,
     triggerTokens,
-    summaryInputTokens: Math.floor(hardBudget * SUMMARY_INPUT_RATIO),
+    summaryInputTokens: Math.floor(Math.min(hardBudget, settings.compactorMaxContextTokens ?? hardBudget) * SUMMARY_INPUT_RATIO),
     lang: engineLang(settings.lang),
   });
   if (!plan) {
     return null;
   }
 
-  const insertIndex = messages.findIndex((m) => m.id === plan.boundaryMessageId);
-  const boundaryInTail = compactableUI.findIndex((m) => m.id === plan.boundaryMessageId);
-  if (insertIndex <= 0 || boundaryInTail <= 0) {
+  const retainedAt = tailUI.findIndex((m) => m.id === plan.boundaryMessageId);
+  const boundaryInTail = coreTail.findIndex((m) => m.id === plan.boundaryMessageId);
+  if (retainedAt <= 0 || boundaryInTail <= 0) {
     return null;
   }
-  const sourceMessages = toCoreTailMessages(compactableUI.slice(0, boundaryInTail));
-  if (sourceMessages.length === 0) {
-    return null;
-  }
+  const insertIndex = tailStart + retainedAt;
+  const sourceMessages = coreTail.slice(0, boundaryInTail);
 
   const lang = engineLang(settings.lang);
-  let body: string;
+  let summaryText: string | null = null;
   let modelName = 'local-checkpoint';
   let modelTier: ContextCheckpointPayload['modelTier'] = 'local';
   let degradeReason: string | undefined;
   let cacheStats: ICacheStatistics | undefined;
 
-  const deterministicAssembly = [
-    priorFoldedText,
-    renderCompactedBlock(plan),
-  ].filter((part) => part.trim()).join('\n');
-
-  const availableForBlock = Math.max(1, triggerTokens - fixedOverheadTokens - plan.retainedTokens);
-
-  if (!plan.needsSummary) {
-    body = deterministicAssembly;
-  } else {
+  if (plan.needsSummary) {
     const compactorTier = resolveEffectiveCompactorTier(settings);
     const baseModel = settings.model.trim();
     const canRunLlm =
       settings.compactionModel === 'fast'
         ? settings.fastModelEnabled && settings.fastModel.trim().length > 0
         : true;
-    let summaryText: string | null = null;
     if (canRunLlm && plan.summaryInput) {
       const definition = {
         ...buildCompactorDefinition({
@@ -185,25 +189,25 @@ export async function maybeGenerateContextCheckpoint(
         console.warn('[checkpoint] 二级摘要失败，走确定性截断降级:', err);
       }
     } else {
-      degradeReason = 'compactor_unavailable';
-    }
-    body = summaryText ?? deterministicSummary(deterministicAssembly, availableForBlock, lang);
-    if (estimateTokens(body) > availableForBlock) {
-      body = deterministicSummary(body, availableForBlock, lang);
+      degradeReason = plan.summaryInput ? 'compactor_unavailable' : 'insufficient_summary_budget';
     }
   }
 
+  const timestamp = Date.now();
+  const overhead = checkpointSize(overheadText, modelName, timestamp, plan.questionLine ? triggerTokens * 4 : undefined);
+  const { body, taskLineStart } = renderCompactionBody(
+    plan, source.priorFoldedText, summaryText, triggerTokens - overhead - bootstrapTokens - plan.retainedTokens, lang,
+  );
+  if (!body) return null;
   const renderedContent = renderContextCheckpointContent(body, settings.lang, resumableTodoDigest);
-  const checkpointTokens = estimateTokens(renderedContent);
-  const retainedCore = toCoreTailMessages(compactableUI.slice(boundaryInTail));
-  const retainedTokens = measureWireTokens(retainedCore);
+  const checkpointTokens = checkpointSize(renderedContent, modelName, timestamp, taskLineStart);
+  const retainedTokens = measureWireMetaTokens(tailMeta.slice(boundaryInTail));
   const tokensAfter = checkpointTokens + retainedTokens + bootstrapTokens;
   // 无效缩容（含 force）：不改 active surface（commit 校验同口径兜底）。
   if (tokensAfter >= effectiveTokens) {
     return null;
   }
 
-  const timestamp = Date.now();
   const compactionId = createId();
   const ranges = computeCheckpointProvenanceRanges(
     messages as readonly ContextMessageLike[],
@@ -213,7 +217,7 @@ export async function maybeGenerateContextCheckpoint(
 
   return {
     message: {
-      id: createId(),
+      id: checkpointId,
       role: 'assistant',
       content: '',
       synthetic: true,
@@ -233,6 +237,7 @@ export async function maybeGenerateContextCheckpoint(
         skeleton,
         summaryBlock: plan.needsSummary ? body : undefined,
         activityText: plan.activityText || undefined,
+        ...(taskLineStart !== undefined && { taskLineStart }),
         compactionId,
         generation: provenance?.generation,
         parentGeneration: provenance?.parentGeneration,
@@ -244,7 +249,7 @@ export async function maybeGenerateContextCheckpoint(
         tokenStats: {
           estimatedTokensBefore: effectiveTokens,
           estimatedTokensAfter: tokensAfter,
-          sourceTokens: measureWireTokens(sourceMessages),
+          sourceTokens: measureWireMetaTokens(tailMeta.slice(0, boundaryInTail)),
           checkpointTokens,
         },
         summaryInfo:

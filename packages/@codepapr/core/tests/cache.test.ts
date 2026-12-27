@@ -195,6 +195,26 @@ describe('AppendOnlyLog - 追加式日志', () => {
     expect(log.validate()).toBe(true);
   });
 
+  it('rejects invalid worker deltas without committing a partial turn', async () => {
+    const log = new AppendOnlyLog('sync');
+    await log.append(MessageFactory.user('base'));
+    const snapshot = log.createSnapshot();
+    const capture = log.startAppendCapture();
+    const valid = MessageFactory.assistant('new reply');
+    await expect(log.appendBatch([valid, { ...valid, timestamp: -1 }])).rejects.toThrow(AppendOnlyViolationError);
+    expect(log.createSnapshot()).toEqual(snapshot);
+    expect(capture.messages).toEqual([]);
+    expect(await log.appendBatch([valid])).toEqual([1]);
+    expect(log.validate()).toBe(true);
+  });
+
+  it('appends each worker delta contiguously when another append follows immediately', async () => {
+    const log = new AppendOnlyLog('sync');
+    const batch = log.appendBatch([MessageFactory.user('a'), MessageFactory.assistant('b')]);
+    const extra = log.append(MessageFactory.user('c'));
+    expect(await Promise.all([batch, extra])).toEqual([[0, 1], 2]);
+  });
+
   it('返回的消息已被冻结', async () => {
     const log = new AppendOnlyLog('s3');
     await log.append(MessageFactory.user('x'));
@@ -217,6 +237,47 @@ describe('AppendOnlyLog - 追加式日志', () => {
     expect(log.validate()).toBe(false);
   });
 
+  it('reuses serializations only for deeply frozen data, including snapshots and old attachments', async () => {
+    const original = new AppendOnlyLog('original');
+    await original.appendBatch([
+      MessageFactory.user('image', [{ data: 'a'.repeat(10_000), mediaType: 'image/png' }]),
+      MessageFactory.assistant('done'),
+      MessageFactory.tool('read', 't'.repeat(10_000), true, { toolSummary: 'short' }),
+    ]);
+    const restored = new AppendOnlyLog('restored');
+    restored.loadFromSnapshot(original.createSnapshot());
+    const serialize = vi.spyOn(Serializer, 'stringify');
+    for (const log of [original, restored]) {
+      expect(log.validate()).toBe(true);
+      expect(log.computeHash()).toEqual(original.computeHash());
+      expect(log.validate()).toBe(true);
+    }
+    expect(serialize).not.toHaveBeenCalled();
+  });
+
+  it('rejects a frozen replacement after validating the original entry', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const log = new AppendOnlyLog('changed');
+    await log.append(MessageFactory.user('same size'));
+    expect(log.validate()).toBe(true);
+    const { messages } = log as unknown as { messages: IMessage[] };
+    messages[0] = Object.freeze({ ...messages[0]!, content: 'different' });
+    expect(log.validate()).toBe(false);
+  });
+
+  it.each(['date', 'getter'])('rechecks %s metadata whose serialization can change despite Object.freeze', async kind => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    let value = 1;
+    const date = new Date(1);
+    const dynamic = kind === 'date' ? date : { get current() { return value; } };
+    const log = new AppendOnlyLog('custom-values');
+    await log.append({ ...MessageFactory.user('sample'), metadata: { dynamic } });
+    expect(log.validate()).toBe(true);
+    value++;
+    date.setTime(2);
+    expect(log.validate()).toBe(false);
+  });
+
   it('loadFromSnapshot 会拒绝非法的恢复消息', () => {
     const log = new AppendOnlyLog('s5');
 
@@ -234,6 +295,29 @@ describe('AppendOnlyLog - 追加式日志', () => {
         totalBytes: 78,
       })
     ).toThrow(AppendOnlyViolationError);
+  });
+
+  it('discards every staged message when snapshot validation fails and can retry', async () => {
+    const original = new AppendOnlyLog('origin');
+    await original.appendBatch([MessageFactory.user('first'), MessageFactory.assistant('second')]);
+    const snapshot = original.createSnapshot();
+    const log = new AppendOnlyLog('restore');
+    expect(() => log.loadFromSnapshot({ ...snapshot, totalBytes: 0 })).toThrow(AppendOnlyViolationError);
+    expect(log.length()).toBe(0);
+    expect(log.validate()).toBe(true);
+    expect(log.getWireFootprint().logBytes).toBe(0);
+    log.loadFromSnapshot(snapshot);
+    expect(log.computeHash()).toEqual(original.computeHash());
+  });
+
+  it('exposes a separate request array with deeply frozen messages', async () => {
+    const log = new AppendOnlyLog('request-copy');
+    await log.append(MessageFactory.assistant('', [{ id: 'a', name: 'read', arguments: { path: 'a.ts' } }]));
+    const messages = log.toMessageArray();
+    expect(Object.isFrozen(messages[0]!.toolCalls?.[0]?.arguments)).toBe(true);
+    messages.pop();
+    expect(log.length()).toBe(1);
+    expect(log.validate()).toBe(true);
   });
 
   it('computeHashUpTo 与全量哈希的前缀语义一致且幂等', async () => {
@@ -333,6 +417,16 @@ describe('CachePartition - 三分区容器', () => {
 });
 
 describe('ToolRegistry - 工具注册', () => {
+  it('a later registration cannot replace a hidden dispatcher target', async () => {
+    const registry = new ToolRegistry();
+    const tool = { name: 'internal', description: 'internal', parameters: { type: 'object', properties: {} } };
+    registry.register(tool, () => 'original');
+    registry.hideFromLlm(tool.name);
+    expect(() => registry.register(tool, () => 'replacement')).toThrow('already registered');
+    expect(registry.getAll()).toEqual([]);
+    await expect(registry.execute('internal', {})).resolves.toBe('original');
+  });
+
   it('freeze 后无法继续注册', () => {
     const r = new ToolRegistry();
     r.register(

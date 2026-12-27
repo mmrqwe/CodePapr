@@ -1,10 +1,9 @@
-import { RequestBuilder } from '@codepapr/api';
-import { AppendOnlyLog, ImmutablePrefix } from '@codepapr/core';
-import type { IImageContent } from '@codepapr/types';
+import type { ICacheStatistics, IImageContent } from '@codepapr/types';
+import { runCachedModelRequest } from './cachedModelRequest';
 import { buildProviderForProfile, buildProviderInstance } from '../store/internals/providerFactory';
 import { findProfileById, resolveProviderName } from '../store/internals/settingsNormalizer';
 import type { Lang, Settings } from '../store/internals/types';
-import { fastSlotSupportsVision, modelSupportsVision } from './visionRouting';
+import { fastSlotSupportsVision, modelSupportsVision, type VisionSlot } from './visionRouting';
 
 const VISION_OFFLOAD_SESSION = 'vision-offload';
 const VISION_OFFLOAD_MAX_TOKENS = 2048;
@@ -43,7 +42,7 @@ export function formatVisionOffloadBlock(lang: Lang, description: string): strin
 export async function describeImagesWithFastModel(
   settings: Settings,
   images: IImageContent[],
-  options: { lang?: Lang; hint?: string } = {},
+  options: { lang?: Lang; hint?: string; signal?: AbortSignal; onUsage?: (usage: ICacheStatistics) => void } = {},
 ): Promise<string> {
   if (!images.length) {
     throw new Error('No images to describe');
@@ -62,37 +61,20 @@ export async function describeImagesWithFastModel(
     : resolveProviderName(settings);
   const model = (fastProfile?.model || settings.fastModel).trim();
 
-  const prefix = new ImmutablePrefix({
+  const { response, cacheStats } = await runCachedModelRequest({
+    provider,
+    providerName,
+    model,
+    sessionId: VISION_OFFLOAD_SESSION,
     systemPrompt: SYSTEM_PROMPT,
-    tools: [],
-    model,
-    parameters: {
-      temperature: 0.2,
-      topP: 0.9,
-      maxTokens: VISION_OFFLOAD_MAX_TOKENS,
-      thinkingEnabled: false,
-    },
-  });
-  const log = new AppendOnlyLog(VISION_OFFLOAD_SESSION);
-  await log.append({
-    id: 'vision-offload-user',
-    role: 'user',
-    content: userPrompt(lang, options.hint),
+    userPrompt: userPrompt(lang, options.hint),
     images,
-    timestamp: Date.now(),
-  });
-
-  const request = new RequestBuilder().build({
-    prefix,
-    appendLog: log,
-    model,
-    provider: providerName,
+    signal: options.signal,
     temperature: 0.2,
     topP: 0.9,
     maxTokens: VISION_OFFLOAD_MAX_TOKENS,
-    tools: [],
   });
-  const response = await provider.chat(request);
+  options.onUsage?.(cacheStats);
   const text = response.choices[0]?.message.content?.trim();
   if (!text) {
     throw new Error('Fast model returned an empty vision description');
@@ -112,11 +94,14 @@ export async function replaceImagesInToolResult(
   result: unknown,
   settings: Settings,
   currentModel: string,
+  slot?: VisionSlot,
+  signal?: AbortSignal,
+  onUsage?: (usage: ICacheStatistics) => void,
 ): Promise<unknown> {
   if (!isRecord(result) || !('__images' in result)) return result;
   const images = result.__images;
   if (!Array.isArray(images) || images.length === 0) return result;
-  if (modelSupportsVision(settings, currentModel)) return result;
+  if (modelSupportsVision(settings, currentModel, slot)) return result;
 
   const rest: Record<string, unknown> = { ...result };
   delete rest.__images;
@@ -133,7 +118,7 @@ export async function replaceImagesInToolResult(
 
   try {
     const description = await describeImagesWithFastModel(settings, images as IImageContent[], {
-      lang: settings.lang,
+      lang: settings.lang, signal, onUsage,
     });
     return {
       ...rest,
@@ -141,6 +126,8 @@ export async function replaceImagesInToolResult(
       description,
     };
   } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof Error && error.name === 'AbortError') throw error;
     const message = error instanceof Error ? error.message : String(error);
     return {
       ...rest,

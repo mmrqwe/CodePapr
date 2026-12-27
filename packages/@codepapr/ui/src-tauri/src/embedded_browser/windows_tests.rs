@@ -50,7 +50,9 @@ async fn exercise(app: &tauri::AppHandle) -> Result<(), String> {
                 }
                 let response = concat!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n",
-                    r#"<body style="background:orange"><canvas width="1" height="1"></canvas>
+                    r#"<title>Fixture</title><body style="background:orange"><canvas width="1" height="1"></canvas>
+                    <input value="start" oninput="document.querySelector('output').innerText = this.value">
+                    <output></output><a href="/next">Next</a>
                     <script>
                       const gl = document.querySelector('canvas').getContext('webgl2');
                       const info = gl && gl.getExtension('WEBGL_debug_renderer_info');
@@ -66,6 +68,7 @@ async fn exercise(app: &tauri::AppHandle) -> Result<(), String> {
     page::embedded_browser_open(app.clone(), path.clone(), url.clone(), Some(5)).await?;
     let session = get_session(&key).ok_or("没有活动会话")?;
     let original_pid = renderer_info(app, &path, &session).await?;
+    check_actions(app, &path, &session).await?;
     // 不打断现有页，新会话使用独立的软件渲染进程。
     page::set_browser_engine("embedded".into(), Some(true))?;
     let other = tempfile::tempdir().unwrap();
@@ -119,6 +122,81 @@ async fn exercise(app: &tauri::AppHandle) -> Result<(), String> {
         return Err("旧会话清理误关了新页面".into());
     }
     serve.abort();
+    Ok(())
+}
+
+async fn check_actions(
+    app: &tauri::AppHandle,
+    path: &str,
+    session: &EmbeddedSession,
+) -> Result<(), String> {
+    for (clear, expected) in [(Some(false), "start-end"), (None, "-end")] {
+        page::embedded_browser_input(
+            app.clone(),
+            path.into(),
+            "input".into(),
+            "-end".into(),
+            None,
+            clear,
+            None,
+            None,
+            Some(2),
+        )
+        .await?;
+        let output = page::embedded_browser_read_dom(
+            app.clone(),
+            path.into(),
+            Some("output".into()),
+            None,
+            Some("text".into()),
+            Some(2),
+        )
+        .await?;
+        assert_eq!(output.content, expected);
+    }
+    let click = page::embedded_browser_click(
+        app.clone(),
+        path.into(),
+        "a".into(),
+        None,
+        Some(true),
+        Some(3),
+    )
+    .await?;
+    assert_eq!(click.navigation_warning, None);
+    assert!(click.url.ends_with("/next"), "{}", click.url);
+
+    // 链接延迟出现，紧跟着的读操作必须等点击导航完成后才查询新文档。
+    let click = page::embedded_browser_click(
+        app.clone(),
+        path.into(),
+        "#later".into(),
+        None,
+        Some(true),
+        Some(3),
+    );
+    let read = page::embedded_browser_read_dom(
+        app.clone(),
+        path.into(),
+        Some("a".into()),
+        None,
+        Some("text".into()),
+        Some(3),
+    );
+    let add_link = async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        session
+            .webview
+            .eval(
+                "Object.assign(document.querySelector('a'), { href: '/after-delay', id: 'later' })",
+            )
+            .unwrap();
+    };
+    let (clicked, observed, ()) = tokio::join!(biased; click, read, add_link);
+    let clicked = clicked?;
+    assert_eq!(clicked.navigation_warning, None);
+    assert!(clicked.url.ends_with("/after-delay"), "{}", clicked.url);
+    assert_eq!(observed?.url, clicked.url);
     Ok(())
 }
 

@@ -1,19 +1,25 @@
 import { errorMessage } from '@codepapr/common';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
-  getDefaultAgentsTemplate,
+  PROJECT_AGENTS_FILE,
   DEFAULT_SEARCH_SKILL_NAME,
   getDefaultSearchSkillTemplate,
   DEFAULT_CHECK_COMMAND_NAME,
   getDefaultCheckCommandTemplate,
   parseSkillMarkdown,
 } from '@codepapr/core';
-import { useAgentStore } from '../store/agentStore';
+import { getWorkspaceSelectionRevision, useAgentStore } from '../store/agentStore';
 import { MonacoTextEditor } from './MonacoTextEditor';
+import 'monaco-editor/esm/vs/editor/contrib/find/browser/findController';
 import { getTranslation, type Lang } from '../utils/i18n';
-import { loadSkillsLock, pruneSkillFromLock, saveSkillsLock } from '../utils/skillsLock';
-import { collectSkillEntryRefs } from '../utils/projectConfigLoader';
+import { isSkillId, isSkillPathSegment, skillMarkdownPath } from '../utils/skillsLock';
+import { isMissingProjectFile, PROJECT_CONFIG_MAX_BYTES, projectFileError, queueSkillOperation, readProjectFile } from '../utils/projectConfigFiles';
+import { deleteProjectSkill } from '../tools/marketSkillOperations';
+import { useSettingsDialog } from './settings/useSettingsDialog';
+import { useProjectConfigFile } from './useProjectConfigFile';
+import { useUnsavedDraft } from '../hooks/useUnsavedDraft';
+import { collectMarkdownFileNames, collectSkillEntryRefs } from '../utils/projectConfigLoader';
 
 interface ProjectConfigModalProps {
   workspacePath: string;
@@ -68,7 +74,6 @@ const AGENTS_DIR = '.CodePapr/agents';
 const SKILLS_DIR = '.CodePapr/skills';
 const SKILL_METADATA_MAX_BYTES = 8_192;
 const COMMANDS_DIR = '.CodePapr/commands';
-const PROJECT_AGENTS_FILE = '.CodePapr/AGENTS.md';
 
 function createAgentTemplate(name: string): string {
   const safeName = name.trim() || 'helper';
@@ -170,21 +175,10 @@ function resolveSkillEnabled(skillId: string, skillEnabledById: Record<string, b
   return skillEnabledById[skillId] !== false;
 }
 
-function normalizeAgentName(input: string): string {
-  return input
-    .trim()
-    .replace(/\.md$/i, '')
-    .replace(/[^A-Za-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 64);
-}
-
-const normalizeSkillName = normalizeAgentName;
-const normalizeCommandName = normalizeAgentName;
-
-function fileNameFromEntry(entry: ListFilesEntry): string {
-  const segments = entry.path.split(/[\\/]/);
-  return entry.name ?? segments[segments.length - 1] ?? '';
+function normalizeName(input: string): string {
+  const value = input.trim().replace(/\.md$/i, '').replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '').slice(0, 64);
+  return isSkillPathSegment(value) ? value : '';
 }
 
 export function unusedSkillDraftName(existingIds: readonly string[]): string {
@@ -211,14 +205,17 @@ function confirmUnsaved(lang?: Lang): boolean {
   return typeof window !== 'undefined' && window.confirm(text);
 }
 
-function confirmDeleteItem(lang: Lang | undefined, name: string): boolean {
+function confirmDeleteItem(lang: Lang | undefined, name: string, skill = false): boolean {
   const text =
     lang === 'en'
       ? `Delete "${name}"? This cannot be undone.`
       : lang === 'zh-TW'
         ? `確定刪除「${name}」？此操作無法撤銷。`
         : `确定删除「${name}」？此操作无法撤销。`;
-  return typeof window !== 'undefined' && window.confirm(text);
+  const scope = lang === 'en' ? 'Only the selected source and registered resources will be deleted. Other files and folders will be kept.'
+    : lang === 'zh-TW' ? '只刪除選取的來源檔案和已登記的資源，保留其他檔案和目錄。'
+    : '只删除所选源文件和已登记的资源，保留其他文件和目录。';
+  return typeof window !== 'undefined' && window.confirm(skill ? `${text}\n${scope}` : text);
 }
 
 function confirmOverwriteItem(lang: Lang | undefined, name: string): boolean {
@@ -251,140 +248,86 @@ function emptySkillBodyHint(lang?: Lang): string {
   return '正文为空，不会注入模型 Skill 目录。';
 }
 
-export function ProjectConfigModal({
+export function ProjectConfigModal(props: ProjectConfigModalProps) {
+  return <ProjectConfigContent key={props.workspacePath} {...props} />;
+}
+
+function ProjectConfigContent({
   workspacePath,
   lang,
   onClose,
   onOpenSkillMarket,
   skillMarketOpen = false,
 }: ProjectConfigModalProps) {
-  const settings = useAgentStore((state) => state.settings);
-  const noteWorkspaceMutation = useAgentStore((state) => state.noteWorkspaceMutation);
-  const reloadProjectConfig = useAgentStore((state) => state._loadProjectConfig);
-  const setSkillEnabledState = useAgentStore((state) => state.setSkillEnabledState);
-  const t = getTranslation(lang ?? settings.lang);
+  const settingsLang = useAgentStore(state => state.settings.lang);
+  const language = lang ?? settingsLang;
+  const t = getTranslation(language);
   const [activeTab, setActiveTab] = useState<ConfigTab>('rules');
-  const [rulesContent, setRulesContent] = useState('');
-  const [agentNames, setAgentNames] = useState<string[]>([]);
-  const [selectedAgentName, setSelectedAgentName] = useState<string | null>(null);
-  const [agentContent, setAgentContent] = useState('');
+  const [agentFiles, setAgentFiles] = useState<string[]>([]);
+  const [selectedAgentFile, setSelectedAgentFile] = useState<string | null>(null);
   const [newAgentName, setNewAgentName] = useState('reviewer');
   const [skillEntries, setSkillEntries] = useState<SkillEntryRef[]>([]);
   const [selectedSkillName, setSelectedSkillName] = useState<string | null>(null);
-  const [skillContent, setSkillContent] = useState('');
   const [newSkillName, setNewSkillName] = useState(DEFAULT_SEARCH_SKILL_NAME);
-  const [commandNames, setCommandNames] = useState<string[]>([]);
-  const [selectedCommandName, setSelectedCommandName] = useState<string | null>(null);
-  const [commandContent, setCommandContent] = useState('');
+  const [commandFiles, setCommandFiles] = useState<string[]>([]);
+  const [selectedCommandFile, setSelectedCommandFile] = useState<string | null>(null);
   const [newCommandName, setNewCommandName] = useState(DEFAULT_CHECK_COMMAND_NAME);
-  const [isLoading, setIsLoading] = useState(false);
+  // Unopened tabs have no entry. null is loading, an empty string means loaded.
+  const [listStatus, setListStatus] = useState<Partial<Record<ConfigTab, string | null>>>({ rules: '' });
   const [isSaving, setIsSaving] = useState(false);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
-  const [savedRules, setSavedRules] = useState('');
-  const [savedAgentContent, setSavedAgentContent] = useState('');
-  const [savedSkillContent, setSavedSkillContent] = useState('');
-  const [savedCommandContent, setSavedCommandContent] = useState('');
   const [skillsListTruncated, setSkillsListTruncated] = useState(false);
   const wasSkillMarketOpen = useRef(false);
+  const marketButton = useRef<HTMLButtonElement>(null);
+  const mounted = useRef(false);
+  const saving = useRef(false);
 
-  const selectedAgentPath = useMemo(
-    () => (selectedAgentName ? `${AGENTS_DIR}/${selectedAgentName}.md` : null),
-    [selectedAgentName]
-  );
-  const selectedSkillEntry = useMemo(
-    () => skillEntries.find((entry) => entry.id === selectedSkillName) ?? null,
-    [selectedSkillName, skillEntries]
-  );
+  const selectedAgentPath = selectedAgentFile ? `${AGENTS_DIR}/${selectedAgentFile}` : null;
+  const selectedCommandPath = selectedCommandFile ? `${COMMANDS_DIR}/${selectedCommandFile}` : null;
+  const selectedSkillEntry = skillEntries.find(entry => entry.id === selectedSkillName);
   const selectedSkillPath = selectedSkillEntry?.relativePath ?? null;
-  const selectedCommandPath = useMemo(
-    () => (selectedCommandName ? `${COMMANDS_DIR}/${selectedCommandName}.md` : null),
-    [selectedCommandName]
-  );
+  const path = {
+    rules: PROJECT_AGENTS_FILE,
+    agents: selectedAgentPath,
+    commands: selectedCommandPath,
+    skills: skillMarketOpen ? null : selectedSkillPath,
+  }[activeTab];
+  const editor = useProjectConfigFile(workspacePath, path, language);
+  useUnsavedDraft(editor.dirty);
+  const message = editor.error || error || listStatus[activeTab];
+  const isLoading = listStatus[activeTab] === null;
+  const readOnly = !editor.ready || isSaving;
+  const commands = activeTab === 'commands';
+  const files = commands ? commandFiles : agentFiles;
 
-  const loadRules = useCallback(async () => {
+  const finishList = useCallback((tab: ConfigTab, failure?: unknown) => {
+    const reason = failure && !isMissingProjectFile(failure) ? errorMessage(failure) : '';
+    setListStatus(prev => ({ ...prev, [tab]: reason }));
+  }, []);
+
+  const loadNames = async (dir: typeof AGENTS_DIR | typeof COMMANDS_DIR) => {
     if (!workspacePath) return;
+    const tab = dir === AGENTS_DIR ? 'agents' : 'commands';
+    const setNames = dir === AGENTS_DIR ? setAgentFiles : setCommandFiles;
+    const setSelected = dir === AGENTS_DIR ? setSelectedAgentFile : setSelectedCommandFile;
     try {
-      const result = await invoke<ReadFileResult>('read_text_file', {
-        workspacePath,
-        relativePath: PROJECT_AGENTS_FILE,
-        maxBytes: 300_000,
+      const result = await invoke<ListFilesResult>('list_workspace_files', {
+        workspacePath, relativePath: dir, maxDepth: 1,
       });
-      setRulesContent(result.content);
-      setSavedRules(result.content);
-    } catch {
-      const fallback = getDefaultAgentsTemplate(settings.lang);
-      setRulesContent(fallback);
-      setSavedRules(fallback);
+      const names = collectMarkdownFileNames(result.entries);
+      setNames(names);
+      setSelected(current => current && names.includes(current) ? current : names[0] ?? null);
+      finishList(tab);
+    } catch (err) {
+      finishList(tab, err);
+      setNames([]);
+      setSelected(null);
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- D-4 ratchet：接入插件时的存量欠账，勿新增
-  }, [workspacePath]);
-
-  const loadAgentNames = useCallback(async () => {
-    if (!workspacePath) return;
-    let result: ListFilesResult;
-    try {
-      result = await invoke<ListFilesResult>('list_workspace_files', {
-        workspacePath,
-        relativePath: AGENTS_DIR,
-        maxDepth: 1,
-      });
-    } catch {
-      setAgentNames([]);
-      setSelectedAgentName(null);
-      setAgentContent('');
-      setSavedAgentContent('');
-      return;
-    }
-
-    const names = result.entries
-      .filter((entry) => entry.kind !== 'dir' && entry.isDir !== true)
-      .map(fileNameFromEntry)
-      .filter((name) => name.toLowerCase().endsWith('.md'))
-      .map((name) => name.replace(/\.md$/i, ''))
-      .sort((a, b) => a.localeCompare(b));
-
-    setAgentNames(names);
-    setSelectedAgentName((current) => (current && names.includes(current) ? current : names[0] ?? null));
-    if (names.length === 0) {
-      setAgentContent('');
-    }
-  }, [workspacePath]);
-
-  const loadCommandNames = useCallback(async () => {
-    if (!workspacePath) return;
-    let result: ListFilesResult;
-    try {
-      result = await invoke<ListFilesResult>('list_workspace_files', {
-        workspacePath,
-        relativePath: COMMANDS_DIR,
-        maxDepth: 1,
-      });
-    } catch {
-      setCommandNames([]);
-      setSelectedCommandName(null);
-      setCommandContent('');
-      setSavedCommandContent('');
-      return;
-    }
-
-    const names = result.entries
-      .filter((entry) => entry.kind !== 'dir' && entry.isDir !== true)
-      .map(fileNameFromEntry)
-      .filter((name) => name.toLowerCase().endsWith('.md'))
-      .map((name) => name.replace(/\.md$/i, ''))
-      .sort((a, b) => a.localeCompare(b));
-
-    setCommandNames(names);
-    setSelectedCommandName((current) => (current && names.includes(current) ? current : names[0] ?? null));
-    if (names.length === 0) {
-      setCommandContent('');
-      setSavedCommandContent('');
-    }
-  }, [workspacePath]);
+  };
 
   const loadSkillNames = useCallback(async () => {
-    if (!workspacePath) return;
+    if (!workspacePath || !mounted.current) return;
     let result: ListFilesResult;
     try {
       result = await invoke<ListFilesResult>('list_workspace_files', {
@@ -392,9 +335,10 @@ export function ProjectConfigModal({
         relativePath: SKILLS_DIR,
         maxDepth: 10,
       });
+      if (!mounted.current) return;
       setSkillsListTruncated(Boolean(result.truncated));
       const enabledById = normalizeSkillEnabledById(useAgentStore.getState().skillEnabledById);
-      const refs = collectSkillEntryRefs(result.entries);
+      const refs = collectSkillEntryRefs(result.entries).filter(entry => isSkillId(entry.id));
       const entries = await Promise.all(
         refs.map(async (entry) => {
           try {
@@ -432,762 +376,312 @@ export function ProjectConfigModal({
         }
         return unusedSkillDraftName(names);
       });
-      if (entries.length === 0) {
-        setSkillContent('');
-        setSavedSkillContent('');
-      }
-    } catch {
+      finishList('skills');
+    } catch (err) {
+      finishList('skills', err);
       setSkillEntries([]);
       setSelectedSkillName(null);
-      setSkillContent('');
-      setSavedSkillContent('');
       setSkillsListTruncated(false);
     }
-  }, [workspacePath]);
-
-  const loadSelectedAgent = useCallback(async () => {
-    if (!workspacePath || !selectedAgentPath) {
-      setAgentContent('');
-      setSavedAgentContent('');
-      return;
-    }
-
-    try {
-      const result = await invoke<ReadFileResult>('read_text_file', {
-        workspacePath,
-        relativePath: selectedAgentPath,
-        maxBytes: 300_000,
-      });
-      setAgentContent(result.content);
-      setSavedAgentContent(result.content);
-    } catch (err) {
-      setAgentContent('');
-      setSavedAgentContent('');
-      setError(errorMessage(err));
-    }
-  }, [selectedAgentPath, workspacePath]);
-
-  const loadSelectedSkill = useCallback(async () => {
-    if (!workspacePath || !selectedSkillPath) {
-      setSkillContent('');
-      setSavedSkillContent('');
-      return;
-    }
-
-    try {
-      const result = await invoke<ReadFileResult>('read_text_file', {
-        workspacePath,
-        relativePath: selectedSkillPath,
-        maxBytes: 300_000,
-      });
-      setSkillContent(result.content);
-      setSavedSkillContent(result.content);
-    } catch (err) {
-      setSkillContent('');
-      setSavedSkillContent('');
-      setError(errorMessage(err));
-    }
-  }, [selectedSkillPath, workspacePath]);
-
-  const loadSelectedCommand = useCallback(async () => {
-    if (!workspacePath || !selectedCommandPath) {
-      setCommandContent('');
-      setSavedCommandContent('');
-      return;
-    }
-
-    try {
-      const result = await invoke<ReadFileResult>('read_text_file', {
-        workspacePath,
-        relativePath: selectedCommandPath,
-        maxBytes: 300_000,
-      });
-      setCommandContent(result.content);
-      setSavedCommandContent(result.content);
-    } catch (err) {
-      setCommandContent('');
-      setSavedCommandContent('');
-      setError(errorMessage(err));
-    }
-  }, [selectedCommandPath, workspacePath]);
-
-  const reloadAll = useCallback(async () => {
-    setIsLoading(true);
-    setError('');
-    setStatus('');
-    try {
-      await Promise.all([loadRules(), loadAgentNames(), loadSkillNames(), loadCommandNames()]);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [loadAgentNames, loadCommandNames, loadRules, loadSkillNames]);
+  }, [workspacePath, finishList]);
 
   useEffect(() => {
-    void reloadAll();
-  }, [reloadAll]);
-
-  useEffect(() => {
-    void loadSelectedAgent();
-  }, [loadSelectedAgent]);
-
-  useEffect(() => {
-    void loadSelectedSkill();
-  }, [loadSelectedSkill]);
-
-  useEffect(() => {
-    void loadSelectedCommand();
-  }, [loadSelectedCommand]);
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   useEffect(() => {
     if (wasSkillMarketOpen.current && !skillMarketOpen) {
-      void loadSkillNames();
+      // The lazy market can temporarily hide this dialog while loading.
+      marketButton.current?.focus({ preventScroll: true });
+      setListStatus(prev => ({ ...prev, skills: null }));
+      void queueSkillOperation(workspacePath, loadSkillNames);
     }
     wasSkillMarketOpen.current = skillMarketOpen;
-  }, [skillMarketOpen, loadSkillNames]);
-
-  const currentEditorDirty =
-    (activeTab === 'rules' && rulesContent !== savedRules) ||
-    (activeTab === 'agents' && Boolean(selectedAgentName) && agentContent !== savedAgentContent) ||
-    (activeTab === 'skills' && Boolean(selectedSkillName) && skillContent !== savedSkillContent) ||
-    (activeTab === 'commands' && Boolean(selectedCommandName) && commandContent !== savedCommandContent);
-
-  const revertCurrentEditor = () => {
-    if (activeTab === 'rules') setRulesContent(savedRules);
-    if (activeTab === 'agents') setAgentContent(savedAgentContent);
-    if (activeTab === 'skills') setSkillContent(savedSkillContent);
-    if (activeTab === 'commands') setCommandContent(savedCommandContent);
-  };
+  }, [skillMarketOpen, loadSkillNames, workspacePath]);
 
   const requestLeaveCurrentEditor = (): boolean => {
-    if (!currentEditorDirty) {
-      return true;
-    }
-    if (!confirmUnsaved(lang ?? settings.lang)) {
-      return false;
-    }
-    revertCurrentEditor();
+    if (saving.current || (editor.dirty && !confirmUnsaved(language))) return false;
+    setError('');
+    setStatus('');
     return true;
   };
 
+  const loadConfigTab = (tab: ConfigTab) => {
+    if (!workspacePath || tab === 'rules' || listStatus[tab] === null || listStatus[tab] === '') return;
+    setListStatus(prev => ({ ...prev, [tab]: null }));
+    if (tab === 'skills') void queueSkillOperation(workspacePath, loadSkillNames);
+    else void loadNames(tab === 'agents' ? AGENTS_DIR : COMMANDS_DIR);
+  };
+
   const selectConfigTab = (tab: ConfigTab) => {
-    if (tab === activeTab) {
-      return;
-    }
-    if (!requestLeaveCurrentEditor()) {
-      return;
-    }
+    if (tab === activeTab || !requestLeaveCurrentEditor()) return;
     setActiveTab(tab);
+    loadConfigTab(tab);
   };
 
   const requestClose = () => {
-    if (!requestLeaveCurrentEditor()) {
-      return;
-    }
-    onClose();
+    if (requestLeaveCurrentEditor()) onClose();
   };
 
-  const afterProjectConfigChanged = async (paths: string[]) => {
-    noteWorkspaceMutation(paths);
-    await reloadProjectConfig(workspacePath);
-  };
+  const { dialogProps, titleId } = useSettingsDialog(requestClose);
+  const tabs: [ConfigTab, string][] = [
+    ['rules', t.projectConfigRulesTab],
+    ['agents', t.projectConfigAgentsTab],
+    ['skills', t.projectConfigSkillsTab],
+    ['commands', t.projectConfigCommandsTab],
+  ];
 
-  const persistSkillEnabled = useCallback(
-    async (skillId: string, enabled: boolean | null) => {
-      setSkillEnabledState(skillId, enabled);
-    },
-    [setSkillEnabledState]
-  );
-
-  const saveRules = async () => {
+  const runChange = async (run: (active: () => boolean) => Promise<{ path: string; status: string } | void>) => {
+    if (saving.current || !workspacePath) return;
+    const revision = getWorkspaceSelectionRevision();
+    const active = () => mounted.current && revision === getWorkspaceSelectionRevision();
+    saving.current = true;
     setIsSaving(true);
     setError('');
     setStatus('');
     try {
-      await invoke('write_text_file', {
-        workspacePath,
-        relativePath: PROJECT_AGENTS_FILE,
-        content: rulesContent,
-      });
-      await afterProjectConfigChanged([PROJECT_AGENTS_FILE]);
-      setSavedRules(rulesContent);
-      setStatus(t.projectConfigSaved);
+      const change = activeTab === 'skills'
+        ? await queueSkillOperation(workspacePath, async () => { if (active()) return run(active); })
+        : await run(active);
+      // _loadProjectConfig 可能需要再次排队创建默认 Skill，必须在本次写入出队后执行。
+      if (change && active()) {
+        const store = useAgentStore.getState();
+        store.noteWorkspaceMutation([change.path]);
+        await store._loadProjectConfig(workspacePath);
+        if (active()) setStatus(change.status);
+      }
     } catch (err) {
-      setError(errorMessage(err));
+      if (active()) setError(projectFileError(err, language));
     } finally {
+      saving.current = false;
       setIsSaving(false);
     }
   };
 
-  const createAgent = async () => {
-    const name = normalizeAgentName(newAgentName);
+  const readCurrent = (relativePath: string) => readProjectFile(invoke, workspacePath, relativePath, PROJECT_CONFIG_MAX_BYTES, language);
+
+  const save = () => runChange(async active => {
+    if (!path || !editor.ready) return;
+    // The editor must be able to reopen the entire file it has just written.
+    if (editor.content.length > PROJECT_CONFIG_MAX_BYTES ||
+        new TextEncoder().encode(editor.content).byteLength > PROJECT_CONFIG_MAX_BYTES) {
+      throw new Error(t.projectConfigTooLarge.replace('{limit}', PROJECT_CONFIG_MAX_BYTES.toLocaleString(language)));
+    }
+    const current = await readCurrent(path);
+    if (!active() || (current !== editor.original && current !== editor.content && !confirmOverwriteItem(language, path))) return;
+    await invoke('write_text_file', {
+      workspacePath, relativePath: path, content: editor.content, expectedOriginal: { content: current },
+    });
+    if (!active()) return;
+    editor.markSaved();
+    if (activeTab === 'skills') await loadSkillNames();
+    return { path, status: t.projectConfigSaved };
+  });
+
+  const create = () => runChange(async active => {
+    if (activeTab === 'rules') return;
+    const skill = activeTab === 'skills';
+    const agent = activeTab === 'agents';
+    const name = normalizeName(skill ? newSkillName : agent ? newAgentName : newCommandName);
     if (!name) {
-      setError(t.projectConfigInvalidAgentName);
+      setError(skill ? t.projectConfigInvalidSkillName : agent ? t.projectConfigInvalidAgentName : t.projectConfigInvalidCommandName);
       return;
     }
-    if (agentNames.includes(name) && !confirmOverwriteItem(lang ?? settings.lang, name)) {
-      return;
-    }
-    const relativePath = `${AGENTS_DIR}/${name}.md`;
-    setIsSaving(true);
-    setError('');
-    setStatus('');
-    try {
-      await invoke('write_text_file', {
-        workspacePath,
-        relativePath,
-        content: createAgentTemplate(name),
-      });
-      await afterProjectConfigChanged([relativePath]);
-      await loadAgentNames();
-      setSelectedAgentName(name);
-      setNewAgentName('helper');
-      setStatus(t.projectConfigAgentCreated);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setIsSaving(false);
-    }
-  };
+    if (editor.dirty && !confirmUnsaved(language)) return;
 
-  const saveAgent = async () => {
-    if (!selectedAgentPath) return;
-    setIsSaving(true);
-    setError('');
-    setStatus('');
-    try {
-      await invoke('write_text_file', {
-        workspacePath,
-        relativePath: selectedAgentPath,
-        content: agentContent,
-      });
-      await afterProjectConfigChanged([selectedAgentPath]);
-      setSavedAgentContent(agentContent);
-      setStatus(t.projectConfigSaved);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setIsSaving(false);
+    // 目录列表可能被截断或已过时，创建时必须核对磁盘上的真实目标。
+    const canonical = `${name}.md`;
+    const file = files.includes(canonical) ? canonical : files.find(item => item.slice(0, -3) === name) ?? canonical;
+    let relativePath = skill
+      ? skillEntries.find(entry => entry.id === name)?.relativePath ?? skillMarkdownPath(name)
+      : `${agent ? AGENTS_DIR : COMMANDS_DIR}/${file}`;
+    let existing = await readCurrent(relativePath);
+    if (skill && existing === null && relativePath === skillMarkdownPath(name)) {
+      const flat = `${SKILLS_DIR}/${name}.md`;
+      existing = await readCurrent(flat);
+      if (existing !== null) relativePath = flat;
     }
-  };
-
-  const deleteAgent = async () => {
-    if (!selectedAgentPath || !selectedAgentName) return;
-    if (!confirmDeleteItem(lang ?? settings.lang, selectedAgentName)) {
-      return;
-    }
-    setIsSaving(true);
-    setError('');
-    setStatus('');
-    try {
-      await invoke('delete_workspace_file', {
-        workspacePath,
-        relativePath: selectedAgentPath,
-      });
-      await afterProjectConfigChanged([selectedAgentPath]);
-      setStatus(t.projectConfigAgentDeleted);
-      await loadAgentNames();
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setIsSaving(false);
-    }
-  };
-
-  const createSkill = async () => {
-    const name = normalizeSkillName(newSkillName);
-    if (!name) {
-      setError(t.projectConfigInvalidSkillName);
-      return;
-    }
-    if (skillEntries.some((entry) => entry.id === name) && !confirmOverwriteItem(lang ?? settings.lang, name)) {
-      return;
-    }
-    const relativePath = `${SKILLS_DIR}/${name}/SKILL.md`;
-    setIsSaving(true);
-    setError('');
-    setStatus('');
-    try {
-      await invoke('write_text_file', {
-        workspacePath,
-        relativePath,
-        content: createSkillTemplate(name, lang ?? settings.lang),
-      });
-      await persistSkillEnabled(name, true);
-      await afterProjectConfigChanged([relativePath]);
+    if (!active() || (existing !== null && !confirmOverwriteItem(language, name))) return;
+    const content = skill ? createSkillTemplate(name, language)
+      : agent ? createAgentTemplate(name) : createCommandTemplate(name, language);
+    await invoke('write_text_file', { workspacePath, relativePath, content, expectedOriginal: { content: existing } });
+    if (!active()) return;
+    if (skill) useAgentStore.getState().setSkillEnabledState(name, true);
+    if (skill) {
       await loadSkillNames();
       setSelectedSkillName(name);
-      // 回填下一个未占用的草稿名，避免硬编码 'docs' 与已有 Skill 撞名。
-      setNewSkillName(unusedSkillDraftName([...skillEntries.map((entry) => entry.id), name]));
-      setStatus(t.projectConfigSkillCreated);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setIsSaving(false);
-    }
-  };
-
-  const saveSkill = async () => {
-    if (!selectedSkillPath || !selectedSkillEntry) return;
-    setIsSaving(true);
-    setError('');
-    setStatus('');
-    try {
-      await invoke('write_text_file', {
-        workspacePath,
-        relativePath: selectedSkillPath,
-        content: skillContent,
-      });
-      await afterProjectConfigChanged([selectedSkillPath]);
-      await loadSkillNames();
-      setSavedSkillContent(skillContent);
-      setStatus(t.projectConfigSaved);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setIsSaving(false);
-    }
-  };
-
-  const toggleSkillEnabled = async (skillId: string, enabled: boolean) => {
-    const skillEntry = skillEntries.find((entry) => entry.id === skillId);
-    if (!skillEntry) {
-      return;
-    }
-
-    setIsSaving(true);
-    setError('');
-    setStatus('');
-    try {
-      await persistSkillEnabled(skillId, enabled);
-      setSkillEntries((current) =>
-        current.map((entry) => (entry.id === skillId ? { ...entry, enabled } : entry))
-      );
-      setStatus(t.projectConfigSaved);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setIsSaving(false);
-    }
-  };
-
-  const deleteSkill = async () => {
-    const selectedSkill = skillEntries.find((entry) => entry.id === selectedSkillName);
-    if (!selectedSkill) return;
-    if (!confirmDeleteItem(lang ?? settings.lang, selectedSkill.id)) {
-      return;
-    }
-    setIsSaving(true);
-    setError('');
-    setStatus('');
-    try {
-      const deleteCommand = selectedSkill.relativePath.toLowerCase().endsWith('/skill.md')
-        ? 'delete_workspace_dir'
-        : 'delete_workspace_file';
-      const deletePath =
-        deleteCommand === 'delete_workspace_dir' ? selectedSkill.rootPath : selectedSkill.relativePath;
-      await invoke(deleteCommand, {
-        workspacePath,
-        relativePath: deletePath,
-      });
-      const currentLock = await loadSkillsLock(invoke, workspacePath);
-      const nextLock = pruneSkillFromLock(currentLock, selectedSkill.id);
-      if (nextLock !== currentLock) {
-        await saveSkillsLock(invoke, workspacePath, nextLock);
+      setNewSkillName(unusedSkillDraftName([...skillEntries.map(entry => entry.id), name]));
+    } else {
+      await loadNames(agent ? AGENTS_DIR : COMMANDS_DIR);
+      if (agent) {
+        setSelectedAgentFile(file);
+        setNewAgentName('helper');
+      } else {
+        setSelectedCommandFile(file);
+        setNewCommandName(DEFAULT_CHECK_COMMAND_NAME);
       }
-      await persistSkillEnabled(selectedSkill.id, null);
-      await afterProjectConfigChanged([deletePath]);
-      setStatus(t.projectConfigSkillDeleted);
-      await loadSkillNames();
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setIsSaving(false);
     }
-  };
+    if (relativePath === path) editor.reload();
+    return { path: relativePath, status: skill ? t.projectConfigSkillCreated : agent ? t.projectConfigAgentCreated : t.projectConfigCommandCreated };
+  });
 
-  const createCommand = async () => {
-    const name = normalizeCommandName(newCommandName);
-    if (!name) {
-      setError(t.projectConfigInvalidCommandName);
-      return;
-    }
-    if (commandNames.includes(name) && !confirmOverwriteItem(lang ?? settings.lang, name)) {
-      return;
-    }
-    const relativePath = `${COMMANDS_DIR}/${name}.md`;
-    setIsSaving(true);
-    setError('');
-    setStatus('');
-    try {
-      await invoke('write_text_file', {
-        workspacePath,
-        relativePath,
-        content: createCommandTemplate(name, lang ?? settings.lang),
+  const remove = () => runChange(async active => {
+    if (!path || !editor.ready || activeTab === 'rules') return;
+    const skill = activeTab === 'skills';
+    const agent = activeTab === 'agents';
+    const name = skill ? selectedSkillName : agent ? selectedAgentFile : `/${selectedCommandFile?.slice(0, -3)}`;
+    if (!name || !confirmDeleteItem(language, name, skill)) return;
+    let deletedPath = path;
+    if (skill && selectedSkillEntry) {
+      const target = await deleteProjectSkill({
+        invoke, workspacePath, active, definitions: skillEntries,
+      }, selectedSkillEntry, editor.original);
+      if (!target || !active()) return;
+      deletedPath = target;
+      useAgentStore.getState().setSkillEnabledState(name, null);
+    } else {
+      const current = await readCurrent(path);
+      if (!active()) return;
+      const deleted = current !== null && current === editor.original && await invoke<boolean>('delete_workspace_file', {
+        workspacePath, relativePath: path, expectedOriginal: { content: current },
       });
-      await afterProjectConfigChanged([relativePath]);
-      await loadCommandNames();
-      setSelectedCommandName(name);
-      setNewCommandName(DEFAULT_CHECK_COMMAND_NAME);
-      setStatus(t.projectConfigCommandCreated);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setIsSaving(false);
+      if (!deleted) {
+        const reason = language === 'en' ? 'File changed or removed. Reopen it before deleting.'
+          : language === 'zh-TW' ? '檔案已變更或移除，請重新開啟後再刪除。' : '文件已变更或移除，请重新打开后再删除。';
+        throw new Error(`${reason} · ${path}`);
+      }
     }
-  };
+    if (!active()) return;
+    if (skill) await loadSkillNames();
+    else await loadNames(agent ? AGENTS_DIR : COMMANDS_DIR);
+    return { path: deletedPath, status: skill ? t.projectConfigSkillDeleted : agent ? t.projectConfigAgentDeleted : t.projectConfigCommandDeleted };
+  });
 
-  const saveCommand = async () => {
-    if (!selectedCommandPath) return;
-    setIsSaving(true);
-    setError('');
-    setStatus('');
-    try {
-      await invoke('write_text_file', {
-        workspacePath,
-        relativePath: selectedCommandPath,
-        content: commandContent,
-      });
-      await afterProjectConfigChanged([selectedCommandPath]);
-      setSavedCommandContent(commandContent);
-      setStatus(t.projectConfigSaved);
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setIsSaving(false);
-    }
-  };
+  const toggleSkillEnabled = (skillId: string, enabled: boolean) => runChange(async active => {
+    if (!active()) return;
+    useAgentStore.getState().setSkillEnabledState(skillId, enabled);
+    setSkillEntries(current => current.map(entry => entry.id === skillId ? { ...entry, enabled } : entry));
+    setStatus(enabled ? t.projectConfigSkillEnabled : t.projectConfigSkillDisabled);
+  });
 
-  const deleteCommand = async () => {
-    if (!selectedCommandPath || !selectedCommandName) return;
-    if (!confirmDeleteItem(lang ?? settings.lang, `/${selectedCommandName}`)) {
-      return;
-    }
-    setIsSaving(true);
-    setError('');
-    setStatus('');
-    try {
-      await invoke('delete_workspace_file', {
-        workspacePath,
-        relativePath: selectedCommandPath,
-      });
-      await afterProjectConfigChanged([selectedCommandPath]);
-      setStatus(t.projectConfigCommandDeleted);
-      await loadCommandNames();
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setIsSaving(false);
-    }
-  };
+  const item = {
+    agents: {
+      value: newAgentName, setValue: setNewAgentName, placeholder: 'reviewer',
+      title: t.projectConfigAgentsTab, description: t.projectConfigAgentDesc, dir: AGENTS_DIR,
+      create: t.projectConfigCreateAgent, save: t.projectConfigSaveAgent, remove: t.projectConfigDeleteAgent,
+    },
+    commands: {
+      value: newCommandName, setValue: setNewCommandName, placeholder: DEFAULT_CHECK_COMMAND_NAME,
+      title: t.projectConfigCommandsTab, description: t.projectConfigCommandDesc, dir: COMMANDS_DIR,
+      create: t.projectConfigCreateCommand, save: t.projectConfigSaveCommand, remove: t.projectConfigDeleteCommand,
+    },
+    skills: {
+      value: newSkillName, setValue: setNewSkillName, placeholder: DEFAULT_SEARCH_SKILL_NAME,
+      title: t.projectConfigSkillsTab, description: t.projectConfigSkillDesc, dir: SKILLS_DIR,
+      create: t.projectConfigCreateSkill, save: t.projectConfigSaveSkill, remove: t.projectConfigDeleteSkill,
+    },
+    rules: null,
+  }[activeTab];
+  const description = item ? path ?? item.description : t.projectConfigRulesDesc;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-overlay p-4 backdrop-blur-sm">
-      <div className="flex h-full max-h-[86vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-line bg-base shadow-2xl">
+      <div {...dialogProps} className="flex h-full max-h-[86vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-line bg-base shadow-2xl">
         <div className="flex items-center justify-between gap-3 border-b border-line px-5 py-4">
           <div className="min-w-0">
-            <h2 className="text-sm font-semibold text-fg">{t.projectConfigTitle}</h2>
+            <h2 id={titleId} className="text-sm font-semibold text-fg">{t.projectConfigTitle}</h2>
             <p className="mt-1 truncate text-xs text-fg-muted">{workspacePath}</p>
           </div>
           <button
             type="button"
             onClick={requestClose}
+            aria-label={t.appModalClose}
             className="text-lg leading-none text-fg-muted transition-colors hover:text-fg"
           >
-            x
+            ×
           </button>
         </div>
 
         <div className="flex items-center gap-2 border-b border-line px-5 py-3">
-          <button
-            type="button"
-            onClick={() => selectConfigTab('rules')}
-            className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${
-              activeTab === 'rules'
-                ? 'border-accent-soft bg-accent-soft text-accent-text'
-                : 'border-line text-fg-muted hover:border-accent-soft hover:text-fg'
-            }`}
-          >
-            {t.projectConfigRulesTab}
-          </button>
-          <button
-            type="button"
-            onClick={() => selectConfigTab('agents')}
-            className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${
-              activeTab === 'agents'
-                ? 'border-accent-soft bg-accent-soft text-accent-text'
-                : 'border-line text-fg-muted hover:border-accent-soft hover:text-fg'
-            }`}
-          >
-            {t.projectConfigAgentsTab}
-          </button>
-          <button
-            type="button"
-            onClick={() => selectConfigTab('skills')}
-            className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${
-              activeTab === 'skills'
-                ? 'border-accent-soft bg-accent-soft text-accent-text'
-                : 'border-line text-fg-muted hover:border-accent-soft hover:text-fg'
-            }`}
-          >
-            {t.projectConfigSkillsTab}
-          </button>
-          <button
-            type="button"
-            onClick={() => selectConfigTab('commands')}
-            className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${
-              activeTab === 'commands'
-                ? 'border-accent-soft bg-accent-soft text-accent-text'
-                : 'border-line text-fg-muted hover:border-accent-soft hover:text-fg'
-            }`}
-          >
-            {t.projectConfigCommandsTab}
-          </button>
-          <div className="ml-auto flex items-center gap-2 text-xs">
-            {isLoading && <span className="text-fg-muted">{t.loadingProject}</span>}
-            {status && <span className="text-ok">{status}</span>}
-            {error && <span className="max-w-[360px] truncate text-danger">{error}</span>}
+          {tabs.map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={activeTab === id}
+              onClick={() => selectConfigTab(id)}
+              className={`shrink-0 rounded-lg border px-3 py-1.5 text-xs font-medium ${
+                activeTab === id
+                  ? 'border-accent-soft bg-accent-soft text-accent-text'
+                  : 'border-line text-fg-muted hover:border-accent-soft hover:text-fg'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+          <div className="ml-auto flex min-w-0 items-center gap-2 text-xs">
+            {(isLoading || editor.loading) && <span className="text-fg-muted">{t.loadingProject}</span>}
+            {editor.dirty && !isSaving
+              ? <span role="status" className="text-warn">{t.projectConfigUnsaved}</span>
+              : !message && status && <span role="status" className="text-ok">{status}</span>}
           </div>
         </div>
+        {message && (
+          <div role="alert" aria-label={message} className="flex max-h-20 shrink-0 items-center gap-3 overflow-y-auto border-b border-danger-bg px-5 py-2 text-xs text-danger">
+            <span className="break-words [overflow-wrap:anywhere]">{message}</span>
+            {(editor.error || listStatus[activeTab]) && (
+              <button type="button" disabled={isSaving} className="shrink-0 underline"
+                onClick={editor.error ? editor.reload : () => loadConfigTab(activeTab)}>
+                {t.onboardingRetry}
+              </button>
+            )}
+          </div>
+        )}
 
-        <div className="min-h-0 flex-1 overflow-hidden p-4">
-          {activeTab === 'rules' ? (
-            <div className="flex h-full min-h-0 flex-col gap-3">
-              <div className="flex items-center justify-between gap-3">
-                <div className="text-xs text-fg-muted">{t.projectConfigRulesDesc}</div>
-                <button
-                  type="button"
-                  onClick={saveRules}
-                  disabled={isSaving || !workspacePath}
-                  className="rounded-lg border border-accent-soft px-3 py-1.5 text-xs font-medium text-accent-text transition-colors hover:border-accent disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {isSaving ? t.projectConfigSaving : t.projectConfigSaveRules}
-                </button>
-              </div>
-              <div className="min-h-0 flex-1">
-                <MonacoTextEditor
-                  value={rulesContent}
-                  onChange={setRulesContent}
-                  language="markdown"
-                  minHeight={300}
-                  ariaLabel={t.projectConfigRulesTab}
-                  modelPath={PROJECT_AGENTS_FILE}
-                />
-              </div>
-            </div>
-          ) : activeTab === 'agents' ? (
-            <div className="grid h-full min-h-0 grid-cols-[240px_minmax(0,1fr)] gap-4">
-              <div className="flex min-h-0 flex-col rounded-xl border border-line bg-base">
-                <div className="border-b border-line p-3">
-                  <div className="text-xs font-semibold text-fg">{t.projectConfigAgentsTab}</div>
-                  <div className="mt-2 flex gap-2">
-                    <input
-                      value={newAgentName}
-                      onChange={(event) => setNewAgentName(event.target.value)}
-                      placeholder="reviewer"
-                      className="min-w-0 flex-1 rounded-lg border border-line bg-base px-2 py-1.5 text-xs text-fg outline-none focus:border-accent-soft"
-                    />
+        <div className={`min-h-0 flex-1 overflow-hidden p-4 ${item ? 'grid grid-cols-[240px_minmax(0,1fr)] grid-rows-1 gap-4' : ''}`}>
+          {item && (
+            <div className="flex min-h-0 flex-col rounded-xl border border-line bg-base">
+              <div className="border-b border-line p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-fg">{item.title}</div>
+                  {activeTab === 'skills' && onOpenSkillMarket && (
                     <button
                       type="button"
-                      onClick={createAgent}
-                      disabled={isSaving || !workspacePath}
-                      className="rounded-lg border border-accent-soft px-2.5 py-1.5 text-xs font-medium text-accent-text transition-colors hover:border-accent disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {t.projectConfigCreateAgent}
-                    </button>
-                  </div>
-                </div>
-                <div className="min-h-0 flex-1 overflow-y-auto p-2">
-                  {agentNames.length === 0 && (
-                    <div className="px-2 py-6 text-center text-xs text-fg-dim">
-                      {t.projectConfigNoAgents}
-                    </div>
-                  )}
-                  {agentNames.map((name) => (
-                    <button
-                      key={name}
-                      type="button"
+                      ref={marketButton}
                       onClick={() => {
-                        if (name === selectedAgentName) return;
                         if (!requestLeaveCurrentEditor()) return;
-                        setSelectedAgentName(name);
+                        onOpenSkillMarket();
                       }}
-                      title={`${AGENTS_DIR}/${name}.md`}
-                      className={`mb-1 w-full truncate rounded-lg px-3 py-2 text-left text-xs transition-colors ${
-                        selectedAgentName === name
-                          ? 'bg-accent-soft text-accent-text ring-1 ring-accent-soft ring-inset'
-                          : 'text-fg-muted hover:bg-base hover:text-fg'
-                      }`}
+                      className="rounded-lg border border-ok-bg px-2 py-1 text-[10px] font-medium text-ok transition-colors hover:bg-ok-bg"
                     >
-                      {name}
+                      {language === 'en' ? 'Browse Market' : language === 'zh-TW' ? '瀏覽市場' : '浏览市场'}
                     </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="flex min-h-0 flex-col gap-3">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0 text-xs leading-relaxed text-fg-muted">
-                    {selectedAgentPath ?? t.projectConfigAgentDesc}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={saveAgent}
-                      disabled={isSaving || !selectedAgentPath}
-                      className="rounded-lg border border-accent-soft px-3 py-1.5 text-xs font-medium text-accent-text transition-colors hover:border-accent disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {isSaving ? t.projectConfigSaving : t.projectConfigSaveAgent}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={deleteAgent}
-                      disabled={isSaving || !selectedAgentPath}
-                      className="rounded-lg border border-danger-bg px-3 py-1.5 text-xs font-medium text-danger transition-colors hover:border-danger disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {t.projectConfigDeleteAgent}
-                    </button>
-                  </div>
-                </div>
-                <div className="min-h-0 flex-1">
-                  <MonacoTextEditor
-                    value={agentContent}
-                    onChange={setAgentContent}
-                    language="markdown"
-                    minHeight={300}
-                    readOnly={!selectedAgentPath}
-                    ariaLabel={t.projectConfigAgentsTab}
-                    modelPath={selectedAgentPath ?? '.CodePapr/agents/new.md'}
-                  />
-                </div>
-              </div>
-            </div>
-          ) : activeTab === 'commands' ? (
-            <div className="grid h-full min-h-0 grid-cols-[240px_minmax(0,1fr)] gap-4">
-              <div className="flex min-h-0 flex-col rounded-xl border border-line bg-base">
-                <div className="border-b border-line p-3">
-                  <div className="text-xs font-semibold text-fg">{t.projectConfigCommandsTab}</div>
-                  <div className="mt-2 flex gap-2">
-                    <input
-                      value={newCommandName}
-                      onChange={(event) => setNewCommandName(event.target.value)}
-                      placeholder={DEFAULT_CHECK_COMMAND_NAME}
-                      className="min-w-0 flex-1 rounded-lg border border-line bg-base px-2 py-1.5 text-xs text-fg outline-none focus:border-accent-soft"
-                    />
-                    <button
-                      type="button"
-                      onClick={createCommand}
-                      disabled={isSaving || !workspacePath}
-                      className="rounded-lg border border-accent-soft px-2.5 py-1.5 text-xs font-medium text-accent-text transition-colors hover:border-accent disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {t.projectConfigCreateCommand}
-                    </button>
-                  </div>
-                </div>
-                <div className="min-h-0 flex-1 overflow-y-auto p-2">
-                  {commandNames.length === 0 && (
-                    <div className="px-2 py-6 text-center text-xs text-fg-dim">
-                      {t.projectConfigNoCommands}
-                    </div>
                   )}
-                  {commandNames.map((name) => (
-                    <button
-                      key={name}
-                      type="button"
-                      onClick={() => {
-                        if (name === selectedCommandName) return;
-                        if (!requestLeaveCurrentEditor()) return;
-                        setSelectedCommandName(name);
-                      }}
-                      title={`${COMMANDS_DIR}/${name}.md`}
-                      className={`mb-1 w-full truncate rounded-lg px-3 py-2 text-left text-xs transition-colors ${
-                        selectedCommandName === name
-                          ? 'bg-accent-soft text-accent-text ring-1 ring-accent-soft ring-inset'
-                          : 'text-fg-muted hover:bg-base hover:text-fg'
-                      }`}
-                    >
-                      {`/${name}`}
-                    </button>
-                  ))}
                 </div>
-              </div>
-
-              <div className="flex min-h-0 flex-col gap-3">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0 text-xs leading-relaxed text-fg-muted">
-                    {selectedCommandPath ?? t.projectConfigCommandDesc}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={saveCommand}
-                      disabled={isSaving || !selectedCommandPath}
-                      className="rounded-lg border border-accent-soft px-3 py-1.5 text-xs font-medium text-accent-text transition-colors hover:border-accent disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {isSaving ? t.projectConfigSaving : t.projectConfigSaveCommand}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={deleteCommand}
-                      disabled={isSaving || !selectedCommandPath}
-                      className="rounded-lg border border-danger-bg px-3 py-1.5 text-xs font-medium text-danger transition-colors hover:border-danger disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {t.projectConfigDeleteCommand}
-                    </button>
-                  </div>
-                </div>
-                <div className="min-h-0 flex-1">
-                  <MonacoTextEditor
-                    value={commandContent}
-                    onChange={setCommandContent}
-                    language="markdown"
-                    minHeight={300}
-                    readOnly={!selectedCommandPath}
-                    ariaLabel={t.projectConfigCommandsTab}
-                    modelPath={selectedCommandPath ?? '.CodePapr/commands/new.md'}
+                <div className="mt-2 flex gap-2">
+                  <input
+                    aria-label={item.create}
+                    value={item.value}
+                    onChange={event => item.setValue(event.target.value)}
+                    placeholder={item.placeholder}
+                    disabled={isSaving}
+                    className="min-w-0 flex-1 rounded-lg border border-line bg-base px-2 py-1.5 text-xs text-fg outline-none focus:border-accent-soft"
                   />
+                  <button
+                    type="button"
+                    onClick={create}
+                    disabled={isLoading || isSaving || !workspacePath}
+                    className="rounded-lg border border-accent-soft px-2.5 py-1.5 text-xs font-medium text-accent-text transition-colors hover:border-accent disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {item.create}
+                  </button>
                 </div>
               </div>
-            </div>
-          ) : (
-            <div className="grid h-full min-h-0 grid-cols-[240px_minmax(0,1fr)] gap-4">
-              <div className="flex min-h-0 flex-col rounded-xl border border-line bg-base">
-                <div className="border-b border-line p-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-xs font-semibold text-fg">{t.projectConfigSkillsTab}</div>
-                    {onOpenSkillMarket && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!requestLeaveCurrentEditor()) return;
-                          onOpenSkillMarket();
-                        }}
-                        className="rounded-lg border border-ok-bg px-2 py-1 text-[10px] font-medium text-ok transition-colors hover:bg-ok-bg"
-                      >
-                        {lang === 'en' ? 'Browse Market' : lang === 'zh-TW' ? '瀏覽市場' : '浏览市场'}
-                      </button>
-                    )}
-                  </div>
-                  <div className="mt-2 flex gap-2">
-                    <input
-                      value={newSkillName}
-                      onChange={(event) => setNewSkillName(event.target.value)}
-                      placeholder={DEFAULT_SEARCH_SKILL_NAME}
-                      className="min-w-0 flex-1 rounded-lg border border-line bg-base px-2 py-1.5 text-xs text-fg outline-none focus:border-accent-soft"
-                    />
-                    <button
-                      type="button"
-                      onClick={createSkill}
-                      disabled={isSaving || !workspacePath}
-                      className="rounded-lg border border-accent-soft px-2.5 py-1.5 text-xs font-medium text-accent-text transition-colors hover:border-accent disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {t.projectConfigCreateSkill}
-                    </button>
-                  </div>
-                </div>
-                <div className="min-h-0 flex-1 overflow-y-auto p-2">
+              <div className="min-h-0 flex-1 overflow-y-auto p-2">
+                {activeTab === 'skills' ? <>
                   {skillsListTruncated && (
                     <div className="mb-2 rounded-lg border border-warn-bg bg-warn-bg px-2 py-1.5 text-[10px] leading-relaxed text-warn">
-                      {truncatedSkillsListHint(lang ?? settings.lang)}
+                      {truncatedSkillsListHint(language)}
                     </div>
                   )}
                   {skillEntries.length === 0 && (
@@ -1198,6 +692,7 @@ export function ProjectConfigModal({
                   {skillEntries.map((entry) => (
                     <button
                       key={entry.id}
+                      aria-pressed={selectedSkillName === entry.id}
                       type="button"
                       onClick={() => {
                         if (entry.id === selectedSkillName) return;
@@ -1223,67 +718,104 @@ export function ProjectConfigModal({
                       <div className="mt-1 truncate text-[10px] text-fg-muted">{entry.description}</div>
                       {entry.bodyEmpty && (
                         <div className="mt-1 text-[10px] leading-snug text-warn">
-                          {emptySkillBodyHint(lang ?? settings.lang)}
+                          {emptySkillBodyHint(language)}
                         </div>
                       )}
                     </button>
                   ))}
-                </div>
-              </div>
-
-              <div className="flex min-h-0 flex-col gap-3">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex min-w-0 items-center gap-3">
-                    {selectedSkillEntry && (
-                      <label className="flex shrink-0 items-center gap-2 text-xs text-fg-soft">
-                        <input
-                          type="checkbox"
-                          aria-label={`${t.projectConfigSkillEnabled}: ${selectedSkillEntry.id}`}
-                          checked={selectedSkillEntry.enabled}
-                          disabled={isSaving || !selectedSkillPath}
-                          onChange={(event) => void toggleSkillEnabled(selectedSkillEntry.id, event.target.checked)}
-                          className="h-3.5 w-3.5 rounded border border-line-strong bg-base"
-                        />
-                        <span>{t.projectConfigSkillEnabled}</span>
-                      </label>
-                    )}
-                    <div className="min-w-0 truncate text-xs text-fg-muted">
-                      {selectedSkillPath ?? t.projectConfigSkillDesc}
+                </> : <>
+                  {files.length === 0 && (
+                    <div className="px-2 py-6 text-center text-xs text-fg-dim">
+                      {commands ? t.projectConfigNoCommands : t.projectConfigNoAgents}
                     </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={saveSkill}
-                      disabled={isSaving || !selectedSkillPath}
-                      className="rounded-lg border border-accent-soft px-3 py-1.5 text-xs font-medium text-accent-text transition-colors hover:border-accent disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {isSaving ? t.projectConfigSaving : t.projectConfigSaveSkill}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={deleteSkill}
-                      disabled={isSaving || !selectedSkillPath}
-                      className="rounded-lg border border-danger-bg px-3 py-1.5 text-xs font-medium text-danger transition-colors hover:border-danger disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {t.projectConfigDeleteSkill}
-                    </button>
-                  </div>
-                </div>
-                <div className="min-h-0 flex-1">
-                  <MonacoTextEditor
-                    value={skillContent}
-                    onChange={setSkillContent}
-                    language="markdown"
-                    minHeight={300}
-                    readOnly={!selectedSkillPath}
-                    ariaLabel={t.projectConfigSkillsTab}
-                    modelPath={selectedSkillPath ?? '.CodePapr/skills/search/SKILL.md'}
-                  />
-                </div>
+                  )}
+                  {files.map(file => {
+                    const selected = file === (commands ? selectedCommandFile : selectedAgentFile);
+                    return (
+                      <button
+                        key={file}
+                        type="button"
+                        onClick={() => {
+                          if (selected || !requestLeaveCurrentEditor()) return;
+                          if (commands) setSelectedCommandFile(file);
+                          else setSelectedAgentFile(file);
+                        }}
+                        aria-pressed={selected}
+                        title={`${item.dir}/${file}`}
+                        className={`mb-1 w-full truncate rounded-lg px-3 py-2 text-left text-xs transition-colors ${
+                          selected
+                            ? 'bg-accent-soft text-accent-text ring-1 ring-accent-soft ring-inset'
+                            : 'text-fg-muted hover:bg-base hover:text-fg'
+                        }`}
+                      >
+                        {commands && '/'}{file.slice(0, -3)}
+                      </button>
+                    );
+                  })}
+                </>}
               </div>
             </div>
           )}
+
+          <div className="flex h-full min-h-0 flex-col gap-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-3">
+                {activeTab === 'skills' && selectedSkillEntry && (
+                  <label className="flex shrink-0 items-center gap-2 text-xs text-fg-soft">
+                    <input
+                      type="checkbox"
+                      aria-label={`${t.projectConfigSkillEnabled}: ${selectedSkillEntry.id}`}
+                      checked={selectedSkillEntry.enabled}
+                      disabled={readOnly}
+                      onChange={(event) => void toggleSkillEnabled(selectedSkillEntry.id, event.target.checked)}
+                      className="h-3.5 w-3.5 rounded border border-line-strong bg-base"
+                    />
+                    <span>{t.projectConfigSkillEnabled}</span>
+                  </label>
+                )}
+                <div className="min-w-0 truncate text-xs text-fg-muted" title={description}>{description}</div>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={save}
+                  aria-keyshortcuts="Control+S Meta+S"
+                  disabled={readOnly}
+                  className="rounded-lg border border-accent-soft px-3 py-1.5 text-xs font-medium text-accent-text transition-colors hover:border-accent disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {isSaving ? t.projectConfigSaving : item?.save ?? t.projectConfigSaveRules}
+                </button>
+                {item && (
+                  <button
+                    type="button"
+                    onClick={remove}
+                    disabled={readOnly}
+                    className="rounded-lg border border-danger-bg px-3 py-1.5 text-xs font-medium text-danger transition-colors hover:border-danger disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {item.remove}
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="min-h-0 flex-1" onKeyDownCapture={event => {
+              if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 ||
+                  event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's') return;
+              event.preventDefault();
+              event.stopPropagation();
+              if (!readOnly && !event.repeat) void save();
+            }}>
+              <MonacoTextEditor
+                closeAction={{ label: t.appModalClose, run: requestClose }}
+                value={editor.content}
+                onChange={editor.onChange}
+                language="markdown"
+                minHeight={0}
+                readOnly={readOnly}
+                ariaLabel={item?.title ?? t.projectConfigRulesTab}
+                modelPath={path ?? `${item?.dir}/new.md`}
+              />
+            </div>
+          </div>
         </div>
       </div>
     </div>

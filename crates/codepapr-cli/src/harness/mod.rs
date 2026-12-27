@@ -4,3 +4,5 @@
 
 pub mod allowlist;
 pub mod events;
+pub mod files;
+pub mod tool_trace;

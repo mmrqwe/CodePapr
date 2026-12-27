@@ -8,14 +8,13 @@ export interface RoundWindow {
   hi: number;
 }
 
-/** Indices into `messages` where each conversation round starts. A round begins
- *  at a user message with content — the same definition ConversationRoundsIndicator
- *  uses, so window boundaries align with the round ticks. */
+/** Rounds can also start with a file or image, even before image bytes have
+ *  been hydrated after session restore. */
 export function computeRoundStartIndices(messages: readonly UIMessage[]): number[] {
   const starts: number[] = [];
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
-    if (m.role === 'user' && !m.hidden && m.content) {
+    if (m.role === 'user' && !m.hidden && (m.content || m.images?.length || m.attachedFiles?.length)) {
       starts.push(i);
     }
   }
@@ -64,17 +63,12 @@ export function slideWindowDown(
 export function computeWindowForJump(
   messages: readonly UIMessage[],
   messageIndex: number,
-  batchRounds: number
+  batchRounds: number,
+  starts = computeRoundStartIndices(messages)
 ): RoundWindow {
-  const starts = computeRoundStartIndices(messages);
-  if (starts.length === 0) return { lo: 0, hi: 0 };
-  let roundIndex = -1;
-  for (let i = 0; i < starts.length; i++) {
-    if (starts[i] <= messageIndex) roundIndex = i;
-    else break;
-  }
-  if (roundIndex < 0) roundIndex = 0;
   const total = starts.length;
+  if (!total) return { lo: 0, hi: 0 };
+  const roundIndex = findRoundIndexAtMessageIndex(starts, messageIndex);
   if (roundIndex >= total - batchRounds) {
     return computeInitialWindow(total, batchRounds);
   }
@@ -107,13 +101,13 @@ export function clampWindow(
  *  messages before the first round; a tail-attached window runs to the end. */
 export function windowMessageBounds(
   messages: readonly UIMessage[],
-  window: RoundWindow
+  window: RoundWindow,
+  starts = computeRoundStartIndices(messages)
 ): { start: number; end: number } {
-  const starts = computeRoundStartIndices(messages);
   if (starts.length === 0) return { start: 0, end: messages.length };
   const lo = Math.max(0, Math.min(window.lo, starts.length));
   const hi = Math.max(lo, Math.min(window.hi, starts.length));
-  const start = lo === 0 ? 0 : starts[lo];
+  const start = lo === 0 ? 0 : starts[lo] ?? messages.length;
   const end = hi >= starts.length ? messages.length : starts[hi];
   return { start, end };
 }
@@ -143,12 +137,14 @@ export function findRoundIndexAtMessageIndex(
   roundStarts: readonly number[],
   messageIndex: number
 ): number {
-  let round = 0;
-  for (let i = 0; i < roundStarts.length; i++) {
-    if (roundStarts[i] <= messageIndex) round = i;
-    else break;
+  let lo = 0;
+  let hi = roundStarts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1;
+    if (roundStarts[mid] <= messageIndex) lo = mid;
+    else hi = mid - 1;
   }
-  return round;
+  return lo;
 }
 
 /** Window for a given viewport: centers the batch on the round at
@@ -159,19 +155,19 @@ export function computeWindowForViewport(
   messages: readonly UIMessage[],
   prefixHeights: readonly number[],
   centerOffset: number,
-  batchRounds: number
+  batchRounds: number,
+  starts = computeRoundStartIndices(messages)
 ): RoundWindow {
-  const starts = computeRoundStartIndices(messages);
   const total = starts.length;
   if (total === 0) return { lo: 0, hi: 0 };
   const messageIndex = findMessageIndexAtOffset(prefixHeights, centerOffset);
   const centerRound = findRoundIndexAtMessageIndex(starts, messageIndex);
-  if (centerRound + batchRounds >= total) {
-    return computeInitialWindow(total, batchRounds);
-  }
-  const lo = Math.max(0, centerRound - Math.floor(batchRounds / 2));
-  const hi = Math.min(total, lo + batchRounds);
-  return { lo, hi };
+  return windowAroundRound(centerRound, total, batchRounds);
+}
+
+export function windowAroundRound(center: number, total: number, batch: number): RoundWindow {
+  const lo = Math.max(0, Math.min(total - batch, center - Math.floor(batch / 2)));
+  return { lo, hi: Math.min(total, lo + batch) };
 }
 
 /** Rough pixel height for a message that is not currently rendered (and may

@@ -23,7 +23,9 @@ fn workspace_locks() -> &'static RwLock<HashMap<PathBuf, Arc<RwLock<()>>>> {
 }
 
 fn lock_for(workspace: &Path) -> Arc<RwLock<()>> {
-    let key = workspace.to_path_buf();
+    // Resolve aliases before looking up the lock. Keep the native spelling
+    // for case-sensitive volumes and fall back for projects not yet created.
+    let key = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     // 快路径：已注册的工作区用读锁取表，避免每次操作都抢全局写锁。
     if let Some(existing) = read(workspace_locks()).get(&key) {
         return existing.clone();
@@ -60,6 +62,22 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn workspace_aliases_contend_for_the_same_lock() {
+        let ws = crate::test_helpers::TestWorkspace::new("git-alias");
+        let project = ws.file_path("Project-项目");
+        let nested = project.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let writer = lock_for(&project);
+        let _guard = write(&writer);
+        assert!(lock_for(&nested.join("..")).try_read().is_err());
+        assert!(lock_for(&ws.path).try_write().is_ok());
+        #[cfg(windows)]
+        if ws.file_path("project-项目").exists() {
+            assert!(lock_for(&ws.file_path("project-项目")).try_write().is_err());
+        }
     }
 
     /// 写锁必须互斥：并发写者不得同时进入临界区（否则多步 git 流程会被交错）。

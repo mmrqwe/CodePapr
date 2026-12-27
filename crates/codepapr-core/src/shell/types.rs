@@ -1,6 +1,7 @@
 use serde::Serialize;
 use std::{
     collections::VecDeque,
+    path::PathBuf,
     process::{Child, ChildStdin},
     sync::{Arc, Mutex},
 };
@@ -23,6 +24,8 @@ pub struct BackgroundCommandResult {
     pub(crate) args: Vec<String>,
     pub(crate) pid: Option<u32>,
     pub(crate) started: bool,
+    /// Unix milliseconds of this process, including when a previous launch was reused.
+    pub(crate) started_at: i64,
     pub(crate) preview_url: Option<String>,
     /// C-5：收窄档沙箱在当前平台不被强制时的告警文案（None = 无需告警）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -36,6 +39,8 @@ pub struct BackgroundProcessEntry {
     pub(crate) command: String,
     pub(crate) args: Vec<String>,
     pub(crate) workspace_path: String,
+    /// Explicit null distinguishes a regular command from a legacy host.
+    pub(crate) app_dir: Option<String>,
     pub(crate) started_at: i64,
     pub(crate) preview_url: Option<String>,
     pub(crate) log_tail: String,
@@ -132,13 +137,15 @@ pub struct ManagedBackgroundProcess {
     pub command: String,
     pub args: Vec<String>,
     pub workspace_path: String,
+    /// Canonical owner for app launches only, independent of preview ports.
+    pub app_dir: Option<PathBuf>,
     pub started_at: i64,
     pub preview_url: Option<String>,
     pub log_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
 pub struct ManagedShellSession {
-    pub(crate) child: Child,
+    pub(super) process: super::process_tree::ProcessTree,
     pub(crate) stdin: Arc<Mutex<ChildStdin>>,
     pub(crate) shell: String,
     pub(crate) workspace_path: String,

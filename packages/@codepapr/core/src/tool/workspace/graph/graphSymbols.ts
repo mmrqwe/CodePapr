@@ -51,7 +51,3 @@ export function isTypeSymbolKind(kind: string): boolean {
 export function isCallableSymbolKind(kind: string): boolean {
   return /^(function|method|constructor|arrow|local_function|fn|def|func|sub)$/i.test(kind);
 }
-
-export function isTestFile(path: string): boolean {
-  return /[._](test|spec|_test)\.\w+$|^test[._]/i.test(path);
-}

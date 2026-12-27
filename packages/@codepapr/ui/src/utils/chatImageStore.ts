@@ -13,6 +13,7 @@ interface ChatImageEntry {
 
 interface LoadChatImagesResult {
   images: ChatImageEntry[];
+  nextIndex?: number;
 }
 
 const CHAT_IMAGE_PREFIX = '.CodePapr/chat-images/';
@@ -30,15 +31,15 @@ function readStringField(value: unknown, ...keys: string[]): string | undefined 
 
 /** 落盘引用的规范形式，供预览 URL 与回填索引对齐。 */
 export function normalizeChatImageRef(path: string): string {
-  const trimmed = path.trim().replace(/\\/g, '/');
+  const trimmed = path.trim().replace(/\\/g, '/').replace(/^\.\//, '');
   const fileName = trimmed.startsWith(CHAT_IMAGE_PREFIX)
     ? trimmed.slice(CHAT_IMAGE_PREFIX.length)
     : trimmed.startsWith(CHAT_IMAGE_PREFIX_BARE)
       ? trimmed.slice(CHAT_IMAGE_PREFIX_BARE.length)
-      : trimmed.includes('/')
-        ? (trimmed.split('/').pop() ?? trimmed)
-        : trimmed;
-  if (!fileName || fileName.includes('/') || fileName.includes('..')) return trimmed;
+      : trimmed;
+  // A tool result can refer to its original source path. Never substitute a
+  // same-named attachment from the current project for an unrelated file.
+  if (!fileName || /[/:]/.test(fileName) || fileName.includes('..') || fileName === '.') return '';
   return `${CHAT_IMAGE_PREFIX}${fileName}`;
 }
 
@@ -112,29 +113,46 @@ function entriesFromLoadResult(response: unknown): Array<{ path: string; mediaTy
  *  不受影响）。返回按 path 索引的映射，由调用方合并回消息。 */
 export async function loadChatImageData(
   workspacePath: string,
-  paths: string[]
+  paths: string[],
+  isCurrent: () => boolean = () => true,
 ): Promise<Map<string, { mediaType: string; data: string }>> {
-  const unique = [...new Set(paths)].filter((p) => p.trim().length > 0);
+  // Rust only reads prefixed paths with forward slashes. Old conversations
+  // can contain just a filename or backslashes, even after moving projects.
+  const unique = [...new Set(paths.map(normalizeChatImageRef).filter(Boolean))];
   const result = new Map<string, { mediaType: string; data: string }>();
   if (unique.length === 0) return result;
-  // 后端单次批量上限：分批读取。
+  // Keep one IPC call for many small pictures. New hosts also cap each
+  // response to 16 MB before base64. Older hosts return the entire batch.
   const BATCH = 96;
-  for (let i = 0; i < unique.length; i += BATCH) {
+  for (let i = 0; i < unique.length;) {
+    if (!isCurrent()) return new Map();
+    const end = Math.min(i + BATCH, unique.length);
     try {
       const response = await invoke<LoadChatImagesResult>('load_chat_images', {
         workspacePath: workspacePath.trim(),
-        paths: unique.slice(i, i + BATCH),
+        paths: unique.slice(i, end),
+        maxBytes: 16_000_000,
       });
+      if (!isCurrent()) return new Map();
       for (const entry of entriesFromLoadResult(response)) {
+        const normalized = normalizeChatImageRef(entry.path);
+        if (!normalized) continue;
         const payload = { mediaType: entry.mediaType, data: entry.data };
         result.set(entry.path, payload);
-        result.set(normalizeChatImageRef(entry.path), payload);
+        result.set(normalized, payload);
       }
+      // Advance by consumed paths, not returned images. Missing files are
+      // skipped and a malformed continuation must never restart the batch.
+      const count = response?.nextIndex ?? (end - i);
+      if (!Number.isSafeInteger(count) || count <= 0 || count > end - i) break;
+      i += count;
     } catch (err) {
+      if (!isCurrent()) return new Map();
       console.warn(
         '[CodePapr] 回填聊天图片失败:',
         err instanceof Error ? err.message : err
       );
+      i = end;
     }
   }
   return result;
@@ -181,10 +199,11 @@ export function applyImageDataToMessages<T extends { images?: IImageContent[] }>
 /** 一站式：收集缺 data 的图片路径 → 从磁盘读取 → 回填。无待回填项时原样返回。 */
 export async function hydrateImageMessages<T extends { images?: IImageContent[] }>(
   workspacePath: string,
-  messages: T[]
+  messages: T[],
+  isCurrent?: () => boolean,
 ): Promise<T[]> {
   const paths = collectUnresolvedImagePaths(messages);
   if (paths.length === 0 || !workspacePath) return messages;
-  const dataByPath = await loadChatImageData(workspacePath, paths);
+  const dataByPath = await loadChatImageData(workspacePath, paths, isCurrent);
   return applyImageDataToMessages(messages, dataByPath);
 }

@@ -1,15 +1,13 @@
-import { useEffect, useCallback, useRef } from 'react';
+import { useEffect, useLayoutEffect, useCallback, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import type { PaprManifest, PaprAgentDef, PaprAppSettings } from '@codepapr/types';
+import type { PaprManifest } from '@codepapr/types';
 import { isPaprMessage, createPaprResponse } from './paprProtocol';
-import { usePermissionStore } from './permissionStore';
+import { loadAppPermissions, usePermissionStore } from './permissionStore';
 import { normalizeWorkspaceId } from './projectRecordScope';
 import { accessAllows, resolveEffectiveAccess } from './levelGrants';
 import { registerAppPoster, flushPendingAppEvents } from './appChannelHub';
-import { getWorkspaceSelectionRevision, useAgentStore } from '../store/agentStore';
+import { useAgentStore } from '../store/agentStore';
 import { useAppRuntimeStore } from '../store/appRuntimeStore';
-import { getCharacterById, useCharactersStore } from '../store/charactersStore';
-import { createAppProjectMemoryReader } from '../store/internals/sessionProjectMemory';
 import {
   clampOverlayRect,
   defaultOverlayOrigin,
@@ -23,96 +21,72 @@ import {
 import { getPluginDockSlot } from './pluginDockSlot';
 import { useThemeStore } from '../store/themeStore';
 import type { ThemeMode } from '../theme/types';
-import { WorkerCrashError } from '../agent/WorkerBackedAgent';
 import { pushDebugLog } from '../store/debugLogStore';
-import { platformSandboxWarning } from '../utils/platformSandbox';
-import { acquireSleepPrevention, releaseSleepPrevention } from '../utils/sleepPrevention';
 import { appOriginFor } from './appIframe';
-import { resolveCharacterInteractionMode } from '../utils/characterTypes';
+import { PaprAgentRuns } from './paprAgentRuns';
 
-function postToIframe(
-  iframeRef: React.RefObject<HTMLIFrameElement | null>,
-  message: unknown,
-  targetOrigin: string,
-) {
-  iframeRef.current?.contentWindow?.postMessage(message, targetOrigin);
-}
-
-function appProjectMemoryAllowed(): boolean {
-  const { settings, sessions, activeSessionId } = useAgentStore.getState();
-  if (settings.agentToolProfile === 'minimal') return false;
-  if (!settings.experimentalCharacters || !activeSessionId) return true;
-  const characterId = sessions.find((session) => session.id === activeSessionId)?.activeCharacterId;
-  if (!characterId) return true;
-  const character = useCharactersStore.getState().loaded ? getCharacterById(characterId) : null;
-  return character !== null && resolveCharacterInteractionMode(character) !== 'roleplay';
+interface AppDocument {
+  source?: Window;
+  id?: string;
+  ready?: boolean;
+  unregister?: () => void;
+  pending: Set<string>;
 }
 
 interface UsePaprBridgeOptions {
   iframeRef: React.RefObject<HTMLIFrameElement | null>;
   appId: string;
+  documentKey?: string;
   manifest: PaprManifest | null;
   /** 应用页面 SDK 执行握手（papr://app-ready）到达时回调。
    *  AppModal 用它区分「协议层错误页」与「真实页面加载成功」。 */
-  onAppReady?: () => void;
+  onAppReady?: (backendUrl?: string) => void;
   /** iframe 内 console / 未捕获错误转发。 */
   onConsole?: (entry: { level: string; message: string; ts: number }) => void;
 }
 
-export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsole }: UsePaprBridgeOptions) {
-  const cacheManifest = usePermissionStore((s) => s.cacheManifest);
+function postToApp(target: Window, appId: string, message: object): boolean {
+  try {
+    target.postMessage(message, appOriginFor(appId));
+    return true;
+  } catch (error) {
+    // A missing protocol handler can reject an origin during startup.
+    // Never retry the message against a less restrictive target.
+    pushDebugLog('papr', `Cannot post to app ${appId}: ${String(error)}`);
+    return false;
+  }
+}
+
+export function usePaprBridge({ iframeRef, appId, documentKey, manifest, onAppReady, onConsole }: UsePaprBridgeOptions) {
   const appSettings = usePermissionStore((s) => s.appSettings);
-  const setAppSettings = usePermissionStore((s) => s.setAppSettings);
+  const loadingPermissions = useRef<Promise<void> | null>(null);
+  const [permissionsFailed, setPermissionsFailed] = useState(false);
 
-  const activeAgentRuns = useRef<Map<string, { cancel: () => void; agentName: string }>>(new Map());
+  const activeAgentRuns = useRef(new PaprAgentRuns());
+  const currentDocument = useRef<AppDocument>({ pending: new Set() });
 
-  /** 取消全部在飞的 papr.agent.run。iframe 文档被换（热重载 key 变更）而宿主
-   * 不卸载时，订阅 effect 的 cleanup 不会触发（handleMessage 刻意稳定），
-   * 必须由宿主在换 key 前显式调用，否则旧文档的 run 成为烧 token 的孤儿。 */
+  // A new SDK document can reuse the same iframe and WindowProxy.
   const cancelAllRuns = useCallback(() => {
-    for (const [, run] of activeAgentRuns.current) {
-      run.cancel();
-    }
-    activeAgentRuns.current.clear();
+    const previous = currentDocument.current;
+    currentDocument.current = { pending: new Set() };
+    previous.unregister?.();
+    previous.pending.clear();
+    activeAgentRuns.current.cancelAll();
   }, []);
 
-  useEffect(() => {
-    if (manifest) {
-      cacheManifest(appId, manifest);
-    }
-  }, [appId, manifest, cacheManifest]);
-
-  // app_publish 下行通道：把这个 iframe 注册为该 app 的 poster。
-  // postMessage 只发往本 app 的 origin（与上行的 origin+source 双校验对等）。
-  useEffect(() => {
-    return registerAppPoster(appId, (envelope) => {
-      const win = iframeRef.current?.contentWindow;
-      if (!win) return;
-      win.postMessage(envelope, appOriginFor(appId));
-    });
-  }, [appId, iframeRef]);
-
-  // 设置走 zustand：Settings 保存后打开中的 app 立刻拿到新档，不必重挂 iframe。
-  useEffect(() => {
+  // Keep access checks in sync with Settings without replacing the iframe.
+  useLayoutEffect(() => {
     if (appSettings) return;
-    let cancelled = false;
-    invoke<PaprAppSettings>('papr_get_app_settings')
-      .then((settings) => {
-        if (cancelled) return;
-        if (settings && typeof settings.defaultLocal === 'string') {
-          setAppSettings(settings);
-        } else {
-          setAppSettings({ defaultLocal: 'none', defaultNetwork: false, appOverrides: {} });
-        }
-      })
-      .catch(() => {
-        if (cancelled || usePermissionStore.getState().appSettings) return;
-        setAppSettings({ defaultLocal: 'none', defaultNetwork: false, appOverrides: {} });
+    setPermissionsFailed(false);
+    const request = new AbortController();
+    loadingPermissions.current = loadAppPermissions(request.signal)
+      .then(() => undefined, (error) => {
+        if (request.signal.aborted) return;
+        setPermissionsFailed(true);
+        pushDebugLog('papr', `Failed to load application permissions: ${String(error)}`);
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [appSettings, setAppSettings]);
+    return () => request.abort();
+  }, [appSettings, appId, documentKey]);
 
   const themeId = useThemeStore((s) => s.resolvedThemeId);
   const themeMode = useThemeStore((s) => s.mode);
@@ -123,10 +97,7 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
     (resolvedThemeId: string, mode: ThemeMode, isDark: boolean) => {
       const win = iframeRef.current?.contentWindow;
       if (!win) return;
-      win.postMessage(
-        { __papr: true, type: 'papr://theme', payload: { theme: resolvedThemeId, mode, dark: isDark } },
-        appOriginFor(appId),
-      );
+      postToApp(win, appId, { __papr: true, type: 'papr://theme', payload: { theme: resolvedThemeId, mode, dark: isDark } });
     },
     [appId, iframeRef],
   );
@@ -140,10 +111,7 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
     (bounds: PluginWindowBounds) => {
       const win = iframeRef.current?.contentWindow;
       if (!win) return;
-      win.postMessage(
-        { __papr: true, type: 'papr://window.bounds', payload: bounds },
-        appOriginFor(appId),
-      );
+      postToApp(win, appId, { __papr: true, type: 'papr://window.bounds', payload: bounds });
     },
     [appId, iframeRef],
   );
@@ -151,16 +119,6 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
   useEffect(() => {
     postTheme(themeId, themeMode, themeMode === 'dark');
   }, [themeId, themeMode, postTheme]);
-
-  const workspacePath = useAgentStore((s) => s.workspacePath);
-  const effectiveAccess = resolveEffectiveAccess(
-    manifest,
-    appSettings,
-    appId,
-    normalizeWorkspaceId(workspacePath),
-  );
-  const effectiveAccessRef = useRef(effectiveAccess);
-  effectiveAccessRef.current = effectiveAccess;
 
   // manifest 走 ref：父组件每次渲染传入新对象（即使内容相同）时，
   // handleMessage 的 identity 不能变——否则订阅 effect 的 cleanup 会把
@@ -175,28 +133,45 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
   onConsoleRef.current = onConsole;
 
   const handleMessage = useCallback(
-    (event: MessageEvent) => {
+    async (event: MessageEvent) => {
+      const source = iframeRef.current?.contentWindow;
+      if (!appId || !source || event.source !== source) return;
       const appOrigin = appOriginFor(appId);
       if (event.origin !== appOrigin) return;
-      // Defense in depth: even though each app now has its own origin, only
-      // accept messages from this bridge's own iframe window.
-      if (iframeRef.current && event.source !== iframeRef.current.contentWindow) return;
-
       const data = event.data;
-      if (!data || typeof data !== 'object' || (data as { __papr?: unknown }).__papr !== true) {
-        return;
-      }
+      if (!data || typeof data !== 'object' || data.__papr !== true) return;
 
-      // 加载检测握手（无 reqId，先于 isPaprMessage 的 reqId 校验处理）：
-      // SDK 执行即证明真实应用页面已渲染——协议层错误页（404/403）不注入 SDK。
-      if ((data as { type?: string }).type === 'papr://app-ready') {
-        // 挂载竞态补发：广播时本 app 零挂载而排队的 papr://event，趁文档刚
-        // ready、先于 onAppReady 记账冲刷给这个实例（reveal-on-publish 场景）。
-        // 与应用的 db 回放可能重叠，接收方按 seq 去重是契约的一部分。
-        flushPendingAppEvents(appId, (envelope) => {
-          iframeRef.current?.contentWindow?.postMessage(envelope, appOrigin);
-        });
-        onAppReadyRef.current?.();
+      // Navigation can keep the same WindowProxy. New SDKs attach a per-page identifier.
+      const ready = data.type === 'papr://app-ready';
+      const documentId = typeof data.documentId === 'string' ? data.documentId : undefined;
+      const previous = currentDocument.current;
+      const eventsReady = ready ? data.payload?.eventsReady : undefined;
+      // A delayed load notification may only complete its own initial handshake.
+      if (eventsReady === true && (!previous.ready || previous.id !== documentId || previous.source !== source)) return;
+      if (previous.source && (previous.source !== source ||
+          (ready && previous.ready && (!documentId || previous.id !== documentId)))) {
+        cancelAllRuns();
+      }
+      const page = currentDocument.current;
+      if (page.id && documentId && page.id !== documentId) return;
+      page.source = source;
+      page.id ??= documentId;
+      const isCurrent = () => currentDocument.current === page && iframeRef.current?.contentWindow === source;
+      const post = (message: object) => {
+        if (!isCurrent()) return false;
+        return postToApp(source, appId, page.id ? { ...message, documentId: page.id } : message);
+      };
+
+      if (ready) {
+        if (!page.ready) {
+          page.ready = true;
+          postThemeNow();
+          onAppReadyRef.current?.(typeof data.payload?.backendUrl === 'string' ? data.payload.backendUrl : undefined);
+        }
+        if (page.unregister || eventsReady === false) return;
+        // The SDK must be listening before we claim live delivery. Flush older events first.
+        page.unregister = registerAppPoster(appId, post);
+        flushPendingAppEvents(appId, post);
         return;
       }
 
@@ -210,39 +185,53 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
         return;
       }
 
-      if (!isPaprMessage(data)) return;
-
-      const resolvedManifest = manifestRef.current ?? usePermissionStore.getState().manifests[appId];
-      if (!resolvedManifest) {
-        const resp = createPaprResponse(data.reqId, undefined, {
-          code: 'NO_MANIFEST',
-          message: `No manifest loaded for app '${appId}'`,
-        });
-        postToIframe(iframeRef, resp, appOrigin);
-        return;
-      }
-
-      const permissions = resolvedManifest.permissions ?? [];
-      const currentAccess = effectiveAccessRef.current;
-
-      function hasPermission(capability: string): boolean {
-        return accessAllows(currentAccess, capability, resolvedManifest);
-      }
-
-      function deny(capability: string) {
-        const resp = createPaprResponse(data.reqId, undefined, {
-          code: 'PERMISSION_DENIED',
-          message: `Permission denied: '${capability}' (app local=${currentAccess.local}, network=${currentAccess.network})`,
-        });
-        postToIframe(iframeRef, resp, appOrigin);
-      }
-
+      if (!isPaprMessage(data) || !data.reqId || page.pending.has(data.reqId)) return;
+      page.pending.add(data.reqId);
       function respond(result?: unknown, error?: { code: string; message: string }) {
-        const resp = createPaprResponse(data.reqId, result, error);
-        postToIframe(iframeRef, resp, appOrigin);
+        if (page.pending.delete(data.reqId)) post(createPaprResponse(data.reqId, result, error));
       }
 
       const type = data.type;
+      // The owner can always cancel an existing request, even if its manifest has changed.
+      if (type === 'papr://agent.cancel') {
+        const reqId = (data.payload as { reqId?: string } | undefined)?.reqId;
+        if (typeof reqId !== 'string' || !reqId) {
+          respond(undefined, { code: 'INVALID_REQUEST', message: 'reqId of the run to cancel is required' });
+        } else if (!activeAgentRuns.current.cancel(reqId)) {
+          respond(undefined, { code: 'NOT_FOUND', message: `No active agent run with reqId ${reqId}` });
+        } else {
+          respond({ cancelled: true });
+        }
+        return;
+      }
+
+      if ((type === 'papr://app.info' || type.startsWith('papr://http.')) && !usePermissionStore.getState().appSettings) {
+        await loadingPermissions.current;
+        if (!isCurrent()) return;
+      }
+
+      // A project copy can shadow a global app with the same ID. Only the
+      // mounted document's own manifest may describe its access and agents.
+      const getManifest = () => manifestRef.current ?? undefined;
+      const resolvedManifest = getManifest();
+      if (!resolvedManifest) {
+        respond(undefined, { code: 'NO_MANIFEST', message: `No manifest loaded for app '${appId}'` });
+        return;
+      }
+      const permissions = resolvedManifest.permissions ?? [];
+      const currentSettings = usePermissionStore.getState().appSettings;
+      const currentAccess = currentSettings ? resolveEffectiveAccess(
+        resolvedManifest, currentSettings, appId, normalizeWorkspaceId(useAgentStore.getState().workspacePath),
+      ) : { local: 'none' as const, network: false };
+
+      const hasPermission = (capability: string) => accessAllows(currentAccess, capability, resolvedManifest);
+
+      function deny(capability: string) {
+        respond(undefined, {
+          code: 'PERMISSION_DENIED',
+          message: `Permission denied: '${capability}' (app local=${currentAccess.local}, network=${currentAccess.network})`,
+        });
+      }
 
       if (type === 'papr://db.get') {
         if (!hasPermission('storage:read')) return deny('storage:read');
@@ -265,8 +254,17 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
           respond(undefined, { code: 'INVALID_REQUEST', message: 'key must be a non-empty string' });
           return;
         }
-        const serialized = JSON.stringify(payload?.value);
-        if (serialized.length > 1_000_000) {
+        let serialized;
+        try {
+          serialized = JSON.stringify(payload?.value);
+        } catch {
+          // Structured-clone values can contain cycles or bigint and still resist JSON.
+        }
+        if (typeof serialized !== 'string') {
+          respond(undefined, { code: 'INVALID_REQUEST', message: 'value must be JSON serializable' });
+          return;
+        }
+        if (serialized.length > 1_000_000 || (serialized.length > 333_333 && new TextEncoder().encode(serialized).length > 1_000_000)) {
           respond(undefined, { code: 'INVALID_REQUEST', message: 'value exceeds 1MB size limit' });
           return;
         }
@@ -401,196 +399,17 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
         const capability = `agent:run:${agentName}`;
         if (!hasPermission(capability)) return deny(capability);
 
-        const agentDef = resolvedManifest.agents?.find((a: PaprAgentDef) => a.name === agentName);
+        const agentDef = resolvedManifest.agents?.find(a => a.name === agentName);
         if (!agentDef) {
           respond(undefined, { code: 'AGENT_NOT_FOUND', message: `Agent '${agentName}' not found in manifest` });
           return;
         }
 
-        const runId = data.reqId;
-        const requestedWorkspace = useAgentStore.getState().workspacePath;
-        const requestedWorkspaceRevision = getWorkspaceSelectionRevision();
-        const requestedMemoryAllowed = agentDef.inheritContext?.projectMemory === true && appProjectMemoryAllowed();
-        const requestingFrame = iframeRef.current;
-        if (!requestingFrame || activeAgentRuns.current.has(runId)) return;
-        const isSameFrame = () => iframeRef.current === requestingFrame;
-        let cancelled = false;
-        let cancelWorker: (() => void) | undefined;
-        const run = {
-          agentName,
-          cancel: () => {
-            if (cancelled) return;
-            cancelled = true;
-            if (cancelWorker) cancelWorker();
-            else if (isSameFrame()) respond(undefined, { code: 'CANCELLED', message: 'App Agent startup was cancelled.' });
-          },
-        };
-        activeAgentRuns.current.set(runId, run);
-
-        void (async () => {
-          // 用户可能从未发过聊天消息（_agent 为空）：按需初始化 Agent，
-          // 而不是要求用户先去对话里发一条消息。
-          let agent;
-          try {
-            agent = await useAgentStore.getState().ensureAgentForApp();
-          } catch (err) {
-            if (cancelled || !isSameFrame()) return;
-            respond(undefined, {
-              code: 'NO_AGENT',
-              message: err instanceof Error ? err.message : String(err),
-            });
-            return;
-          }
-          // 初始化期间 App 可能已被关闭：避免启动无人消费的后台运行。
-          if (cancelled || !isSameFrame()) return;
-
-          const { workspacePath, _appAgent } = useAgentStore.getState();
-          if (_appAgent !== agent || (requestedWorkspace && (
-            requestedWorkspace !== workspacePath || requestedWorkspaceRevision !== getWorkspaceSelectionRevision()
-          ))) {
-            respond(undefined, { code: 'NO_AGENT', message: 'The workspace changed while the App Agent was starting.' });
-            return;
-          }
-          const workspaceRevision = getWorkspaceSelectionRevision();
-          const ownsWorkspace = () => {
-            const current = useAgentStore.getState();
-            return current.workspacePath === workspacePath && current._appAgent === agent
-              && getWorkspaceSelectionRevision() === workspaceRevision;
-          };
-          const allowsMemory = () => {
-            const currentManifest = manifestRef.current ?? usePermissionStore.getState().manifests[appId];
-            return currentManifest?.agents?.some((definition) => definition.name === agentName
-              && definition.inheritContext?.projectMemory === true) && appProjectMemoryAllowed();
-          };
-          let projectMemorySection: string | null = null;
-          if (requestedMemoryAllowed && allowsMemory()) {
-            const memory = await createAppProjectMemoryReader(workspacePath, appId)();
-            if (cancelled || !isSameFrame()) return;
-            if (!ownsWorkspace()) {
-              respond(undefined, { code: 'NO_AGENT', message: 'The workspace changed while the App Agent was starting.' });
-              return;
-            }
-            if (allowsMemory()) projectMemorySection = memory ?? null;
-          }
-          const runAccess = resolveEffectiveAccess(
-            resolvedManifest, usePermissionStore.getState().appSettings, appId, normalizeWorkspaceId(workspacePath),
-          );
-
-          // C-5：非 macOS 平台两轴沙箱不生效——app agent 的 bash 进程实际
-          // 不受 network:false / local 收窄约束，向 UI 显式推一条告警。
-          const sandboxWarning = platformSandboxWarning({
-            network: runAccess.network,
-            local: runAccess.local,
-          });
-          if (sandboxWarning) pushDebugLog('papr', `[${appId}] ${sandboxWarning}`);
-
-          // App Agent 运行期间防休眠：专用 Worker 被系统休眠杀掉后，
-          // iframe 内的 papr.agent.run 会挂起。
-          void acquireSleepPrevention();
-
-          const runPromise = agent.runAppAgent(
-            {
-              appId,
-              agentName,
-              systemPrompt: agentDef.systemPrompt,
-              model: runtimeModel || agentDef.model,
-              task,
-              tools: agentDef.tools,
-              maxToolRounds: agentDef.maxToolRounds,
-              workspacePath,
-              local: runAccess.local,
-              network: runAccess.network,
-              inheritContext: agentDef.inheritContext,
-              projectMemorySection,
-            },
-            (event) => {
-              if (!isSameFrame() || !ownsWorkspace()) return;
-              postToIframe(iframeRef, {
-                __papr: true,
-                reqId: data.reqId,
-                type: 'stream',
-                event,
-              }, appOrigin);
-            },
-            runId,
-          );
-
-          cancelWorker = () => agent.cancelAppAgent?.(runId);
-
-          await runPromise
-            .then((result) => {
-              if (!isSameFrame()) return;
-              if (!ownsWorkspace()) {
-                respond(undefined, { code: 'NO_AGENT', message: 'The workspace changed while the App Agent was running.' });
-                return;
-              }
-              respond(result);
-            })
-            .catch((err) => {
-              const failureFromCurrentWorkspace = ownsWorkspace();
-              // Worker 崩溃时清空 store 中的 agent，避免后续聊天复用死 worker。
-              // 仅当 store 仍持有本次运行使用的同一实例时才清理：运行期间
-              // 聊天回合可能已销毁旧 agent 并重建了新实例，无条件置 null 会
-              // 把新 agent 的 store 引用 orphan 掉（其 Worker、心跳定时器、
-              // visibilitychange 监听器永不销毁，全部泄漏），且不同步重置
-              // _agentModel/_agentPromptKey/_agentSessionId。
-              if (err instanceof WorkerCrashError || (err instanceof Error && err.name === 'WorkerCrashError')) {
-                if (useAgentStore.getState()._appAgent === agent) {
-                  try {
-                    agent.destroy();
-                  } catch {
-                    // already torn down
-                  }
-                  useAgentStore.setState({ _appAgent: null });
-                }
-              }
-              if (!isSameFrame()) return;
-              if (!failureFromCurrentWorkspace) {
-                respond(undefined, { code: 'NO_AGENT', message: 'The workspace changed while the App Agent was running.' });
-                return;
-              }
-              const errMsg = String(err);
-              let code = 'AGENT_ERROR';
-              if (err instanceof DOMException && err.name === 'AbortError') {
-                code = 'CANCELLED';
-              } else if (errMsg.includes('timeout') || errMsg.includes('timed out') || errMsg.includes('TIMEOUT')) {
-                code = 'TIMEOUT';
-              } else if (errMsg.includes('model') && (errMsg.includes('not found') || errMsg.includes('invalid') || errMsg.includes('配置'))) {
-                code = 'MODEL_ERROR';
-              } else if (errMsg.includes('API key') || errMsg.includes('api key') || errMsg.includes('authentication') || errMsg.includes('401') || errMsg.includes('403')) {
-                code = 'AUTH_ERROR';
-              } else if (errMsg.includes('network') || errMsg.includes('fetch') || errMsg.includes('ECONNREFUSED') || errMsg.includes('ENOTFOUND')) {
-                code = 'NETWORK_ERROR';
-              } else if (errMsg.includes('permission denied') || errMsg.includes('权限') || errMsg.includes('PERMISSION')) {
-                code = 'PERMISSION_DENIED';
-              }
-              respond(undefined, { code, message: errMsg });
-            })
-            .finally(() => {
-              void releaseSleepPrevention();
-            });
-        })().finally(() => {
-          if (activeAgentRuns.current.get(runId) === run) activeAgentRuns.current.delete(runId);
+        activeAgentRuns.current.start({
+          appId, reqId: data.reqId, task, model: runtimeModel,
+          definition: agentDef, manifest: getManifest, loadingPermissions: loadingPermissions.current,
+          isCurrent, post, respond,
         });
-        return;
-      }
-
-      if (type === 'papr://agent.cancel') {
-        const payload = data.payload as Record<string, unknown> | undefined;
-        const cancelReqId = String(payload?.reqId ?? '');
-        if (!cancelReqId) {
-          respond(undefined, { code: 'INVALID_REQUEST', message: 'reqId of the run to cancel is required' });
-          return;
-        }
-        const run = activeAgentRuns.current.get(cancelReqId);
-        if (!run) {
-          respond(undefined, { code: 'NOT_FOUND', message: `No active agent run with reqId ${cancelReqId}` });
-          return;
-        }
-        const capability = `agent:run:${run.agentName}`;
-        if (!hasPermission(capability)) return deny(capability);
-        run.cancel();
-        respond({ cancelled: true });
         return;
       }
 
@@ -689,10 +508,14 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
           respond(undefined, { code: 'INVALID_REQUEST', message: 'path must be a non-empty string' });
           return;
         }
+        if (typeof payload?.content !== 'string') {
+          respond(undefined, { code: 'INVALID_REQUEST', message: 'content must be a string' });
+          return;
+        }
         invoke('papr_fs_write', {
           appId,
           path,
-          content: typeof payload?.content === 'string' ? payload.content : '',
+          content: payload.content,
           encoding: typeof payload?.encoding === 'string' ? payload.encoding : undefined,
         })
           .then(() => respond(null))
@@ -748,19 +571,19 @@ export function usePaprBridge({ iframeRef, appId, manifest, onAppReady, onConsol
         message: `Unknown request type: ${type}`,
       });
     },
-    // 稳定依赖：只随 appId/iframe 变化。manifest/appSettings 都经 ref 读取，
-    // 它们的异步加载/父组件重渲染不再改变 handleMessage identity——否则订阅
-    // effect 的 cleanup 会取消全部在飞的 app agent 执行。
-    [appId, iframeRef],
+    [appId, iframeRef, cancelAllRuns, postThemeNow],
   );
 
-  useEffect(() => {
-    window.addEventListener('message', handleMessage);
+  useLayoutEffect(() => {
+    const listener = (event: MessageEvent) => {
+      void handleMessage(event).catch(error => pushDebugLog('papr', `App message failed: ${String(error)}`));
+    };
+    window.addEventListener('message', listener);
     return () => {
-      window.removeEventListener('message', handleMessage);
+      window.removeEventListener('message', listener);
       cancelAllRuns();
     };
-  }, [handleMessage, cancelAllRuns]);
+  }, [handleMessage, cancelAllRuns, documentKey]);
 
-  return { postThemeNow, postWindowBounds, cancelAllRuns };
+  return { postThemeNow, postWindowBounds, cancelAllRuns, permissionsFailed: !appSettings && permissionsFailed };
 }

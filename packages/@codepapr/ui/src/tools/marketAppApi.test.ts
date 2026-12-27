@@ -8,6 +8,7 @@ import {
 describe('marketAppApi', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   it('fetches registry and returns apps listing', async () => {
@@ -85,5 +86,41 @@ describe('marketAppApi', () => {
     expect(apps[1].tags).toEqual(['fun']);
     expect(warnSpy).toHaveBeenCalled();
     warnSpy.mockRestore();
+  });
+  it('normalizes optional labels and rejects invalid permission and duplicate records before rendering', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const plain = { id: 'minimal', directory: 'apps/m', version: '1.0' };
+    const apps = [
+      plain,
+      { ...plain, version: '2.0' },
+      { ...plain, id: 'unsafe-permissions', permissions: { network: 'false' } },
+      { ...plain, id: 'unknown-access', permissions: { local: 'other' } },
+      { ...plain, id: 'broken-entry', entry: 23 },
+      { ...plain, id: 'malformed', title: { text: 'Title' }, icon: {}, description: [],
+        name: 'Name', tags: ['Tools', '  ', ' Tools '], surface: { width: -1, position: {} } },
+    ];
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ apps })));
+    const listings = await fetchMarketAppListings({ forceRefresh: true });
+    expect(listings.map((item) => item.id)).toEqual(['minimal', 'malformed']);
+    expect(listings[0]).toMatchObject({ name: 'minimal', title: 'minimal', description: '', version: '1.0' });
+    expect(listings[1]).toMatchObject({ title: 'Name', description: '', tags: ['Tools'] });
+    expect(listings[1].icon).toBeUndefined();
+    expect(listings[1].surface?.width).toBeUndefined();
+    expect(listings[1].surface?.position).toBeUndefined();
+  });
+
+  it('does not consider a malformed registry a valid empty response', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'unavailable' })));
+    await expect(fetchMarketAppListings({ forceRefresh: true })).rejects.toThrow(/registry/i);
+  });
+
+  it('validates complete disk paths including literal hash characters', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const plain = { id: 'charts', directory: '#图 表', version: '1.0', entry: '#首页.html' };
+    const apps = [plain, { ...plain, id: 'bad', directory: 'apps/#/../other', entry: 'index.html' }];
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ apps })));
+    const listings = await fetchMarketAppListings({ forceRefresh: true });
+    expect(listings).toHaveLength(1);
+    expect(listings[0]).toMatchObject(plain);
   });
 });

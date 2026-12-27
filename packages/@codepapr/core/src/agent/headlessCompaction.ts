@@ -6,14 +6,12 @@
  * 深度因此在结构上封顶为 1（执行器 → compactor），不存在递归压缩。
  */
 
-import { estimateTokens } from '@codepapr/common';
+import { describeLogWireMeta, measureLogWireFootprint } from '../context/wireShape';
+import { prepareCompactionSource, renderCompactionBody } from './compactionBudget';
 import type { IMessage } from '@codepapr/types';
 import {
   COMPACT_TRIGGER_RATIO,
-  deterministicSummary,
   planSkeletonCompaction,
-  renderCompactedBlock,
-  roundsFromCoreMessages,
   SKELETON_SUMMARY_SYSTEM_PROMPTS,
   type CompactionEngineLang,
 } from './compactionEngine';
@@ -29,8 +27,10 @@ export interface HeadlessCompactionParams {
   /** 子代理生效窗口（通常是用户的 maxContextTokens）。 */
   windowTokens: number;
   lang: CompactionEngineLang;
+  /** 摘要模型可用的输入额度；它的窗口可能小于执行任务的模型。 */
+  summaryInputTokens?: number;
   /** 可选的二级摘要器（compactor 会话）；缺省/失败走确定性截断。 */
-  summarize?: (input: string) => Promise<string | null>;
+  summarize?: (input: string, signal?: AbortSignal) => Promise<string | null>;
   /** 固定前缀开销估算（system prompt 之外的额外注入），token 口径。 */
   fixedOverheadTokens?: number;
 }
@@ -44,25 +44,44 @@ export function createHeadlessCompaction(
   const triggerTokens = Math.floor(params.windowTokens * COMPACT_TRIGGER_RATIO);
   return {
     maxContextTokens: triggerTokens,
-    handler: async (coreMessages: IMessage[]) => {
+    handler: async (coreMessages, trigger, turn) => {
+      turn?.signal.throwIfAborted();
       const isBootstrap = (m: IMessage) =>
         m.metadata?.sessionBootstrap === true || m.id === 'session-bootstrap';
       const isCheckpoint = (m: IMessage) => m.metadata?.contextCheckpoint === true;
       const bootstrap = coreMessages.filter(isBootstrap);
       const priorCheckpoint = [...coreMessages].reverse().find(isCheckpoint);
-      const priorFoldedText =
+      const preamble = HEADLESS_PREFIX_PREAMBLE[params.lang];
+      let priorFoldedText =
         typeof priorCheckpoint?.content === 'string' ? priorCheckpoint.content.trim() : '';
+      // 已有 checkpoint 包含展示前言，后续轮次只继承正文。
+      while (priorFoldedText.startsWith(preamble)) {
+        priorFoldedText = priorFoldedText.slice(preamble.length).trimStart();
+      }
       const body = coreMessages.filter((m) => !isBootstrap(m) && !isCheckpoint(m));
-      const fixed =
-        (params.fixedOverheadTokens ?? 0) +
-        bootstrap.reduce((sum, m) => sum + estimateTokens(typeof m.content === 'string' ? m.content : ''), 0);
-
+      const source = prepareCompactionSource(body, priorFoldedText, priorCheckpoint?.metadata?.taskLineStart);
+      const wrapper: IMessage = {
+        id: 'subagent-cp-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8),
+        role: 'user',
+        content: preamble + '\n\n',
+        timestamp: priorCheckpoint?.timestamp ?? body[0]?.timestamp ?? 1,
+        metadata: { contextCheckpoint: true },
+      };
+      const bootstrapSize = measureLogWireFootprint(bootstrap.map(row => describeLogWireMeta(row)));
+      const prefix = (params.fixedOverheadTokens ?? 0) + (turn?.reservedTokens ?? 0) +
+        Math.ceil(bootstrapSize.wireBytes / 4) + bootstrapSize.imageTokens;
+      const fixed = prefix + Math.ceil(describeLogWireMeta({
+        ...wrapper, metadata: { ...wrapper.metadata, taskLineStart: triggerTokens * 4 },
+      }).bytes / 4);
+      const inputTokens = prefix + (priorCheckpoint ? Math.ceil(describeLogWireMeta(priorCheckpoint).bytes / 4) : 0) +
+        source.measureRetainedTokens(body[0]?.id ?? '');
       const plan = planSkeletonCompaction({
-        rounds: roundsFromCoreMessages(body),
-        priorFoldedText,
+        ...source,
+        acceptsRoundPlan: trigger === 'provider-overflow'
+          ? ({ estimatedTokensAfter }) => estimatedTokensAfter < inputTokens : undefined,
         fixedOverheadTokens: fixed,
         triggerTokens,
-        summaryInputTokens: triggerTokens,
+        summaryInputTokens: Math.min(triggerTokens, params.summaryInputTokens ?? triggerTokens),
         lang: params.lang,
       });
       if (!plan) return null;
@@ -70,33 +89,23 @@ export function createHeadlessCompaction(
       const boundaryIndex = body.findIndex((m) => m.id === plan.boundaryMessageId);
       if (boundaryIndex <= 0) return null;
 
-      let block = [priorFoldedText, renderCompactedBlock(plan)]
-        .filter((part) => part.trim())
-        .join('\n\n');
-      if (plan.needsSummary) {
-        const retainedTokens = plan.retainedTokens;
-        const budget = Math.max(1, triggerTokens - fixed - retainedTokens);
-        let summarized: string | null = null;
-        if (plan.summaryInput && params.summarize) {
-          try {
-            summarized = (await params.summarize(plan.summaryInput))?.trim() || null;
-          } catch {
-            summarized = null;
-          }
+      let summary: string | null = null;
+      if (plan.summaryInput && params.summarize) {
+        try {
+          summary = (await params.summarize(plan.summaryInput, turn?.signal))?.trim() || null;
+        } catch (err) {
+          if ((err instanceof DOMException || err instanceof Error) && err.name === 'AbortError') throw err;
         }
-        block = summarized ?? deterministicSummary(block, budget, params.lang);
-        if (estimateTokens(block) > budget) {
-          block = deterministicSummary(block, budget, params.lang);
-        }
+        turn?.signal.throwIfAborted();
       }
-
-      const preamble = HEADLESS_PREFIX_PREAMBLE[params.lang];
+      const { body: block, taskLineStart } = renderCompactionBody(
+        plan, source.priorFoldedText, summary, triggerTokens - fixed - plan.retainedTokens, params.lang, '\n\n',
+      );
+      if (!block) return null;
       const checkpointMessage: IMessage = {
-        id: `subagent-cp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        role: 'user',
-        content: `${preamble}\n\n${block}`,
-        timestamp: priorCheckpoint?.timestamp ?? body[0]?.timestamp ?? 1,
-        metadata: { contextCheckpoint: true },
+        ...wrapper,
+        content: wrapper.content + block,
+        metadata: { ...wrapper.metadata, ...(taskLineStart !== undefined && { taskLineStart }) },
       };
       const messages = [...bootstrap, checkpointMessage, ...body.slice(boundaryIndex)];
       return { messages };

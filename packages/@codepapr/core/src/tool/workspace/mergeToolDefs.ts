@@ -129,7 +129,7 @@ export const NEW_TOOL_DEFINITIONS: IToolDefinition[] = [
   // ──── 8. graph ────
   {
     name: 'graph',
-     description: '项目语义图分析。action: full(完整ProjectGraph)|overview(轻量概览)|lookup(符号查找)|implementations(接口/基类实现)|dependency(依赖子图)|entrypoints(入口点)|impact(影响分析)|smart_context(智能上下文，需传query)|dead_code(死代码)|circular_deps(循环依赖)|type_hierarchy(类型继承)|suggest_refactors(重构建议)|test_impact(测试影响)|generate_tests(生成测试骨架)。',
+    description: '项目语义图分析。action: full(完整ProjectGraph)|overview(轻量概览)|lookup(符号查找)|implementations(接口/基类实现)|dependency(依赖子图)|entrypoints(入口点)|impact(影响分析)|smart_context(智能上下文，需传query)|dead_code(死代码)|circular_deps(循环依赖)|type_hierarchy(类型继承)|suggest_refactors(重构建议)|test_impact(测试影响)|generate_tests(为导出的顶层函数建议测试骨架，不写文件)。generate_tests 可用非空 paths 数组（工作区相对文件路径）、symbolName、symbolId、symbolKind、language（typescript/javascript/python/go/rust）精确筛选，limit 默认 20，须为 1–50 的整数，截断时见 summary。',
     parameters: {
       type: 'object',
       properties: {

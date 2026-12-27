@@ -1,4 +1,5 @@
 import { createSidecarFetch } from './sidecarFetch';
+import { createFrameWriter, createLineReceiver } from './sidecarFrames';
 import { startAgentRuntime } from './agentRuntimeLoop';
 import { createHarnessMediator } from './headlessHarness';
 import type { AgentWorkerToMainMessage, MainToAgentWorkerMessage } from './agentWorkerProtocol';
@@ -16,9 +17,9 @@ console.warn = (...args: unknown[]) => {
   console.error(...args);
 };
 
-function rawWriteFrame(message: AgentWorkerToMainMessage): void {
+const rawWriteFrame = createFrameWriter((message) => {
   process.stdout.write(`${JSON.stringify(message)}\n`);
-}
+});
 
 const subscribers: Array<(message: MainToAgentWorkerMessage) => void> = [];
 
@@ -65,31 +66,21 @@ startAgentRuntime({
 });
 
 process.stdin.setEncoding('utf8');
-let buffer = '';
-process.stdin.on('data', (chunk: string) => {
-  buffer += chunk;
-  let newline = buffer.indexOf('\n');
-  while (newline !== -1) {
-    const line = buffer.slice(0, newline).trim();
-    buffer = buffer.slice(newline + 1);
-    if (line.length > 0) {
-      try {
-        const message = JSON.parse(line) as MainToAgentWorkerMessage;
-        if (!harnessMediator.handleInbound(message)) {
-          for (const subscriber of subscribers) {
-            subscriber(message);
-          }
-        }
-      } catch (error) {
-        writeFrame({
-          type: 'worker-diagnostic',
-          message: `sidecar NDJSON parse failed: ${error instanceof Error ? error.message : String(error)}`,
-        });
+process.stdin.on('data', createLineReceiver((line) => {
+  try {
+    const message = JSON.parse(line) as MainToAgentWorkerMessage;
+    if (!harnessMediator.handleInbound(message)) {
+      for (const subscriber of subscribers) {
+        subscriber(message);
       }
     }
-    newline = buffer.indexOf('\n');
+  } catch (error) {
+    writeFrame({
+      type: 'worker-diagnostic',
+      message: `sidecar NDJSON parse failed: ${error instanceof Error ? error.message : String(error)}`,
+    });
   }
-});
+}));
 
 process.stdin.on('end', () => {
   process.exit(0);

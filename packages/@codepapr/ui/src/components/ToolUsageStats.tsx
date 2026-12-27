@@ -27,33 +27,41 @@ export function aggregateToolUsage(sessionMessages: Record<string, UIMessage[]>)
   return [...map.values()].sort((a, b) => b.count - a.count);
 }
 
-export function ToolUsageStats({ lang }: { lang?: Lang }) {
+interface ToolUsageStatsProps {
+  lang?: Lang;
+  workspacePath?: string;
+  refreshKey?: number;
+}
+
+export function ToolUsageStats({ lang, workspacePath: requestedPath, refreshKey = 0 }: ToolUsageStatsProps) {
   const t = getTranslation(lang);
-  const workspacePath = useAgentStore((s) => s.workspacePath);
-  const sessionMessages = useAgentStore((s) => s.sessionMessages);
+  const workspacePath = useAgentStore((s) => requestedPath ?? s.workspacePath);
   // Sessions are lazy-loaded (only a few stay resident in memory), so stats are
   // aggregated in the backend across all sessions; the in-memory aggregation
   // remains as a fallback when the command is unavailable.
-  const [dbUsage, setDbUsage] = useState<ToolUsage[] | null>(null);
+  const [snapshot, setSnapshot] = useState<{ path: string; key: number; rows: ToolUsage[] } | null>(null);
+  const dbUsage = snapshot && snapshot.path === workspacePath && snapshot.key === refreshKey ? snapshot.rows : null;
+  const sessionMessages = useAgentStore((s) =>
+    !dbUsage && s.workspacePath === workspacePath ? s.sessionMessages : undefined);
 
   useEffect(() => {
     let cancelled = false;
-    setDbUsage(null);
+    setSnapshot(null);
     if (!workspacePath) return;
     void aggregateToolUsageInDb(workspacePath)
       .then((result) => {
-        if (!cancelled) setDbUsage(result.sort((a, b) => b.count - a.count));
+        if (!cancelled) setSnapshot({ path: workspacePath, key: refreshKey, rows: result.sort((a, b) => b.count - a.count) });
       })
       .catch(() => {
-        if (!cancelled) setDbUsage(null);
+        if (!cancelled) setSnapshot(null);
       });
     return () => {
       cancelled = true;
     };
-  }, [workspacePath]);
+  }, [workspacePath, refreshKey]);
 
   const usage = useMemo(
-    () => dbUsage ?? aggregateToolUsage(sessionMessages),
+    () => dbUsage ?? aggregateToolUsage(sessionMessages ?? {}),
     [dbUsage, sessionMessages]
   );
   const maxCount = Math.max(...usage.map((u) => u.count), 1);
@@ -114,8 +122,12 @@ export function ToolUsageStats({ lang }: { lang?: Lang }) {
               );
             })}
           </div>
-          <p className="px-1 text-[10px] leading-relaxed text-fg-dim">{t.toolUsageNote}</p>
         </>
+      )}
+      {(!dbUsage || usage.length > 0) && (
+        <p className="px-1 text-[10px] leading-relaxed text-fg-dim">
+          {dbUsage ? t.toolUsageNote : t.toolUsagePartialNote}
+        </p>
       )}
     </div>
   );

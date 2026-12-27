@@ -1,18 +1,37 @@
 #![forbid(unsafe_code)]
 
+mod batch;
+mod diagnostics;
+mod documents;
+mod input;
+#[cfg(test)]
+mod lifecycle_tests;
+mod process;
+mod requests;
+mod scoped;
+mod session;
+pub use batch::*;
+pub use diagnostics::lsp_get_diagnostics;
+pub(crate) use diagnostics::workspace_diagnostics;
+pub use documents::{lsp_close_document, lsp_open_document, lsp_open_document_with_sink};
+#[cfg(test)]
+use documents::lsp_close_document_impl;
+use process::{LanguageProcess, ServerHandle};
+pub(crate) use scoped::{EditDocuments, ScopedDocument};
+pub(crate) use session::with_tool_cancellation;
+use session::run_lsp_task;
+pub use session::LspSession;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use crate::shell::process_tree::background_command;
+use crate::shell::process_tree::{background_command, ProcessTree};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
-    process::{Child, ChildStdin, Stdio},
-    sync::{
-        mpsc::{self, RecvTimeoutError},
-        Arc, Mutex, OnceLock, RwLock,
-    },
+    process::Stdio,
+    sync::{Arc, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -23,7 +42,7 @@ use crate::lsp_managed_tools::{
     bundled_dotnet_root, collect_lsp_inventory, dotnet_binary, ensure_managed_language_server, managed_lsp_commands,
     LspInventory, ManagedLspCommand, ManagedLspProgress,
 };
-use crate::shared::{child_reap_timeout, read, run_blocking_workspace_task, write};
+use crate::shared::{read, write};
 
 const LSP_STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
 const JAVA_LSP_STARTUP_TIMEOUT: Duration = Duration::from_secs(25);
@@ -215,41 +234,18 @@ struct ManagedLspServer {
     tool_source: String,
     tool_label: String,
     managed_cache_path: Option<String>,
-    child: Child,
-    stdin: Arc<Mutex<ChildStdin>>,
+    child: Arc<LanguageProcess>,
+    stdin: input::Input,
     messages: Arc<Mutex<VecDeque<Value>>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
-    open_documents: HashMap<String, i32>,
+    open_documents: HashMap<String, documents::OpenDocument>,
+    document_version: i32,
     diagnostics_by_uri: HashMap<String, Value>,
     next_id: u64,
-    pending_responses: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
+    pending_responses: requests::Pending,
 }
 
-impl Drop for ManagedLspServer {
-    /// 兜底回收：无论走哪条路径（显式 stop、被注册表顶掉、崩溃清理），只要
-    /// 结构体被丢弃就必须杀掉并回收子进程。正常 stop 流程已 kill+wait 过时，
-    /// 这里重复调用只会得到被忽略的错误，不会有害；但缺了它，被并发顶掉的
-    /// LSP 进程会成为永久孤儿进程。
-    /// 用进程树击杀（而非只杀直接子进程），避免 pyright node worker、
-    /// dotnet 子进程等变孤儿；等待必须有界，drop 绝不能无限阻塞。
-    fn drop(&mut self) {
-        let _ = crate::shell::process_tree::kill_process_tree(&mut self.child);
-        crate::shell::process_tree::wait_for_child_exit(
-            &mut self.child,
-            child_reap_timeout(),
-        );
-    }
-}
-
-#[allow(dead_code)]
-struct CollectedDiagnostics {
-    current: Vec<Value>,
-    workspace: Vec<Value>,
-}
-
-type SharedLspServer = Arc<Mutex<ManagedLspServer>>;
-
-static LSP_SERVERS: OnceLock<RwLock<HashMap<String, SharedLspServer>>> = OnceLock::new();
+type SharedLspServer = Arc<ServerHandle>;
 
 const LSP_DISABLED_MARKER: &str = "CODEPAPR_LSP_DISABLED";
 const KNOWN_LSP_FAMILIES: &[&str] = &[
@@ -270,20 +266,25 @@ const KNOWN_LSP_FAMILIES: &[&str] = &[
     "markdown",
 ];
 
-static LSP_DISABLED_FAMILIES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-
-fn lsp_disabled_families() -> &'static Mutex<HashSet<String>> {
-    LSP_DISABLED_FAMILIES.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
 fn is_family_disabled(language_id: &str) -> bool {
     let Some(family) = lsp_server_family(language_id) else {
         return false;
     };
-    lsp_disabled_families()
+    LspSession::current().disabled
         .lock()
         .map(|set| set.contains(family))
         .unwrap_or(false)
+}
+
+fn require_active_language(language_id: &str) -> Result<(), String> {
+    session::check_tool_cancellation()?;
+    if LspSession::stopped() {
+        return Err("LSP server 已停止".into());
+    }
+    if is_family_disabled(language_id) {
+        return Err(lsp_disabled_message(language_id));
+    }
+    Ok(())
 }
 
 fn is_lsp_disabled_error(err: &str) -> bool {
@@ -296,7 +297,8 @@ fn lsp_disabled_message(language_id: &str) -> String {
 
 fn stop_servers_for_family(family: &str) {
     let suffix = format!("::{family}");
-    let keys: Vec<String> = lsp_servers()
+    lsp_fallback::stop_family(family);
+    let keys: Vec<String> = LspSession::current().servers
         .read()
         .ok()
         .map(|servers| {
@@ -315,7 +317,7 @@ fn stop_servers_for_family(family: &str) {
 }
 
 fn running_family_ids() -> HashSet<String> {
-    lsp_servers()
+    LspSession::current().servers
         .read()
         .ok()
         .map(|servers| {
@@ -327,38 +329,49 @@ fn running_family_ids() -> HashSet<String> {
         .unwrap_or_default()
 }
 
-fn lsp_servers() -> &'static RwLock<HashMap<String, SharedLspServer>> {
-    LSP_SERVERS.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
 /// 每个 server key 的创建锁：并发请求同一 workspace::family 时，查找→启动→
 /// 插入序列必须串行化，否则两个线程各自 spawn 一个真实 LSP 进程，后插入者
 /// 顶掉先插入者，被顶掉的进程脱离注册表成为永久孤儿。
-static LSP_CREATION_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
-
 fn lsp_creation_lock(key: &str) -> Arc<Mutex<()>> {
-    let locks = LSP_CREATION_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    match locks.lock() {
-        Ok(mut map) => map
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone(),
-        Err(poisoned) => poisoned.into_inner().entry(key.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone(),
+    let session = LspSession::current();
+    let mut map = crate::shared::lock(&session.creation);
+    if let Some(gate) = map.get(key).and_then(std::sync::Weak::upgrade) {
+        return gate;
+    }
+    map.retain(|_, gate| gate.strong_count() > 0);
+    let gate = Arc::new(Mutex::new(()));
+    map.insert(key.to_string(), Arc::downgrade(&gate));
+    gate
+}
+
+fn wait_for_start_slot(gate: &Mutex<()>) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+    let poisoned = || "LSP server 创建锁已不可用".to_string();
+    if !session::check_tool_cancellation()? {
+        return gate.lock().map_err(|_| poisoned());
+    }
+    loop {
+        session::check_tool_cancellation()?;
+        if LspSession::stopped() {
+            return Err("LSP server 已停止".into());
+        }
+        match gate.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(poisoned()),
+            Err(std::sync::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(25)),
+        }
     }
 }
 
 fn lock_server<'a>(
     server: &'a SharedLspServer,
 ) -> Result<std::sync::MutexGuard<'a, ManagedLspServer>, String> {
-    server
+    server.state
         .lock()
         .map_err(|_| "LSP server 实例锁定失败".to_string())
 }
 
 fn lookup_server_handle(workspace_path: &str, language_id: &str) -> Option<SharedLspServer> {
-    lsp_servers().read().ok().and_then(|servers| {
+    LspSession::current().servers.read().ok().and_then(|servers| {
         servers
             .get(&server_key(workspace_path, language_id))
             .cloned()
@@ -366,10 +379,19 @@ fn lookup_server_handle(workspace_path: &str, language_id: &str) -> Option<Share
 }
 
 fn remove_server_handle(workspace_path: &str, language_id: &str) -> Option<SharedLspServer> {
-    lsp_servers()
+    LspSession::current().servers
         .write()
         .ok()
         .and_then(|mut servers| servers.remove(&server_key(workspace_path, language_id)))
+}
+
+fn discard_stale_server(workspace_path: &str, language_id: &str, stale: &SharedLspServer) {
+    let key = server_key(workspace_path, language_id);
+    if let Ok(mut servers) = LspSession::current().servers.write() {
+        if servers.get(&key).is_some_and(|server| Arc::ptr_eq(server, stale)) {
+            servers.remove(&key);
+        }
+    }
 }
 
 fn insert_server_handle(
@@ -377,9 +399,11 @@ fn insert_server_handle(
     language_id: &str,
     server: SharedLspServer,
 ) -> Result<(), String> {
-    let mut servers = lsp_servers()
+    let session = LspSession::current();
+    let mut servers = session.servers
         .write()
         .map_err(|_| "LSP server registry 已不可用".to_string())?;
+    require_active_language(language_id)?;
     servers.insert(server_key(workspace_path, language_id), server);
     Ok(())
 }
@@ -389,10 +413,10 @@ fn canonical_workspace(workspace_path: &str) -> Result<PathBuf, String> {
     if trimmed.is_empty() {
         return Err("workspace_path 不能为空".to_string());
     }
-    if trimmed.contains("..") {
+    let path = PathBuf::from(trimmed);
+    if path.components().any(|part| part == Component::ParentDir) {
         return Err("workspace_path 包含非法路径遍历".to_string());
     }
-    let path = PathBuf::from(trimmed);
     if !path.exists() {
         return Err("工作区不存在".to_string());
     }
@@ -403,6 +427,17 @@ fn canonical_workspace(workspace_path: &str) -> Result<PathBuf, String> {
         return Err("工作区路径不是文件夹".to_string());
     }
     Ok(canonical)
+}
+
+fn live_workspace(workspace_path: &str, language_id: &str) -> Result<PathBuf, String> {
+    canonical_workspace(workspace_path).inspect_err(|_| {
+        // There is no valid document URI to close after a project is moved.
+        // A new project reusing this path must not inherit the old contents.
+        lsp_fallback::stop_server(workspace_path, language_id);
+        if let Some(server) = remove_server_handle(workspace_path, language_id) {
+            server.child.stop();
+        }
+    })
 }
 
 pub(crate) fn normalize_relative_path(relative_path: &str) -> Result<PathBuf, String> {
@@ -445,7 +480,11 @@ fn percent_encode_path(path: &str) -> String {
 }
 
 fn strip_windows_unc_prefix(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
+    let normalized = if cfg!(unix) && path.starts_with('/') {
+        path.to_string()
+    } else {
+        path.replace('\\', "/")
+    };
     if let Some(rest) = normalized.strip_prefix("//?/") {
         if rest.len() >= 2 && rest.as_bytes()[1] == b':' {
             return rest.to_string();
@@ -471,14 +510,37 @@ pub(crate) fn path_to_file_uri(path_str: &str) -> String {
         return format!("file:{}", percent_encode_path(&path_str));
     }
     let normalized = strip_leading_slash(&path_str);
+    #[cfg(windows)]
+    if normalized.as_bytes().get(1) == Some(&b':') && normalized.as_bytes()[0].is_ascii_alphabetic() {
+        let drive = normalized[..1].to_ascii_uppercase();
+        return format!("file:///{drive}{}", percent_encode_path(&normalized[1..]));
+    }
     format!("file:///{}", percent_encode_path(normalized))
 }
 
 pub(crate) fn file_uri_for(workspace: &Path, relative_path: &str) -> Result<String, String> {
     let relative = normalize_relative_path(relative_path)?;
     let target = workspace.join(relative);
-    let path_str = target.to_string_lossy().replace('\\', "/");
-    Ok(path_to_file_uri(&path_str))
+    Ok(path_to_file_uri(&target.to_string_lossy()))
+}
+
+/// Some analyzers return file:///c%3A/... for file:///C:/....
+/// Use the same encoding as didOpen, retaining the case of every file name.
+fn canonical_file_uri(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    if url.scheme() != "file" || url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    let path = url.to_file_path().ok()?;
+    Some(path_to_file_uri(path.to_str()?))
+}
+
+fn normalize_message_uri(message: &mut Value, pointer: &str) {
+    if let Some(Value::String(raw)) = message.pointer_mut(pointer) {
+        if let Some(uri) = canonical_file_uri(raw) {
+            *raw = uri;
+        }
+    }
 }
 
 fn detect_python_path() -> Option<String> {
@@ -628,16 +690,11 @@ fn workspace_initialization_options(
         "python" => {
             // 惰性计算：只在真正启动 server（start_server）时探测解释器路径。
             let mut opts = python_initialization_options().unwrap_or_default();
-            if let Some(project_config) = load_pyright_project_config(workspace) {
-                if let Some(analysis) = opts.pointer_mut("/settings/python/analysis") {
-                    if let Value::Object(ref mut base_analysis) = *analysis {
-                        if let Value::Object(proj) = &project_config {
-                            for (key, value) in proj {
-                                base_analysis.insert(key.clone(), value.clone());
-                            }
-                        }
-                    }
-                }
+            if let (Some(Value::Object(project)), Some(Value::Object(analysis))) = (
+                load_pyright_project_config(workspace),
+                opts.pointer_mut("/settings/python/analysis"),
+            ) {
+                analysis.extend(project);
             }
             Some(opts)
         }
@@ -779,7 +836,10 @@ fn read_lsp_message(reader: &mut dyn Read) -> Result<Value, String> {
     serde_json::from_slice::<Value>(&body).map_err(|err| format!("解析 LSP JSON 失败: {err}"))
 }
 
-fn push_lsp_message(queue: &Arc<Mutex<VecDeque<Value>>>, message: Value) {
+fn push_lsp_message(queue: &Arc<Mutex<VecDeque<Value>>>, mut message: Value) {
+    if message.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics") {
+        normalize_message_uri(&mut message, "/params/uri");
+    }
     let Ok(mut messages) = queue.lock() else {
         return;
     };
@@ -802,40 +862,6 @@ fn push_stderr_line(queue: &Arc<Mutex<VecDeque<String>>>, line: String) {
         stderr_tail.pop_front();
     }
     stderr_tail.push_back(trimmed.to_string());
-}
-
-fn spawn_lsp_reader(
-    stdout: impl Read + Send + 'static,
-    queue: Arc<Mutex<VecDeque<Value>>>,
-    pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>,
-    stdin: Arc<Mutex<ChildStdin>>,
-) {
-    thread::spawn(move || {
-        let mut buffered_stdout = std::io::BufReader::new(stdout);
-        while let Ok(message) = read_lsp_message(&mut buffered_stdout) {
-            let has_method = message.get("method").is_some();
-            if let Some(id) = message.get("id").and_then(Value::as_u64) {
-                if has_method {
-                    // 这是 server→client 请求（workspace/configuration、
-                    // window/workDoneProgress/create、client/registerCapability 等）。
-                    // 旧实现直接丢弃永不回复：违反协议，且会阻塞等待结果的
-                    // 服务器（如 rust-analyzer 等 workspace/configuration）。
-                    let response = build_server_request_response(&message);
-                    if let Ok(mut writer) = stdin.lock() {
-                        let _ = write_lsp_message(&mut writer, &response);
-                    }
-                    continue;
-                }
-                if let Ok(mut map) = pending.lock() {
-                    if let Some(tx) = map.remove(&id) {
-                        let _ = tx.send(message);
-                    }
-                }
-            } else {
-                push_lsp_message(&queue, message);
-            }
-        }
-    });
 }
 
 /// 为 server→client 请求构造回复。未知方法统一回 result: null，
@@ -869,16 +895,7 @@ fn spawn_lsp_stderr_reader(
     queue: Arc<Mutex<VecDeque<String>>>,
 ) {
     thread::spawn(move || {
-        let mut reader = BufReader::new(stderr);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => push_stderr_line(&queue, line.clone()),
-                Err(_) => break,
-            }
-        }
+        crate::shell::output::read_output_lines(stderr, |line| push_stderr_line(&queue, line));
     });
 }
 
@@ -898,7 +915,7 @@ fn format_stderr_tail(queue: &Arc<Mutex<VecDeque<String>>>) -> String {
     }
 }
 
-fn write_lsp_message(writer: &mut ChildStdin, message: &Value) -> Result<(), String> {
+fn write_lsp_message(writer: &mut impl Write, message: &Value) -> Result<(), String> {
     let body = serde_json::to_vec(message).map_err(|err| format!("序列化 LSP JSON 失败: {err}"))?;
     if body.len() > MAX_LSP_REQUEST_BYTES {
         return Err(format!("LSP 请求超过上限 {MAX_LSP_REQUEST_BYTES} bytes"));
@@ -990,7 +1007,14 @@ fn fallback_server_status(
 ) -> Result<LspServerStatus, String> {
     let snapshot = lsp_fallback::ensure_server(workspace_path, language_id)
         .ok_or_else(|| format!("内建 fallback 不支持该语言: {language_id}"))?;
-    Ok(LspServerStatus {
+    Ok(fallback_status(language_id, snapshot))
+}
+
+fn fallback_status(
+    language_id: &str,
+    snapshot: lsp_fallback::FallbackServerSnapshot,
+) -> LspServerStatus {
+    LspServerStatus {
         language_id: language_id.to_string(),
         server_family: snapshot.server_family,
         running: true,
@@ -1002,14 +1026,7 @@ fn fallback_server_status(
         pid: None,
         open_documents: snapshot.open_documents,
         stderr_tail: snapshot.stderr_tail,
-    })
-}
-
-fn force_stop_server_process(server: &mut ManagedLspServer) {
-    // 进程树击杀：只杀直接子进程会让 LSP 派生的工作进程
-    // （pyright node worker、csharp-ls→dotnet、JDTLS 等）变孤儿。
-    let _ = crate::shell::process_tree::kill_process_tree(&mut server.child);
-    crate::shell::process_tree::wait_for_child_exit(&mut server.child, child_reap_timeout());
+    }
 }
 
 fn resolve_lsp_command_candidates(
@@ -1053,180 +1070,26 @@ fn resolve_lsp_command_candidates(
     candidates
 }
 
+fn begin_request(
+    server: &mut ManagedLspServer,
+    method: &str,
+    params: &Value,
+) -> Result<requests::Response, String> {
+    let id = server.next_id;
+    server.next_id += 1;
+    requests::send(&server.pending_responses, &server.stdin, id, method, params)
+}
+
 fn send_request(
     server: &mut ManagedLspServer,
     method: &str,
     params: Value,
     timeout: Duration,
 ) -> Result<Value, String> {
-    let id = server.next_id;
-    server.next_id += 1;
-    let message = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": method,
-        "params": params,
-    });
-
-    let (tx, rx) = mpsc::channel();
-
-    server
-        .pending_responses
-        .lock()
-        .map_err(|_| "LSP pending 表已不可用".to_string())?
-        .insert(id, tx);
-
-    {
-        let mut stdin = server
-            .stdin
-            .lock()
-            .map_err(|_| "LSP stdin 已不可用".to_string())?;
-        write_lsp_message(&mut stdin, &message)?;
-    }
-
-    let response = match rx.recv_timeout(timeout) {
-        Ok(response) => response,
-        Err(RecvTimeoutError::Timeout) => {
-            let _ = server
-                .pending_responses
-                .lock()
-                .map_err(|_| "LSP pending 表已不可用".to_string())?
-                .remove(&id);
-            if let Some(exit_status) = server
-                .child
-                .try_wait()
-                .map_err(|err| format!("检查 LSP 进程状态失败: {err}"))?
-            {
-                return Err(format!(
-                    "LSP 进程已退出 ({exit_status})，请求失败: {method}{}",
-                    format_stderr_tail(&server.stderr_tail)
-                ));
-            }
-            return Err(format!("等待 LSP 响应超时: {method}"));
-        }
-        Err(RecvTimeoutError::Disconnected) => {
-            let _ = server
-                .pending_responses
-                .lock()
-                .map_err(|_| "LSP pending 表已不可用".to_string())?
-                .remove(&id);
-            return Err(format!(
-                "LSP reader 已断开，请求失败: {method}{}",
-                format_stderr_tail(&server.stderr_tail)
-            ));
-        }
-    };
-
-    let _ = server
-        .pending_responses
-        .lock()
-        .map_err(|_| "LSP pending 表已不可用".to_string())?
-        .remove(&id);
-
-    if let Some(description) = describe_lsp_error(&response) {
-        return Err(format!("LSP 请求失败: {method}: {description}"));
-    }
-    Ok(response)
-}
-
-fn downgrade_pyright_diagnostics(mut params: Value) -> Value {
-    let diagnostics = match params.get_mut("diagnostics") {
-        Some(Value::Array(arr)) => arr,
-        _ => return params,
-    };
-    for diag in diagnostics.iter_mut() {
-        let code = diag.get("code").and_then(Value::as_str).unwrap_or("");
-        let severity = diag.get("severity").and_then(|v| v.as_i64()).unwrap_or(1);
-        let new_severity = match code {
-            "reportMissingImports" | "reportMissingModuleSource" if severity <= 2 => 2,
-            "reportUnknownMemberType"
-            | "reportUnknownVariableType"
-            | "reportUnknownArgumentType"
-                if severity <= 2 =>
-            {
-                3
-            }
-            "reportGeneralTypeIssues" if severity <= 2 => 2,
-            _ => severity,
-        };
-        if new_severity != severity {
-            diag["severity"] =
-                Value::Number(serde_json::Number::from(new_severity));
-        }
-    }
-    params
-}
-
-fn collect_publish_diagnostics(
-    server: &mut ManagedLspServer,
-    uri: &str,
-    wait: Duration,
-) -> Result<CollectedDiagnostics, String> {
-    let started = Instant::now();
-    let mut saw_current_diagnostics = false;
-    loop {
-        let mut drained = Vec::new();
-        {
-            let mut messages = server
-                .messages
-                .lock()
-                .map_err(|_| "LSP 消息队列已不可用".to_string())?;
-            let mut index = 0;
-            while index < messages.len() {
-                let is_match = messages.get(index).and_then(|message| {
-                    if message.get("method").and_then(Value::as_str)
-                        != Some("textDocument/publishDiagnostics")
-                    {
-                        return None;
-                    }
-                    let params = message.get("params")?;
-                    let message_uri = params.get("uri")?.as_str()?;
-                    Some((message_uri.to_string(), params.clone()))
-                });
-                if let Some((message_uri, params)) = is_match {
-                    messages.remove(index);
-                    drained.push((message_uri, params));
-                    continue;
-                }
-                index += 1;
-            }
-        }
-
-        for (message_uri, params) in drained {
-            if message_uri == uri {
-                saw_current_diagnostics = true;
-            }
-            let params = if server.server_family == "python" {
-                downgrade_pyright_diagnostics(params)
-            } else {
-                params
-            };
-            server.diagnostics_by_uri.insert(message_uri, params);
-        }
-
-        if saw_current_diagnostics || started.elapsed() >= wait {
-            let current = server
-                .diagnostics_by_uri
-                .get(uri)
-                .cloned()
-                .map(|params| vec![params])
-                .unwrap_or_default();
-            let workspace = server.diagnostics_by_uri.values().cloned().collect();
-            return Ok(CollectedDiagnostics { current, workspace });
-        }
-
-        if let Some(exit_status) = server
-            .child
-            .try_wait()
-            .map_err(|err| format!("检查 LSP 进程状态失败: {err}"))?
-        {
-            return Err(format!(
-                "LSP 进程已退出 ({exit_status})，未能返回诊断{}",
-                format_stderr_tail(&server.stderr_tail)
-            ));
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
+    begin_request(server, method, &params)?
+        .wait(method, timeout)
+        .and_then(|message| requests::check_response(method, message))
+        .map_err(|error| format!("{error}{}", format_stderr_tail(&server.stderr_tail)))
 }
 
 fn send_notification(server: &ManagedLspServer, method: &str, params: Value) -> Result<(), String> {
@@ -1235,11 +1098,7 @@ fn send_notification(server: &ManagedLspServer, method: &str, params: Value) -> 
         "method": method,
         "params": params,
     });
-    let mut stdin = server
-        .stdin
-        .lock()
-        .map_err(|_| "LSP stdin 已不可用".to_string())?;
-    write_lsp_message(&mut stdin, &message)
+    server.stdin.send(message)
 }
 
 static EXPANDED_PATH_CACHE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
@@ -1327,7 +1186,7 @@ fn expanded_path() -> String {
 pub fn refresh_expanded_path() {
     write(&EXPANDED_PATH_CACHE).take();
     // PATH 变化可能让此前「命令不存在」的服务器重新可用，清空启动失败负缓存。
-    if let Ok(mut failures) = lsp_start_failures().lock() {
+    if let Ok(mut failures) = LspSession::current().failures.lock() {
         failures.clear();
     }
 }
@@ -1392,35 +1251,43 @@ fn spawn_server_candidate(
         }
     }
     cmd.env("PATH", expanded_path());
-    let mut child = cmd.spawn().map_err(|err| {
+    let child = cmd.spawn().map_err(|err| {
         format!(
             "无法启动 LSP server `{}`: {err}",
             command_display(&command, &args)
         )
     })?;
-
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "无法打开 LSP stdin".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "无法打开 LSP stdout".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "无法打开 LSP stderr".to_string())?;
+    let mut tree = ProcessTree::private(child);
+    let stdin = tree.child.stdin.take();
+    let stdout = tree.child.stdout.take();
+    let stderr = tree.child.stderr.take();
+    let child = LanguageProcess::new(tree);
+    let stdin = stdin.ok_or_else(|| "无法打开 LSP stdin".to_string())?;
+    let stdout = stdout.ok_or_else(|| "无法打开 LSP stdout".to_string())?;
+    let stderr = stderr.ok_or_else(|| "无法打开 LSP stderr".to_string())?;
     let messages = Arc::new(Mutex::new(VecDeque::new()));
     let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
-    let pending_responses = Arc::new(Mutex::new(HashMap::new()));
-    let stdin = Arc::new(Mutex::new(stdin));
-    spawn_lsp_reader(
-        stdout,
-        Arc::clone(&messages),
-        Arc::clone(&pending_responses),
-        Arc::clone(&stdin),
-    );
+    let pending_responses = requests::Pending::default();
+    let stdin = input::Input::new(stdin, &child)?;
+    {
+        let messages = Arc::clone(&messages);
+        let pending = Arc::clone(&pending_responses);
+        let stdin = stdin.clone();
+        let session = Arc::downgrade(&LspSession::current());
+        let process = Arc::downgrade(&child);
+        thread::spawn(move || {
+            requests::read(stdout, &stdin, &pending, &messages);
+            // Broken framing can disconnect a live analyzer. Release its
+            // workers and remove only this instance, not its replacement.
+            if let Some(process) = process.upgrade() {
+                process.stop();
+                if let Some(session) = session.upgrade() {
+                    write(&session.servers)
+                        .retain(|_, handle| !Arc::ptr_eq(&handle.child, &process));
+                }
+            }
+        });
+    }
     spawn_lsp_stderr_reader(stderr, Arc::clone(&stderr_tail));
 
     let mut server = ManagedLspServer {
@@ -1436,13 +1303,13 @@ fn spawn_server_candidate(
         messages,
         stderr_tail,
         open_documents: HashMap::new(),
+        document_version: 0,
         diagnostics_by_uri: HashMap::new(),
         next_id: 1,
         pending_responses,
     };
 
-    let workspace_path_str = workspace.to_string_lossy().replace('\\', "/");
-    let root_uri = path_to_file_uri(&workspace_path_str);
+    let root_uri = path_to_file_uri(&workspace.to_string_lossy());
     let mut init_params = json!({
         "processId": std::process::id(),
         "rootUri": root_uri,
@@ -1522,6 +1389,7 @@ fn start_server(
 
     let mut failures = Vec::new();
     for candidate in resolve_lsp_command_candidates(&workspace, language_id) {
+        require_active_language(language_id)?;
         match spawn_server_candidate(
             &workspace,
             language_id,
@@ -1553,13 +1421,11 @@ fn server_key(workspace_path: &str, language_id: &str) -> String {
 }
 
 fn server_is_running(server: &mut ManagedLspServer) -> Result<bool, String> {
-    Ok(server
-        .child
-        .try_wait()
-        .map_err(|err| format!("检查 LSP 状态失败: {err}"))?
-        .is_none())
+    if requests::disconnected(&server.pending_responses) {
+        return Ok(false);
+    }
+    Ok(!server.child.exited()?)
 }
-
 // ── LSP 启动失败负缓存 ────────────────────────────────────────────────
 // 服务器二进制缺失时（未安装、不在 PATH），旧实现会为每一个文件重新走一遍
 // spawn + managed 安装检查，500 文件的项目就是 500 次无意义的尝试。
@@ -1568,15 +1434,10 @@ fn server_is_running(server: &mut ManagedLspServer) -> Result<bool, String> {
 // 保证用户手动安装后能及时被识别。
 const LSP_START_FAILURE_TTL: Duration = Duration::from_secs(15);
 
-static LSP_START_FAILURES: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-
-fn lsp_start_failures() -> &'static Mutex<HashMap<String, Instant>> {
-    LSP_START_FAILURES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 fn lsp_start_failure_hit(workspace_path: &str, language_id: &str) -> bool {
     let key = server_key(workspace_path, language_id);
-    let mut failures = match lsp_start_failures().lock() {
+    let session = LspSession::current();
+    let mut failures = match session.failures.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
@@ -1591,24 +1452,17 @@ fn lsp_start_failure_hit(workspace_path: &str, language_id: &str) -> bool {
 
 fn lsp_start_failure_record(workspace_path: &str, language_id: &str) {
     let key = server_key(workspace_path, language_id);
-    if let Ok(mut failures) = lsp_start_failures().lock() {
+    if let Ok(mut failures) = LspSession::current().failures.lock() {
+        failures.retain(|_, when| when.elapsed() < LSP_START_FAILURE_TTL);
         failures.insert(key, Instant::now());
     }
 }
 
 fn lsp_start_failure_clear(workspace_path: &str, language_id: &str) {
     let key = server_key(workspace_path, language_id);
-    if let Ok(mut failures) = lsp_start_failures().lock() {
+    if let Ok(mut failures) = LspSession::current().failures.lock() {
         failures.remove(&key);
     }
-}
-
-/// 只有「托管安装完全不可用/无需安装」的失败才值得缓存：语言不在托管列表
-/// （managed_lsp_commands 为空）意味着本次调用内没有安装动作可做，短时间内
-/// 重试必然得到同样的失败。托管语言（如 clangd/JDTLS/csharp 大体积下载中）
-/// 不缓存，否则会打断安装流程。
-fn lsp_start_failure_cacheable(workspace: &Path, language_id: &str) -> bool {
-    managed_lsp_commands(workspace, language_id).is_empty()
 }
 
 fn ensure_running_server_handle(
@@ -1616,9 +1470,7 @@ fn ensure_running_server_handle(
     workspace_path: &str,
     language_id: &str,
 ) -> Result<SharedLspServer, String> {
-    if is_family_disabled(language_id) {
-        return Err(lsp_disabled_message(language_id));
-    }
+    require_active_language(language_id)?;
 
     // 快路径：已存在且运行中，无需创建锁。
     if let Some(server) = lookup_server_handle(workspace_path, language_id) {
@@ -1628,23 +1480,23 @@ fn ensure_running_server_handle(
             return Ok(server);
         }
         drop(guard);
-        let _ = remove_server_handle(workspace_path, language_id);
+        discard_stale_server(workspace_path, language_id, &server);
     }
 
-    if lsp_start_failure_hit(workspace_path, language_id) {
-        return Err(format!(
-            "LSP server `{language_id}` 最近一次启动失败（负缓存），跳过重试"
-        ));
-    }
-
+    let check_failure = || {
+        if lsp_start_failure_hit(workspace_path, language_id) {
+            return Err(format!("LSP server `{language_id}` 未启动，最近一次启动失败"));
+        }
+        Ok(())
+    };
+    check_failure()?;
     // 慢路径：同一 key 的创建串行化。持锁期间完成 查找→启动→插入，第二个
     // 并发请求在锁上等待，拿到锁后会在注册表里找到第一个已启动的 server。
-    // （所有调用方都在 run_blocking_workspace_task 的阻塞线程上，持锁安全。）
+    // （所有调用方都在 run_lsp_task 的阻塞线程上，持锁安全。）
     let key = server_key(workspace_path, language_id);
     let creation_lock = lsp_creation_lock(&key);
-    let _creating = creation_lock
-        .lock()
-        .map_err(|_| "LSP server 创建锁已不可用".to_string())?;
+    let _creating = wait_for_start_slot(&creation_lock)?;
+    require_active_language(language_id)?;
 
     if let Some(server) = lookup_server_handle(workspace_path, language_id) {
         let mut guard = lock_server(&server)?;
@@ -1653,31 +1505,34 @@ fn ensure_running_server_handle(
             return Ok(server);
         }
         drop(guard);
-        let _ = remove_server_handle(workspace_path, language_id);
+        discard_stale_server(workspace_path, language_id, &server);
     }
 
-    let started = (|| {
-        let workspace = canonical_workspace(workspace_path)?;
-        start_server(sink, workspace_path, language_id).map_err(|err| {
-            if lsp_start_failure_cacheable(&workspace, language_id) {
-                lsp_start_failure_record(workspace_path, language_id);
-            }
-            err
-        })
-    })();
-    let server = Arc::new(Mutex::new(started?));
+    // Another opener may have completed a failed startup while we waited.
+    check_failure()?;
+    // Managed installation has already completed or failed by this point.
+    // A command in PATH can also fail during initialize. Don't start it for
+    // every file. Explicit start / refresh_expanded_path bypass this cache.
+    let started = start_server(sink, workspace_path, language_id).inspect_err(|_| {
+        if require_active_language(language_id).is_ok() && Path::new(workspace_path).is_dir() {
+            lsp_start_failure_record(workspace_path, language_id);
+        }
+    })?;
+    let server = ServerHandle::new(started);
     lsp_start_failure_clear(workspace_path, language_id);
     insert_server_handle(workspace_path, language_id, Arc::clone(&server))?;
     Ok(server)
 }
 
 pub fn stop_all_servers() {
-    if let Ok(mut servers) = lsp_servers().write() {
-        for (_, server) in servers.drain() {
-            if let Ok(mut server) = server.lock() {
-                force_stop_server_process(&mut server);
-            }
-        }
+    // Never wait for the protocol lock. A server may have stopped reading stdin.
+    let session = LspSession::current();
+    session.invalidate();
+    crate::shared::lock(&session.fallback).clear();
+    crate::shared::lock(&session.failures).clear();
+    let servers = std::mem::take(&mut *write(&session.servers));
+    for server in servers.into_values() {
+        server.child.stop();
     }
 }
 
@@ -1685,7 +1540,7 @@ pub async fn lsp_start_server(
     workspace_path: String,
     language_id: String,
 ) -> Result<LspServerStatus, String> {
-    run_blocking_workspace_task(move || {
+    run_lsp_task(move || {
         let sanitized_language_id = language_id.trim().to_lowercase();
         if sanitized_language_id.is_empty() {
             return Err("language_id 不能为空".to_string());
@@ -1700,6 +1555,7 @@ pub async fn lsp_start_server(
             return Err("workspace_path 不能为空".to_string());
         }
         // 显式启动 = 用户意图（可能刚安装好服务器），绕过负缓存。
+        live_workspace(&sanitized_workspace, &sanitized_language_id)?;
         lsp_start_failure_clear(&sanitized_workspace, &sanitized_language_id);
 
         match ensure_running_server_handle(None, &sanitized_workspace, &sanitized_language_id).and_then(
@@ -1788,182 +1644,8 @@ pub async fn lsp_query_availability(
     workspace_path: String,
     language_id: String,
 ) -> Result<LspAvailabilityInfo, String> {
-    run_blocking_workspace_task(move || {
+    run_lsp_task(move || {
         lsp_query_availability_impl(&workspace_path, &language_id)
-    })
-    .await
-}
-
-pub fn lsp_open_document_with_sink(
-    sink: Option<&dyn EventSink>,
-    workspace_path: String,
-    language_id: String,
-    relative_path: String,
-    content: String,
-    version: i32,
-    diag_wait_ms: Option<u64>,
-) -> Result<LspResponse, String> {
-    let workspace = canonical_workspace(&workspace_path)?;
-    let uri = file_uri_for(&workspace, &relative_path)?;
-    match ensure_running_server_handle(sink, &workspace_path, &language_id).and_then(|server| {
-        let mut server = lock_server(&server)?;
-        let already_open = server.open_documents.get(&uri).copied();
-        if let Some(previous_version) = already_open {
-            let next_version = version.max(previous_version + 1);
-            send_notification(
-                &server,
-                "textDocument/didChange",
-                json!({
-                    "textDocument": {
-                        "uri": uri,
-                        "version": next_version,
-                    },
-                    "contentChanges": [{ "text": content }]
-                }),
-            )?;
-            server.open_documents.insert(uri.clone(), next_version);
-        } else {
-            send_notification(
-                &server,
-                "textDocument/didOpen",
-                json!({
-                    "textDocument": {
-                        "uri": uri,
-                        "languageId": language_id,
-                        "version": version,
-                        "text": content,
-                    }
-                }),
-            )?;
-            server.open_documents.insert(uri.clone(), version);
-        }
-        if already_open.is_none() {
-            // Duration::ZERO 等价于"看一眼当前已到的消息就返回"，诊断通常是异步、
-            // 有延迟发布的，首次打开文档时几乎总是拿到空诊断。给一个短暂的真实等待窗口。
-            // 批量预热等场景可传 diag_wait_ms=Some(0) 跳过逐文件等待，改在末尾统一收集诊断，
-            // 避免 N 个文件累计 N×300ms 的阻塞。None 时沿用默认 300ms。
-            let wait = Duration::from_millis(diag_wait_ms.unwrap_or(300));
-            let _ = collect_publish_diagnostics(&mut server, &uri, wait);
-        }
-        let current = server
-            .diagnostics_by_uri
-            .get(&uri)
-            .cloned()
-            .map(|p| vec![p])
-            .unwrap_or_default();
-        let workspace: Vec<_> = server.diagnostics_by_uri.values().cloned().collect();
-        Ok(LspResponse {
-            message: json!({
-                "opened": true,
-                "diagnostics": current,
-                "workspaceDiagnostics": workspace,
-                "server": server_status(&language_id, &server),
-            }),
-        })
-    }) {
-        Ok(response) => Ok(response),
-        Err(err) if !is_lsp_disabled_error(&err) && lsp_fallback::supports_language(&language_id) => {
-            let snapshot =
-                lsp_fallback::open_document(&workspace_path, &language_id, &uri, &content, version)
-                    .ok_or_else(|| err.clone())?;
-            Ok(LspResponse {
-                message: json!({
-                    "opened": true,
-                    "diagnostics": [],
-                    "workspaceDiagnostics": [],
-                    "server": {
-                        "languageId": language_id,
-                        "serverFamily": snapshot.server_family,
-                        "running": true,
-                        "command": snapshot.command,
-                        "toolOrigin": "builtin",
-                        "toolSource": "builtin-fallback",
-                        "toolLabel": "CodePapr builtin symbols",
-                        "managedCachePath": Value::Null,
-                        "pid": Value::Null,
-                        "openDocuments": snapshot.open_documents,
-                        "stderrTail": snapshot.stderr_tail,
-                    },
-                }),
-            })
-        }
-        Err(err) => Err(err),
-    }
-}
-
-pub async fn lsp_open_document(
-    workspace_path: String,
-    language_id: String,
-    relative_path: String,
-    content: String,
-    version: i32,
-    diag_wait_ms: Option<u64>,
-) -> Result<LspResponse, String> {
-    run_blocking_workspace_task(move || {
-        lsp_open_document_with_sink(
-            None,
-            workspace_path,
-            language_id,
-            relative_path,
-            content,
-            version,
-            diag_wait_ms,
-        )
-    })
-    .await
-}
-
-pub(crate) fn lsp_close_document_impl(
-    workspace_path: &str,
-    language_id: &str,
-    relative_path: &str,
-) -> Result<bool, String> {
-    let workspace = canonical_workspace(workspace_path)?;
-    let uri = file_uri_for(&workspace, relative_path)?;
-    match lookup_server_handle(workspace_path, language_id)
-        .ok_or_else(|| "LSP server 未启动".to_string())
-        .and_then(|server| {
-            let mut server = lock_server(&server)?;
-            if server
-                .child
-                .try_wait()
-                .map_err(|err| format!("检查 LSP 状态失败: {err}"))?
-                .is_some()
-            {
-                let _ = remove_server_handle(workspace_path, language_id);
-                return Ok(false);
-            }
-
-            if !server.open_documents.contains_key(&uri) {
-                return Ok(false);
-            }
-
-            send_notification(
-                &server,
-                "textDocument/didClose",
-                json!({
-                    "textDocument": { "uri": uri }
-                }),
-            )?;
-            server.open_documents.remove(&uri);
-            server.diagnostics_by_uri.remove(&uri);
-            Ok(true)
-        }) {
-        Ok(result) => Ok(result),
-        Err(err) if lsp_fallback::supports_language(language_id) => {
-            lsp_fallback::close_document(workspace_path, language_id, &uri).ok_or(err)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-pub async fn lsp_close_document(
-    workspace_path: String,
-    language_id: String,
-    relative_path: String,
-) -> Result<bool, String> {
-    run_blocking_workspace_task(move || {
-        lsp_close_document_impl(&workspace_path, &language_id, &relative_path)
     })
     .await
 }
@@ -1974,94 +1656,30 @@ pub async fn lsp_request(
     method: String,
     params: Value,
 ) -> Result<LspResponse, String> {
-    run_blocking_workspace_task(move || {
-        lsp_request_impl(&workspace_path, &language_id, &method, &params)
-    }).await
+    run_lsp_task(move || lsp_request_impl(&workspace_path, &language_id, &method, params)).await
 }
 
-pub(crate) fn lsp_request_impl(
+fn lsp_request_impl(
     workspace_path: &str,
     language_id: &str,
     method: &str,
-    params: &Value,
+    mut params: Value,
 ) -> Result<LspResponse, String> {
-    lsp_request_timed(
-        workspace_path,
-        language_id,
-        method,
-        params,
-        LSP_REQUEST_TIMEOUT,
-    )
-}
-
-fn lsp_request_timed(
-    workspace_path: &str,
-    language_id: &str,
-    method: &str,
-    params: &Value,
-    timeout: Duration,
-) -> Result<LspResponse, String> {
+    normalize_message_uri(&mut params, "/textDocument/uri");
+    if !Path::new(workspace_path).is_dir() {
+        live_workspace(workspace_path, language_id)?;
+    }
     let server_handle = match ensure_running_server_handle(None, workspace_path, language_id) {
         Ok(h) => Some(h),
-        Err(err) if is_lsp_disabled_error(&err) => return Err(err),
+        Err(err) if is_lsp_disabled_error(&err) || LspSession::stopped() => return Err(err),
         Err(_) => None,
     };
 
     let request_result = if let Some(server_handle) = server_handle {
-        let (rx, pending, request_id) = {
-            let mut server = lock_server(&server_handle)?;
-            let id = server.next_id;
-            server.next_id += 1;
-            let message = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": params,
-            });
-
-            let (tx, rx) = mpsc::channel();
-            server
-                .pending_responses
-                .lock()
-                .map_err(|_| "LSP pending 表已不可用".to_string())?
-                .insert(id, tx);
-
-            {
-                let mut stdin = server
-                    .stdin
-                    .lock()
-                    .map_err(|_| "LSP stdin 已不可用".to_string())?;
-                write_lsp_message(&mut stdin, &message)?;
-            }
-
-            (rx, Arc::clone(&server.pending_responses), id)
-        };
-
-        let response = match rx.recv_timeout(timeout) {
-            Ok(response) => {
-                let _ = pending
-                    .lock()
-                    .map(|mut p| p.remove(&request_id));
-                response
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(format!(
-                    "LSP server 已断开，请求失败: {method}"
-                ));
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                let _ = pending
-                    .lock()
-                    .map(|mut p| p.remove(&request_id));
-                return Err(format!("等待 LSP 响应超时: {method}"));
-            }
-        };
-
-        if let Some(description) = describe_lsp_error(&response) {
-            Err(format!("LSP 请求失败: {method}: {description}"))
-        } else {
-            Ok(LspResponse { message: response })
-        }
+        let message = documents::request_message(
+            &server_handle, method, &params, LSP_REQUEST_TIMEOUT, None,
+        )?;
+        requests::check_response(method, message).map(|message| LspResponse { message })
     } else {
         Err("LSP server 未启动".to_string())
     };
@@ -2069,7 +1687,7 @@ fn lsp_request_timed(
     match request_result {
         Ok(response) => Ok(response),
         Err(err) if lsp_fallback::supports_language(language_id) => {
-            let result = lsp_fallback::request(workspace_path, language_id, method, params)
+            let result = lsp_fallback::request(workspace_path, language_id, method, &params)
                 .ok_or(err.clone())??;
             Ok(LspResponse {
                 message: json!({ "result": result }),
@@ -2079,97 +1697,86 @@ fn lsp_request_timed(
     }
 }
 
-pub(crate) fn lsp_get_diagnostics_impl(
-    workspace_path: &str,
-    language_id: &str,
-    relative_path: Option<&str>,
-) -> Result<LspDiagnosticsResponse, String> {
-    match ensure_running_server_handle(None, workspace_path, language_id).and_then(|server| {
-        let mut server = lock_server(&server)?;
-        // 指定目标文件时，等待该文件的诊断刷新到位（命中即短路返回，硬上限防止卡死）；
-        // 未指定时沿用短窗口拉取已有缓存。
-        let (wait_uri, wait) = match relative_path {
-            Some(path) if !path.trim().is_empty() => {
-                let workspace = canonical_workspace(workspace_path)?;
-                let uri = file_uri_for(&workspace, path)?;
-                (uri, Duration::from_millis(2000))
-            }
-            _ => (String::new(), Duration::from_millis(300)),
-        };
-        let _ = collect_publish_diagnostics(&mut server, &wait_uri, wait);
-        Ok(server.diagnostics_by_uri.clone())
-    }) {
-        Ok(diagnostics) => Ok(LspDiagnosticsResponse { diagnostics }),
-        Err(_err) if !is_lsp_disabled_error(&_err) && lsp_fallback::supports_language(language_id) => Ok(LspDiagnosticsResponse {
-            diagnostics: HashMap::new(),
-        }),
-        Err(err) => Err(err),
-    }
-}
-
-pub async fn lsp_get_diagnostics(
-    workspace_path: String,
-    language_id: String,
-    relative_path: Option<String>,
-) -> Result<LspDiagnosticsResponse, String> {
-    run_blocking_workspace_task(move || {
-        lsp_get_diagnostics_impl(&workspace_path, &language_id, relative_path.as_deref())
-    })
-    .await
-}
-
 pub(crate) fn lsp_stop_server_impl(
     workspace_path: &str,
     language_id: &str,
 ) -> Result<bool, String> {
-    match remove_server_handle(workspace_path, language_id)
-        .ok_or_else(|| "LSP server 未启动".to_string())
-        .and_then(|server| {
-            let mut server = lock_server(&server)?;
-            if server
-                .child
-                .try_wait()
-                .map_err(|err| format!("检查 LSP 状态失败: {err}"))?
-                .is_some()
+    stop_server(workspace_path, language_id, false)
+}
+
+fn stop_server(
+    workspace_path: &str,
+    language_id: &str,
+    only_if_idle: bool,
+) -> Result<bool, String> {
+    // A start may be initializing its process before it can publish a handle.
+    // Serialize only this workspace/family, without holding the registry lock.
+    let creation_lock = lsp_creation_lock(&server_key(workspace_path, language_id));
+    let _stopping = creation_lock
+        .lock()
+        .map_err(|_| "LSP server 创建锁已不可用".to_string())?;
+    if LspSession::stopped() {
+        return Ok(false);
+    }
+    let fallback = lsp_fallback::stop_server_if(workspace_path, language_id, only_if_idle);
+    let handle = if only_if_idle {
+        // Fast lookups bypass the creation lock. Check and remove under one
+        // registry write so a new editor or tool cannot acquire the old handle.
+        let key = server_key(workspace_path, language_id);
+        let session = LspSession::current();
+        let mut servers = session.servers.write()
+            .map_err(|_| "LSP server registry 已不可用".to_string())?;
+        if let Some(handle) = servers.get(&key) {
+            if Arc::strong_count(handle) > 1
+                || !handle.state.try_lock().is_ok_and(|state| state.open_documents.is_empty())
             {
                 return Ok(false);
             }
-            let _ = send_request(&mut server, "shutdown", json!(null), LSP_STARTUP_TIMEOUT);
+        }
+        servers.remove(&key)
+    } else {
+        remove_server_handle(workspace_path, language_id)
+    };
+    let Some(handle) = handle else {
+        if only_if_idle {
+            return Ok(fallback.unwrap_or(false));
+        }
+        return fallback.ok_or_else(|| "LSP server 未启动".to_string());
+    };
+    // If a request holds the state lock it may itself be blocked writing
+    // to stdin. Only attempt graceful shutdown when the transport is idle.
+    if let Ok(mut server) = handle.state.try_lock() {
+        if !server_is_running(&mut server)? {
+            handle.child.stop();
+            return Ok(fallback.unwrap_or(false));
+        }
+        if send_request(&mut server, "shutdown", json!(null), Duration::from_millis(750)).is_ok() {
             let _ = send_notification(&server, "exit", json!(null));
             thread::sleep(Duration::from_millis(50));
-            if server
-                .child
-                .try_wait()
-                .map_err(|err| format!("检查 LSP 状态失败: {err}"))?
-                .is_none()
-            {
-                force_stop_server_process(&mut server);
-                return Ok(true);
-            }
-            let _ = server.child.wait();
-            Ok(true)
-        }) {
-        Ok(result) => Ok(result),
-        Err(err) if lsp_fallback::supports_language(language_id) => {
-            lsp_fallback::stop_server(workspace_path, language_id).ok_or(err)
         }
-        Err(err) => Err(err),
     }
+    handle.child.stop();
+    Ok(true)
 }
 
 pub async fn lsp_stop_server(workspace_path: String, language_id: String) -> Result<bool, String> {
-    run_blocking_workspace_task(move || lsp_stop_server_impl(&workspace_path, &language_id)).await
+    run_lsp_task(move || lsp_stop_server_impl(&workspace_path, &language_id)).await
+}
+
+pub async fn lsp_stop_idle_server(workspace_path: String, language_id: String) -> Result<bool, String> {
+    run_lsp_task(move || stop_server(&workspace_path, &language_id, true)).await
 }
 
 pub async fn lsp_set_disabled_families(families: Vec<String>) -> Result<(), String> {
-    run_blocking_workspace_task(move || {
+    run_lsp_task(move || {
         let sanitized: HashSet<String> = families
             .into_iter()
             .map(|id| id.trim().to_lowercase())
             .filter(|id| KNOWN_LSP_FAMILIES.contains(&id.as_str()))
             .collect();
         let newly_disabled: Vec<String> = {
-            let mut guard = lsp_disabled_families()
+            let session = LspSession::current();
+            let mut guard = session.disabled
                 .lock()
                 .map_err(|_| "LSP disabled families 锁不可用".to_string())?;
             let previous = std::mem::replace(&mut *guard, sanitized.clone());
@@ -2184,10 +1791,10 @@ pub async fn lsp_set_disabled_families(families: Vec<String>) -> Result<(), Stri
 }
 
 pub async fn lsp_list_components() -> Result<LspInventory, String> {
-    run_blocking_workspace_task(|| {
+    run_lsp_task(|| {
         let mut inventory = collect_lsp_inventory();
         let running = running_family_ids();
-        let disabled = lsp_disabled_families()
+        let disabled = LspSession::current().disabled
             .lock()
             .map(|set| set.clone())
             .unwrap_or_default();
@@ -2200,1602 +1807,5 @@ pub async fn lsp_list_components() -> Result<LspInventory, String> {
     .await
 }
 
-// ── 批量命令（ProjectGraph 加载加速） ─────────────────────────────────
-// 旧流程每个文件都走「didOpen → 请求 → didClose」三次 IPC 往返，500 文件就是
-// 1500 次，且服务器每次 didOpen 都要重新解析文件。批量命令把整批文件的文档
-// 生命周期合并成一次调用：批量 open → 批量请求（请求期间不持锁，天然流水线）
-// → 批量 close。LSP 请求内容与单文件路径完全一致，返回结果不缩水。
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LspBatchSymbolInput {
-    pub path: String,
-    pub language_id: String,
-    pub content: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LspBatchSymbolOutput {
-    pub path: String,
-    pub result: Value,
-    pub error: Option<String>,
-}
-
-pub async fn lsp_batch_symbols(
-    workspace_path: String,
-    files: Vec<LspBatchSymbolInput>,
-) -> Result<Vec<LspBatchSymbolOutput>, String> {
-    run_blocking_workspace_task(move || lsp_batch_symbols_impl(&workspace_path, &files)).await
-}
-
-pub(crate) fn lsp_batch_symbols_impl(
-    workspace_path: &str,
-    files: &[LspBatchSymbolInput],
-) -> Result<Vec<LspBatchSymbolOutput>, String> {
-    lsp_batch_symbols_with_limits(
-        workspace_path,
-        files,
-        Instant::now() + LSP_BATCH_DEADLINE,
-        LSP_BATCH_ITEM_TIMEOUT,
-    )
-}
-
-pub(crate) fn lsp_batch_symbols_with_limits(
-    workspace_path: &str,
-    files: &[LspBatchSymbolInput],
-    deadline: Instant,
-    item_timeout: Duration,
-) -> Result<Vec<LspBatchSymbolOutput>, String> {
-    let workspace = canonical_workspace(workspace_path)?;
-
-    let mut by_language: HashMap<String, Vec<&LspBatchSymbolInput>> = HashMap::new();
-    for file in files {
-        by_language
-            .entry(file.language_id.clone())
-            .or_default()
-            .push(file);
-    }
-
-    let mut outputs = Vec::with_capacity(files.len());
-    for (_, group) in by_language {
-        let mut consecutive_timeouts = 0usize;
-        let mut circuit_open = false;
-        for file in group.iter().copied() {
-            if remaining_until(deadline, item_timeout).is_none() {
-                break;
-            }
-            let _ = lsp_open_document_with_sink(
-                None,
-                workspace_path.to_string(),
-                file.language_id.clone(),
-                file.path.clone(),
-                file.content.clone(),
-                1,
-                Some(0),
-            );
-        }
-        for file in group.iter().copied() {
-            let Some(timeout) = remaining_until(deadline, item_timeout) else {
-                outputs.push(LspBatchSymbolOutput {
-                    path: file.path.clone(),
-                    result: Value::Null,
-                    error: Some("LSP 批处理超过时限，已降级".to_string()),
-                });
-                continue;
-            };
-            if circuit_open {
-                outputs.push(LspBatchSymbolOutput {
-                    path: file.path.clone(),
-                    result: Value::Null,
-                    error: Some("LSP 连续超时，已熔断降级".to_string()),
-                });
-                continue;
-            }
-            let uri = match file_uri_for(&workspace, &file.path) {
-                Ok(uri) => uri,
-                Err(err) => {
-                    outputs.push(LspBatchSymbolOutput {
-                        path: file.path.clone(),
-                        result: Value::Null,
-                        error: Some(err),
-                    });
-                    continue;
-                }
-            };
-            match lsp_request_timed(
-                workspace_path,
-                &file.language_id,
-                "textDocument/documentSymbol",
-                &json!({ "textDocument": { "uri": uri } }),
-                timeout,
-            ) {
-                Ok(response) => {
-                    consecutive_timeouts = 0;
-                    outputs.push(LspBatchSymbolOutput {
-                        path: file.path.clone(),
-                        result: response
-                            .message
-                            .get("result")
-                            .cloned()
-                            .unwrap_or(Value::Null),
-                        error: None,
-                    });
-                }
-                Err(err) => {
-                    if is_lsp_timeout_error(&err) {
-                        consecutive_timeouts += 1;
-                        if consecutive_timeouts >= LSP_BATCH_MAX_CONSECUTIVE_TIMEOUTS {
-                            circuit_open = true;
-                        }
-                    } else {
-                        consecutive_timeouts = 0;
-                    }
-                    outputs.push(LspBatchSymbolOutput {
-                        path: file.path.clone(),
-                        result: Value::Null,
-                        error: Some(err),
-                    });
-                }
-            }
-        }
-        for file in group.iter().copied() {
-            let _ = lsp_close_document_impl(workspace_path, &file.language_id, &file.path);
-        }
-    }
-
-    Ok(outputs)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LspBatchEnrichSymbol {
-    pub name: String,
-    pub line: usize,
-    pub character: usize,
-    pub kind: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LspBatchEnrichFile {
-    pub path: String,
-    pub language_id: String,
-    pub content: String,
-    pub symbols: Vec<LspBatchEnrichSymbol>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LspBatchEnrichReference {
-    pub uri: String,
-    pub line: usize,
-    pub character: usize,
-    pub from_symbol: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LspBatchEnrichInheritance {
-    pub from_symbol: String,
-    pub to_symbol: String,
-    pub kind: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LspBatchEnrichFileOutput {
-    pub path: String,
-    pub references: Vec<LspBatchEnrichReference>,
-    pub inheritance: Vec<LspBatchEnrichInheritance>,
-}
-
-// 与前端 createLspProjectGraphEnhancer 的解析逻辑逐字对齐（JS 的 \w 是
-// ASCII 集，故关闭 unicode 模式保证行为一致）：
-//   hover.contents.match(/\bextends\s+(\w+)/i)
-//   hover.contents.match(/\bimplements\s+([\w,\s]+)/i)
-// 若改动此处，必须同步改 workspaceToolUtils.ts。
-static LSP_EXTENDS_PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-static LSP_IMPLEMENTS_PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-
-fn lsp_extends_pattern() -> &'static regex::Regex {
-    LSP_EXTENDS_PATTERN.get_or_init(|| {
-        regex::Regex::new(r"(?i-u)\bextends\s+(\w+)").expect("valid static extends regex")
-    })
-}
-
-fn lsp_implements_pattern() -> &'static regex::Regex {
-    LSP_IMPLEMENTS_PATTERN.get_or_init(|| {
-        regex::Regex::new(r"(?i-u)\bimplements\s+([\w,\s]+)").expect("valid static implements regex")
-    })
-}
-
-pub async fn lsp_batch_enrich(
-    workspace_path: String,
-    files: Vec<LspBatchEnrichFile>,
-) -> Result<Vec<LspBatchEnrichFileOutput>, String> {
-    run_blocking_workspace_task(move || lsp_batch_enrich_impl(&workspace_path, &files)).await
-}
-
-pub(crate) fn lsp_batch_enrich_impl(
-    workspace_path: &str,
-    files: &[LspBatchEnrichFile],
-) -> Result<Vec<LspBatchEnrichFileOutput>, String> {
-    lsp_batch_enrich_with_limits(
-        workspace_path,
-        files,
-        Instant::now() + LSP_BATCH_DEADLINE,
-        LSP_BATCH_ITEM_TIMEOUT,
-    )
-}
-
-pub(crate) fn lsp_batch_enrich_with_limits(
-    workspace_path: &str,
-    files: &[LspBatchEnrichFile],
-    deadline: Instant,
-    item_timeout: Duration,
-) -> Result<Vec<LspBatchEnrichFileOutput>, String> {
-    let workspace = canonical_workspace(workspace_path)?;
-    let mut outputs = Vec::with_capacity(files.len());
-    let mut consecutive_timeouts = 0usize;
-    let mut circuit_open = false;
-
-    for file in files {
-        let Some(_) = remaining_until(deadline, item_timeout) else {
-            outputs.push(LspBatchEnrichFileOutput {
-                path: file.path.clone(),
-                references: Vec::new(),
-                inheritance: Vec::new(),
-            });
-            continue;
-        };
-        if circuit_open {
-            outputs.push(LspBatchEnrichFileOutput {
-                path: file.path.clone(),
-                references: Vec::new(),
-                inheritance: Vec::new(),
-            });
-            continue;
-        }
-
-        let uri = match file_uri_for(&workspace, &file.path) {
-            Ok(uri) => uri,
-            Err(_) => continue,
-        };
-        let _ = lsp_open_document_with_sink(
-            None,
-            workspace_path.to_string(),
-            file.language_id.clone(),
-            file.path.clone(),
-            file.content.clone(),
-            1,
-            Some(0),
-        );
-
-        let mut references: Vec<LspBatchEnrichReference> = Vec::new();
-        let mut inheritance: Vec<LspBatchEnrichInheritance> = Vec::new();
-        for sym in &file.symbols {
-            let Some(timeout) = remaining_until(deadline, item_timeout) else {
-                circuit_open = true;
-                break;
-            };
-            // 与旧实现一致：单个请求失败静默跳过（符号提取不到引用/继承不
-            // 影响其余符号与整体图构建）。
-            match lsp_request_timed(
-                workspace_path,
-                &file.language_id,
-                "textDocument/references",
-                &json!({
-                    "textDocument": { "uri": uri },
-                    "position": { "line": sym.line, "character": sym.character },
-                    "context": { "includeDeclaration": false },
-                }),
-                timeout,
-            ) {
-                Ok(response) => {
-                    consecutive_timeouts = 0;
-                    let locations = crate::symbol_provider::parse_lsp_locations(&response.message);
-                    for loc in locations {
-                        references.push(LspBatchEnrichReference {
-                            uri: loc.uri,
-                            line: loc.line,
-                            character: loc.character,
-                            from_symbol: sym.name.clone(),
-                        });
-                    }
-                }
-                Err(err) if is_lsp_timeout_error(&err) => {
-                    consecutive_timeouts += 1;
-                    if consecutive_timeouts >= LSP_BATCH_MAX_CONSECUTIVE_TIMEOUTS {
-                        circuit_open = true;
-                        break;
-                    }
-                }
-                Err(_) => {
-                    consecutive_timeouts = 0;
-                }
-            }
-
-            if circuit_open || remaining_until(deadline, item_timeout).is_none() {
-                break;
-            }
-
-            if sym.kind == "class" || sym.kind == "interface" {
-                let Some(timeout) = remaining_until(deadline, item_timeout) else {
-                    circuit_open = true;
-                    break;
-                };
-                match lsp_request_timed(
-                    workspace_path,
-                    &file.language_id,
-                    "textDocument/hover",
-                    &json!({
-                        "textDocument": { "uri": uri },
-                        "position": { "line": sym.line, "character": sym.character },
-                    }),
-                    timeout,
-                ) {
-                    Ok(response) => {
-                        consecutive_timeouts = 0;
-                        let contents = response
-                            .message
-                            .get("result")
-                            .and_then(|r| r.get("contents"))
-                            .map(crate::symbol_provider::lsp_markdown_to_plain)
-                            .unwrap_or_default();
-                        if let Some(captures) = lsp_extends_pattern().captures(&contents) {
-                            inheritance.push(LspBatchEnrichInheritance {
-                                from_symbol: sym.name.clone(),
-                                to_symbol: captures[1].to_string(),
-                                kind: "extends".to_string(),
-                            });
-                        }
-                        if let Some(captures) = lsp_implements_pattern().captures(&contents) {
-                            for iface in captures[1]
-                                .split(',')
-                                .map(|s| s.trim())
-                                .filter(|s| !s.is_empty())
-                            {
-                                inheritance.push(LspBatchEnrichInheritance {
-                                    from_symbol: sym.name.clone(),
-                                    to_symbol: iface.to_string(),
-                                    kind: "implements".to_string(),
-                                });
-                            }
-                        }
-                    }
-                    Err(err) if is_lsp_timeout_error(&err) => {
-                        consecutive_timeouts += 1;
-                        if consecutive_timeouts >= LSP_BATCH_MAX_CONSECUTIVE_TIMEOUTS {
-                            circuit_open = true;
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        consecutive_timeouts = 0;
-                    }
-                }
-            }
-        }
-
-        let _ = lsp_close_document_impl(workspace_path, &file.language_id, &file.path);
-
-        outputs.push(LspBatchEnrichFileOutput {
-            path: file.path.clone(),
-            references,
-            inheritance,
-        });
-    }
-
-    Ok(outputs)
-}
-
 #[cfg(test)]
-mod tests {
-    use super::{
-        ensure_running_server_handle, file_uri_for, lock_server, lsp_batch_enrich_impl,
-        lsp_batch_enrich_with_limits, lsp_batch_symbols_impl, lsp_batch_symbols_with_limits,
-        lsp_close_document_impl, lsp_open_document_with_sink, lsp_query_availability_impl,
-        lsp_request, lsp_server_config, lsp_stop_server_impl, normalize_relative_path, path_to_file_uri,
-        remaining_until, resolve_lsp_command_candidates, resolved_command_display, send_request, server_key,
-        LspBatchEnrichFile, LspBatchEnrichSymbol, LspBatchSymbolInput, LSP_REQUEST_TIMEOUT,
-    };
-    use serde_json::{json, Value};
-    use std::{
-        env, fs,
-        path::{Path, PathBuf},
-        process,
-        sync::{Mutex, OnceLock},
-        thread,
-        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-    };
-
-    static LSP_SMOKE_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
-
-    #[test]
-    fn parses_macos_path_helper_shell_assignment() {
-        let output = "PATH=\"/usr/bin:/bin:/Library/Application Support/Tools/bin\"; export PATH;\nMANPATH=\"/usr/share/man:\"; export MANPATH;\n";
-        assert_eq!(
-            super::macos_path_helper_value(output),
-            Some("/usr/bin:/bin:/Library/Application Support/Tools/bin")
-        );
-        assert_eq!(super::macos_path_helper_value("PATH=\"/unterminated"), None);
-    }
-
-    fn lsp_smoke_lock() -> std::sync::MutexGuard<'static, ()> {
-        LSP_SMOKE_MUTEX
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn make_temp_workspace(prefix: &str) -> PathBuf {
-        let unique_suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system time before unix epoch")
-            .as_nanos();
-        let workspace = env::temp_dir().join(format!(
-            "codepapr-{prefix}-{}-{unique_suffix}",
-            process::id()
-        ));
-        fs::create_dir_all(&workspace).expect("create temp workspace");
-        workspace
-    }
-
-    fn write_workspace_file(workspace: &Path, relative_path: &str, content: &str) {
-        let target = workspace.join(relative_path);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).expect("create parent directory");
-        }
-        fs::write(target, content).expect("write workspace file");
-    }
-
-    fn write_lsp_frame(stdin: &mut impl std::io::Write, body: &str) {
-        let frame = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
-        stdin.write_all(frame.as_bytes()).expect("write frame");
-        stdin.flush().expect("flush frame");
-    }
-
-    fn value_contains_text(value: &Value, needle: &str) -> bool {
-        match value {
-            Value::String(text) => text.contains(needle),
-            Value::Array(items) => items.iter().any(|item| value_contains_text(item, needle)),
-            Value::Object(map) => map.values().any(|item| value_contains_text(item, needle)),
-            _ => false,
-        }
-    }
-
-    fn value_has_line(value: &Value, expected_line: u64) -> bool {
-        match value {
-            Value::Object(map) => {
-                if map.get("line").and_then(Value::as_u64) == Some(expected_line) {
-                    return true;
-                }
-                map.values().any(|item| value_has_line(item, expected_line))
-            }
-            Value::Array(items) => items.iter().any(|item| value_has_line(item, expected_line)),
-            _ => false,
-        }
-    }
-
-    fn value_has_uri_fragment(value: &Value, fragment: &str) -> bool {
-        match value {
-            Value::String(text) => text.contains(fragment),
-            Value::Object(map) => map
-                .values()
-                .any(|item| value_has_uri_fragment(item, fragment)),
-            Value::Array(items) => items
-                .iter()
-                .any(|item| value_has_uri_fragment(item, fragment)),
-            _ => false,
-        }
-    }
-
-    fn request_until<F>(
-        workspace_path: &str,
-        language_id: &str,
-        method: &str,
-        params: Value,
-        description: &str,
-        predicate: F,
-    ) -> Result<Value, String>
-    where
-        F: Fn(&Value) -> bool,
-    {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut last_result: Option<Value> = None;
-        let mut last_error = String::new();
-        let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
-
-        loop {
-            match rt.block_on(lsp_request(
-                workspace_path.to_string(),
-                language_id.to_string(),
-                method.to_string(),
-                params.clone(),
-            )) {
-                Ok(response) => {
-                    let result = response
-                        .message
-                        .get("result")
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    if predicate(&result) {
-                        return Ok(result);
-                    }
-                    last_result = Some(result);
-                    last_error.clear();
-                }
-                Err(err) => {
-                    last_error = err;
-                }
-            }
-
-            if Instant::now() >= deadline {
-                let last_result_text = last_result
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "null".to_string());
-                return Err(format!(
-                    "timed out waiting for {language_id} {description}. last result: {last_result_text}. last error: {last_error}"
-                ));
-            }
-            thread::sleep(Duration::from_millis(200));
-        }
-    }
-
-    fn request_server_until<F>(
-        workspace_path: &str,
-        language_id: &str,
-        method: &str,
-        params: Value,
-        description: &str,
-        predicate: F,
-    ) -> Value
-    where
-        F: Fn(&Value) -> bool,
-    {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut last_result: Option<Value> = None;
-        let mut last_error = String::new();
-
-        loop {
-            match ensure_running_server_handle(None, workspace_path, language_id).and_then(
-                |server| {
-                    let mut server = lock_server(&server)?;
-                    send_request(&mut server, method, params.clone(), LSP_REQUEST_TIMEOUT)
-                },
-            ) {
-                Ok(response) => {
-                    let result = response.get("result").cloned().unwrap_or(Value::Null);
-                    if predicate(&result) {
-                        return result;
-                    }
-                    last_result = Some(result);
-                    last_error.clear();
-                }
-                Err(err) => {
-                    last_error = err;
-                }
-            }
-
-            if Instant::now() >= deadline {
-                let last_result_text = last_result
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "null".to_string());
-                panic!("timed out waiting for {language_id} direct {description}. last result: {last_result_text}. last error: {last_error}");
-            }
-            thread::sleep(Duration::from_millis(200));
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_lsp_smoke_case(
-        workspace: &Path,
-        language_id: &str,
-        relative_path: &str,
-        content: &str,
-        hover_position: (u64, u64),
-        hover_needle: &str,
-        definition_position: (u64, u64),
-        expected_definition_line: u64,
-        expected_symbols: &[&str],
-    ) {
-        let workspace_path = workspace.to_string_lossy().into_owned();
-        let open_result = match lsp_open_document_with_sink(
-            None,
-            workspace_path.clone(),
-            language_id.to_string(),
-            relative_path.to_string(),
-            content.to_string(),
-            1,
-            None,
-        ) {
-            Ok(result) => result,
-            Err(err) => {
-                eprintln!("skipping {language_id} LSP smoke (language server not available): {err}");
-                return;
-            }
-        };
-
-        assert_eq!(
-            open_result.message.get("opened").and_then(Value::as_bool),
-            Some(true),
-            "{language_id} smoke should open the document"
-        );
-
-        let canonical_workspace = workspace.canonicalize().expect("canonical workspace path");
-        let uri = file_uri_for(&canonical_workspace, relative_path).expect("file uri");
-        let hover = match request_until(
-            &workspace_path,
-            language_id,
-            "textDocument/hover",
-            json!({
-                "textDocument": { "uri": uri },
-                "position": { "line": hover_position.0, "character": hover_position.1 },
-            }),
-            "hover",
-            |result| !result.is_null() && value_contains_text(result, hover_needle),
-        ) {
-            Ok(value) => value,
-            Err(err) => {
-                eprintln!("skipping {language_id} LSP smoke: {err}");
-                let _ = lsp_close_document_impl(&workspace_path, language_id, relative_path);
-                let _ = lsp_stop_server_impl(&workspace_path, language_id);
-                return;
-            }
-        };
-        assert!(
-            value_contains_text(&hover, hover_needle),
-            "{language_id} hover should mention `{hover_needle}`, got {hover}"
-        );
-
-        let definition = match request_until(
-            &workspace_path,
-            language_id,
-            "textDocument/definition",
-            json!({
-                "textDocument": { "uri": uri },
-                "position": { "line": definition_position.0, "character": definition_position.1 },
-            }),
-            "definition",
-            |result| value_has_line(result, expected_definition_line),
-        ) {
-            Ok(value) => value,
-            Err(err) => {
-                eprintln!("skipping {language_id} LSP smoke: {err}");
-                let _ = lsp_close_document_impl(&workspace_path, language_id, relative_path);
-                let _ = lsp_stop_server_impl(&workspace_path, language_id);
-                return;
-            }
-        };
-        assert!(
-            value_has_line(&definition, expected_definition_line),
-            "{language_id} definition should point to line {expected_definition_line}, got {definition}"
-        );
-
-        let symbols = match request_until(
-            &workspace_path,
-            language_id,
-            "textDocument/documentSymbol",
-            json!({
-                "textDocument": { "uri": uri }
-            }),
-            "documentSymbol",
-            |result| matches!(result, Value::Array(items) if !items.is_empty()),
-        ) {
-            Ok(value) => value,
-            Err(err) => {
-                eprintln!("skipping {language_id} LSP smoke: {err}");
-                let _ = lsp_close_document_impl(&workspace_path, language_id, relative_path);
-                let _ = lsp_stop_server_impl(&workspace_path, language_id);
-                return;
-            }
-        };
-        for expected_symbol in expected_symbols {
-            assert!(
-                value_contains_text(&symbols, expected_symbol),
-                "{language_id} outline should contain `{expected_symbol}`, got {symbols}"
-            );
-        }
-
-        let _ = lsp_close_document_impl(&workspace_path, language_id, relative_path);
-        let _ = lsp_stop_server_impl(&workspace_path, language_id);
-    }
-
-    #[test]
-    fn rejects_escaping_relative_paths() {
-        assert!(normalize_relative_path("../x.ts").is_err());
-        assert!(normalize_relative_path("/x.ts").is_err());
-    }
-
-    #[test]
-    fn file_uri_uses_unc_authority_and_keeps_drive_triple_slash() {
-        assert_eq!(
-            path_to_file_uri("//fileserver/share/proj/src/a.ts"),
-            "file://fileserver/share/proj/src/a.ts"
-        );
-        assert_eq!(
-            path_to_file_uri("//?/UNC/fileserver/share/proj/src/a.ts"),
-            "file://fileserver/share/proj/src/a.ts"
-        );
-        assert_eq!(path_to_file_uri("C:/proj/src/a.ts"), "file:///C:/proj/src/a.ts");
-        assert_eq!(path_to_file_uri("/tmp/proj/src/a.ts"), "file:///tmp/proj/src/a.ts");
-        assert_eq!(
-            file_uri_for(Path::new("//fileserver/share/proj"), "src/a.ts").expect("unc uri"),
-            "file://fileserver/share/proj/src/a.ts"
-        );
-    }
-
-    #[test]
-    fn builds_family_scoped_server_keys() {
-        assert_eq!(server_key("/tmp/ws", "typescript"), "/tmp/ws::typescript");
-        assert_eq!(
-            server_key("/tmp/ws", "javascriptreact"),
-            "/tmp/ws::typescript"
-        );
-        assert_eq!(server_key("/tmp/ws", "scss"), "/tmp/ws::css");
-    }
-
-    #[test]
-    fn lsp_start_failure_cache_records_and_expires() {
-        use super::{lsp_start_failure_clear, lsp_start_failure_hit, lsp_start_failure_record};
-
-        lsp_start_failure_clear("/tmp/ws", "typescript");
-        assert!(!lsp_start_failure_hit("/tmp/ws", "typescript"));
-        lsp_start_failure_record("/tmp/ws", "typescript");
-        assert!(lsp_start_failure_hit("/tmp/ws", "typescript"));
-        lsp_start_failure_clear("/tmp/ws", "typescript");
-        assert!(!lsp_start_failure_hit("/tmp/ws", "typescript"));
-    }
-
-    #[test]
-    fn lsp_batch_symbols_returns_per_file_document_symbols() {
-        let _guard = lsp_smoke_lock();
-
-        let workspace = make_temp_workspace("batch-symbols");
-        write_workspace_file(
-            &workspace,
-            "src/alpha.ts",
-            "export class Alpha { greet(): string { return 'hi'; } }\n",
-        );
-        write_workspace_file(
-            &workspace,
-            "src/beta.ts",
-            "import { Alpha } from './alpha';\nconst a = new Alpha();\n",
-        );
-
-        let workspace_str = workspace.to_string_lossy().to_string();
-        let files = vec![
-            LspBatchSymbolInput {
-                path: "src/alpha.ts".to_string(),
-                language_id: "typescript".to_string(),
-                content: "export class Alpha { greet(): string { return 'hi'; } }\n".to_string(),
-            },
-            LspBatchSymbolInput {
-                path: "src/beta.ts".to_string(),
-                language_id: "typescript".to_string(),
-                content: "import { Alpha } from './alpha';\nconst a = new Alpha();\n".to_string(),
-            },
-        ];
-
-        let outputs = lsp_batch_symbols_impl(&workspace_str, &files).expect("batch symbols failed");
-        assert_eq!(outputs.len(), 2);
-        if outputs.iter().all(|output| {
-            output
-                .error
-                .as_deref()
-                .is_some_and(|err| err.contains("未启动") || err.contains("无法为"))
-        }) {
-            eprintln!("skipping batch symbols: typescript LSP not available");
-            let _ = fs::remove_dir_all(workspace);
-            return;
-        }
-        // alpha.ts 的类声明必然出现在 documentSymbol 里（真实 tsserver 与
-        // 内建实现一致）；beta.ts 只有 const 声明，tsserver 不把 import 列为
-        // 符号，因此只断言其结果为合法数组。
-        let alpha = outputs
-            .iter()
-            .find(|output| output.path == "src/alpha.ts")
-            .expect("missing alpha output");
-        assert!(
-            value_contains_text(&alpha.result, "Alpha"),
-            "expected documentSymbol to contain Alpha, got: {}",
-            alpha.result
-        );
-        let beta = outputs
-            .iter()
-            .find(|output| output.path == "src/beta.ts")
-            .expect("missing beta output");
-        assert!(
-            beta.result.is_array(),
-            "expected array documentSymbol for beta.ts, got: {}",
-            beta.result
-        );
-
-        let _ = fs::remove_dir_all(workspace);
-    }
-
-    #[test]
-    fn lsp_batch_enrich_returns_structured_results() {
-        let _guard = lsp_smoke_lock();
-
-        let workspace = make_temp_workspace("batch-enrich");
-        let source = "class Base {}\nclass Child extends Base {}\nconst c = new Child();\n";
-        write_workspace_file(&workspace, "src/model.ts", source);
-
-        let workspace_str = workspace.to_string_lossy().to_string();
-        let files = vec![LspBatchEnrichFile {
-            path: "src/model.ts".to_string(),
-            language_id: "typescript".to_string(),
-            content: source.to_string(),
-            symbols: vec![
-                LspBatchEnrichSymbol {
-                    name: "Child".to_string(),
-                    line: 1,
-                    character: 6,
-                    kind: "class".to_string(),
-                },
-                LspBatchEnrichSymbol {
-                    name: "greet".to_string(),
-                    line: 2,
-                    character: 0,
-                    kind: "method".to_string(),
-                },
-            ],
-        }];
-
-        let outputs = lsp_batch_enrich_impl(&workspace_str, &files).expect("batch enrich failed");
-        assert_eq!(outputs.len(), 1);
-        assert_eq!(outputs[0].path, "src/model.ts");
-        // 结构完整性断言：无论真实服务器是否可用，返回结构都必须一致。
-        for reference in &outputs[0].references {
-            assert!(!reference.uri.is_empty());
-            assert!(!reference.from_symbol.is_empty());
-        }
-        // 类符号（Child）的 hover 里应能解析出 extends Base（真实服务器）；fallback
-        // 环境可能为空，但不允许出现非法 kind。
-        for inh in &outputs[0].inheritance {
-            assert!(inh.kind == "extends" || inh.kind == "implements");
-        }
-
-        let _ = fs::remove_dir_all(workspace);
-    }
-
-    #[test]
-    fn resolves_supported_multilanguage_lsp_configs() {
-        assert_eq!(
-            lsp_server_config("typescript").map(|config| config.family_key),
-            Some("typescript")
-        );
-        assert_eq!(
-            lsp_server_config("html").map(|config| config.family_key),
-            Some("html")
-        );
-        assert_eq!(
-            lsp_server_config("scss").map(|config| config.family_key),
-            Some("css")
-        );
-        assert_eq!(
-            lsp_server_config("jsonc").map(|config| config.family_key),
-            Some("json")
-        );
-        assert_eq!(
-            lsp_server_config("yaml").map(|config| config.family_key),
-            Some("yaml")
-        );
-        assert_eq!(
-            lsp_server_config("python").map(|config| config.family_key),
-            Some("python")
-        );
-        assert_eq!(
-            lsp_server_config("csharp").map(|config| config.family_key),
-            Some("csharp")
-        );
-        assert_eq!(
-            lsp_server_config("java").map(|config| config.family_key),
-            Some("java")
-        );
-        assert_eq!(
-            lsp_server_config("cpp").map(|config| config.family_key),
-            Some("cpp")
-        );
-        assert_eq!(
-            lsp_server_config("c").map(|config| config.family_key),
-            Some("cpp")
-        );
-        assert_eq!(
-            lsp_server_config("shellscript").map(|config| config.family_key),
-            Some("shellscript")
-        );
-        assert_eq!(
-            lsp_server_config("rust").map(|config| config.family_key),
-            Some("rust")
-        );
-        assert_eq!(
-            lsp_server_config("go").map(|config| config.family_key),
-            Some("go")
-        );
-        assert_eq!(
-            lsp_server_config("markdown").map(|config| config.family_key),
-            Some("markdown")
-        );
-    }
-
-    #[test]
-    fn csharp_prefers_managed_analyzer_candidate() {
-        let candidates = resolve_lsp_command_candidates(Path::new("/tmp"), "csharp");
-        assert!(!candidates.is_empty());
-        let first = &candidates[0];
-        // 首选要么是自管的 Roslyn sidecar（CodePapr.CSharp.Analyzer / dotnet），
-        // 要么是系统 PATH / dotnet tools 里的 csharp-ls——后者在 managed_csharp_commands
-        // 中显式优先，因此都视为合法的 managed 候选。
-        let command_lower = first.command.to_lowercase();
-        assert!(
-            first.command.contains("CodePapr.CSharp.Analyzer")
-                || first.command == "dotnet"
-                || command_lower.contains("csharp-ls"),
-            "expected managed C# analyzer to be first candidate, got {}",
-            resolved_command_display(first)
-        );
-    }
-
-    #[test]
-    #[ignore = "requires a runnable clangd (bundled, managed, or on PATH)"]
-    fn lsp_smoke_cpp_hover_definition_outline() {
-        let _guard = lsp_smoke_lock();
-        let workspace = crate::test_helpers::TestWorkspace::new("cpp lsp smoke");
-        let workspace_path = workspace.workspace_arg();
-        let source = "int add(int left, int right) { return left + right; }\n\nint main() {\n    return add(1, 2);\n}\n";
-        let compile_commands = json!([{
-            "directory": workspace_path,
-            "arguments": ["clang++", "-std=c++20", "-c", "main.cpp"],
-            "file": "main.cpp",
-        }]);
-        write_workspace_file(&workspace.path, "main.cpp", source);
-        write_workspace_file(&workspace.path, "compile_commands.json", &compile_commands.to_string());
-        let runtime = tokio::runtime::Runtime::new().expect("start C++ fixture runtime");
-        let result = (|| -> Result<(), String> {
-            let opened = lsp_open_document_with_sink(None, workspace_path.clone(), "cpp".into(),
-                "main.cpp".into(), source.into(), 1, None)?;
-            let server = &opened.message["server"];
-            if opened.message["opened"] != true || server["pid"].as_u64().is_none() {
-                return Err(format!("A real clangd process is required, got {server}"));
-            }
-            let uri = file_uri_for(&workspace.path.canonicalize().map_err(|err| err.to_string())?, "main.cpp")?;
-            let request = |method: &str, params: Value| -> Result<Value, String> {
-                let reply = runtime.block_on(lsp_request(workspace_path.clone(), "cpp".into(), method.into(), params))?.message;
-                if reply["jsonrpc"] != "2.0" || reply["id"].as_u64().is_none() {
-                    return Err(format!("{method} did not return a clangd protocol response: {reply}"));
-                }
-                Ok(reply["result"].clone())
-            };
-            let at_call = json!({"textDocument":{"uri":uri}, "position":{"line":3,"character":12}});
-            let hover = request("textDocument/hover", at_call.clone())?;
-            if !value_contains_text(&hover, "add") {
-                return Err(format!("clangd hover did not resolve add: {hover}"));
-            }
-            let definition = request("textDocument/definition", at_call)?;
-            if !definition.as_array().is_some_and(|locations| locations.iter().any(|location| {
-                location["uri"] == uri && location["range"]["start"] == json!({"line":0,"character":4})
-            })) {
-                return Err(format!("clangd definition missed the add declaration: {definition}"));
-            }
-            let symbols = request("textDocument/documentSymbol", json!({"textDocument":{"uri":uri}}))?;
-            if !["add", "main"].iter().all(|name| value_contains_text(&symbols, name)) {
-                return Err(format!("clangd outline missed add or main: {symbols}"));
-            }
-            Ok(())
-        })();
-        let _ = lsp_close_document_impl(&workspace_path, "cpp", "main.cpp");
-        let _ = lsp_stop_server_impl(&workspace_path, "cpp");
-        result.expect("native C++ hover, definition and outline must resolve");
-    }
-
-    #[test]
-    fn lsp_smoke_typescript_hover_definition_outline() {
-        let _guard = lsp_smoke_lock();
-
-        let workspace = make_temp_workspace("typescript-lsp-smoke");
-        let source = "export function add(left: number, right: number): number {\n    return left + right;\n}\n\nconst value = add(1, 2);\nconsole.log(value);\n";
-        let tsconfig =
-            "{\"compilerOptions\":{\"target\":\"ES2022\",\"module\":\"ESNext\",\"strict\":true}}";
-        write_workspace_file(&workspace, "tsconfig.json", tsconfig);
-        write_workspace_file(&workspace, "src/main.ts", source);
-
-        run_lsp_smoke_case(
-            &workspace,
-            "typescript",
-            "src/main.ts",
-            source,
-            (4, 15),
-            "add",
-            (4, 15),
-            0,
-            &["add", "value"],
-        );
-
-        let _ = fs::remove_dir_all(workspace);
-    }
-
-    #[test]
-    fn lsp_smoke_python_hover_definition_outline() {
-        let _guard = lsp_smoke_lock();
-
-        let workspace = make_temp_workspace("python-lsp-smoke");
-        let source = "def add(left: int, right: int) -> int:\n    return left + right\n\nresult = add(1, 2)\n";
-        write_workspace_file(&workspace, "main.py", source);
-
-        run_lsp_smoke_case(
-            &workspace,
-            "python",
-            "main.py",
-            source,
-            (3, 10),
-            "add",
-            (3, 10),
-            0,
-            &["add", "result"],
-        );
-
-        let _ = fs::remove_dir_all(workspace);
-    }
-
-    #[test]
-    fn lsp_smoke_rust_hover_definition_outline() {
-        let _guard = lsp_smoke_lock();
-
-        let workspace = make_temp_workspace("rust-lsp-smoke");
-        let manifest =
-            "[package]\nname = \"codepapr_rust_smoke\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
-        let source = "fn add(left: i32, right: i32) -> i32 {\n    left + right\n}\n\nfn main() {\n    let value = add(1, 2);\n    println!(\"{value}\");\n}\n";
-        write_workspace_file(&workspace, "Cargo.toml", manifest);
-        write_workspace_file(&workspace, "src/main.rs", source);
-
-        run_lsp_smoke_case(
-            &workspace,
-            "rust",
-            "src/main.rs",
-            source,
-            (5, 16),
-            "add",
-            (5, 16),
-            0,
-            &["add", "main"],
-        );
-
-        let _ = fs::remove_dir_all(workspace);
-    }
-
-    #[test]
-    fn lsp_smoke_csharp_hover_definition_outline() {
-        let _guard = lsp_smoke_lock();
-
-        let workspace = make_temp_workspace("csharp-lsp-smoke");
-        let source = "using System;\n\ninternal static class Program\n{\n    private static int Add(int left, int right) => left + right;\n\n    private static void Main()\n    {\n        Console.WriteLine(Add(1, 2));\n    }\n}\n";
-        let project = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>net8.0</TargetFramework>\n    <ImplicitUsings>enable</ImplicitUsings>\n    <Nullable>enable</Nullable>\n  </PropertyGroup>\n</Project>\n";
-        write_workspace_file(&workspace, "CodePaprSmoke.csproj", project);
-        write_workspace_file(&workspace, "Program.cs", source);
-
-        let open_result = match lsp_open_document_with_sink(
-            None,
-            workspace.to_string_lossy().into_owned(),
-            "csharp".to_string(),
-            "Program.cs".to_string(),
-            source.to_string(),
-            1,
-            None,
-        ) {
-            Ok(result) => result,
-            Err(err) => {
-                eprintln!("skipping csharp LSP smoke (language server not available): {err}");
-                let _ = fs::remove_dir_all(&workspace);
-                return;
-            }
-        };
-
-        let server_command = open_result
-            .message
-            .get("server")
-            .and_then(|server| server.get("command"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        assert!(
-            server_command.contains("CodePapr.CSharp.Analyzer")
-                || server_command.contains("dotnet"),
-            "expected Roslyn analyzer sidecar, got {server_command}"
-        );
-
-        let workspace_path = workspace.to_string_lossy().into_owned();
-        let _ = lsp_close_document_impl(&workspace_path, "csharp", "Program.cs");
-        let _ = lsp_stop_server_impl(&workspace_path, "csharp");
-
-        run_lsp_smoke_case(
-            &workspace,
-            "csharp",
-            "Program.cs",
-            source,
-            (8, 26),
-            "Add",
-            (8, 26),
-            4,
-            &["Program", "Add", "Main"],
-        );
-
-        let _ = fs::remove_dir_all(workspace);
-    }
-
-    #[test]
-    fn lsp_smoke_csharp_cross_file_definition() {
-        let _guard = lsp_smoke_lock();
-
-        let workspace = make_temp_workspace("csharp-cross-file-smoke");
-        let project = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>net8.0</TargetFramework>\n    <ImplicitUsings>enable</ImplicitUsings>\n    <Nullable>enable</Nullable>\n  </PropertyGroup>\n</Project>\n";
-        let program = "using System;\n\ninternal static class Program\n{\n    private static void Main()\n    {\n        Console.WriteLine(Calculator.Add(1, 2));\n    }\n}\n";
-        let calculator = "internal static class Calculator\n{\n    public static int Add(int left, int right) => left + right;\n}\n";
-        write_workspace_file(&workspace, "CodePaprSmoke.csproj", project);
-        write_workspace_file(&workspace, "Program.cs", program);
-        write_workspace_file(&workspace, "Calculator.cs", calculator);
-
-        let workspace_path = workspace.to_string_lossy().into_owned();
-        let open_result = match lsp_open_document_with_sink(
-            None,
-            workspace_path.clone(),
-            "csharp".to_string(),
-            "Program.cs".to_string(),
-            program.to_string(),
-            1,
-            None,
-        ) {
-            Ok(result) => result,
-            Err(err) => {
-                eprintln!("skipping csharp cross-file LSP smoke (language server not available): {err}");
-                let _ = fs::remove_dir_all(&workspace);
-                return;
-            }
-        };
-        assert_eq!(
-            open_result.message.get("opened").and_then(Value::as_bool),
-            Some(true)
-        );
-        let server_command = open_result
-            .message
-            .get("server")
-            .and_then(|server| server.get("command"))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        assert!(
-            server_command.contains("CodePapr.CSharp.Analyzer")
-                || server_command.contains("dotnet"),
-            "expected Roslyn analyzer sidecar for cross-file smoke, got {server_command}"
-        );
-
-        let canonical_workspace = workspace.canonicalize().expect("canonical workspace path");
-        let uri = file_uri_for(&canonical_workspace, "Program.cs").expect("file uri");
-        let definition = request_server_until(
-            &workspace_path,
-            "csharp",
-            "textDocument/definition",
-            json!({
-                "textDocument": { "uri": uri },
-                "position": { "line": 6_u64, "character": 37_u64 },
-            }),
-            "cross-file definition",
-            |result| matches!(result, Value::Array(items) if !items.is_empty()),
-        );
-        assert!(
-            value_has_line(&definition, 2),
-            "expected cross-file definition line, got {definition}"
-        );
-        assert!(
-            value_has_uri_fragment(&definition, "Calculator.cs"),
-            "expected cross-file definition to point at Calculator.cs, got {definition}"
-        );
-
-        let _ = lsp_close_document_impl(&workspace_path, "csharp", "Program.cs");
-        let _ = lsp_stop_server_impl(&workspace_path, "csharp");
-        let _ = fs::remove_dir_all(workspace);
-    }
-
-    #[test]
-    fn lsp_smoke_csharp_project_reference_definition() {
-        let _guard = lsp_smoke_lock();
-
-        let workspace = make_temp_workspace("csharp-project-ref-smoke");
-        let app_project = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>net8.0</TargetFramework>\n    <ImplicitUsings>enable</ImplicitUsings>\n    <Nullable>enable</Nullable>\n  </PropertyGroup>\n  <ItemGroup>\n    <ProjectReference Include=\"../Library/Library.csproj\" />\n  </ItemGroup>\n</Project>\n";
-        let library_project = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net8.0</TargetFramework>\n    <ImplicitUsings>enable</ImplicitUsings>\n    <Nullable>enable</Nullable>\n  </PropertyGroup>\n</Project>\n";
-        let program = "using System;\nusing Library;\n\ninternal static class Program\n{\n    private static void Main()\n    {\n        Console.WriteLine(MathHelpers.Add(1, 2));\n    }\n}\n";
-        let helper = "namespace Library;\n\npublic static class MathHelpers\n{\n    public static int Add(int left, int right) => left + right;\n}\n";
-        write_workspace_file(&workspace, "App/App.csproj", app_project);
-        write_workspace_file(&workspace, "App/Program.cs", program);
-        write_workspace_file(&workspace, "Library/Library.csproj", library_project);
-        write_workspace_file(&workspace, "Library/MathHelpers.cs", helper);
-
-        let workspace_path = workspace.to_string_lossy().into_owned();
-        let open_result = match lsp_open_document_with_sink(
-            None,
-            workspace_path.clone(),
-            "csharp".to_string(),
-            "App/Program.cs".to_string(),
-            program.to_string(),
-            1,
-            None,
-        ) {
-            Ok(result) => result,
-            Err(err) => {
-                eprintln!("skipping csharp project-ref LSP smoke (language server not available): {err}");
-                let _ = fs::remove_dir_all(&workspace);
-                return;
-            }
-        };
-        assert_eq!(
-            open_result.message.get("opened").and_then(Value::as_bool),
-            Some(true)
-        );
-        let server_command = open_result
-            .message
-            .get("server")
-            .and_then(|server| server.get("command"))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        assert!(
-            server_command.contains("CodePapr.CSharp.Analyzer")
-                || server_command.contains("dotnet"),
-            "expected Roslyn analyzer sidecar for project-ref smoke, got {server_command}"
-        );
-
-        let canonical_workspace = workspace.canonicalize().expect("canonical workspace path");
-        let uri = file_uri_for(&canonical_workspace, "App/Program.cs").expect("file uri");
-        let definition = request_server_until(
-            &workspace_path,
-            "csharp",
-            "textDocument/definition",
-            json!({
-                "textDocument": { "uri": uri },
-                "position": { "line": 7_u64, "character": 38_u64 },
-            }),
-            "project reference definition",
-            |result| matches!(result, Value::Array(items) if !items.is_empty()),
-        );
-        assert!(
-            value_has_line(&definition, 4),
-            "expected project reference definition line, got {definition}"
-        );
-        assert!(
-            value_has_uri_fragment(&definition, "Library/MathHelpers.cs"),
-            "expected project reference definition to point at Library/MathHelpers.cs, got {definition}"
-        );
-
-        let _ = lsp_close_document_impl(&workspace_path, "csharp", "App/Program.cs");
-        let _ = lsp_stop_server_impl(&workspace_path, "csharp");
-        let _ = fs::remove_dir_all(workspace);
-    }
-
-    /// 回归：畸形协议输入绝不能杀死 C# 分析器进程（稳定性 DoS）。
-    /// 缺 params、空 contentChanges、非法 JSON、类型错误的字段都必须降级为
-    /// JSON-RPC error / 日志并继续服务；超大 Content-Length 必须被协议层拒绝
-    /// （受控退出），而不是按声明长度分配内存。
-    #[test]
-    fn csharp_analyzer_survives_malformed_protocol_input() {
-        use std::io::{Read, Write};
-        use std::process::{Command, Stdio};
-        use std::sync::mpsc;
-
-        let tool_dir = crate::lsp_managed_tools::src_tauri_dir()
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
-            .join("tools/CodePapr.CSharp.Analyzer");
-        let built_binary = tool_dir
-            .join("bin")
-            .join("Debug")
-            .join("net8.0")
-            .join("CodePapr.CSharp.Analyzer");
-        let built_dll = tool_dir
-            .join("bin")
-            .join("Debug")
-            .join("net8.0")
-            .join("CodePapr.CSharp.Analyzer.dll");
-
-        let launch = if built_binary.is_file() {
-            Some((built_binary.to_string_lossy().into_owned(), Vec::new()))
-        } else if built_dll.is_file() {
-            Some((
-                crate::lsp_managed_tools::dotnet_binary().to_string(),
-                vec![built_dll.to_string_lossy().into_owned()],
-            ))
-        } else {
-            None
-        };
-        let Some((program, args)) = launch else {
-            eprintln!("跳过：C# 分析器未构建（dotnet build tools/CodePapr.CSharp.Analyzer）");
-            return;
-        };
-
-        let mut child = Command::new(&program)
-            .args(&args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn csharp analyzer");
-
-        let mut stdin = child.stdin.take().expect("analyzer stdin");
-        let stdout = child.stdout.take().expect("analyzer stdout");
-
-        // 读线程：把 stdout 上的 LSP 帧解析成 JSON 逐个送出
-        let (frames_tx, frames_rx) = mpsc::channel();
-        thread::spawn(move || {
-            let mut reader = std::io::BufReader::new(stdout);
-            loop {
-                let mut header = Vec::new();
-                let mut byte = [0u8; 1];
-                loop {
-                    match reader.read(&mut byte) {
-                        Ok(0) => return,
-                        Ok(_) => {
-                            header.push(byte[0]);
-                            if header.ends_with(b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                        Err(_) => return,
-                    }
-                }
-                let header_text = String::from_utf8_lossy(&header);
-                let Some(length) = header_text.lines().find_map(|line| {
-                    line.trim()
-                        .to_lowercase()
-                        .strip_prefix("content-length:")
-                        .and_then(|value| value.trim().parse::<usize>().ok())
-                }) else {
-                    return;
-                };
-                let mut body = vec![0u8; length];
-                if reader.read_exact(&mut body).is_err() {
-                    return;
-                }
-                let Ok(value) = serde_json::from_slice::<Value>(&body) else {
-                    return;
-                };
-                if frames_tx.send(value).is_err() {
-                    return;
-                }
-            }
-        });
-
-        write_lsp_frame(&mut stdin, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
-        // 已知方法但缺 params：必须回错误而不是崩溃
-        write_lsp_frame(&mut stdin, r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover"}"#);
-        // contentChanges 为空数组
-        write_lsp_frame(&mut stdin, r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///t/a.cs"},"contentChanges":[]}}"#);
-        // 非法 JSON 消息体（body 已完整读出、流仍同步，不得影响后续消息）
-        stdin
-            .write_all(b"Content-Length: 17\r\n\r\n{not valid json!!")
-            .expect("write malformed frame");
-        stdin.flush().expect("flush malformed frame");
-        // 畸形输入之后的合法 didOpen 仍必须被正常处理
-        write_lsp_frame(&mut stdin, r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///t/a.cs","text":"class C {}"}}}"#);
-        // position 字段类型错误
-        write_lsp_frame(&mut stdin, r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///t/a.cs"},"position":{"line":"x","character":0}}}"#);
-
-        let mut responses: Vec<Value> = Vec::new();
-        // 期望：id=1 result、id=2 error、id=3 error、publishDiagnostics、id=4 error
-        for _ in 0..5 {
-            let value = frames_rx
-                .recv_timeout(Duration::from_secs(20))
-                .expect("分析器停止响应（进程可能已被畸形输入杀死）");
-            responses.push(value);
-        }
-
-        let by_id = |id: i64| {
-            responses
-                .iter()
-                .find(|response| response.get("id").and_then(Value::as_i64) == Some(id))
-        };
-        assert!(
-            by_id(1).and_then(|response| response.get("result")).is_some(),
-            "initialize 应成功: {responses:?}"
-        );
-        for id in [2, 3, 4] {
-            let error = by_id(id)
-                .and_then(|response| response.get("error"))
-                .unwrap_or_else(|| panic!("请求 {id} 应返回 JSON-RPC error: {responses:?}"));
-            assert_eq!(
-                error.get("code").and_then(Value::as_i64),
-                Some(-32602),
-                "请求 {id} 应为 Invalid params: {responses:?}"
-            );
-        }
-        assert!(
-            responses.iter().any(|response| response
-                .get("method")
-                .and_then(Value::as_str)
-                == Some("textDocument/publishDiagnostics")),
-            "畸形输入之后的合法 didOpen 仍应产生诊断: {responses:?}"
-        );
-
-        // 超大 Content-Length（9MB > 8MB 上限）：拒绝并受控退出，绝不按声明分配
-        stdin
-            .write_all(b"Content-Length: 9437184\r\n\r\n")
-            .expect("write oversized header");
-        stdin.flush().expect("flush oversized header");
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let exit_status = loop {
-            match child.try_wait().expect("wait analyzer") {
-                Some(status) => break status,
-                None => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        panic!("分析器在超大 Content-Length 后未受控退出");
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                }
-            }
-        };
-        assert!(
-            exit_status.success(),
-            "拒绝超大帧后应干净退出: {exit_status:?}"
-        );
-    }
-
-    #[test]
-    fn lsp_smoke_java_hover_definition_outline() {
-        let _guard = lsp_smoke_lock();
-
-        let workspace = make_temp_workspace("java-lsp-smoke");
-        let source = "package com.example;\n\npublic class Main {\n    private static int add(int left, int right) {\n        return left + right;\n    }\n\n    public static void main(String[] args) {\n        System.out.println(add(1, 2));\n    }\n}\n";
-        let pom = "<project xmlns=\"http://maven.apache.org/POM/4.0.0\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd\">\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>com.example</groupId>\n  <artifactId>codepapr-smoke</artifactId>\n  <version>1.0.0</version>\n  <properties>\n    <maven.compiler.source>17</maven.compiler.source>\n    <maven.compiler.target>17</maven.compiler.target>\n  </properties>\n</project>\n";
-        write_workspace_file(&workspace, "pom.xml", pom);
-        write_workspace_file(&workspace, "src/main/java/com/example/Main.java", source);
-
-        run_lsp_smoke_case(
-            &workspace,
-            "java",
-            "src/main/java/com/example/Main.java",
-            source,
-            (8, 27),
-            "add",
-            (8, 27),
-            3,
-            &["Main", "add", "main"],
-        );
-
-        let _ = fs::remove_dir_all(workspace);
-    }
-
-    #[test]
-    fn lsp_query_availability_rejects_empty_workspace() {
-        let err = lsp_query_availability_impl("", "typescript").expect_err("empty workspace");
-        assert!(err.contains("workspace_path 不能为空"));
-    }
-
-    #[test]
-    fn lsp_query_availability_reports_configured_language_without_running_server() {
-        let info = lsp_query_availability_impl("/tmp/codepapr-missing-workspace", "typescript")
-            .expect("query availability");
-        assert_eq!(info.language_id, "typescript");
-        assert!(info.available, "typescript is a configured LSP language");
-        assert!(!info.running);
-        assert!(info.server_status.is_none());
-        assert!(info.tool_source.is_some());
-    }
-
-    #[test]
-    fn disabled_family_does_not_start_a_server() {
-        let _guard = lsp_smoke_lock();
-        {
-            let mut disabled = super::lsp_disabled_families()
-                .lock()
-                .expect("disabled families lock");
-            disabled.clear();
-            disabled.insert("typescript".to_string());
-        }
-
-        let err = match ensure_running_server_handle(None, "/tmp/codepapr-disabled-lsp", "typescript") {
-            Ok(_) => panic!("disabled family must not start"),
-            Err(err) => err,
-        };
-        assert!(
-            err.contains("CODEPAPR_LSP_DISABLED"),
-            "unexpected error: {err}"
-        );
-
-        super::lsp_disabled_families()
-            .lock()
-            .expect("disabled families lock")
-            .clear();
-    }
-
-    #[test]
-    fn lsp_batch_symbols_skips_remaining_files_when_deadline_elapsed() {
-        let workspace = make_temp_workspace("lsp-batch-deadline");
-        write_workspace_file(&workspace, "a.ts", "export const a = 1;\n");
-        write_workspace_file(&workspace, "b.ts", "export const b = 2;\n");
-        let workspace_path = workspace.to_string_lossy().into_owned();
-        let files = vec![
-            LspBatchSymbolInput {
-                path: "a.ts".to_string(),
-                language_id: "typescript".to_string(),
-                content: "export const a = 1;\n".to_string(),
-            },
-            LspBatchSymbolInput {
-                path: "b.ts".to_string(),
-                language_id: "typescript".to_string(),
-                content: "export const b = 2;\n".to_string(),
-            },
-        ];
-        let started = Instant::now();
-        let outputs = lsp_batch_symbols_with_limits(
-            &workspace_path,
-            &files,
-            Instant::now(),
-            Duration::from_millis(1),
-        )
-        .expect("batch symbols with expired deadline");
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "expired deadline should not wait on LSP: {elapsed:?}"
-        );
-        assert_eq!(outputs.len(), 2);
-        assert!(outputs.iter().all(|output| {
-            output
-                .error
-                .as_deref()
-                .is_some_and(|err| err.contains("时限"))
-        }));
-        let _ = fs::remove_dir_all(workspace);
-    }
-
-    #[test]
-    fn lsp_batch_enrich_skips_when_deadline_elapsed() {
-        let workspace = make_temp_workspace("lsp-batch-enrich-deadline");
-        write_workspace_file(&workspace, "a.ts", "export class A {}\n");
-        let workspace_path = workspace.to_string_lossy().into_owned();
-        let files = vec![LspBatchEnrichFile {
-            path: "a.ts".to_string(),
-            language_id: "typescript".to_string(),
-            content: "export class A {}\n".to_string(),
-            symbols: vec![LspBatchEnrichSymbol {
-                name: "A".to_string(),
-                line: 0,
-                character: 13,
-                kind: "class".to_string(),
-            }],
-        }];
-        let started = Instant::now();
-        let outputs = lsp_batch_enrich_with_limits(
-            &workspace_path,
-            &files,
-            Instant::now(),
-            Duration::from_millis(1),
-        )
-        .expect("batch enrich with expired deadline");
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "expired enrich deadline should return immediately: {elapsed:?}"
-        );
-        assert_eq!(outputs.len(), 1);
-        assert!(outputs[0].references.is_empty());
-        let _ = fs::remove_dir_all(workspace);
-    }
-
-    #[test]
-    fn remaining_until_caps_item_timeout_to_deadline() {
-        let timeout = remaining_until(
-            Instant::now() + Duration::from_millis(40),
-            Duration::from_secs(8),
-        )
-        .expect("deadline in the future");
-        assert!(timeout <= Duration::from_millis(80));
-        assert!(timeout <= Duration::from_secs(8));
-    }
-
-    #[test]
-    fn remaining_until_none_when_deadline_passed() {
-        let past = Instant::now();
-        std::thread::sleep(Duration::from_millis(2));
-        assert!(remaining_until(past, Duration::from_secs(8)).is_none());
-    }
-}
+mod tests;

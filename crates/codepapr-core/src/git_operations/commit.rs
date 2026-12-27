@@ -1,192 +1,112 @@
+use std::path::Path;
+
+use super::{
+    ensure_signature, operation_result, publish::Head, scope::Scope, stage, validate_pathspecs,
+};
 use crate::snapshot::types::GitOperationResult;
-use super::{open_repo, ensure_signature};
 
 pub fn git_commit_impl(
-    workspace: &std::path::Path,
+    workspace: &Path,
     message: &str,
     stage_all: bool,
     pathspecs: &[String],
     allow_empty: bool,
 ) -> GitOperationResult {
-    let repo = match open_repo(workspace) {
-        Ok(r) => r,
-        Err(e) => return GitOperationResult {
-            ok: false, action: "commit".to_string(), message: e, backup_ref: None,
-        },
-    };
+    let result = Scope::open(workspace, true).and_then(|scope| {
+        scope.write(|| commit(&scope, message, stage_all, pathspecs, allow_empty))
+    });
+    operation_result("commit", result)
+}
 
-    let signature = match ensure_signature(&repo) {
-        Ok(s) => s,
-        Err(e) => return GitOperationResult {
-            ok: false, action: "commit".to_string(), message: e, backup_ref: None,
-        },
-    };
-
-    let trimmed_msg = message.trim();
-    if trimmed_msg.is_empty() {
-        return GitOperationResult {
-            ok: false, action: "commit".to_string(),
-            message: "commit message 不能为空".to_string(), backup_ref: None,
-        };
+fn commit(
+    scope: &Scope<'_>,
+    message: &str,
+    stage_all: bool,
+    pathspecs: &[String],
+    allow_empty: bool,
+) -> Result<String, String> {
+    if message.trim().is_empty() {
+        return Err("commit message 不能为空".into());
     }
-
-    if stage_all || !pathspecs.is_empty() {
-        // 当仅提交指定 pathspecs（非 stage_all）时，先把 index 重置到 HEAD 的树，
-        // 再在同一 index 对象上 stage 指定 pathspecs。这样最终提交的树 = HEAD 内容 +
-        // 指定 pathspecs 的改动，与 `git commit -- <paths>` 语义一致，避免之前残留的
-        // staged 状态污染本次提交。
-        //
-        // 注意：必须在同一个 idx 对象上完成 read_tree + add_path + write，不能委托给
-        // git_stage_impl（它会另开 Repository，其 index 对象不反映此处的 read_tree）。
-        //
-        // 任何一步失败都必须显式返回错误，绝不能静默跳过——
-        // 否则残留的 staged 内容会污染本次选择性提交（bug #3 回归）。
-        if !stage_all && !pathspecs.is_empty() {
-            let head_oid = match repo.head().ok().and_then(|h| h.target()) {
-                Some(oid) => oid,
-                None => return GitOperationResult {
-                    ok: false, action: "commit".to_string(),
-                    message: "无法获取 HEAD（空仓库？）".to_string(),
-                    backup_ref: None,
-                },
-            };
-            let head_commit = match repo.find_commit(head_oid) {
-                Ok(c) => c,
-                Err(e) => return GitOperationResult {
-                    ok: false, action: "commit".to_string(),
-                    message: format!("find HEAD commit: {}", e.message()),
-                    backup_ref: None,
-                },
-            };
-            let head_tree = match head_commit.tree() {
-                Ok(t) => t,
-                Err(e) => return GitOperationResult {
-                    ok: false, action: "commit".to_string(),
-                    message: format!("HEAD tree: {}", e.message()),
-                    backup_ref: None,
-                },
-            };
-
-            let mut idx = match repo.index() {
-                Ok(idx) => idx,
-                Err(e) => return GitOperationResult {
-                    ok: false, action: "commit".to_string(),
-                    message: format!("index: {}", e.message()), backup_ref: None,
-                },
-            };
-            if let Err(e) = idx.clear() {
-                return GitOperationResult {
-                    ok: false, action: "commit".to_string(),
-                    message: format!("clear index: {}", e.message()), backup_ref: None,
-                };
-            }
-            if let Err(e) = idx.read_tree(&head_tree) {
-                return GitOperationResult {
-                    ok: false, action: "commit".to_string(),
-                    message: format!("read_tree: {}", e.message()), backup_ref: None,
-                };
-            }
-
-            for spec in pathspecs {
-                let p = crate::snapshot::ignore_resolver::git_relative_path(std::path::Path::new(spec));
-                if workspace.join(&p).exists() {
-                    if let Err(e) = idx.add_path(&p) {
-                        return GitOperationResult {
-                            ok: false, action: "commit".to_string(),
-                            message: format!("add {:?}: {}", spec, e.message()),
-                            backup_ref: None,
-                        };
-                    }
-                } else {
-                    // 文件已从工作区删除：index 此刻是 HEAD 树，remove_path
-                    // 即把该删除纳入本次提交（对齐 git commit -- <paths> 语义）。
-                    if let Err(e) = idx.remove_path(&p) {
-                        return GitOperationResult {
-                            ok: false, action: "commit".to_string(),
-                            message: format!("remove {:?}: {}", spec, e.message()),
-                            backup_ref: None,
-                        };
-                    }
-                }
-            }
-
-            if let Err(e) = idx.write() {
-                return GitOperationResult {
-                    ok: false, action: "commit".to_string(),
-                    message: format!("write index: {}", e.message()), backup_ref: None,
-                };
-            }
-        } else {
-            // stage_all=true 或 pathspecs 为空但 stage_all=true 的路径：复用 git_stage_impl
-            // 的"全量收集 + stage"逻辑。
-            let stage_result = super::stage::git_stage_impl(workspace, stage_all, pathspecs);
-            if !stage_result.ok {
-                return GitOperationResult {
-                    ok: false, action: "commit".to_string(),
-                    message: format!("暂存失败: {}", stage_result.message), backup_ref: None,
-                };
+    validate_pathspecs(pathspecs)?;
+    let repo = &scope.repo;
+    if repo.state() != git2::RepositoryState::Clean {
+        return Err("Git 仓库正在合并、变基或处理其他操作，请先完成该操作".into());
+    }
+    let signature = ensure_signature(repo)?;
+    let head = Head::read(repo).map_err(|e| format!("HEAD: {}", e.message()))?;
+    let parent = head.parent.as_ref();
+    let mut index = repo
+        .index()
+        .map_err(|e| format!("index: {}", e.message()))?;
+    if index.has_conflicts() {
+        return Err("暂存区有未解决的冲突，请先处理冲突".into());
+    }
+    if stage_all {
+        stage::stage_all(scope, &mut index)?;
+    }
+    let selection = if !stage_all && !pathspecs.is_empty() {
+        Some(stage::stage_paths(scope, &mut index, pathspecs)?)
+    } else if scope.nested() {
+        // A staged-only commit has the same workspace boundary as stage-all.
+        // Leave pre-existing staged changes in the parent available to its owner.
+        let tree = parent
+            .map(|p| p.tree())
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let mut opts = git2::DiffOptions::new();
+        opts.disable_pathspec_match(true)
+            .pathspec(scope.prefix.as_path());
+        let diff = repo
+            .diff_tree_to_index(tree.as_ref(), Some(&index), Some(&mut opts))
+            .map_err(|e| e.to_string())?;
+        let mut paths = Vec::new();
+        for delta in diff.deltas() {
+            let path = delta.new_file().path().ok_or("无法读取暂存路径")?;
+            if path.starts_with(&scope.prefix) {
+                paths.push(path.to_owned());
             }
         }
-    }
-
-    let mut index = match repo.index() {
-        Ok(idx) => idx,
-        Err(e) => return GitOperationResult {
-            ok: false, action: "commit".to_string(),
-            message: format!("index: {}", e.message()), backup_ref: None,
-        },
+        Some(paths)
+    } else {
+        None
     };
-
-    let tree_oid = match index.write_tree() {
-        Ok(oid) => oid,
-        Err(e) => return GitOperationResult {
-            ok: false, action: "commit".to_string(),
-            message: format!("write_tree: {}", e.message()), backup_ref: None,
-        },
-    };
-
-    let tree = match repo.find_tree(tree_oid) {
-        Ok(t) => t,
-        Err(e) => return GitOperationResult {
-            ok: false, action: "commit".to_string(),
-            message: format!("find_tree: {}", e.message()), backup_ref: None,
-        },
-    };
-
-    let parent_commit = repo.head().ok()
-        .and_then(|h| h.target())
-        .and_then(|oid| repo.find_commit(oid).ok());
-
-    if !allow_empty {
-        if let Some(ref parent) = parent_commit {
-            if let Ok(parent_tree) = parent.tree() {
-                if tree.id() == parent_tree.id() {
-                    return GitOperationResult {
-                        ok: false, action: "commit".to_string(),
-                        message: "没有改动可提交（可用 allowEmpty 跳过此检查）".to_string(),
-                        backup_ref: None,
-                    };
-                }
-            }
+    let tree_oid = if let Some(paths) = selection {
+        // 选择性提交分两份索引：真实索引只更新选中的路径，其余暂存内容原样保留；
+        // 内存索引从 HEAD 开始，只叠加选中路径，避免把此前暂存的其它文件带进提交。
+        let mut selected = git2::Index::new().map_err(|e| e.to_string())?;
+        if let Some(head) = parent {
+            let tree = head
+                .tree()
+                .map_err(|e| format!("HEAD tree: {}", e.message()))?;
+            selected
+                .read_tree(&tree)
+                .map_err(|e| format!("read_tree: {}", e.message()))?;
         }
+        for path in paths {
+            match index.get_path(&path, 0) {
+                Some(entry) => selected.add(&entry),
+                None => selected.remove_path(&path),
+            }
+            .map_err(|e| format!("选择提交路径 {} 失败: {}", path.display(), e.message()))?;
+        }
+        selected.write_tree_to(repo)
+    } else {
+        index.write_tree()
     }
+    .map_err(|e| format!("write_tree: {}", e.message()))?;
 
-    let parents: Vec<&git2::Commit> = parent_commit.iter().collect();
-    let commit_oid = match repo.commit(
-        Some("HEAD"), &signature, &signature, message, &tree, &parents,
-    ) {
-        Ok(oid) => oid,
-        Err(e) => return GitOperationResult {
-            ok: false, action: "commit".to_string(),
-            message: format!("commit: {}", e.message()), backup_ref: None,
-        },
-    };
-
-    GitOperationResult {
-        ok: true, action: "commit".to_string(),
-        message: format!("已创建提交 {}", &commit_oid.to_string()[..7]),
-        backup_ref: None,
+    let tree = repo
+        .find_tree(tree_oid)
+        .map_err(|e| format!("find_tree: {}", e.message()))?;
+    if !allow_empty && parent.map_or_else(|| tree.is_empty(), |head| tree.id() == head.tree_id()) {
+        return Err("没有改动可提交（可用 allowEmpty 跳过此检查）".into());
     }
+    let write_index = (stage_all || !pathspecs.is_empty()).then_some(&mut index);
+    let commit = head
+        .publish(&tree, &signature, message, write_index)
+        .map_err(|e| format!("commit: {}", e.message()))?;
+    Ok(format!("已创建提交 {}", &commit.id().to_string()[..7]))
 }
 
 pub async fn git_commit(
@@ -197,18 +117,23 @@ pub async fn git_commit(
     allow_empty: Option<bool>,
 ) -> GitOperationResult {
     // git2 提交是重阻塞操作，放阻塞线程池，别卡 tokio 共享 runtime。
-    // 写锁：选择性提交是多步流程（重置 index→stage→write→write_tree→commit），
+    // 写锁：选择性提交会同时操作真实索引和临时提交树，
     // 中途被其它写者插入会提交错误的树。
     crate::shared::run_blocking_workspace_task(move || -> Result<GitOperationResult, String> {
+        let pathspecs = super::requested_paths(pathspecs)?;
         let workspace = std::path::PathBuf::from(workspace_path);
-        Ok(crate::shared::with_workspace_git_write_lock(&workspace, || {
-            git_commit_impl(
-                &workspace, &message,
-                stage_all.unwrap_or(false),
-                &pathspecs.unwrap_or_default(),
-                allow_empty.unwrap_or(false),
-            )
-        }))
+        Ok(crate::shared::with_workspace_git_write_lock(
+            &workspace,
+            || {
+                git_commit_impl(
+                    &workspace,
+                    &message,
+                    stage_all.unwrap_or(false),
+                    &pathspecs,
+                    allow_empty.unwrap_or(false),
+                )
+            },
+        ))
     })
     .await
     .unwrap_or_else(|err| GitOperationResult {
@@ -256,22 +181,23 @@ mod tests {
         fs::write(workspace.join("b.txt"), "b-v2\n").unwrap();
 
         // 先 stage a.txt（模拟 agent 调用 git(action: stage, pathspecs: ['a.txt'])）
-        let stage_a = super::super::stage::git_stage_impl(
-            &workspace,
-            false,
-            &["a.txt".to_string()],
+        let stage_a =
+            super::super::stage::git_stage_impl(&workspace, false, &["a.txt".to_string()]);
+        assert!(
+            stage_a.ok,
+            "stage a.txt should succeed: {}",
+            stage_a.message
         );
-        assert!(stage_a.ok, "stage a.txt should succeed: {}", stage_a.message);
+        fs::write(workspace.join("a.txt"), "a-v3\n").unwrap();
 
         // 现在只 commit b.txt
-        let commit_result = git_commit_impl(
-            &workspace,
-            "only b",
-            false,
-            &["b.txt".to_string()],
-            false,
+        let commit_result =
+            git_commit_impl(&workspace, "only b", false, &["b.txt".to_string()], false);
+        assert!(
+            commit_result.ok,
+            "commit should succeed: {}",
+            commit_result.message
         );
-        assert!(commit_result.ok, "commit should succeed: {}", commit_result.message);
 
         // 验证：最新提交里应该只有 b.txt 的改动，a.txt 不在提交内
         let repo = git2::Repository::open(workspace.join(".CodePapr/git")).unwrap();
@@ -299,14 +225,39 @@ mod tests {
 
         assert!(
             changed_paths.iter().any(|p| p == "b.txt"),
-            "b.txt 应该在提交里, got {:?}", changed_paths
+            "b.txt 应该在提交里, got {:?}",
+            changed_paths
         );
         assert!(
             !changed_paths.iter().any(|p| p == "a.txt"),
-            "a.txt 不应混入本次选择性提交 (bug #3 回归), got {:?}", changed_paths
+            "a.txt 不应混入本次选择性提交 (bug #3 回归), got {:?}",
+            changed_paths
         );
+        let index = repo.index().unwrap();
+        let staged = index.get_path(std::path::Path::new("a.txt"), 0).unwrap();
+        assert_eq!(repo.find_blob(staged.id).unwrap().content(), b"a-v2\n");
+        assert_eq!(fs::read(workspace.join("a.txt")).unwrap(), b"a-v3\n");
 
         fs::remove_dir_all(&workspace).ok();
+    }
+
+    #[test]
+    fn selective_commit_can_include_a_previously_staged_deletion() {
+        let ws = crate::test_helpers::TestWorkspace::new("selective-prestaged-delete");
+        let engine = SnapshotEngine::new(&ws.path);
+        assert!(engine.ensure().ready);
+        fs::write(ws.file_path("old.txt"), "old").unwrap();
+        fs::write(ws.file_path("keep.txt"), "keep").unwrap();
+        engine.create("base").unwrap();
+        fs::remove_file(ws.file_path("old.txt")).unwrap();
+        let paths = ["old.txt".to_string()];
+        assert!(stage::git_stage_impl(&ws.path, false, &paths).ok);
+        let result = git_commit_impl(&ws.path, "remove", false, &paths, false);
+        assert!(result.ok, "{}", result.message);
+        let repo = super::super::open_repo(&ws.path).unwrap();
+        let head = repo.head().unwrap().peel_to_tree().unwrap();
+        assert!(head.get_name("old.txt").is_none());
+        assert!(head.get_name("keep.txt").is_some());
     }
 
     #[test]
@@ -321,7 +272,11 @@ mod tests {
         fs::write(workspace.join("y.txt"), "y-v1\n").unwrap();
 
         let result = git_commit_impl(&workspace, "all changes", true, &[], false);
-        assert!(result.ok, "commit stage_all should succeed: {}", result.message);
+        assert!(
+            result.ok,
+            "commit stage_all should succeed: {}",
+            result.message
+        );
 
         fs::remove_dir_all(&workspace).ok();
     }

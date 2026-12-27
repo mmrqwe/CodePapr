@@ -4,7 +4,7 @@
  * Core invariant: Append-only semantics.
  * - Messages can only be added, never modified or deleted
  * - Each message has an immutable index
- * - Returns frozen copies to prevent external modification
+ * - Deeply frozen messages can be safely shared in snapshot arrays
  * - Hash changes only when new messages are added
  */
 
@@ -31,9 +31,29 @@ interface AppendCapture {
   replaced: boolean;
 }
 
+interface PreparedMessage {
+  frozen: IMessage;
+  msgHash: string;
+  wireMeta: LogWireMeta;
+}
+
+// Date, accessors and custom toJSON can still change after Object.freeze().
+// Reuse append-time measurements only for immutable data properties.
+function isFrozenData(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return typeof value !== 'function';
+  if (!Object.isFrozen(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== null && prototype !== Object.prototype && prototype !== Array.prototype) return false;
+  return Object.getOwnPropertyNames(value).every(key => {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    return descriptor && 'value' in descriptor && isFrozenData(descriptor.value);
+  });
+}
+
 export class AppendOnlyLog implements IAppendOnlyLog {
   private messages: IMessage[] = [];
-  private readonly hashes: Map<number, string> = new Map();
+  private hashes: Map<number, string> = new Map();
+  private readonly frozenDigests = new WeakMap<IMessage, { hash: string; bytes: number }>();
   private totalBytes: number = 0;
   /** 与 messages 同下标的 wire 计量（append/loadFromSnapshot 维护，pop 截断）。 */
   private wireMetas: LogWireMeta[] = [];
@@ -68,35 +88,39 @@ export class AppendOnlyLog implements IAppendOnlyLog {
    * Returns the message index
    */
   async append(message: IMessage): Promise<number> {
-    // 1. Create normalized, frozen message
-    const frozen = this.freezeMessage({
+    return this.commitAppend(this.prepareMessage(message));
+  }
+
+  private prepareMessage(message: IMessage, restoring = false): PreparedMessage {
+    const frozen = this.freezeMessage(restoring ? message : {
       ...message,
       id: message.id || generateUUID(),
       timestamp: message.timestamp ?? Date.now(),
     });
 
-    // 2. Validate message structure
     if (!this.validateMessage(frozen)) {
-      throw new AppendOnlyViolationError(`Invalid message format: ${JSON.stringify(message)}`);
+      const reason = restoring ? 'Snapshot contains invalid message' : 'Invalid message format';
+      const { id, role, timestamp } = frozen;
+      throw new AppendOnlyViolationError(`${reason}: ${JSON.stringify({ id, role, timestamp })}`);
     }
 
-    // 3. Compute message hash (for integrity verification)
     const serialized = Serializer.stringify(frozen);
     const msgHash = sha256(serialized);
+    const wireMeta = describeLogWireMeta(frozen, serialized);
+    if (isFrozenData(frozen)) this.frozenDigests.set(frozen, { hash: msgHash, bytes: wireMeta.bytes });
+    return { frozen, msgHash, wireMeta };
+  }
 
-    // 4. Store in immutable array
+  private commitAppend({ frozen, msgHash, wireMeta }: PreparedMessage): number {
     const index = this.messages.length;
     this.messages.push(frozen);
     this.appendCapture?.messages.push(frozen);
     this.hashes.set(index, msgHash);
 
-    // 5. Update total bytes + wire 计量（复用同一次序列化）
-    const wireMeta = describeLogWireMeta(frozen, serialized);
     this.totalBytes += wireMeta.bytes;
     this.wireMetas.push(wireMeta);
     this.cachedWireFootprint = null;
 
-    // 6. Invalidate cached hash (will be recomputed on next call)
     this.lastComputedHash = '';
 
     log.debug(`Appended message ${index} (${frozen.role})`, {
@@ -111,25 +135,17 @@ export class AppendOnlyLog implements IAppendOnlyLog {
    * Append multiple messages (batch operation)
    */
   async appendBatch(messages: IMessage[]): Promise<number[]> {
-    const indices: number[] = [];
-    for (const msg of messages) {
-      const idx = await this.append(msg);
-      indices.push(idx);
-    }
-    return indices;
+    // Worker 增量同步必须先整批验证，再连续提交。逐条 await 会交错两个回合，
+    // 或在校验失败后只留下半个工具调用组。
+    const prepared = messages.map((message) => this.prepareMessage(message));
+    return prepared.map((message) => this.commitAppend(message));
   }
 
   /**
-   * Get message at specific index (returns frozen copy)
+   * Get a deeply frozen message at a specific index.
    */
   getMessageAt(index: number): IMessage | null {
-    if (index < 0 || index >= this.messages.length) {
-      return null;
-    }
-
-    const msg = this.messages[index]!;
-    // Return a frozen deep copy to prevent external modification
-    return deepFreeze(JSON.parse(JSON.stringify(msg))) as IMessage;
+    return this.messages[index] ?? null;
   }
 
   /**
@@ -140,18 +156,14 @@ export class AppendOnlyLog implements IAppendOnlyLog {
       return [];
     }
 
-    return this.messages
-      .slice(index)
-      .map((m) => deepFreeze(JSON.parse(JSON.stringify(m))) as IMessage);
+    return this.messages.slice(index);
   }
 
   /**
    * Get all messages (read-only)
    */
   getAllMessages(): ReadonlyArray<IMessage> {
-    return Object.freeze(
-      this.messages.map((m) => deepFreeze(JSON.parse(JSON.stringify(m))) as IMessage)
-    );
+    return Object.freeze(this.messages.slice());
   }
 
   /**
@@ -175,7 +187,7 @@ export class AppendOnlyLog implements IAppendOnlyLog {
     const index = this.messages.length - 1;
     const msg = this.messages.pop()!;
     const captured = this.appendCapture?.messages;
-    if (captured && captured.at(-1)?.id === msg.id) captured.pop();
+    if (captured && captured.at(-1) === msg) captured.pop();
     this.hashes.delete(index);
     const meta = this.wireMetas.pop();
     this.totalBytes -= meta ? meta.bytes : Serializer.getByteLength(msg);
@@ -200,21 +212,7 @@ export class AppendOnlyLog implements IAppendOnlyLog {
    * Hash of hash of hash... ensures any modification is detected
    */
   computeHash(): string {
-    if (this.lastComputedHash) {
-      return this.lastComputedHash;
-    }
-
-    let hash = '';
-    for (let i = 0; i < this.messages.length; i++) {
-      const msgHash = this.hashes.get(i);
-      if (!msgHash) {
-        throw new AppendOnlyViolationError(`Missing hash for message ${i}`);
-      }
-      hash = sha256(hash + msgHash);
-    }
-
-    this.lastComputedHash = hash;
-    return hash;
+    return this.computeHashUpTo(this.messages.length);
   }
 
   /**
@@ -334,6 +332,7 @@ export class AppendOnlyLog implements IAppendOnlyLog {
   validate(): boolean {
     let cascadingHash = '';
     let recomputedBytes = 0;
+    const encoder = new TextEncoder();
 
     if (this.hashes.size !== this.messages.length) {
       log.error('Hash index count mismatch', {
@@ -357,20 +356,26 @@ export class AppendOnlyLog implements IAppendOnlyLog {
       }
 
       const expectedHash = this.hashes.get(i);
-      const actualHash = sha256(Serializer.stringify(msg));
+      // Look up by message identity, independent of its expected position. A
+      // replaced or reordered entry must still fail the index and chain checks.
+      let digest = this.frozenDigests.get(msg);
+      if (!digest) {
+        const serialized = Serializer.stringify(msg);
+        digest = { hash: sha256(serialized), bytes: encoder.encode(serialized).length };
+      }
 
       if (!expectedHash) {
         log.error('Missing hash for message index', { i });
         return false;
       }
 
-      if (expectedHash !== actualHash) {
+      if (expectedHash !== digest.hash) {
         log.error('Message hash mismatch - log may have been modified!', { i });
         return false;
       }
 
-      recomputedBytes += Serializer.getByteLength(msg);
-      cascadingHash = sha256(cascadingHash + actualHash);
+      recomputedBytes += digest.bytes;
+      cascadingHash = sha256(cascadingHash + digest.hash);
     }
 
     if (recomputedBytes !== this.totalBytes) {
@@ -403,9 +408,9 @@ export class AppendOnlyLog implements IAppendOnlyLog {
    * Convert to message array (for API requests)
    */
   toMessageArray(): IMessage[] {
-    return this.messages.map((m) =>
-      deepFreeze(JSON.parse(JSON.stringify(m))) as IMessage
-    );
+    // 与 toJSON 一样只复制外层。每条消息已深冻结，旧图片即将从请求剥离，
+    // 不必每轮先把整个历史的 base64 做一遍 JSON 往返。
+    return this.messages.slice();
   }
 
   /**
@@ -436,15 +441,13 @@ export class AppendOnlyLog implements IAppendOnlyLog {
    * the RequestBuilder's append-only tracking after this.
    */
   reset(): void {
+    this.replaceMessages([]);
+  }
+
+  /** Only swap epochs after every replacement message has passed validation. */
+  replaceMessages(messages: readonly IMessage[]): void {
+    this.installMessages(messages);
     if (this.appendCapture) this.appendCapture.replaced = true;
-    this.messages = [];
-    this.hashes.clear();
-    this.totalBytes = 0;
-    this.wireMetas = [];
-    this.cachedWireFootprint = null;
-    this.lastComputedHash = '';
-    this.prefixChainLen = 0;
-    this.prefixChainHash = '';
   }
 
   /**
@@ -464,34 +467,31 @@ export class AppendOnlyLog implements IAppendOnlyLog {
       );
     }
 
-    let computedBytes = 0;
+    this.installMessages(snapshot.messages, snapshot);
+  }
 
-    for (const msg of snapshot.messages) {
-      const frozen = this.freezeMessage(msg);
-      if (!this.validateMessage(frozen)) {
-        throw new AppendOnlyViolationError(
-          `Snapshot contains invalid message: ${JSON.stringify({
-            id: frozen.id,
-            role: frozen.role,
-            timestamp: frozen.timestamp,
-          })}`
-        );
-      }
-      this.messages.push(frozen);
-      const serialized = Serializer.stringify(frozen);
-      const msgHash = sha256(serialized);
-      this.hashes.set(this.messages.length - 1, msgHash);
-      const wireMeta = describeLogWireMeta(frozen, serialized);
-      this.wireMetas.push(wireMeta);
+  private installMessages(source: readonly IMessage[], snapshot?: IAppendLogEntry): void {
+    const messages: IMessage[] = [];
+    const hashes = new Map<number, string>();
+    const wireMetas: LogWireMeta[] = [];
+    let computedBytes = 0;
+    for (const msg of source) {
+      const { frozen, msgHash, wireMeta } = this.prepareMessage(msg, true);
+      messages.push(frozen);
+      hashes.set(messages.length - 1, msgHash);
+      wireMetas.push(wireMeta);
       computedBytes += wireMeta.bytes;
     }
 
-    if (snapshot.totalBytes !== computedBytes) {
+    if (snapshot && snapshot.totalBytes !== computedBytes) {
       throw new AppendOnlyViolationError(
         `Snapshot byte count mismatch: expected ${snapshot.totalBytes}, got ${computedBytes}`
       );
     }
 
+    this.messages = messages;
+    this.hashes = hashes;
+    this.wireMetas = wireMetas;
     this.totalBytes = computedBytes;
     this.cachedWireFootprint = null;
     this.lastComputedHash = '';

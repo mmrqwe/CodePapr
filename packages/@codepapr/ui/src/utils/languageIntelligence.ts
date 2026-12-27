@@ -8,6 +8,9 @@ interface ReadFileResult {
   path: string;
   content: string;
   bytes: number;
+  truncatedByBytes?: boolean;
+  truncatedByRange?: boolean;
+  locationLine?: number | null;
 }
 
 interface LspPosition {
@@ -81,8 +84,10 @@ const LANGUAGE_INTELLIGENCE_MAX_BYTES = 300_000;
 const LANGUAGE_INTELLIGENCE_DEFAULT_LIMIT = 24;
 const LANGUAGE_INTELLIGENCE_INTER_TASK_DELAY_MS = 90;
 export const LANGUAGE_INTELLIGENCE_DIAGNOSTIC_POLL_DELAYS_MS = [400, 1200] as const;
-const languageIntelligenceCache = new Map<string, LanguageIntelligenceSnapshot>();
-const languageIntelligencePending = new Map<string, Promise<void>>();
+type CachedSnapshot = LanguageIntelligenceSnapshot & { diagnosticsOnly?: boolean };
+const languageIntelligenceCache = new Map<string, CachedSnapshot>();
+// 一个文档的诊断轮询会延续到下一轮更新之后。只有最新版本可以发布结果。
+const documentVersions = new Map<string, number>();
 const languageIntelligenceListeners = new Set<LanguageIntelligenceListener>();
 const workspaceGenerations = new Map<string, number>();
 
@@ -176,31 +181,19 @@ function processWorkspaceQueue(workspacePath: string): void {
   }
 
   const generation = generationForWorkspace(workspacePath);
-  const key = cacheKey(workspacePath, relativePath);
   queue.running = true;
 
-  const promise = (async () => {
-    await refreshLanguageIntelligenceForFile({
-      invoke: queue.invoke,
-      workspacePath,
-      relativePath,
-      languageId,
-      generation,
-    });
-  })()
-    .finally(async () => {
-      if (languageIntelligencePending.get(key) === promise) {
-        languageIntelligencePending.delete(key);
-      }
-      queue.running = false;
-      await yieldToMainThread();
-      queue.timer = setTimeout(() => {
-        queue.timer = null;
-        processWorkspaceQueue(workspacePath);
-      }, LANGUAGE_INTELLIGENCE_INTER_TASK_DELAY_MS);
-    });
-
-  languageIntelligencePending.set(key, promise);
+  void refreshLanguageIntelligenceForFile({
+    invoke: queue.invoke, workspacePath, relativePath, languageId, generation,
+  }).finally(async () => {
+    queue.running = false;
+    await yieldToMainThread();
+    if (workspaceLanguageQueues.get(workspacePath) !== queue || queue.timer) return;
+    queue.timer = setTimeout(() => {
+      queue.timer = null;
+      processWorkspaceQueue(workspacePath);
+    }, LANGUAGE_INTELLIGENCE_INTER_TASK_DELAY_MS);
+  });
 }
 
 function diagnosticsForRelativePath(
@@ -275,6 +268,7 @@ function publishWorkspaceDiagnostics(params: {
   currentRelativePath: string;
   currentLanguageId: string;
   server: LspServerDetails | null;
+  version: number;
 }): void {
   const diagnostics = params.response.message.workspaceDiagnostics ?? [];
   if (diagnostics.length === 0) {
@@ -286,15 +280,19 @@ function publishWorkspaceDiagnostics(params: {
     if (!relativePath || relativePath === params.currentRelativePath) {
       continue;
     }
+    const key = cacheKey(params.workspacePath, relativePath);
+    if ((documentVersions.get(key) ?? 0) > params.version) continue;
 
     const languageId = lspLanguageFromPath(relativePath) ?? params.currentLanguageId;
-    const existing = getCachedLanguageIntelligence(params.workspacePath, relativePath);
+    const existing = languageIntelligenceCache.get(key);
     const markers = diagnosticsToMarkers(item.diagnostics ?? []);
     publishSnapshot({
       workspacePath: params.workspacePath,
       relativePath,
       languageId,
       status: 'ready',
+      // 其他文件推送的诊断可立即展示，但首次选中文件仍需打开文档以支持导航。
+      diagnosticsOnly: !existing || existing.status !== 'ready' || existing.diagnosticsOnly,
       diagnostics: markers.length,
       detail: '',
       markers,
@@ -305,7 +303,7 @@ function publishWorkspaceDiagnostics(params: {
   }
 }
 
-function publishSnapshot(snapshot: LanguageIntelligenceSnapshot): void {
+function publishSnapshot(snapshot: CachedSnapshot): void {
   languageIntelligenceCache.set(cacheKey(snapshot.workspacePath, snapshot.relativePath), snapshot);
   for (const listener of languageIntelligenceListeners) {
     listener(snapshot);
@@ -349,6 +347,10 @@ async function refreshLanguageIntelligenceForFile(params: {
     return;
   }
 
+  const key = cacheKey(workspacePath, relativePath);
+  const version = nextLspDocumentVersion();
+  documentVersions.set(key, version);
+  const current = () => documentVersions.get(key) === version && isCurrentWorkspaceGeneration(workspacePath, generation);
   publishSnapshot({
     workspacePath,
     relativePath,
@@ -368,8 +370,10 @@ async function refreshLanguageIntelligenceForFile(params: {
       relativePath,
       maxBytes: LANGUAGE_INTELLIGENCE_MAX_BYTES,
     });
-    if (!isCurrentWorkspaceGeneration(workspacePath, generation)) {
-      return;
+    if (!current()) return;
+    if (typeof file?.content !== 'string' || file.truncatedByBytes || file.truncatedByRange ||
+        file.locationLine != null || file.bytes > LANGUAGE_INTELLIGENCE_MAX_BYTES) {
+      throw new Error('Incomplete file. Language analysis skipped.');
     }
 
     const opened = await invoke<LspOpenDocumentResponse>('lsp_open_document', {
@@ -377,11 +381,9 @@ async function refreshLanguageIntelligenceForFile(params: {
       languageId,
       relativePath,
       content: file.content,
-      version: nextLspDocumentVersion(),
+      version,
     });
-    if (!isCurrentWorkspaceGeneration(workspacePath, generation)) {
-      return;
-    }
+    if (!current()) return;
 
     const symbolCount = await requestDocumentSymbols({
       invoke,
@@ -389,8 +391,10 @@ async function refreshLanguageIntelligenceForFile(params: {
       relativePath,
       languageId,
     });
+    if (!current()) return;
 
     const publishResult = (diags: LspPublishDiagnostics[], workspaceDiags: LspPublishDiagnostics[]) => {
+      if (!current()) return;
       const response = { message: { diagnostics: diags, workspaceDiagnostics: workspaceDiags } } as LspOpenDocumentResponse;
       const markers = lspDiagnosticsToMarkers(response);
       publishWorkspaceDiagnostics({
@@ -398,6 +402,7 @@ async function refreshLanguageIntelligenceForFile(params: {
         workspacePath,
         currentRelativePath: relativePath,
         currentLanguageId: languageId,
+        version,
         server: opened.message.server ?? null,
       });
       publishSnapshot({
@@ -419,12 +424,13 @@ async function refreshLanguageIntelligenceForFile(params: {
     void (async () => {
       for (const delay of LANGUAGE_INTELLIGENCE_DIAGNOSTIC_POLL_DELAYS_MS) {
         await new Promise((r) => setTimeout(r, delay));
-        if (!isCurrentWorkspaceGeneration(workspacePath, generation)) return;
+        if (!current()) return;
         try {
           const result = await invoke<{ diagnostics: Record<string, { diagnostics?: unknown[] }> }>('lsp_get_diagnostics', {
             workspacePath,
             languageId,
           });
+          if (!current()) return;
           const currentDiags = diagnosticsForRelativePath(result.diagnostics, workspacePath, relativePath);
           const workspaceDiags: LspPublishDiagnostics[] = Object.entries(result.diagnostics ?? {}).map(([uri, d]) => ({
             uri,
@@ -440,9 +446,7 @@ async function refreshLanguageIntelligenceForFile(params: {
       }
     })();
   } catch (error) {
-    if (!isCurrentWorkspaceGeneration(workspacePath, generation)) {
-      return;
-    }
+    if (!current()) return;
     publishSnapshot({
       workspacePath,
       relativePath,
@@ -485,9 +489,9 @@ export function clearLanguageIntelligenceWorkspace(workspacePath: string): void 
       languageIntelligenceCache.delete(key);
     }
   }
-  for (const key of languageIntelligencePending.keys()) {
+  for (const key of documentVersions.keys()) {
     if (key.startsWith(prefix)) {
-      languageIntelligencePending.delete(key);
+      documentVersions.delete(key);
     }
   }
   const queue = workspaceLanguageQueues.get(workspacePath);
@@ -497,11 +501,16 @@ export function clearLanguageIntelligenceWorkspace(workspacePath: string): void 
   workspaceLanguageQueues.delete(workspacePath);
 }
 
+function invalidateDocument(key: string): void {
+  languageIntelligenceCache.delete(key);
+  documentVersions.set(key, nextLspDocumentVersion());
+}
+
 export function clearLanguageIntelligencePaths(workspacePath: string, paths: readonly string[]): void {
   for (const path of paths) {
     const relativePath = normalizePath(path);
-    if (relativePath) {
-      languageIntelligenceCache.delete(cacheKey(workspacePath, relativePath));
+    if (relativePath && lspLanguageFromPath(relativePath)) {
+      invalidateDocument(cacheKey(workspacePath, relativePath));
     }
   }
 }
@@ -549,18 +558,9 @@ export function scheduleLanguageIntelligenceRefresh(params: {
     }
 
     const key = cacheKey(workspacePath, relativePath);
-    if (
-      !params.force &&
-      (languageIntelligencePending.has(key) ||
-        languageIntelligenceCache.has(key) ||
-        queue.enqueued.has(relativePath))
-    ) {
-      continue;
-    }
-
-    if (params.force) {
-      languageIntelligenceCache.delete(key);
-    }
+    const cached = languageIntelligenceCache.get(key);
+    if (!params.force && ((cached && !cached.diagnosticsOnly) || queue.enqueued.has(relativePath))) continue;
+    if (params.force) invalidateDocument(key);
 
     enqueueWorkspacePath(queue, relativePath);
   }

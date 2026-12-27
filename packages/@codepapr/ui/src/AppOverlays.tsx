@@ -57,8 +57,7 @@ export function AppOverlays(p: {
   showSkillMarket: boolean;
   showCodeReview: ReviewScope | null;
   setShowCodeReview: (scope: ReviewScope | null) => void;
-  settingsLoaded: boolean;
-  onboardingDismissed: boolean;
+  showOnboarding: boolean;
   setOnboardingDismissed: (v: boolean) => void;
   setShowSettings: (v: boolean) => void;
   setShowCharacters: (v: boolean) => void;
@@ -71,7 +70,7 @@ export function AppOverlays(p: {
     workspacePath, settings, openedAppId, showSettings, showCharacters, showAbout,
     setShowAbout, showProjectSwitcher, setShowProjectSwitcher, showStats, setShowStats,
     showProjectConfig, setShowProjectConfig, setShowSkillMarket, showSkillMarket,
-    showCodeReview, setShowCodeReview, settingsLoaded, onboardingDismissed,
+    showCodeReview, setShowCodeReview, showOnboarding,
     setOnboardingDismissed, setShowSettings, setShowCharacters, nativeLayerBlocked,
     activePreviewSession, browserPanelOpen, browserEngine,
   } = p;
@@ -113,7 +112,7 @@ export function AppOverlays(p: {
       <PluginOverlayHost lang={settings.lang} />
 
       <Suspense fallback={null}>
-        {showSettings && <SettingsModal />}
+        {showSettings && <SettingsModal initialTab={isApiConfigured(settings) ? 'general' : 'llm'} />}
         {showCharacters && settings.experimentalCharacters && <CharacterModal onClose={() => setShowCharacters(false)} />}
         {showAbout && <AboutModal lang={settings.lang} onClose={() => setShowAbout(false)} />}
         {showProjectSwitcher && <ProjectSwitcherModal onClose={() => setShowProjectSwitcher(false)} />}
@@ -145,7 +144,7 @@ export function AppOverlays(p: {
           />
         )}
 
-        {settingsLoaded && !isApiConfigured(settings) && !onboardingDismissed && !showSettings && (
+        {showOnboarding && (
           <OnboardingPanel
             onDismiss={() => setOnboardingDismissed(true)}
             onOpenFullSettings={() => setShowSettings(true)}
@@ -156,7 +155,7 @@ export function AppOverlays(p: {
       <PermissionDialog />
       <McpConfirmDialog />
 
-      <ToastContainer />
+      {!showOnboarding && <ToastContainer />}
     </>
   );
 }

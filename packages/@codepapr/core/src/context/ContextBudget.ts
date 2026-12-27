@@ -32,8 +32,10 @@ export class ContextBudgetRejectedError extends Error {
 
   constructor(overHardBy: number, estimateSource: ContextEstimateSource) {
     super(
-      `上下文超出用户设定的上限（${estimateSource} 估算，超出硬预算 ${overHardBy} token），` +
-        '紧急压缩后仍然超限。请降低单次任务规模、清空旧会话或调大 maxContextTokens。'
+      (overHardBy > 0
+        ? `上下文超出设定的硬预算 ${overHardBy} token（${estimateSource} 估算）。`
+        : '模型拒绝了请求，因为上下文超过其实际窗口。') +
+        '请缩短输入、减少附件，或切换到上下文窗口更大的模型。'
     );
     this.name = 'ContextBudgetRejectedError';
     this.overHardBy = overHardBy;

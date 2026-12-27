@@ -1,5 +1,6 @@
 import type { ProjectGraphNode, WorkspaceProjectGraphResult } from '../../projectGraph';
-import { escapeRegExp } from './graphUtils';
+import { normalizeGraphPath } from './graphUtils';
+import { maskGraphNonCode, maskNonCode } from './codeMask';
 import { buildNodeMap } from './graphTraversal';
 
 export interface ProjectGraphRenameParams {
@@ -49,37 +50,89 @@ function collectRenameTargetFiles(
   symbol: ProjectGraphNode,
 ): string[] {
   const nodeMap = buildNodeMap(graph);
-  const files = new Set<string>();
-  if (symbol.path) files.add(symbol.path);
-  const targetFileId = symbol.path ? `file:${symbol.path}` : null;
+  const name = symbol.symbol?.name;
+  if (!name) return [];
+  // Lexical edits cannot safely distinguish homonyms in the same file.
+  const conflicts = new Set(graph.nodes
+    .filter(node => node.id !== symbol.id && node.symbol?.name === name)
+    .map(node => node.path));
+  if (conflicts.has(symbol.path)) return [];
+  const files = new Set([symbol.path]);
+  const forwarding = new Map<string, string[]>();
   for (const edge of graph.edges) {
-    if (edge.to === symbol.id && edge.from.startsWith('symbol:')) {
-      const fromNode = nodeMap.get(edge.from);
-      if (fromNode?.path) files.add(fromNode.path);
+    const from = nodeMap.get(edge.from);
+    if (!from || conflicts.has(from.path)) continue;
+    if (edge.to === symbol.id && edge.kind !== 'contains') {
+      if (edge.kind !== 'imports' || !edge.label || edge.label === name) files.add(from.path);
     }
-    if (edge.kind === 'imports' && targetFileId && edge.to === targetFileId && edge.from.startsWith('file:')) {
-      files.add(edge.from.slice('file:'.length));
+    if (edge.kind === 'reexports' && from.kind === 'file') {
+      const paths = forwarding.get(edge.to) ?? [];
+      paths.push(from.id);
+      forwarding.set(edge.to, paths);
+    }
+  }
+  if (symbol.symbol?.exported) {
+    const pending = new Set(['file:' + symbol.path]);
+    for (const id of pending) {
+      for (const exporter of forwarding.get(id) ?? []) {
+        pending.add(exporter);
+        files.add(nodeMap.get(exporter)!.path);
+      }
     }
   }
   return [...files];
 }
 
+/** Resolve the declaration covering a one-based cursor. With a token, prefer
+ * the containing symbol's own graph links over guesses by workspace name. */
 export function findSymbolAtPosition(
   graph: WorkspaceProjectGraphResult,
   relativePath: string,
   line: number,
-  _character: number,
+  character: number,
+  identifier?: string,
 ): ProjectGraphNode | null {
-  const nodeMap = buildNodeMap(graph);
-  let nearest: ProjectGraphNode | null = null;
-  for (const node of nodeMap.values()) {
-    if (node.kind !== 'symbol' || node.path !== relativePath || !node.symbol) continue;
-    if (node.symbol.line > line) continue;
-    if (!nearest || (node.symbol.line > (nearest.symbol?.line ?? 0))) {
-      nearest = node;
+  const path = normalizeGraphPath(relativePath);
+  const column = character - 1;
+  const local = graph.nodes.filter(node => node.path === path && node.kind === 'symbol' && node.symbol);
+  let owner: ProjectGraphNode | null = null;
+  for (const node of local) {
+    const s = node.symbol!;
+    if (s.line > line || (s.endLine != null && s.endLine < line)) continue;
+    if (s.endLine === line && s.endCharacter != null && s.endCharacter <= column) continue;
+    if (s.line === line && s.character != null && s.character > column && column !== 0) continue;
+    const prior = owner?.symbol;
+    if (!prior || s.line > prior.line ||
+      (s.line === prior.line && column > 0 && (s.character ?? 0) > (prior.character ?? 0))) {
+      owner = node;
     }
   }
-  return nearest;
+  if (!identifier || owner?.symbol?.name === identifier) return owner;
+  const sameName = local.filter(node => node.symbol!.name === identifier);
+  const declaredHere = sameName.filter(node => node.symbol!.line === line);
+  if (declaredHere.length === 1) return declaredHere[0];
+
+  const links = new Set<string>();
+  const imports = new Set<string>();
+  for (const edge of graph.edges) {
+    if (edge.from === owner?.id && (edge.kind === 'calls' || edge.kind === 'extends' || edge.kind === 'implements')) {
+      if (edge.label?.split('.').at(-1) !== identifier) continue;
+      if (edge.line === line && edge.character != null &&
+        column >= edge.character && column <= edge.character + identifier.length) {
+        return graph.nodes.find(node => node.id === edge.to && node.symbol) ?? null;
+      }
+      links.add(edge.to);
+    }
+    if (edge.from === 'file:' + path && edge.kind === 'imports' && edge.label === identifier) {
+      imports.add(edge.to);
+    }
+  }
+  const ids = links.size ? links : imports;
+  if (ids.size) {
+    const matches = graph.nodes.filter(node => ids.has(node.id) && node.symbol);
+    return matches.length === 1 ? matches[0] : null;
+  }
+  return sameName.length === 1 ? sameName[0] : null;
 }
 
 /** 在指定文件中按名称查找符号节点（用于按位置实际标识符重新解析）。 */
@@ -88,8 +141,9 @@ export function findSymbolByNameInFile(
   relativePath: string,
   name: string,
 ): ProjectGraphNode | null {
+  const path = normalizeGraphPath(relativePath);
   for (const node of graph.nodes) {
-    if (node.kind === 'symbol' && node.path === relativePath && node.symbol?.name === name) {
+    if (node.kind === 'symbol' && node.path === path && node.symbol?.name === name) {
       return node;
     }
   }
@@ -114,82 +168,39 @@ export function identifierAtPosition(
   content: string,
   line: number,
   character: number,
+  path?: string,
 ): string | null {
-  const lines = content.split(/\r?\n/);
-  const lineText = lines[line - 1];
-  if (!lineText) return null;
-  const isIdent = (ch: string | undefined): boolean =>
-    typeof ch === 'string' && /[\w$]/.test(ch);
-
-  let index = Math.floor(character) - 1;
-  if (index < 0) index = 0;
-  if (index >= lineText.length) index = lineText.length - 1;
-  // 光标可能落在标识符末尾之后一个字符：回退到标识符上
-  if (!isIdent(lineText[index]) && index > 0 && isIdent(lineText[index - 1])) {
-    index -= 1;
+  if (!Number.isInteger(character) || character < 1) return null;
+  const text = maskedSource(content, path).split(/\r?\n/)[line - 1];
+  if (!text || character > text.length + 1) return null;
+  for (const match of text.matchAll(/[\p{ID_Continue}$]+/gu)) {
+    if (character - 1 < match.index) return null;
+    if (character - 1 <= match.index + match[0].length) return match[0];
   }
-  if (!isIdent(lineText[index])) return null;
-
-  let start = index;
-  while (start > 0 && isIdent(lineText[start - 1])) start -= 1;
-  let end = index;
-  while (end + 1 < lineText.length && isIdent(lineText[end + 1])) end += 1;
-  return lineText.slice(start, end + 1);
+  return null;
 }
 
-function isCommentLine(line: string): boolean {
-  const trimmed = line.trimStart();
-  return (
-    trimmed.startsWith('//') ||
-    trimmed.startsWith('/*') ||
-    trimmed.startsWith('*') ||
-    trimmed.startsWith('#')
-  );
-}
-
-function isInsideStringLiteral(line: string, index: number): boolean {
-  let quote: string | null = null;
-  for (let i = 0; i < index; i++) {
-    const ch = line[i];
-    if (ch === '\\') {
-      i++;
-      continue;
-    }
-    if (quote) {
-      if (ch === quote) quote = null;
-    } else if (ch === '"' || ch === "'" || ch === '`') {
-      quote = ch;
-    }
-  }
-  return quote !== null;
+function maskedSource(content: string, path?: string) {
+  return path ? maskGraphNonCode(path, content) : maskNonCode(content, 'mixed');
 }
 
 export function computeRenameEditsForContent(
   content: string,
   oldName: string,
   newName: string,
+  path?: string,
 ): ProjectGraphRenameEdit[] {
   const edits: ProjectGraphRenameEdit[] = [];
   if (!oldName || !newName || oldName === newName) return edits;
-  // 注意：不使用后行断言 (?<!...)——它需要 Safari 16.4+（macOS 13.3+），而本应用目标 macOS 版本更低，
-  // 旧 WebView 会在构造 RegExp 时抛 SyntaxError。这里改用 lookahead（全平台支持）+ 手动检查前导字符，
-  // 等价地实现「完整标识符」匹配（含 $ 前缀的标识符边界）。
-  const pattern = new RegExp(`${escapeRegExp(oldName)}(?![\\w$])`, 'g');
-  const lines = content.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const lineText = lines[i];
-    if (isCommentLine(lineText)) continue;
-    pattern.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = pattern.exec(lineText)) !== null) {
-      const start = match.index;
-      const before = start > 0 ? lineText[start - 1] : '';
-      if (before && /[\w$]/.test(before)) continue;
-      if (isInsideStringLiteral(lineText, start)) continue;
+  const lines = maskedSource(content, path).split(/\r?\n/);
+  for (const [i, line] of lines.entries()) {
+    if (!line.includes(oldName)) continue;
+    for (const match of line.matchAll(/[\p{ID_Continue}$]+/gu)) {
+      if (match[0] !== oldName) continue;
       edits.push({
         line: i + 1,
-        startColumn: start,
-        endColumn: start + oldName.length,
+        startColumn: match.index,
+        endColumn: match.index + oldName.length,
         replacement: newName,
       });
     }
@@ -202,21 +213,24 @@ export function applyRenameEditsToContent(
   edits: readonly ProjectGraphRenameEdit[],
 ): string {
   if (edits.length === 0) return content;
-  const lineStarts: number[] = [0];
+  const starts = [0];
   for (let i = 0; i < content.length; i++) {
-    if (content[i] === '\n') lineStarts.push(i + 1);
+    if (content[i] === '\n') starts.push(i + 1);
   }
-  const offsetEdits = edits
-    .filter((e) => e.line >= 1 && e.line <= lineStarts.length)
-    .map((e) => ({
-      start: lineStarts[e.line - 1] + e.startColumn,
-      end: lineStarts[e.line - 1] + e.endColumn,
-      replacement: e.replacement,
-    }))
-    .sort((a, b) => b.start - a.start);
-  let next = content;
-  for (const e of offsetEdits) {
-    next = next.slice(0, e.start) + e.replacement + next.slice(e.end);
+  const chunks: string[] = [];
+  let cursor = 0;
+  const ordered = [...edits].sort((a, b) => a.line - b.line || a.startColumn - b.startColumn);
+  for (const { line, startColumn, endColumn, replacement } of ordered) {
+    if (!Number.isInteger(line) || line < 1 || line > starts.length ||
+      !Number.isInteger(startColumn) || !Number.isInteger(endColumn) || startColumn < 0 || endColumn <= startColumn) continue;
+    const start = starts[line - 1] + startColumn;
+    const end = starts[line - 1] + endColumn;
+    let lineEnd = line === starts.length ? content.length : starts[line] - 1;
+    if (content[lineEnd - 1] === '\r') lineEnd--;
+    if (start < cursor || end > lineEnd) continue;
+    chunks.push(content.slice(cursor, start), replacement);
+    cursor = end;
   }
-  return next;
+  chunks.push(content.slice(cursor));
+  return chunks.join('');
 }

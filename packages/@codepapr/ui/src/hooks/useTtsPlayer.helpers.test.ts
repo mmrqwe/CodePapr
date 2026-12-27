@@ -342,10 +342,13 @@ describe('findSafeSplitPoint', () => {
     expect(findSafeSplitPoint('hello')).toBe(0);
   });
 
-  it('does NOT treat "." as a terminator (avoids splitting Mr./Dr.)', () => {
-    // Streaming cuts only at 。！？!? and newlines. English abbreviations
-    // would be shredded if "." were a safe split point.
-    expect(findSafeSplitPoint('Hello world.')).toBe(0);
+  it('waits for context after a period and keeps abbreviations, filenames and numbers intact', () => {
+    for (const text of ['Hello world.', 'Dr. Rivera', 'Mr. King', 'e.g. React', 'Use src/app.ts', 'Version 3.15', '1. Run the test']) {
+      expect(findSafeSplitPoint(text), text).toBe(0);
+    }
+    const text = 'The editor is ready. Next we';
+    expect(text.slice(0, findSafeSplitPoint(text))).toBe('The editor is ready.');
+    expect(findSafeSplitPoint('Use `one. Two` for now')).toBe(0);
   });
 
   it('treats "!" as a terminator', () => {

@@ -68,6 +68,16 @@ describe('appChannelHub', () => {
     expect(received).toHaveLength(1);
   });
 
+  it('所有窗口离开时保留未送达事件，补发失败也不丢失', () => {
+    registerAppPoster('kanban', () => false);
+    registerAppPoster('kanban', () => { throw new Error('unloaded'); });
+    expect(postAppEvent('kanban', event)).toBe(false);
+    expect(flushPendingAppEvents('kanban', () => false)).toBe(0);
+    const received: AppChannelEnvelope[] = [];
+    expect(flushPendingAppEvents('kanban', envelope => received.push(envelope))).toBe(1);
+    expect(received[0].payload).toEqual(event);
+  });
+
   describe('未挂载事件排队与 app-ready 冲刷（挂载竞态缓冲）', () => {
     beforeEach(() => {
       vi.useFakeTimers();
@@ -101,6 +111,21 @@ describe('appChannelHub', () => {
       const received: AppChannelEnvelope[] = [];
       expect(flushPendingAppEvents('kanban', (e) => received.push(e))).toBe(0);
       expect(received).toHaveLength(0);
+    });
+
+    it('无人再次打开时自动释放过期事件，删除最后一个应用会立即撤掉定时器', () => {
+      postAppEvent('first', eventN(1));
+      vi.advanceTimersByTime(20_000);
+      postAppEvent('second', eventN(2));
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(10_001);
+      expect(flushPendingAppEvents('first', vi.fn())).toBe(0);
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(20_000);
+      expect(vi.getTimerCount()).toBe(0);
+      postAppEvent('third', eventN(3));
+      clearAppPosters('third');
+      expect(vi.getTimerCount()).toBe(0);
     });
 
     it('有挂载实例时直接广播、不入队（热重载文档不会被二次投递）', () => {

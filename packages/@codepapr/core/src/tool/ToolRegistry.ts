@@ -13,6 +13,10 @@ export interface ToolExecutionContext {
    *  match a tool-request to its pending call by id (robust even for concurrent
    *  identical calls) instead of by name+arguments. */
   toolCallId?: string;
+  /** Publish the current usage snapshot after a delegated request is metered. */
+  notifyUsage?: () => void;
+  /** Parent task timeout, including time spent waiting for a subagent slot. */
+  timeoutMs?: number;
   /** 取消通道：主会话取消或工具超时（Agent 的 withTimeout）都会 abort 此
    *  signal。长耗时工具（bash/task 等）必须监听它并停止正在进行的副作用，
    *  否则超时/取消后工具仍在后台继续执行。 */
@@ -39,7 +43,8 @@ export class ToolRegistry {
         `Cannot register tool "${tool.name}" after registry is frozen`
       );
     }
-    if (this.tools.has(tool.name)) {
+    // hideFromLlm 只隐藏定义，内部 dispatcher 仍依赖原 handler。
+    if (this.handlers.has(tool.name)) {
       throw new Error(`Tool "${tool.name}" already registered`);
     }
     this.tools.set(tool.name, deepFreeze({ ...tool }));
@@ -91,6 +96,7 @@ export class ToolRegistry {
     args: Record<string, unknown>,
     context?: ToolExecutionContext
   ): Promise<unknown> {
+    if (context?.signal?.aborted) throw new DOMException('已取消', 'AbortError');
     const handler = this.handlers.get(name);
     if (!handler) throw new Error(`No handler for tool: ${name}`);
     return await handler(args, context);

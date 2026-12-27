@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { sha256 } from '@codepapr/common';
+import { queueSkillOperation, waitForSkillOperations } from './projectConfigFiles';
 import {
   buildLockEntry,
   collectDefinitionIds,
@@ -7,6 +8,8 @@ import {
   collectUninstallSkillIds,
   emptySkillsLock,
   isSkillListingInstalled,
+  readExistingSkillFiles,
+  loadSkillsLock,
   parseSkillsLock,
   pruneSkillFromLock,
   removeListingFromLock,
@@ -40,6 +43,64 @@ function pluginLock() {
 }
 
 describe('skillsLock', () => {
+  it('serializes aliases of the same Windows workspace and releases the queue after failure', async () => {
+    const order: string[] = [];
+    let finish!: () => void;
+    const first = queueSkillOperation('D:\\Work\\One\\', async () => {
+      await new Promise<void>(resolve => { finish = resolve; });
+      order.push('first');
+      throw new Error('failed');
+    });
+    const next = queueSkillOperation('d:/work/one', async () => { order.push('next'); });
+    const loaded = waitForSkillOperations('D:/Work/One').then(() => order.push('read'));
+    await queueSkillOperation('d:/work/two', async () => { order.push('other'); });
+    finish();
+    await expect(first).rejects.toThrow('failed');
+    await Promise.all([next, loaded]);
+    expect(order).toEqual(['other', 'first', 'next', 'read']);
+  });
+
+  it('prunes the selected source while retaining nested sub-skills from the same pack', () => {
+    const entry = buildLockEntry({
+      listingId: 'pack', listingName: 'pack', sourceRepo: 'https://github.com/a/b',
+      skillFiles: ['parent', 'parent/child'].map(skillId =>
+        ({ skillId, relativePath: skillMarkdownPath(skillId), content: 'c' })),
+    });
+    const next = pruneSkillFromLock({ version: 1, skills: { pack: entry } }, 'parent');
+    expect(next.skills.pack.skillIds).toEqual(['parent/child']);
+    expect(Object.keys(next.skills.pack.files)).toEqual([skillMarkdownPath('parent/child')]);
+  });
+
+  it('only treats a confirmed missing lock or overwrite candidate as new', async () => {
+    const read = vi.fn().mockRejectedValue('路径不存在或无法访问: Access denied (os error 5)');
+    await expect(loadSkillsLock(read, '/a')).rejects.toMatch(/Access denied/);
+    await expect(readExistingSkillFiles(read, '/a', [skillMarkdownPath('search')])).rejects.toMatch(/Access denied/);
+    read.mockRejectedValue('路径不存在或无法访问: 系统找不到指定的路径。 (os error 3)');
+    expect(await loadSkillsLock(read, '/a')).toEqual(emptySkillsLock());
+    expect(await readExistingSkillFiles(read, '/a', [skillMarkdownPath('search')])).toEqual(new Map());
+  });
+
+  it.each([
+    { content: '{' },
+    { content: JSON.stringify({ version: 2, skills: {} }) },
+    { content: JSON.stringify({ skills: { broken: { skillIds: [] } } }) },
+    { content: JSON.stringify({ skills: { broken: { skillIds: ['../agents'] } } }) },
+    { content: JSON.stringify({ skills: { broken: { skillIds: ['search'], files: { '../a': 'h' } } } }) },
+    { content: serializeSkillsLock(pluginLock()), truncatedByBytes: true },
+    { content: serializeSkillsLock(pluginLock()), truncatedByRange: true },
+  ])('prevents rewriting unreadable installation records %#', async result => {
+    await expect(loadSkillsLock(vi.fn().mockResolvedValue(result), '/a')).rejects.toThrow('skills-lock.json');
+  });
+
+  it('leaves other listings and unrelated files alone on uninstall', () => {
+    const lock = pluginLock();
+    expect(collectUninstallSkillIds(SIMPLE_LISTING, lock, new Set())).toEqual([]);
+    const child = { id: 'palette', name: 'palette' };
+    expect(isSkillListingInstalled(child, lock, new Set(['palette']))).toBe(false);
+    expect(removeListingFromLock(lock, child)).toEqual(lock);
+    expect(isSkillListingInstalled({ id: 'constructor', name: 'constructor' }, lock, new Set())).toBe(false);
+    expect(collectDefinitionIds([{ id: 'search', sourcePath: '/global/skills/search/SKILL.md' }])).toEqual(new Set());
+  });
   it('parses lock entries and ignores malformed cards', () => {
     const lock = parseSkillsLock(
       JSON.stringify({

@@ -1,3 +1,4 @@
+import { useCallback } from 'react';
 import { SplitPane } from './components/SplitPane';
 import { SessionManager } from './components/SessionManager';
 import { BackgroundProcessPanel } from './components/BackgroundProcessPanel';
@@ -10,10 +11,12 @@ export function AppMainLeft(p: AppMainProps) {
     handleSelectPath, setSelectedPath, setSelectedDiagnosticLocation, setSelectedGitFile,
     setActiveMainTab, setShowCodeReview, setIsGitPanelExpanded,
   } = p;
+  const openChat = useCallback(() => setActiveMainTab('chat'), [setActiveMainTab]);
   return (
           <div className="flex h-full min-h-0 flex-col border-r border-line bg-base">
             <SplitPane
               direction="vertical"
+              separatorLabel={p.t.resizeSessionList}
               defaultRatio={isGitPanelExpanded ? 0.42 : 0.72}
               minFirstSize={120}
               minSecondSize={isGitPanelExpanded ? 300 : 160}
@@ -22,16 +25,17 @@ export function AppMainLeft(p: AppMainProps) {
               secondPaneClassName="flex flex-col min-h-0 bg-base"
               first={
                 <div className="h-full min-h-0">
-                  <SessionManager />
+                  <SessionManager loading={p.loadingFirstProject} onOpenChat={p.activeMainTab === 'code' ? openChat : undefined} />
                 </div>
               }
               second={
                 <div className="flex-1 min-h-0 flex flex-col border-t border-line">
                   <SplitPane
                     direction="vertical"
-                    defaultRatio={0.45}
-                    minFirstSize={120}
-                    minSecondSize={isGitPanelExpanded ? 120 : 0}
+                    separatorLabel={p.t.resizeBackground}
+                    defaultRatio={0.32}
+                    minFirstSize={98}
+                    minSecondSize={isGitPanelExpanded ? 175 : 0}
                     hideSeparator={!isGitPanelExpanded}
                     className="flex-1 min-h-0"
                     firstPaneClassName="min-h-0 bg-base"
@@ -48,6 +52,7 @@ export function AppMainLeft(p: AppMainProps) {
                           lang={settings.lang}
                           selectedPath={selectedPath}
                           selectedGitFile={selectedGitFile}
+                          onRefreshGitFile={setSelectedGitFile}
                           onSelectPath={handleSelectPath}
                           onSelectGitFile={(file) => {
                             setSelectedPath(file?.path ?? null);

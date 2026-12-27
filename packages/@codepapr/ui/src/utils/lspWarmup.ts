@@ -1,8 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { WorkspaceHostReadTextFileResult } from '@codepapr/core';
 import { lspLanguageFromPath } from './editorLanguage';
 import { isLspFamilyEnabled } from './lspFamilies';
 import { describeLspSupport } from './lspSupport';
-import { workspaceFileUri } from '@codepapr/core';
 import { globalLspPool } from '../tools/workspaceProjectMapLsp';
 
 interface WarmupFileEntry {
@@ -14,7 +14,8 @@ const WARMUP_MAX_DEPTH = 8;
 const WARMUP_MAX_LANGUAGES = 8;
 const WARMUP_MAX_FILE_BYTES = 200_000;
 
-const warmupInFlight = new Set<string>();
+const warmupInFlight = new Map<string, symbol>();
+const stopping = new Map<string, Promise<void>>();
 
 /** 覆盖 lsp.rs 全部 family_key，停止任一别名即可命中同一 server_key。 */
 const LSP_FAMILY_LANGUAGE_IDS = [
@@ -29,6 +30,20 @@ export async function stopWorkspaceLsp(workspacePath: string): Promise<void> {
   if (!workspacePath) {
     return;
   }
+  // Invalidate even an old directory scan before awaiting any native calls.
+  warmupInFlight.delete(workspacePath);
+  const pending = stopping.get(workspacePath);
+  if (pending) return pending;
+  const close = closeWorkspaceServers(workspacePath);
+  stopping.set(workspacePath, close);
+  try {
+    await close;
+  } finally {
+    stopping.delete(workspacePath);
+  }
+}
+
+async function closeWorkspaceServers(workspacePath: string): Promise<void> {
   try {
     await globalLspPool.closeWorkspace?.(workspacePath);
   } catch {
@@ -60,12 +75,21 @@ export async function warmupLspForWorkspace(
   if (!workspacePath || warmupInFlight.has(workspacePath)) {
     return;
   }
-  warmupInFlight.add(workspacePath);
+  const generation = Symbol();
+  warmupInFlight.set(workspacePath, generation);
+  const current = () => warmupInFlight.get(workspacePath) === generation;
   try {
+    // A previous close addresses the same server keys as this new warmup.
+    const closing = stopping.get(workspacePath);
+    if (closing) {
+      await closing;
+      if (!current()) return;
+    }
     const listResult = await invoke<{ entries?: WarmupFileEntry[] }>('list_workspace_files', {
       workspacePath,
       maxDepth: WARMUP_MAX_DEPTH,
     });
+    if (!current()) return;
 
     const languageFiles = new Map<string, string>();
     for (const entry of listResult?.entries ?? []) {
@@ -83,31 +107,18 @@ export async function warmupLspForWorkspace(
       [...languageFiles.entries()].map(async ([languageId, relativePath]) => {
         try {
           await invoke('lsp_start_server', { workspacePath, languageId });
-          const fileResult = await invoke<{ content: string }>('read_text_file', {
+          if (!current()) return;
+          const fileResult = await invoke<WorkspaceHostReadTextFileResult>('read_text_file', {
             workspacePath,
             relativePath,
             maxBytes: WARMUP_MAX_FILE_BYTES,
           });
-          const uri = workspaceFileUri(workspacePath, relativePath);
-          await invoke('lsp_open_document', {
+          if (!current() || fileResult.truncatedByBytes || fileResult.truncatedByRange || fileResult.locationLine != null) return;
+          // 由宿主管理临时文档，避免预热覆盖或关闭编辑器已打开的同一文件。
+          await invoke('lsp_batch_symbols', {
             workspacePath,
-            languageId,
-            relativePath,
-            content: fileResult.content,
-            version: 1,
-            diagWaitMs: 0,
+            files: [{ path: relativePath, languageId, content: fileResult.content }],
           });
-          await invoke('lsp_request', {
-            workspacePath,
-            languageId,
-            method: 'textDocument/documentSymbol',
-            params: { textDocument: { uri } },
-          }).catch(() => undefined);
-          await invoke('lsp_close_document', {
-            workspacePath,
-            languageId,
-            relativePath,
-          }).catch(() => undefined);
         } catch {
           // 忽略：预热失败不影响主流程
         }
@@ -116,6 +127,6 @@ export async function warmupLspForWorkspace(
   } catch {
     // 忽略：目录列表失败时跳过预热
   } finally {
-    warmupInFlight.delete(workspacePath);
+    if (current()) warmupInFlight.delete(workspacePath);
   }
 }

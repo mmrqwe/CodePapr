@@ -15,6 +15,9 @@
  */
 
 import { sortedStringify, generateUUID } from '@codepapr/common';
+import { stripInternalFields } from '../message/Message';
+import { tryOutputStep } from './toolOutputWork';
+import { previewSlice, truncatePreview, withOutputNotice } from './toolOutputPreview';
 
 export interface ToolOutputTruncationOptions {
   /** Tier 1 拦截阈值（字符）。超过则中间截断。默认 60,000。 */
@@ -28,7 +31,7 @@ export interface ToolOutputTruncationOptions {
   /** Tier 3 硬上限（字符），钳制 intercept/offload 的最高值。默认 150,000。 */
   ceilingChars?: number;
   /** 可选：把完整内容写盘并返回相对路径；失败返回 null。 */
-  spillToDisk?: (content: string, toolName: string) => Promise<string | null>;
+  spillToDisk?: (content: string, toolName: string, signal?: AbortSignal) => Promise<string | null>;
 }
 
 export interface TruncationResult {
@@ -44,29 +47,9 @@ export const DEFAULT_OFFLOAD_CHARS = 100_000;
 export const DEFAULT_OFFLOAD_PREVIEW_CHARS = 2_000;
 export const DEFAULT_CEILING_CHARS = 150_000;
 
-// __images / __question：UI 侧信道（base64 图片 / 提问卡片），绝不允许
-// 随工具结果进入 AppendOnlyLog / archive / 搜索 / checkpoint。
-const INTERNAL_FIELDS = new Set(['__images', '__question']);
-
-function stripInternalFields(value: unknown): unknown {
-  if (value === null || value === undefined) return value;
-  if (Array.isArray(value)) return value.map(stripInternalFields);
-  if (typeof value === 'object') {
-    const result: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>)) {
-      if (!INTERNAL_FIELDS.has(key)) {
-        result[key] = stripInternalFields((value as Record<string, unknown>)[key]);
-      }
-    }
-    return result;
-  }
-  return value;
-}
-
 export function stringifyToolResult(result: unknown): string {
   if (typeof result === 'string') return result;
   const cleaned = stripInternalFields(result);
-  if (typeof cleaned === 'string') return cleaned;
   // sortedStringify(undefined) returns undefined (JSON.stringify semantics);
   // the log requires string content, so normalize to an empty result object.
   return cleaned === undefined ? '{}' : sortedStringify(cleaned);
@@ -98,9 +81,10 @@ export function formatOffloadedContent(
   preview: string,
   spilledPath: string | undefined,
   originalChars: number,
-  toolName: string
+  toolName: string,
+  ceiling = Infinity,
 ): string {
-  const lines: string[] = [preview, ''];
+  const lines: string[] = [''];
 
   if (spilledPath) {
     lines.push(
@@ -114,10 +98,11 @@ export function formatOffloadedContent(
     );
   }
 
-  return lines.join('\n');
+  return withOutputNotice(preview, lines.join('\n'), ceiling, spilledPath);
 }
 
 interface ResolvedThresholds {
+  ceiling: number;
   intercept: number;
   middleKeep: number;
   offload: number;
@@ -125,48 +110,39 @@ interface ResolvedThresholds {
 }
 
 function resolveThresholds(options: ToolOutputTruncationOptions): ResolvedThresholds {
-  const ceiling = Math.max(1, Math.floor(options.ceilingChars ?? DEFAULT_CEILING_CHARS));
-  const clampToCeiling = (value: number) =>
-    Math.max(1, Math.min(ceiling, Math.floor(value)));
-  const intercept = clampToCeiling(options.interceptChars ?? DEFAULT_INTERCEPT_CHARS);
-  const offload = Math.max(
-    intercept,
-    clampToCeiling(options.offloadChars ?? DEFAULT_OFFLOAD_CHARS)
-  );
-  const middleKeep = Math.max(2, Math.floor(options.middleKeepChars ?? DEFAULT_MIDDLE_KEEP_CHARS));
-  const offloadPreview = Math.max(
-    1,
-    Math.floor(options.offloadPreviewChars ?? DEFAULT_OFFLOAD_PREVIEW_CHARS)
-  );
-  return { intercept, middleKeep, offload, offloadPreview };
+  const positive = (value: number | undefined, fallback: number) =>
+    value !== undefined && Number.isFinite(value) ? Math.max(1, Math.floor(value)) : fallback;
+  const ceiling = positive(options.ceilingChars, DEFAULT_CEILING_CHARS);
+  const intercept = Math.min(ceiling, positive(options.interceptChars, DEFAULT_INTERCEPT_CHARS));
+  const offload = Math.max(intercept, Math.min(ceiling, positive(options.offloadChars, DEFAULT_OFFLOAD_CHARS)));
+  const middleKeep = Math.min(ceiling, positive(options.middleKeepChars, DEFAULT_MIDDLE_KEEP_CHARS));
+  const offloadPreview = Math.min(offload, positive(options.offloadPreviewChars, DEFAULT_OFFLOAD_PREVIEW_CHARS));
+  return { ceiling, intercept, middleKeep, offload, offloadPreview };
 }
 
 export async function truncateToolOutput(
   result: unknown,
   toolName: string,
-  options: ToolOutputTruncationOptions
+  options: ToolOutputTruncationOptions,
+  signal?: AbortSignal,
 ): Promise<TruncationResult> {
   const content = stringifyToolResult(result);
   const originalChars = getCharLength(content);
-  const { intercept, middleKeep, offload, offloadPreview } = resolveThresholds(options);
+  const { ceiling, intercept, middleKeep, offload, offloadPreview } = resolveThresholds(options);
 
   if (originalChars <= intercept) {
     return { content, originalChars, truncated: false };
   }
 
   if (originalChars > offload) {
+    const save = options.spillToDisk;
     let spilledPath: string | undefined;
-    if (options.spillToDisk) {
-      try {
-        const path = await options.spillToDisk(content, toolName);
-        if (path) spilledPath = path;
-      } catch {
-        // spill 失败时降级为纯截断（不写磁盘）
-      }
+    if (save) {
+      spilledPath = await tryOutputStep(() => save(content, toolName, signal), signal) || undefined;
     }
-    const preview = content.slice(0, offloadPreview);
+    const preview = previewSlice(content, 0, offloadPreview);
     return {
-      content: formatOffloadedContent(preview, spilledPath, originalChars, toolName),
+      content: formatOffloadedContent(preview, spilledPath, originalChars, toolName, ceiling),
       spilledPath,
       originalChars,
       truncated: true,
@@ -177,9 +153,14 @@ export async function truncateToolOutput(
     return { content, originalChars, truncated: false };
   }
 
-  const half = Math.floor(middleKeep / 2);
-  const head = content.slice(0, half);
-  const tail = content.slice(originalChars - half);
+  const overhead = formatMiddleTruncated('', '', originalChars).length
+    + 2 * (String(Math.floor(middleKeep / 2)).length - 1);
+  const half = Math.floor(Math.min(middleKeep, ceiling - overhead) / 2);
+  if (half <= 0) {
+    return { content: truncatePreview('[中间已省略]', ceiling), originalChars, truncated: true };
+  }
+  const head = previewSlice(content, 0, half);
+  const tail = previewSlice(content, originalChars - half);
   return {
     content: formatMiddleTruncated(head, tail, originalChars),
     originalChars,

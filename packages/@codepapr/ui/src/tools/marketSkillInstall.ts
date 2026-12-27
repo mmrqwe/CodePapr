@@ -1,11 +1,11 @@
-import { skillMarkdownPath } from '../utils/skillsLock';
+import { isSkillPathSegment, skillMarkdownPath } from '../utils/skillsLock';
+import { AGENTUSE_REPO, fetchSkillData } from './marketSkillFetch';
 
-const AGENTUSE_RAW = 'https://raw.githubusercontent.com/zerone-agent/agent-use-skills/main';
+const AGENTUSE_RAW = `https://raw.githubusercontent.com/${AGENTUSE_REPO}/main`;
 const SKILL_BASE_URL = `${AGENTUSE_RAW}/awesome-skills/skills`;
 const PACK_RESOURCE_DIRS = ['agents', 'references', 'templates', 'scripts', 'commands'] as const;
 const SKILL_DIR_PREFIXES = ['skills', '.CodePapr/skills', '.claude/skills'] as const;
 const BRANCH_FALLBACKS = ['main', 'master'] as const;
-const FETCH_TIMEOUT_MS = 60_000;
 const BINARY_RESOURCE_PATTERN =
   /\.(png|jpe?g|gif|webp|ico|pdf|zip|gz|tgz|woff2?|ttf|eot|mp[34]|wav|bin|exe|dylib|so|wasm)$/i;
 const MAX_RESOURCE_DEPTH = 4;
@@ -41,13 +41,14 @@ interface SkillFileHit {
 const defaultBranchCache = new Map<string, string>();
 
 export function extractRepoPath(urlOrPath: string): string | null {
-  const match = urlOrPath.match(/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/);
+  const match = urlOrPath.match(/^(?:https?:\/\/)?github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/i);
   return match ? match[1] : null;
 }
 
 export function rawGithubUrl(repoPath: string, branch: string, filePath: string): string {
   const trimmed = filePath.replace(/^\/+/, '');
-  return `https://raw.githubusercontent.com/${repoPath}/${branch}/${trimmed}`;
+  const path = `${branch}/${trimmed}`.split('/').map(encodeURIComponent).join('/');
+  return `https://raw.githubusercontent.com/${repoPath}/${path}`;
 }
 
 export function isBinarySkillResource(fileName: string): boolean {
@@ -77,34 +78,12 @@ export function resourceDirCandidates(packDir: string): string[] {
   return PACK_RESOURCE_DIRS.map((dir) => `${packDir}/${dir}`);
 }
 
-async function fetchWithTimeout(url: string, init?: RequestInit): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
+function tryFetchText(url: string) {
+  return fetchSkillData<string>(url, 'text', true);
 }
 
-async function tryFetchText(url: string): Promise<string | null> {
-  try {
-    const response = await fetchWithTimeout(url);
-    if (!response.ok) return null;
-    return response.text();
-  } catch {
-    return null;
-  }
-}
-
-async function fetchGithubJson<T>(url: string): Promise<T | null> {
-  try {
-    const response = await fetchWithTimeout(url, { headers: { Accept: 'application/json' } });
-    if (!response.ok) return null;
-    return (await response.json()) as T;
-  } catch {
-    return null;
-  }
+function fetchGithubJson<T>(url: string) {
+  return fetchSkillData<T>(url, 'json', true);
 }
 
 export async function resolveGithubDefaultBranch(repoPath: string): Promise<string> {
@@ -148,7 +127,7 @@ async function findExternalRepoFromInstall(name: string): Promise<string | null>
     const content = await tryFetchText(`${AGENTUSE_RAW}/awesome-skills/${platform}/${name}/INSTALL-en.md`);
     if (content) {
       const match = content.match(/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/);
-      if (match && !match[1]!.includes('agent-use-skills')) {
+      if (match && match[1].toLowerCase() !== AGENTUSE_REPO) {
         return match[1]!;
       }
     }
@@ -169,6 +148,7 @@ async function collectTreeFiles(
   const entries = await listGithubContents(repoPath, repoDir, branch);
   const planned: PlannedFile[] = [];
   for (const entry of entries) {
+    if (!isSkillPathSegment(entry.name)) throw new Error(`Invalid resource: ${entry.name}`);
     if (entry.type === 'dir') {
       planned.push(
         ...(await collectTreeFiles(
@@ -184,10 +164,9 @@ async function collectTreeFiles(
     if (entry.type !== 'file' || isBinarySkillResource(entry.name)) {
       continue;
     }
-    const content = await tryFetchText(
-      entry.download_url || rawGithubUrl(repoPath, branch, `${repoDir}/${entry.name}`)
+    const content = await fetchSkillData<string>(
+      rawGithubUrl(repoPath, branch, `${repoDir}/${entry.name}`), 'text'
     );
-    if (!content) continue;
     planned.push({ relativePath: `${targetDir}/${entry.name}`, content });
   }
   return planned;
@@ -200,39 +179,23 @@ export async function collectSkillPackResources(params: {
   branch: string;
 }): Promise<PlannedFile[]> {
   const planned: PlannedFile[] = [];
-  const prefixes = params.packDir ? [params.packDir, ...packDirCandidates(params.skillId)] : packDirCandidates(params.skillId);
-  const seen = new Set<string>();
-  for (const prefix of prefixes) {
-    for (const repoDir of resourceDirCandidates(prefix)) {
-      if (seen.has(repoDir)) continue;
-      seen.add(repoDir);
-      const dirName = repoDir.split('/').filter(Boolean).pop() ?? repoDir;
-      const targetDir = `.CodePapr/skills/${params.skillId}/${dirName}`;
-      const files = await collectTreeFiles(params.repoPath, repoDir, targetDir, params.branch);
-      if (files.length > 0) {
-        planned.push(...files);
-      }
-    }
-    if (planned.length > 0 && params.packDir) {
-      break;
-    }
+  // 资源必须与命中的 SKILL.md 同包，不能从同仓库的其他包或根目录拼接。
+  if (!isSkillPathSegment(params.skillId)) throw new Error(`Invalid skill: ${params.skillId}`);
+  for (const repoDir of resourceDirCandidates(params.packDir)) {
+    const dirName = repoDir.split('/').pop()!;
+    const targetDir = `.CodePapr/skills/${params.skillId}/${dirName}`;
+    planned.push(...await collectTreeFiles(params.repoPath, repoDir, targetDir, params.branch));
   }
   return planned;
 }
 
 async function findSkillMarkdown(
   repoPath: string,
-  skillName: string,
-  allowRootFallback = true
+  skillName: string
 ): Promise<SkillFileHit | null> {
   const branches = await candidateBranches(repoPath);
   for (const branch of branches) {
     for (const packDir of packDirCandidates(skillName)) {
-      if (!packDir && !allowRootFallback) {
-        // 多技能发现时子目录（如 assets/）没有 SKILL.md，不能拿仓库根的
-        // SKILL.md 冒充该子技能的内容。
-        continue;
-      }
       const filePath = packDir ? `${packDir}/SKILL.md` : 'SKILL.md';
       const content = await tryFetchText(rawGithubUrl(repoPath, branch, filePath));
       if (content) {
@@ -250,10 +213,11 @@ async function findSkillMarkdown(
 }
 
 async function downloadSkillMarkdown(name: string, sourceRepo?: string): Promise<SkillFileHit | null> {
-  const canonical = await tryFetchText(`${SKILL_BASE_URL}/${name}/SKILL.md`);
+  if (!isSkillPathSegment(name)) throw new Error(`Invalid skill: ${name}`);
+  const canonical = await tryFetchText(`${SKILL_BASE_URL}/${encodeURIComponent(name)}/SKILL.md`);
   if (canonical) {
     const repoPath = sourceRepo ? extractRepoPath(sourceRepo) : null;
-    if (repoPath && !repoPath.includes('agent-use-skills')) {
+    if (repoPath && repoPath.toLowerCase() !== AGENTUSE_REPO) {
       const hit = await findSkillMarkdown(repoPath, name);
       if (hit) {
         return hit;
@@ -261,7 +225,7 @@ async function downloadSkillMarkdown(name: string, sourceRepo?: string): Promise
     }
     return {
       content: canonical,
-      repoPath: 'zerone-agent/agent-use-skills',
+      repoPath: AGENTUSE_REPO,
       branch: 'main',
       packDir: `awesome-skills/skills/${name}`,
       skillId: name,
@@ -270,7 +234,7 @@ async function downloadSkillMarkdown(name: string, sourceRepo?: string): Promise
 
   if (sourceRepo) {
     const repoPath = extractRepoPath(sourceRepo);
-    if (repoPath && !repoPath.includes('agent-use-skills')) {
+    if (repoPath && repoPath.toLowerCase() !== AGENTUSE_REPO) {
       const hit = await findSkillMarkdown(repoPath, name);
       if (hit) return hit;
     }
@@ -306,8 +270,11 @@ async function discoverRepoSkills(
 ): Promise<Array<{ name: string; packDir: string }>> {
   for (const prefix of SKILL_DIR_PREFIXES) {
     const entries = await listGithubContents(repoPath, prefix, branch);
-    const dirs = entries.filter((entry) => entry.type === 'dir' || entry.type === 'symlink');
+    const dirs = entries.filter((entry) => entry.type === 'dir');
     if (dirs.length > 0) {
+      for (const entry of dirs) {
+        if (!isSkillPathSegment(entry.name)) throw new Error(`Invalid skill: ${entry.name}`);
+      }
       return dirs.map((entry) => ({ name: entry.name, packDir: `${prefix}/${entry.name}` }));
     }
   }
@@ -315,10 +282,18 @@ async function discoverRepoSkills(
 }
 
 export async function planSkillInstall(name: string, sourceRepo: string): Promise<PlanResult> {
+  try {
+    return await downloadSkillPlan(name, sourceRepo);
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function downloadSkillPlan(name: string, sourceRepo: string): Promise<PlanResult> {
   const hit = await downloadSkillMarkdown(name, sourceRepo);
   if (hit) {
     const extraFiles =
-      hit.repoPath.includes('agent-use-skills')
+      hit.repoPath.toLowerCase() === AGENTUSE_REPO
         ? []
         : await collectSkillPackResources({
             repoPath: hit.repoPath,
@@ -336,7 +311,7 @@ export async function planSkillInstall(name: string, sourceRepo: string): Promis
   }
 
   const repoPath = extractRepoPath(sourceRepo);
-  if (repoPath && !repoPath.includes('agent-use-skills')) {
+  if (repoPath && repoPath.toLowerCase() !== AGENTUSE_REPO) {
     const branches = await candidateBranches(repoPath);
     let discovered: Array<{ name: string; packDir: string }> = [];
     let branch = branches[0] ?? 'main';
@@ -351,11 +326,10 @@ export async function planSkillInstall(name: string, sourceRepo: string): Promis
       const skillFiles: SkillInstallPlan['skillFiles'] = [];
       const extraFiles: PlannedFile[] = [];
       for (const subSkill of discovered) {
-        const subHit = await findSkillMarkdown(repoPath, subSkill.name, false);
-        const content =
-          subHit?.content ??
-          (await tryFetchText(rawGithubUrl(repoPath, branch, `${subSkill.packDir}/SKILL.md`)));
-        if (!content) continue;
+        const content = await tryFetchText(rawGithubUrl(repoPath, branch, `${subSkill.packDir}/SKILL.md`));
+        // 同层可能还有 assets 等目录，只有明确缺少 SKILL.md 时才能跳过。
+        if (content === null) continue;
+        if (!content.trim()) throw new Error(`Empty ${subSkill.packDir}/SKILL.md`);
         skillFiles.push({
           skillId: subSkill.name,
           relativePath: skillMarkdownPath(subSkill.name),
@@ -364,9 +338,9 @@ export async function planSkillInstall(name: string, sourceRepo: string): Promis
         extraFiles.push(
           ...(await collectSkillPackResources({
             repoPath,
-            packDir: subHit?.packDir ?? subSkill.packDir,
+            packDir: subSkill.packDir,
             skillId: subSkill.name,
-            branch: subHit?.branch ?? branch,
+            branch,
           }))
         );
       }
@@ -405,28 +379,4 @@ export async function planSkillInstall(name: string, sourceRepo: string): Promis
     ok: false,
     error: '无法下载 SKILL.md：请检查网络或确认该 Skill 是否支持 CodePapr',
   };
-}
-
-export async function commitSkillInstall(
-  plan: SkillInstallPlan,
-  workspacePath: string,
-  invokeFn: SkillInstallInvoke
-): Promise<{ ok: true; installed: string[]; resources: number } | { ok: false; error: string }> {
-  try {
-    for (const file of [...plan.skillFiles, ...plan.extraFiles]) {
-      await invokeFn('write_text_file', {
-        workspacePath,
-        relativePath: file.relativePath,
-        content: file.content,
-      });
-    }
-    return {
-      ok: true,
-      installed: plan.skillFiles.map((file) => file.skillId),
-      resources: plan.extraFiles.length,
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { ok: false, error: `写入失败: ${msg}` };
-  }
 }

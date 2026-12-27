@@ -1,13 +1,16 @@
 //! P2: host LSP / lsp_edit / diagnostics in Rust so they do not wait on WebView JS.
 //! Graph / project-wide diagnostics stay UI-bridged (AST + multi-stage TS).
 
-use crate::workspace_fs;
+mod document_request;
+mod edits;
+
+pub use document_request::{request_document, workspace_diagnostics};
+
+use crate::events::EventSink;
+use crate::workspace_fs::{self, types::ReadFileResult};
+use edits::EditBatch;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, Ordering};
-use crate::events::EventSink;
-
-static LSP_DOC_VERSION: AtomicI32 = AtomicI32::new(1);
 
 const SYMBOL_KINDS: &[&str] = &[
     "",
@@ -82,6 +85,19 @@ pub fn dispatch(
     name: &str,
     args: &Value,
 ) -> Result<(Value, Vec<String>), String> {
+    dispatch_checked(sink, workspace_path, name, args, None, None, &|_| Ok(()))
+}
+
+pub(crate) fn dispatch_checked(
+    sink: Option<&dyn EventSink>,
+    workspace_path: &str,
+    name: &str,
+    args: &Value,
+    cancel: Option<&crate::agent_runtime_tools::HostedToolCancellation>,
+    versions: Option<&crate::agent_runtime_tools::TurnFiles<'_>>,
+    check_write: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<(Value, Vec<String>), String> {
+    let batch = EditBatch::new(cancel, check_write).with_versions(versions);
     match name {
         "lsp" => dispatch_lsp_action(sink, workspace_path, args),
         "workspace_symbol_definition" => {
@@ -98,18 +114,19 @@ pub fn dispatch(
         "workspace_incoming_calls" => call_hierarchy_calls(sink, workspace_path, args, true),
         "workspace_outgoing_calls" => call_hierarchy_calls(sink, workspace_path, args, false),
         "diagnostics" | "workspace_lsp_diagnostics" => diagnostics(sink, workspace_path, args),
-        "lsp_edit" => dispatch_lsp_edit(sink, workspace_path, args),
-        "workspace_rename_symbol" => rename(sink, workspace_path, args),
-        "workspace_apply_code_action" => apply_code_action(sink, workspace_path, args),
+        "lsp_edit" => dispatch_lsp_edit(sink, workspace_path, args, batch),
+        "workspace_rename_symbol" => rename(sink, workspace_path, args, batch),
+        "workspace_apply_code_action" => apply_code_action(sink, workspace_path, args, batch),
         "workspace_organize_imports" => apply_code_action(
             sink,
             workspace_path,
             &with_kind(args, "source.organizeImports"),
+            batch,
         ),
         "workspace_fix_diagnostics" => {
-            apply_code_action(sink, workspace_path, &with_kind(args, "quickfix"))
+            apply_code_action(sink, workspace_path, &with_kind(args, "quickfix"), batch)
         }
-        "workspace_format_files" => format_files(sink, workspace_path, args),
+        "workspace_format_files" => format_files(sink, workspace_path, args, batch),
         other => Err(format!("sidecar 宿主未实现语言工具: {other}")),
     }
 }
@@ -147,12 +164,13 @@ fn dispatch_lsp_edit(
     sink: Option<&dyn EventSink>,
     workspace_path: &str,
     args: &Value,
+    batch: EditBatch<'_>,
 ) -> Result<(Value, Vec<String>), String> {
     let action = arg_string(args, "action").ok_or_else(|| "action 必须是字符串".to_string())?;
     match action.as_str() {
-        "rename" => rename(sink, workspace_path, args),
-        "code_action" => apply_code_action(sink, workspace_path, args),
-        "format" => format_files(sink, workspace_path, args),
+        "rename" => rename(sink, workspace_path, args, batch),
+        "code_action" => apply_code_action(sink, workspace_path, args, batch),
+        "format" => format_files(sink, workspace_path, args, batch),
         other => Err(format!("未知的 lsp_edit action: {other}")),
     }
 }
@@ -245,7 +263,7 @@ fn document_symbol(
         "textDocument/documentSymbol",
         json!({}),
     )?;
-    let symbols = flatten_document_symbols(workspace_path, &path, &result);
+    let symbols = flatten_document_symbols(&path, &result);
     Ok((
         json!({
             "available": true,
@@ -358,101 +376,50 @@ fn diagnostics(
     workspace_path: &str,
     args: &Value,
 ) -> Result<(Value, Vec<String>), String> {
-    let relative_path = arg_string(args, "relativePath");
-    if let Some(path) = relative_path {
-        let language_id = language_id_for(&path, args)?;
-        let _ = open_document(sink, workspace_path, &language_id, &path);
-        let response =
-            crate::lsp::lsp_get_diagnostics_impl(workspace_path, &language_id, Some(&path))?;
-        let uri = file_uri(workspace_path, &path);
-        let file_diags = response
-            .diagnostics
-            .get(&uri)
-            .and_then(|value| value.get("diagnostics"))
-            .cloned()
-            .or_else(|| response.diagnostics.get(&uri).cloned())
-            .unwrap_or(json!([]));
-        let count = file_diags.as_array().map(|a| a.len()).unwrap_or(0);
-        let _ = crate::lsp::lsp_close_document_impl(workspace_path, &language_id, &path);
-        return Ok((
-            json!({
-                "relativePath": path,
-                "totalCount": count,
-                "diagnostics": file_diags,
-            }),
-            Vec::new(),
-        ));
-    }
-
-    let langs = crate::symbol_provider::list_available_symbol_providers().unwrap_or_default();
-    let mut summary = serde_json::Map::new();
-    let mut total = 0usize;
-    for info in langs {
-        if let Ok(response) =
-            crate::lsp::lsp_get_diagnostics_impl(workspace_path, &info.language_id, None)
-        {
-            for (uri, payload) in response.diagnostics {
-                let diags = payload
-                    .get("diagnostics")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                if diags.is_empty() {
-                    continue;
-                }
-                let file = relative_from_uri(workspace_path, &uri).unwrap_or(uri);
-                let top: Vec<String> = diags
-                    .iter()
-                    .take(3)
-                    .filter_map(|d| d.get("message").and_then(Value::as_str).map(str::to_string))
-                    .collect();
-                total += diags.len();
-                summary.insert(
-                    file,
-                    json!({ "count": diags.len(), "topIssues": top }),
-                );
-            }
-        }
-    }
-    Ok((
-        json!({
-            "totalFiles": summary.len(),
-            "totalIssues": total,
-            "files": summary.iter().map(|(file, info)| {
-                json!({ "file": file, "count": info.get("count"), "topIssues": info.get("topIssues") })
-            }).collect::<Vec<_>>(),
-        }),
-        Vec::new(),
-    ))
+    let document = if let Some(path) = arg_string(args, "relativePath") {
+        Some(crate::lsp::LspDocumentInput {
+            language_id: language_id_for(&path, args)?,
+            content: read_document(workspace_path, &path)?.content,
+            path,
+        })
+    } else {
+        None
+    };
+    let result = workspace_diagnostics(sink, workspace_path, document.as_ref(), 3)?;
+    Ok((result, Vec::new()))
 }
 
 fn rename(
     sink: Option<&dyn EventSink>,
     workspace_path: &str,
     args: &Value,
+    mut batch: EditBatch<'_>,
 ) -> Result<(Value, Vec<String>), String> {
     let new_name = arg_string(args, "newName").ok_or_else(|| "newName 必须是字符串".to_string())?;
-    let edit = lsp_position_request(
+    let (edit, source) = edit_request(
+        &mut batch,
         sink,
         workspace_path,
         args,
         "textDocument/rename",
         json!({ "newName": new_name }),
     )?;
-    apply_workspace_edit(workspace_path, &edit)
+    batch.apply(workspace_path, &edit, Some(&source))
 }
 
 fn apply_code_action(
     sink: Option<&dyn EventSink>,
     workspace_path: &str,
     args: &Value,
+    mut batch: EditBatch<'_>,
 ) -> Result<(Value, Vec<String>), String> {
     let position = lsp_position(args);
     let mut context = json!({ "diagnostics": [] });
     if let Some(kind) = arg_string(args, "kind") {
         context["only"] = json!([kind]);
     }
-    let actions = lsp_position_request(
+    let (actions, source) = edit_request(
+        &mut batch,
         sink,
         workspace_path,
         args,
@@ -513,13 +480,14 @@ fn apply_code_action(
         ));
     };
     let edit = action.get("edit").cloned().unwrap_or(Value::Null);
-    apply_workspace_edit(workspace_path, &edit)
+    batch.apply(workspace_path, &edit, Some(&source))
 }
 
 fn format_files(
     sink: Option<&dyn EventSink>,
     workspace_path: &str,
     args: &Value,
+    mut batch: EditBatch<'_>,
 ) -> Result<(Value, Vec<String>), String> {
     let mut paths = arg_string_array(args, "relativePaths");
     paths.extend(arg_string_array(args, "filePaths"));
@@ -536,12 +504,15 @@ fn format_files(
         .get("insertSpaces")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let mut changed = Vec::new();
-    let mut applied = 0usize;
+    let mut seen = std::collections::HashSet::new();
     for path in paths {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
         let mut file_args = args.as_object().cloned().unwrap_or_default();
         file_args.insert("relativePath".to_string(), json!(path));
-        let edits = lsp_position_request(
+        let (edits, source) = edit_request(
+            &mut batch,
             sink,
             workspace_path,
             &Value::Object(file_args),
@@ -554,203 +525,53 @@ fn format_files(
             continue;
         }
         let uri = file_uri(workspace_path, &path);
-        let (value, mutated) = apply_workspace_edit(
+
+        batch.prepare(
             workspace_path,
-            &json!({ "changes": { uri: edits } }),
+            &json!({ "changes": { (uri): edits } }),
+            Some(&source),
         )?;
-        if value.get("ok") == Some(&Value::Bool(true)) {
-            changed.extend(mutated);
-            applied += value.get("appliedEdits").and_then(Value::as_u64).unwrap_or(0) as usize;
-        }
     }
-    Ok((
-        json!({
-            "available": true,
-            "ok": !changed.is_empty(),
-            "changedFiles": changed,
-            "appliedEdits": applied,
-            "message": if changed.is_empty() {
-                "没有需要格式化的改动。".to_string()
-            } else {
-                format!("已格式化 {} 个文件。", changed.len())
-            },
-        }),
-        changed,
-    ))
-}
-
-fn apply_workspace_edit(
-    workspace_path: &str,
-    edit: &Value,
-) -> Result<(Value, Vec<String>), String> {
-    let grouped = collect_edits(workspace_path, edit);
-    if grouped.is_empty() {
-        return Ok((
-            json!({
-                "available": true,
-                "ok": false,
-                "changedFiles": [],
-                "appliedEdits": 0,
-                "message": "语言服务没有返回可应用的文本改动。",
-            }),
-            Vec::new(),
-        ));
-    }
-    let mut changed = Vec::new();
-    let mut failed = Vec::new();
-    let mut applied = 0usize;
-    for (path, edits) in grouped {
-        let current = match workspace_fs::read::read_text_file_impl(
-            workspace_path.to_string(),
-            path.clone(),
-            Some(1_000_000),
-            None,
-            None,
-            None,
-            None,
-        ) {
-            Ok(file) if !file.truncated_by_bytes => file,
-            _ => {
-                failed.push(path);
-                continue;
-            }
-        };
-        match apply_text_edits(&current.content, &edits) {
-            Ok((next, count)) => {
-                if next == current.content {
-                    continue;
-                }
-                if workspace_fs::write::write_text_file_impl(
-                    workspace_path.to_string(),
-                    path.clone(),
-                    next,
-                )
-                .is_err()
-                {
-                    failed.push(path);
-                    continue;
-                }
-                applied += count;
-                changed.push(path);
-            }
-            Err(_) => failed.push(path),
-        }
-    }
-    let failed_note = if failed.is_empty() {
-        String::new()
+    let (mut response, changed) = batch.commit(workspace_path)?;
+    response["message"] = Value::String(if changed.is_empty() {
+        "没有需要格式化的改动。".to_string()
     } else {
-        format!("（{} 个文件未能应用：{}）", failed.len(), failed.join("、"))
-    };
-    Ok((
-        json!({
-            "available": true,
-            "ok": !changed.is_empty(),
-            "changedFiles": changed,
-            "appliedEdits": applied,
-            "failedFiles": failed,
-            "message": if changed.is_empty() {
-                format!("没有可应用的改动。{failed_note}")
-            } else {
-                format!("已应用 {applied} 处语言服务改动。{failed_note}")
-            },
-        }),
-        changed,
-    ))
+        format!("已格式化 {} 个文件。", changed.len())
+    });
+    Ok((response, changed))
 }
 
-fn collect_edits(workspace_path: &str, edit: &Value) -> Vec<(String, Vec<Value>)> {
-    let mut grouped: Vec<(String, Vec<Value>)> = Vec::new();
-    let push = |grouped: &mut Vec<(String, Vec<Value>)>, path: String, edits: Vec<Value>| {
-        if let Some((_, existing)) = grouped.iter_mut().find(|(p, _)| *p == path) {
-            existing.extend(edits);
-        } else {
-            grouped.push((path, edits));
-        }
-    };
-    if let Some(changes) = edit.get("changes").and_then(Value::as_object) {
-        for (uri, edits) in changes {
-            if let Some(path) = relative_from_uri(workspace_path, uri) {
-                if let Some(list) = edits.as_array() {
-                    push(&mut grouped, path, list.clone());
-                }
-            }
-        }
+fn position_params(args: &Value, mut params: Value) -> Value {
+    if let Some(obj) = params.as_object_mut() {
+        obj.entry("position".to_string())
+            .or_insert_with(|| lsp_position(args));
     }
-    if let Some(document_changes) = edit.get("documentChanges").and_then(Value::as_array) {
-        for change in document_changes {
-            let uri = change
-                .pointer("/textDocument/uri")
-                .and_then(Value::as_str)
-                .or_else(|| change.get("uri").and_then(Value::as_str));
-            let Some(uri) = uri else { continue };
-            let Some(path) = relative_from_uri(workspace_path, uri) else {
-                continue;
-            };
-            if let Some(list) = change.get("edits").and_then(Value::as_array) {
-                push(&mut grouped, path, list.clone());
-            }
-        }
-    }
-    grouped
+    params
 }
 
-fn apply_text_edits(content: &str, edits: &[Value]) -> Result<(String, usize), String> {
-    let mut indexed: Vec<(usize, usize, usize, String)> = Vec::new();
-    for (index, edit) in edits.iter().enumerate() {
-        let start = edit.pointer("/range/start").cloned().unwrap_or(json!({}));
-        let end = edit.pointer("/range/end").cloned().unwrap_or(json!({}));
-        let start_off = utf16_to_byte(
-            content,
-            start.get("line").and_then(Value::as_u64).unwrap_or(0) as usize,
-            start.get("character").and_then(Value::as_u64).unwrap_or(0) as usize,
-        );
-        let end_off = utf16_to_byte(
-            content,
-            end.get("line").and_then(Value::as_u64).unwrap_or(0) as usize,
-            end.get("character").and_then(Value::as_u64).unwrap_or(0) as usize,
-        );
-        let new_text = edit
-            .get("newText")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        indexed.push((start_off.min(end_off), start_off.max(end_off), index, new_text));
+fn edit_request(
+    batch: &mut EditBatch<'_>,
+    sink: Option<&dyn EventSink>,
+    workspace_path: &str,
+    args: &Value,
+    method: &str,
+    extra: Value,
+) -> Result<(Value, ReadFileResult), String> {
+    let path = require_path(args)?;
+    batch.check_path(&path)?;
+    let params = position_params(args, extra);
+    let source = read_document(workspace_path, &path)?;
+    batch.check_version(&path, &source)?;
+    let language_id = language_id_for(&path, args)?;
+    let document = crate::lsp::ScopedDocument::open(
+        sink, workspace_path, &language_id, &path, &source.content,
+    )?;
+    // Formatting is restricted to its single, already verified source.
+    if method != "textDocument/formatting" {
+        batch.documents = Some(document.edit_documents()?);
     }
-    indexed.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
-    let mut next = content.to_string();
-    for (start, end, _, text) in &indexed {
-        let start = (*start).min(next.len());
-        let end = (*end).min(next.len()).max(start);
-        next.replace_range(start..end, text);
-    }
-    Ok((next, indexed.len()))
-}
-
-fn utf16_to_byte(content: &str, line: usize, character: usize) -> usize {
-    let mut remaining_lines = line;
-    let mut byte = 0usize;
-    for (idx, ch) in content.char_indices() {
-        if remaining_lines == 0 {
-            byte = idx;
-            break;
-        }
-        if ch == '\n' {
-            remaining_lines -= 1;
-            byte = idx + ch.len_utf8();
-        }
-    }
-    if remaining_lines > 0 {
-        return content.len();
-    }
-    let slice = &content[byte..];
-    let mut units = 0usize;
-    for (idx, ch) in slice.char_indices() {
-        if units >= character {
-            return byte + idx;
-        }
-        units += ch.len_utf16();
-    }
-    content.len()
+    let response = request_value(&document, method, params)?;
+    Ok((response, source))
 }
 
 fn lsp_position_request(
@@ -760,15 +581,7 @@ fn lsp_position_request(
     method: &str,
     extra: Value,
 ) -> Result<Value, String> {
-    let mut params = extra;
-    if let Some(obj) = params.as_object_mut() {
-        obj.insert(
-            "textDocument".to_string(),
-            json!({ "uri": file_uri(workspace_path, &require_path(args)?) }),
-        );
-        obj.entry("position".to_string())
-            .or_insert_with(|| lsp_position(args));
-    }
+    let params = position_params(args, extra);
     lsp_request_opened(sink, workspace_path, args, method, params)
 }
 
@@ -780,50 +593,29 @@ fn lsp_request_opened(
     params: Value,
 ) -> Result<Value, String> {
     let path = require_path(args)?;
+    let source = read_document(workspace_path, &path)?;
     let language_id = language_id_for(&path, args)?;
-    let content = workspace_fs::read::read_text_file_impl(
-        workspace_path.to_string(),
-        path.clone(),
-        Some(1_000_000),
-        None,
-        None,
-        None,
-        None,
-    )?
-    .content;
-    crate::lsp::lsp_open_document_with_sink(
-        sink,
-        workspace_path.to_string(),
-        language_id.clone(),
-        path.clone(),
-        content,
-        LSP_DOC_VERSION.fetch_add(1, Ordering::Relaxed),
-        Some(0),
+    let document = crate::lsp::ScopedDocument::open(
+        sink, workspace_path, &language_id, &path, &source.content,
     )?;
-    let response = crate::lsp::lsp_request_impl(workspace_path, &language_id, method, &params);
-    let _ = crate::lsp::lsp_close_document_impl(workspace_path, &language_id, &path);
-    let response = response?;
-    if let Some(error) = response.message.get("error") {
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("LSP 请求失败");
-        return Err(message.to_string());
-    }
+    request_value(&document, method, params)
+}
+
+fn request_value(
+    document: &crate::lsp::ScopedDocument,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let mut response = document.request(method, params)?;
     Ok(response
         .message
-        .get("result")
-        .cloned()
+        .get_mut("result")
+        .map(Value::take)
         .unwrap_or(Value::Null))
 }
 
-fn open_document(
-    sink: Option<&dyn EventSink>,
-    workspace_path: &str,
-    language_id: &str,
-    path: &str,
-) -> Result<(), String> {
-    let content = workspace_fs::read::read_text_file_impl(
+fn read_document(workspace_path: &str, path: &str) -> Result<ReadFileResult, String> {
+    let source = workspace_fs::read::read_text_file_impl(
         workspace_path.to_string(),
         path.to_string(),
         Some(1_000_000),
@@ -831,18 +623,11 @@ fn open_document(
         None,
         None,
         None,
-    )?
-    .content;
-    crate::lsp::lsp_open_document_with_sink(
-        sink,
-        workspace_path.to_string(),
-        language_id.to_string(),
-        path.to_string(),
-        content,
-        LSP_DOC_VERSION.fetch_add(1, Ordering::Relaxed),
-        Some(0),
-    )
-    .map(|_| ())
+    )?;
+    if source.truncated_by_bytes || source.truncated_by_range {
+        return Err(format!("文件 {path} 读取不完整，无法发送到语言服务"));
+    }
+    Ok(source)
 }
 
 fn lsp_position(args: &Value) -> Value {
@@ -939,40 +724,35 @@ fn file_uri(workspace_path: &str, relative: &str) -> String {
 }
 
 fn relative_from_uri(workspace_path: &str, uri: &str) -> Option<String> {
-    let ws = crate::lsp::path_to_file_uri(&workspace_path.replace('\\', "/"));
-    let rest = uri.strip_prefix(&ws).or_else(|| {
-        let with_slash = if ws.ends_with('/') {
-            ws.clone()
-        } else {
-            format!("{ws}/")
-        };
-        uri.strip_prefix(&with_slash).map(|s| s)
-    })?;
-    let decoded = percent_decode(rest.trim_start_matches('/'));
-    if decoded.is_empty() {
-        None
-    } else {
-        Some(decoded)
+    let uri = url::Url::parse(uri).ok()?;
+    if uri.scheme() != "file" || uri.query().is_some() || uri.fragment().is_some() {
+        return None;
     }
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &input[i + 1..i + 3];
-            if let Ok(value) = u8::from_str_radix(hex, 16) {
-                out.push(value);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
+    let target = uri.to_file_path().ok()?;
+    let root = url::Url::parse(&crate::lsp::path_to_file_uri(workspace_path))
+        .ok()?
+        .to_file_path()
+        .ok()?;
+    if !crate::shared::path_is_same_or_child(&target, &root) {
+        return None;
     }
-    String::from_utf8_lossy(&out).replace('\\', "/")
+    let relative: std::path::PathBuf = target
+        .components()
+        .skip(root.components().count())
+        .collect();
+    // The workspace tools use slash-separated paths. A literal Unix
+    // backslash must never redirect an edit to an unrelated nested file.
+    #[cfg(unix)]
+    if relative.to_str()?.contains('\\') {
+        return None;
+    }
+    let path = relative.to_str()?.replace('\\', "/");
+    // A server supplies literal names. Do not reinterpret "#L3" or ":23" as a different file.
+    if path.is_empty() || crate::shared::parse_workspace_path_input(Some(&path)).path != path {
+        return None;
+    }
+    crate::lsp::normalize_relative_path(&path).ok()?;
+    Some(path)
 }
 
 fn symbol_kind_name(kind: Option<&Value>) -> &'static str {
@@ -994,14 +774,13 @@ fn loc_from_range(workspace_path: &str, uri: Option<&str>, range: Option<&Value>
 }
 
 fn normalize_locations(workspace_path: &str, result: &Value) -> Vec<Value> {
-    let entries = match result {
-        Value::Array(items) => items.clone(),
-        Value::Null => Vec::new(),
-        other => vec![other.clone()],
-    };
+    let entries = result
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(result));
     let mut locations = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for entry in entries.iter().take(100) {
+    for entry in entries {
         let uri = entry
             .get("targetUri")
             .and_then(Value::as_str)
@@ -1014,6 +793,9 @@ fn normalize_locations(workspace_path: &str, result: &Value) -> Vec<Value> {
             let key = loc.to_string();
             if seen.insert(key) {
                 locations.push(loc);
+                if locations.len() == 100 {
+                    break;
+                }
             }
         }
     }
@@ -1043,7 +825,7 @@ fn marked_string(value: &Value) -> Option<String> {
         .or_else(|| value.get("value").and_then(Value::as_str).map(str::to_string))
 }
 
-fn flatten_document_symbols(workspace_path: &str, relative_path: &str, result: &Value) -> Vec<Value> {
+fn flatten_document_symbols(relative_path: &str, result: &Value) -> Vec<Value> {
     let mut symbols = Vec::new();
     fn walk(
         items: &[Value],
@@ -1067,18 +849,16 @@ fn flatten_document_symbols(workspace_path: &str, relative_path: &str, result: &
                 "relativePath": relative_path,
                 "line": start.and_then(|s| s.get("line")).and_then(Value::as_u64).unwrap_or(0) + 1,
                 "column": start.and_then(|s| s.get("character")).and_then(Value::as_u64).unwrap_or(0) + 1,
-                "containerName": container,
+                "containerName": container.or_else(|| entry.get("containerName").and_then(Value::as_str)),
             }));
             if let Some(children) = entry.get("children").and_then(Value::as_array) {
                 walk(children, relative_path, Some(name), symbols);
             }
         }
     }
-    match result {
-        Value::Array(items) => walk(items, relative_path, None, &mut symbols),
-        _ => {}
+    if let Value::Array(items) = result {
+        walk(items, relative_path, None, &mut symbols);
     }
-    let _ = workspace_path;
     symbols
 }
 
@@ -1160,6 +940,9 @@ fn flatten_call_calls(workspace_path: &str, result: &Value, key: &str) -> Vec<Va
 }
 
 #[cfg(test)]
+mod edit_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1174,8 +957,11 @@ mod tests {
 
     #[test]
     fn utf16_offset_handles_ascii() {
-        assert_eq!(utf16_to_byte("ab\ncd", 1, 1), 4);
-        assert_eq!(utf16_to_byte("hello", 0, 2), 2);
+        let edit = json!({
+            "range":{"start":{"line":1,"character":1},"end":{"line":1,"character":2}},
+            "newText":"!"
+        });
+        assert_eq!(edits::apply_text_edits("ab\ncd", &[edit]).unwrap().0, "ab\nc!");
     }
 
     #[test]

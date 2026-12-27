@@ -24,12 +24,7 @@ export interface VisibleFileTreeRow {
   hasChildren: boolean;
 }
 
-function compareNames(left: string, right: string): number {
-  return left.localeCompare(right, undefined, {
-    numeric: true,
-    sensitivity: 'base',
-  });
-}
+const compareNames = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }).compare;
 
 function compareNodes(left: FileTreeNode, right: FileTreeNode): number {
   if (left.isDir !== right.isDir) {
@@ -37,10 +32,6 @@ function compareNodes(left: FileTreeNode, right: FileTreeNode): number {
   }
 
   return compareNames(left.name, right.name);
-}
-
-function pathDepth(path: string): number {
-  return path.split('/').filter(Boolean).length;
 }
 
 function sortNodes(nodes: FileTreeNode[]): void {
@@ -55,20 +46,8 @@ function sortNodes(nodes: FileTreeNode[]): void {
 export function buildFileTree(entries: readonly FileTreeEntryLike[]): FileTreeNode[] {
   const nodesByPath = new Map<string, FileTreeNode>();
   const rootNodes: FileTreeNode[] = [];
-  const sortedEntries = [...entries].sort((left, right) => {
-    const depthDiff = pathDepth(left.path) - pathDepth(right.path);
-    if (depthDiff !== 0) {
-      return depthDiff;
-    }
-
-    if (left.isDir !== right.isDir) {
-      return left.isDir ? -1 : 1;
-    }
-
-    return compareNames(left.path, right.path);
-  });
-
-  for (const entry of sortedEntries) {
+  // 先索引后挂接，子项可先于父目录到达。每层只需按显示顺序排一次。
+  for (const entry of entries) {
     const node: FileTreeNode = {
       path: entry.path,
       name: entry.name,
@@ -78,12 +57,14 @@ export function buildFileTree(entries: readonly FileTreeEntryLike[]): FileTreeNo
       children: [],
     };
     nodesByPath.set(entry.path, node);
+  }
 
-    const lastSlashIndex = entry.path.lastIndexOf('/');
-    const parentPath = lastSlashIndex >= 0 ? entry.path.slice(0, lastSlashIndex) : '';
+  for (const node of nodesByPath.values()) {
+    const lastSlashIndex = node.path.lastIndexOf('/');
+    const parentPath = lastSlashIndex >= 0 ? node.path.slice(0, lastSlashIndex) : '';
     const parentNode = parentPath ? nodesByPath.get(parentPath) : undefined;
 
-    if (parentNode) {
+    if (parentNode?.isDir) {
       parentNode.children.push(node);
     } else {
       rootNodes.push(node);
@@ -144,7 +125,7 @@ export function collectAncestorDirectories(path: string): string[] {
 }
 
 export function collectDirectoryPaths(entries: readonly FileTreeEntryLike[]): string[] {
-  return [...entries]
+  return entries
     .filter((entry) => entry.isDir)
     .map((entry) => entry.path)
     .sort(compareNames);

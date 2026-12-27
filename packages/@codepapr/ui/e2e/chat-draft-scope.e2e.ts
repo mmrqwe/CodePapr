@@ -22,7 +22,6 @@ for (const scope of ['session', 'workspace'] as const) {
       const sendModule = '/src/store/internals/sendMessage.ts';
       const { useAgentStore } = await import(agentModule);
       const { isTurnInFlight } = await import(sendModule);
-      // @ts-expect-error injected by tauriMock
       const mock = window.__CODEPAPR_E2E__;
       const makeSession = (id: string) => ({
         id, name: id, provider: 'local', model: 'fixture-draft', createdAt: 1, updatedAt: 1,

@@ -1,11 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   Agent,
+  buildContextSnapshot,
   type IRequestBuilder,
   type ICacheValidator,
   type ContextCompactionConfig,
 } from './Agent';
 import { ContextBudgetRejectedError } from '../context/ContextBudget';
+import { createHeadlessCompaction } from './headlessCompaction';
 import { Session } from './Session';
 import { ImmutablePrefix } from '../cache/ImmutablePrefix';
 import { AppendOnlyLog } from '../cache/AppendOnlyLog';
@@ -29,6 +31,8 @@ function overflowError(): Error {
 
 interface BuildOptions {
   provider: ILLMProvider;
+  maxTokens?: number;
+  systemPrompt?: string;
   compactionHandler: (messages: unknown[], trigger?: unknown) => Promise<{ messages: unknown[] } | null>;
   contextCompaction?: Partial<ContextCompactionConfig>;
   tools?: Array<{ def: IToolDefinition; handler: (args: Record<string, unknown>) => unknown }>;
@@ -49,10 +53,10 @@ function buildAgent(options: BuildOptions) {
   }
 
   const prefix = new ImmutablePrefix({
-    systemPrompt: '测试系统提示词',
+    systemPrompt: options.systemPrompt ?? '测试系统提示词',
     tools: (options.tools ?? []).map((tool) => tool.def),
     model: 'test-model',
-    parameters: { temperature: 0.7, topP: 1 },
+    parameters: { temperature: 0.7, topP: 1, maxTokens: options.maxTokens },
   });
   const log = new AppendOnlyLog('test-session');
   const session = new Session({ sessionId: 'test-session', prefix, toolRegistry: registry, log });
@@ -60,7 +64,7 @@ function buildAgent(options: BuildOptions) {
   const requestBuilder: IRequestBuilder = {
     build: (buildOpts) => {
       const request: IChatRequest = {
-        messages: buildOpts.appendLog.getAllMessages().slice(),
+        messages: [...buildOpts.appendLog.getAllMessages(), ...(buildOpts.suffixMessages ?? [])],
         model: buildOpts.model,
         temperature: buildOpts.temperature,
         tools: buildOpts.tools,
@@ -131,22 +135,99 @@ const COMPACTION_RESULT = {
 };
 
 describe('Agent provider-overflow recovery (PR3)', () => {
+  it('keeps tool names within the original assistant round when IDs repeat', () => {
+    const snapshot = buildContextSnapshot({
+      model: 'test',
+      messages: ['read', 'list'].flatMap(name => [
+        { id: name, role: 'assistant' as const, content: '', timestamp: 1, toolCalls: [{ id: 'tool-call-0', name, arguments: {} }] },
+        { id: name + '-result', role: 'tool' as const, content: name, timestamp: 2, toolResult: { toolCallId: 'tool-call-0', success: true, result: name } },
+      ]),
+    }, 1);
+    expect(snapshot.messages.filter(message => message.role === 'tool').map(message => message.toolName)).toEqual(['read', 'list']);
+  });
+
+  it('does not reuse the old usage measurement after an epoch replacement', async () => {
+    const chat = vi.fn<ILLMProvider['chat']>()
+      .mockResolvedValueOnce({ ...okResponse('done'), usage: { input_tokens: 2_000, output_tokens: 10 } })
+      .mockResolvedValueOnce(okResponse('second'));
+    const handler = vi.fn(async () => COMPACTION_RESULT);
+    const { agent, log } = buildAgent({ provider: buildProvider(chat), compactionHandler: handler });
+    await agent.chat('hi');
+    log.replaceMessages(COMPACTION_RESULT.messages);
+    await agent.chat('after restore');
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it('propagates cancellation from emergency compaction', async () => {
+    const chat = vi.fn<ILLMProvider['chat']>().mockRejectedValueOnce(overflowError());
+    const abort = new DOMException('Cancelled', 'AbortError');
+    const { agent } = buildAgent({
+      provider: buildProvider(chat), compactionHandler: () => Promise.reject(abort),
+    });
+    await expect(agent.chat('hi')).rejects.toBe(abort);
+    expect(chat).toHaveBeenCalledOnce();
+  });
+
+  it('discards a compaction that resolves after the user cancels', async () => {
+    const controller = new AbortController();
+    const chat = vi.fn<ILLMProvider['chat']>();
+    const { agent, log } = buildAgent({
+      provider: buildProvider(chat), compactionHandler: async () => {
+        controller.abort();
+        return COMPACTION_RESULT;
+      },
+    });
+    const userText = 'x'.repeat(8_000);
+    await expect(agent.chat(userText, undefined, undefined, controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(chat).not.toHaveBeenCalled();
+    expect(log.getLastMessage()?.content).toEqual(userText);
+  });
+
   it('runs emergency compaction once and retries the request', async () => {
     const chat = vi.fn<ILLMProvider['chat']>()
       .mockRejectedValueOnce(overflowError())
       .mockResolvedValueOnce(okResponse('恢复成功'));
 
-    const handler = vi.fn(async () => COMPACTION_RESULT);
+    const handler = vi.fn(async () => ({
+      ...COMPACTION_RESULT,
+      cacheStats: { cacheCreationTokens: 0, cacheReadTokens: 0, newInputTokens: 10, outputTokens: 5, calls: 1, cacheHitRate: 0 },
+    }));
 
     const { agent } = buildAgent({ provider: buildProvider(chat), compactionHandler: handler });
     const events: IChatStreamEvent[] = [];
-    const response = await agent.chat('hi', (event) => events.push(event));
+    const response = await agent.chat('hi', (event) => events.push(event), undefined, undefined, 'turn-id');
 
     expect(chat).toHaveBeenCalledTimes(2);
     expect(handler).toHaveBeenCalledTimes(1);
     expect((handler.mock.calls[0] as unknown[])[1]).toBe('provider-overflow');
+    expect((handler.mock.calls[0] as unknown[])[2]).toMatchObject({
+      signal: expect.any(AbortSignal), userMessageId: 'turn-id',
+    });
     expect(events.some((event) => event.type === 'context-compacted')).toBe(true);
     expect(response.content).toBe('恢复成功');
+    expect(response.cacheStats).toMatchObject({ calls: 2, newInputTokens: 110, outputTokens: 15 });
+  });
+
+  it('retains the partial answer and its suffix when a continuation needs emergency compaction', async () => {
+    const chat = vi.fn<ILLMProvider['chat']>()
+      .mockResolvedValueOnce({
+        id: 'chunk',
+        choices: [{ message: { role: 'assistant', content: 'first ', reasoningContent: 'thought' }, finishReason: 'length' }],
+      })
+      .mockRejectedValueOnce(overflowError())
+      .mockResolvedValueOnce(okResponse('last'));
+    const handler = vi.fn(async () => COMPACTION_RESULT);
+    const { agent, log } = buildAgent({ provider: buildProvider(chat), compactionHandler: handler });
+    const events: IChatStreamEvent[] = [];
+    const response = await agent.chat('hi', (event) => events.push(event));
+
+    expect(response).toMatchObject({ content: 'first last', reasoningContent: 'thought', cacheStats: { calls: 2 } });
+    expect(chat.mock.calls[2]?.[0].messages.slice(-2).map(m => m.content)).toEqual(
+      chat.mock.calls[1]?.[0].messages.slice(-2).map(m => m.content),
+    );
+    expect(log.toMessageArray().map(m => m.content)).toEqual(['[摘要]', 'first last']);
+    expect(events.filter(event => event.type === 'assistant-round-start')).toHaveLength(0);
+    expect(handler).toHaveBeenCalledOnce();
   });
 
   it('retries at most once: second overflow throws ContextBudgetRejectedError', async () => {
@@ -214,6 +295,29 @@ describe('Agent round-start context budget decision (PR2)', () => {
   function bigOutputToolResponse(id: string, name = 'read'): IChatResponse {
     return responseWithToolCalls([{ id, name, arguments: {} }]);
   }
+
+  it.each([
+    { maxTokens: 2_100, retained: ['two', 'three'] },
+    { maxTokens: 2_200, retained: ['three'] },
+  ])('counts the prefix, tools and $maxTokens output tokens before folding', async ({ maxTokens, retained }) => {
+    const chat = vi.fn<ILLMProvider['chat']>()
+      .mockResolvedValueOnce(bigOutputToolResponse('one'))
+      .mockResolvedValueOnce(bigOutputToolResponse('two'))
+      .mockResolvedValueOnce(bigOutputToolResponse('three'))
+      .mockResolvedValueOnce(okResponse('done'));
+    const def = { ...makeToolDefinition('read'), description: 'd'.repeat(500) };
+    const config = createHeadlessCompaction({ windowTokens: 5_000, lang: 'en' });
+    const { agent } = buildAgent({
+      provider: buildProvider(chat), maxTokens, systemPrompt: 's'.repeat(3_400),
+      contextCompaction: config, compactionHandler: vi.fn(),
+      tools: [{ def, handler: () => 'x'.repeat(1_070) }],
+    });
+    await expect(agent.chat('Check arithmetic')).resolves.toMatchObject({ content: 'done' });
+    const log = chat.mock.calls[3][0].messages;
+    expect(log[0].content).toContain('Check arithmetic');
+    expect(log.filter(m => m.toolResult).map(m => m.toolResult?.toolCallId)).toEqual(retained);
+    expect(log.filter(m => m.toolCalls?.length).map(m => m.toolCalls![0].id)).toEqual(retained);
+  });
 
   it('低于触发线：不压缩', async () => {
     const handler = vi.fn(async () => COMPACTION_RESULT);

@@ -1,94 +1,50 @@
 import { Serializer } from '@codepapr/core';
 import { createId } from '../../utils/createId';
 import type { AgentRuntimeStreamEvent } from '../../agent/WorkerBackedAgent';
-import type { StoreSet, UIMessage, UIToolInvocation } from './types';
+import type { AgentState, StoreSet, UIMessage, UIToolInvocation } from './types';
 
-export function appendErrorMessage(set: StoreSet, content: string, sessionId?: string | null): void {
-  const errorMsg: UIMessage = {
-    id: createId(),
-    role: 'error',
-    content,
-    timestamp: Date.now(),
-  };
+/** Only the active session owns the flat mirror. Missing background rows were
+ *  evicted or never loaded. Recreating them would overwrite the full DB history. */
+export function loadedSessionMessages(state: AgentState, id: string): UIMessage[] | undefined {
+  return state.sessionMessages[id] ??
+    (state.activeSessionId === id && !state.sessionMessagesLoading ? state.messages : undefined);
+}
 
-  set((s) => {
-    const targetId = sessionId ?? s.activeSessionId;
-    // 会话已被删除时禁止写入：否则会把已删会话的 sessionMessages 条目重新
-    // 写活（孤儿复活），并被项目快照持久化为幽灵数据。回合已结束（无目标
-    // 会话）时同样只复位 loading 状态。
-    if (targetId && !s.sessions.some((x) => x.id === targetId)) {
-      return {
-        isLoading: false,
-        loadingSessionId: null,
-      };
-    }
-    const currentSessionMessages = targetId
-      ? s.sessionMessages[targetId] ?? s.messages
-      : s.messages;
-    const nextMessages = [...currentSessionMessages, errorMsg];
-
+function appendNotice(
+  set: StoreSet, message: UIMessage, sessionId: string | null | undefined, resetLoading: boolean,
+) {
+  set((state) => {
+    const id = sessionId ?? state.activeSessionId;
+    const finish = resetLoading && (!state.loadingSessionId || id === state.loadingSessionId)
+      ? { isLoading: false, loadingSessionId: null } : {};
+    if (!id || !state.sessions.some((session) => session.id === id)) return finish;
+    const history = loadedSessionMessages(state, id);
+    if (!history) return finish;
+    const next = [...history, message];
     return {
-      // 仅当目标会话仍是当前查看的会话时才同步扁平镜像，
-      // 避免后台会话的消息覆盖用户正在查看的列表。
-      messages: targetId && targetId === s.activeSessionId ? nextMessages : s.messages,
-      sessionMessages: targetId
-        ? {
-            ...s.sessionMessages,
-            [targetId]: nextMessages,
-          }
-        : s.sessionMessages,
-      isLoading: false,
-      loadingSessionId: null,
+      ...finish,
+      messages: state.activeSessionId === id ? next : state.messages,
+      sessionMessages: { ...state.sessionMessages, [id]: next },
     };
   });
 }
 
-/** 追加一条仅展示、不进入模型上下文的信息消息（用于 /help 等本地命令反馈）。
- *  可选指定目标会话：/compact 等跨 await 的流程必须在 await 前捕获会话，
- *  否则提示消息会落到用户中途切换后的会话（N22）。
- *  resetLoading 默认 true（本地命令中止发送后复位 loading）；/compact 允许
- *  与在飞回合并发，其提示必须传 false——否则提示会踩掉运行中回合的
- *  loading 态并连带销毁 agent。 */
+export function appendErrorMessage(set: StoreSet, content: string, sessionId?: string | null): void {
+  appendNotice(set, { id: createId(), role: 'error', content, timestamp: Date.now() }, sessionId, true);
+}
+
+/** Display-only feedback. Local commands that can overlap a running turn
+ *  must not reset its loading state. */
 export function appendInfoMessage(
   set: StoreSet,
   content: string,
   sessionId?: string | null,
   options?: { resetLoading?: boolean },
 ): void {
-  const resetLoading = options?.resetLoading !== false;
-  const infoMsg: UIMessage = {
-    id: createId(),
-    role: 'assistant',
-    content,
-    timestamp: Date.now(),
-    synthetic: true,
-    carryForwardInContext: false,
-  };
-
-  set((s) => {
-    const targetId = sessionId ?? s.activeSessionId;
-    // 会话已被删除时禁止写入：与 appendErrorMessage 同口径，防孤儿复活。
-    if (targetId && !s.sessions.some((x) => x.id === targetId)) {
-      return resetLoading
-        ? { isLoading: false, loadingSessionId: null }
-        : {};
-    }
-    const currentSessionMessages = targetId
-      ? s.sessionMessages[targetId] ?? s.messages
-      : s.messages;
-    const nextMessages = [...currentSessionMessages, infoMsg];
-
-    return {
-      messages: targetId && targetId === s.activeSessionId ? nextMessages : s.messages,
-      sessionMessages: targetId
-        ? {
-            ...s.sessionMessages,
-            [targetId]: nextMessages,
-          }
-        : s.sessionMessages,
-      ...(resetLoading ? { isLoading: false, loadingSessionId: null } : {}),
-    };
-  });
+  appendNotice(set, {
+    id: createId(), role: 'assistant', content, timestamp: Date.now(),
+    synthetic: true, carryForwardInContext: false,
+  }, sessionId, options?.resetLoading !== false);
 }
 
 /** 从会话消息数组中移除指定消息（按 ID，幂等）。
@@ -108,38 +64,31 @@ export function removeMessageById(set: StoreSet, sessionId: string, messageId: s
   });
 }
 
-export function updateAssistantMessage(
+export function updateSessionMessage(
   set: StoreSet,
   sessionId: string,
   messageId: string,
-  updater: (message: UIMessage) => UIMessage
+  updater: (message: UIMessage) => UIMessage,
+  following?: UIMessage,
 ): void {
-  set((s) => {
-    // 切工作区后旧回合的流式事件不得改写新项目当前对话。
-    if (!s.sessions.some((session) => session.id === sessionId)) {
-      return {};
-    }
-    const currentSessionMessages = s.sessionMessages[sessionId] ?? s.messages;
-    let changed = false;
-    const nextMessages = currentSessionMessages.map((message) => {
-      if (message.id !== messageId) {
-        return message;
-      }
+  set((state) => {
+    if (!state.sessions.some((session) => session.id === sessionId)) return state;
+    const history = loadedSessionMessages(state, sessionId);
+    if (!history) return state;
+    // Usually last, sometimes just before a diagnostic or a local command notice.
+    let index = history.length - 1;
+    while (index >= 0 && history[index].id !== messageId) index--;
+    if (index < 0) return state;
 
-      changed = true;
-      return updater(message);
-    });
-
-    if (!changed) {
-      return {};
-    }
-
+    const current = history[index];
+    const next = updater(current);
+    if (next === current && !following) return state;
+    const messages = history.slice();
+    messages[index] = next;
+    if (following) messages.push(following);
     return {
-      messages: sessionId === s.activeSessionId ? nextMessages : s.messages,
-      sessionMessages: {
-        ...s.sessionMessages,
-        [sessionId]: nextMessages,
-      },
+      messages: sessionId === state.activeSessionId ? messages : state.messages,
+      sessionMessages: { ...state.sessionMessages, [sessionId]: messages },
     };
   });
 }
@@ -303,7 +252,8 @@ export function appendSessionMessages(
     if (!s.sessions.some((x) => x.id === sessionId)) {
       return {};
     }
-    const currentSessionMessages = s.sessionMessages[sessionId] ?? s.messages;
+    const currentSessionMessages = loadedSessionMessages(s, sessionId);
+    if (!currentSessionMessages) return s;
     const nextMessages = [...currentSessionMessages, ...newMessages];
 
     return {
@@ -335,13 +285,35 @@ export function finalizeCancelledToolInvocations(message: UIMessage): UIMessage 
   };
 }
 
+/** Release only the turn that owns the visible or cached rows. */
+export function finishCancelledTurn(set: StoreSet, id: string | null): void {
+  const timestamp = Date.now();
+  set((state) => {
+    if (state.loadingSessionId && state.loadingSessionId !== id) return state;
+    const finish = { isLoading: false, loadingSessionId: null };
+    const target = id ?? state.activeSessionId;
+    if (!target || !state.sessions.some((session) => session.id === target)) return finish;
+    const history = loadedSessionMessages(state, target);
+    if (!history) return finish;
+    const next = history.map((message) => finalizeCancelledToolInvocations(
+      message.isStreaming ? { ...message, isStreaming: false, statusText: undefined, timestamp } : message,
+    ));
+    return {
+      ...finish,
+      messages: state.activeSessionId === target ? next : state.messages,
+      sessionMessages: { ...state.sessionMessages, [target]: next },
+    };
+  });
+}
+
 export function cleanupStreamingAssistantMessage(
   set: StoreSet,
   sessionId: string,
   messageId: string
 ): void {
   set((s) => {
-    const currentSessionMessages = s.sessionMessages[sessionId] ?? s.messages;
+    const currentSessionMessages = loadedSessionMessages(s, sessionId);
+    if (!currentSessionMessages) return s;
     const target = currentSessionMessages.find((message) => message.id === messageId);
     if (!target) {
       return {};

@@ -41,6 +41,35 @@ function setup(respond: (request: IChatRequest, index: number) => IChatResponse,
 }
 
 describe('Agent tool loops with real request and cache validation', () => {
+  it('executes one copy of a replayed call, preserving distinct IDs and later rounds', async () => {
+    const initial = fetchPage('first', 1);
+    const calls = initial.choices[0]!.message.toolCalls!;
+    calls[0]!.arguments = { url: 'first', options: { a: 1, b: 2 } };
+    calls.push({ ...calls[0]!, arguments: { options: { b: 2, a: 1 }, url: 'first' } });
+    calls.push({ ...calls[0]!, id: '2' });
+    const { chat, fetch, log, events, requests } = setup((_, i) =>
+      i === 0 ? initial : i === 1 ? fetchPage('later', 1) : answer('ok'));
+    expect((await chat()).content).toBe('ok');
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(events.flatMap(event => event.type === 'tool-call-end' ? [event.toolCallId] : [])).toEqual(['1', '2', '1']);
+    for (const rows of [log.getAllMessages(), requests.at(-1)!.messages]) {
+      expect(rows.flatMap(m => m.toolCalls?.map(call => call.id) ?? [])).toEqual(['1', '2', '1']);
+      expect(rows.flatMap(m => m.toolResult?.toolCallId ?? [])).toEqual(['1', '2', '1']);
+    }
+    expect(calls).toHaveLength(3);
+  });
+
+  it.each(['name', 'arguments'])('refuses the whole batch before dispatch if one call ID has conflicting %s', async field => {
+    const initial = fetchPage('first', 1);
+    const calls = initial.choices[0]!.message.toolCalls!;
+    calls.push({ ...calls[0]!, id: '2' }, { ...calls[0]!, [field]: field === 'name' ? 'write' : { url: 'other' } });
+    const { chat, fetch, log, events } = setup((_, i) => i ? answer('unexpected') : initial);
+    await expect(chat()).rejects.toThrow(/工具调用 ID/);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(events.some(event => event.type === 'tool-call-start')).toBe(false);
+    expect(log.getAllMessages().map(message => message.role)).toEqual(['user']);
+  });
+
   it.each([['salary-cap'], ['salary-cap', 'roster'], ['roster', 'salary-cap', 'picks']].map(urls => ({ urls })))(
     'breaks repeated $urls and returns a tool-free answer with recent pages intact',
     async ({ urls }) => {

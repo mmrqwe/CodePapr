@@ -1,9 +1,29 @@
 use std::path::{Path, PathBuf};
 use git2::{Repository, RepositoryInitOptions, Signature};
 use super::types::{EnsureResult, SnapshotInfo};
-use super::ignore_resolver::{git_relative_path, IgnoreResolver};
+mod checkpoint;
 
-const CODEPAPR_GIT_SUBDIR: &str = ".CodePapr/git";
+/// Git 树的 len() 只含当前目录。历史中未改动的子目录可共用计数。
+pub(super) fn tree_file_count(
+    repo: &Repository,
+    tree: &git2::Tree<'_>,
+    cache: &mut std::collections::HashMap<git2::Oid, usize>,
+) -> Result<usize, git2::Error> {
+    if let Some(count) = cache.get(&tree.id()) {
+        return Ok(*count);
+    }
+    let mut count = 0;
+    for entry in tree {
+        count += if entry.kind() == Some(git2::ObjectType::Tree) {
+            tree_file_count(repo, &repo.find_tree(entry.id())?, cache)?
+        } else {
+            1
+        };
+    }
+    cache.insert(tree.id(), count);
+    Ok(count)
+}
+
 const EXCLUDE_RULES: &[&str] = &[
     ".CodePapr/",
     ".git",
@@ -34,10 +54,6 @@ const DEFAULT_AUTHOR_NAME: &str = "CodePapr";
 const DEFAULT_AUTHOR_EMAIL: &str = "codepapr@local";
 const BASELINE_COMMIT_MESSAGE: &str = "codepapr:baseline";
 
-fn code_papr_git_path(workspace: &Path) -> PathBuf {
-    workspace.join(CODEPAPR_GIT_SUBDIR)
-}
-
 fn ensure_signature(repo: &Repository) -> Result<Signature<'static>, git2::Error> {
     if let Ok(sig) = repo.signature() {
         return Ok(sig);
@@ -54,49 +70,42 @@ fn ensure_signature(repo: &Repository) -> Result<Signature<'static>, git2::Error
 
 /// 影子仓库必须按入库字节写回工作区。Windows 上全局 `core.autocrlf=true`
 /// 会让 checkout/reset 把 LF 转成 CRLF，破坏快照/恢复的字节级契约。
-fn apply_shadow_git_config(repo: &Repository, workspace: &Path) {
-    let _ = repo.set_workdir(workspace, false);
-    if let Ok(mut config) = repo.config() {
-        let _ = config.set_str("core.worktree", &workspace.to_string_lossy());
-        let _ = config.set_bool("core.autocrlf", false);
-        let _ = config.set_str("core.eol", "lf");
-    }
-    let _ = ensure_codepapr_excluded(repo);
-}
-
-fn ensure_codepapr_excluded(repo: &Repository) -> std::io::Result<()> {
-    use std::fs;
-    use std::io::Write;
-
-    let info_dir = repo.path().join("info");
-    if !info_dir.exists() {
-        fs::create_dir_all(&info_dir)?;
-    }
-    let exclude_path = info_dir.join("exclude");
-    let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
-    let existing_lines: Vec<&str> = existing.lines().map(|l| l.trim()).collect();
-
-    let mut to_append: Vec<&str> = Vec::new();
-    for rule in EXCLUDE_RULES {
-        if !existing_lines.iter().any(|l| l == rule) {
-            to_append.push(rule);
+fn apply_shadow_git_config(repo: &Repository, workspace: &Path) -> Result<(), String> {
+    repo.set_workdir(workspace, false).map_err(|e| e.message().to_owned())?;
+    // core.worktree is relative to .CodePapr/git/.git, not the process cwd.
+    let mut config = git2::Config::open(&repo.path().join("config"))
+        .map_err(|e| e.message().to_owned())?;
+    for (key, expected) in [("core.worktree", "../../.."), ("core.autocrlf", "false"), ("core.eol", "lf")] {
+        if config.get_string(key).ok().as_deref() != Some(expected) {
+            config.set_str(key, expected).map_err(|e| format!("设置 {key} 失败: {}", e.message()))?;
         }
     }
+    ensure_codepapr_excluded(repo).map_err(|e| format!("更新快照排除规则失败: {e}"))
+}
 
-    if to_append.is_empty() {
-        return Ok(());
+fn ensure_codepapr_excluded(repo: &Repository) -> Result<(), String> {
+    use crate::shared::atomic_write::StagedFile;
+    use std::fs;
+
+    let exclude_path = repo.path().join("info/exclude");
+    let mut rules = match fs::read_to_string(&exclude_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(format!("无法读取 {}: {err}", exclude_path.display())),
+    };
+    let previous_len = rules.len();
+    for rule in EXCLUDE_RULES {
+        if rules.lines().any(|line| line.trim() == *rule) {
+            continue;
+        }
+        if !rules.is_empty() && !rules.ends_with('\n') {
+            rules.push('\n');
+        }
+        rules.push_str(rule);
+        rules.push('\n');
     }
-
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&exclude_path)?;
-
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        file.write_all(b"\n")?;
-    }
-    for rule in to_append {
-        file.write_all(format!("{}\n", rule).as_bytes())?;
+    if rules.len() != previous_len {
+        StagedFile::new(&exclude_path, rules.as_bytes())?.publish()?;
     }
     Ok(())
 }
@@ -111,252 +120,74 @@ impl SnapshotEngine {
     }
 
     pub fn ensure(&self) -> EnsureResult {
-        let git_path = code_papr_git_path(&self.workspace);
-        let dot_git = git_path.join(".git");
+        self.ensure_inner().unwrap_or_else(|error| EnsureResult {
+            ready: false, created_repo: false, rebuilt: false, head_sha: None, error: Some(error),
+        })
+    }
+
+    fn ensure_inner(&self) -> Result<EnsureResult, String> {
+        let lease = super::shadow::access::write(&self.workspace)?;
+        let mut path = super::shadow::prepare(&self.workspace)?;
         let mut rebuilt = false;
-
-        // 清理可能因崩溃遗留的锁文件（config/index/HEAD/packed-refs .lock）。
-        // 只删可证明陈旧的（存活超阈值）：无条件删除会把并发操作正在使用的
-        // 活锁删掉，破坏写到一半的 index/ref。
-        crate::shared::remove_stale_git_locks(&dot_git);
-
-        if dot_git.is_dir() {
-            match Repository::open(&git_path) {
-                Ok(repo) => {
-                    apply_shadow_git_config(&repo, &self.workspace);
-                    let head_sha = repo.head().ok()
-                        .and_then(|h| h.target())
-                        .map(|oid| oid.to_string());
-                    return EnsureResult {
-                        ready: head_sha.is_some(),
-                        created_repo: false,
-                        rebuilt: false,
-                        head_sha,
-                        error: None,
-                    };
-                }
-                Err(e) => {
-                    // 仓库损坏（无法打开）：把损坏目录改名保留（便于人工恢复），
-                    // 然后走下方初始化路径重建。ensure 在 per-workspace 写锁内执行，
-                    // 排除了本应用内并发操作造成的瞬时打开失败。
-                    eprintln!(
-                        "[CodePapr] snapshot_ensure: shadow repo 无法打开（{}），将改名保留损坏目录并重建",
-                        e.message()
-                    );
-                    let quarantine = self.workspace.join(format!(
-                        ".CodePapr/git.corrupt-{}",
-                        crate::shared::unix_millis().unwrap_or(0)
-                    ));
-                    if let Err(rename_err) = std::fs::rename(&git_path, &quarantine) {
-                        return EnsureResult {
-                            ready: false,
-                            created_repo: false,
-                            rebuilt: false,
-                            head_sha: None,
-                            error: Some(format!(
-                                "shadow repo 损坏且无法改名重建: {}（改名失败: {}）",
-                                e.message(),
-                                rename_err
-                            )),
-                        };
-                    }
-                    rebuilt = true;
-                }
+        let mut created = false;
+        if let Some(git) = super::shadow::checked_metadata(&path)? {
+            crate::shared::remove_stale_git_locks(&git);
+            // A missing HEAD is the one known structural failure that we
+            // rebuild. An inaccessible config, busy lock or disk error must
+            // never turn a valid project into a new, empty repository.
+            if !git.join("HEAD").try_exists().map_err(|e| e.to_string())? {
+                super::shadow::require_idle(&git)?;
+                let quarantine = path.with_file_name(format!(
+                    "git.corrupt-{}", crate::shared::unix_millis()?
+                ));
+                std::fs::rename(&path, &quarantine)
+                    .map_err(|e| format!("无法保留缺少 HEAD 的快照目录: {e}"))?;
+                rebuilt = true;
+                path = super::shadow::prepare(&self.workspace)?;
             }
         }
-
-        let _ = std::fs::create_dir_all(&git_path);
-        let mut opts = RepositoryInitOptions::new();
-        opts.no_reinit(true);
-        let repo = match Repository::init_opts(&git_path, &opts) {
-            Ok(r) => r,
-            Err(e) => return EnsureResult {
-                ready: false, created_repo: false, rebuilt: false, head_sha: None,
-                error: Some(e.message().to_string()),
-            },
+        let repo = if path.join(".git").try_exists().map_err(|e| e.to_string())? {
+            super::shadow::open_locked(&self.workspace, &lease)?
+        } else {
+            let mut opts = RepositoryInitOptions::new();
+            opts.no_reinit(true).mkpath(false);
+            created = true;
+            let repo = Repository::init_opts(&path, &opts).map_err(|e| e.message().to_owned())?;
+            super::shadow::ensure_byte_rules(&repo)?;
+            repo
         };
-
-        apply_shadow_git_config(&repo, &self.workspace);
-
-        if repo.head().is_err() {
-            let _ = ensure_signature(&repo);
-            if let Ok(mut index) = repo.index() {
-                if let Ok(tree_oid) = index.write_tree() {
-                    if let Ok(tree) = repo.find_tree(tree_oid) {
-                        if let Ok(sig) = repo.signature() {
-                            let _ = repo.commit(
-                                Some("HEAD"), &sig, &sig,
-                                BASELINE_COMMIT_MESSAGE, &tree, &[],
-                            );
-                        }
-                    }
+        apply_shadow_git_config(&repo, &self.workspace)?;
+        let head = match repo.head() {
+            Ok(head) => head.peel_to_commit()
+                .map_err(|e| format!("无法读取快照 HEAD: {}", e.message()))?.id(),
+            Err(err) if err.code() == git2::ErrorCode::UnbornBranch
+                && (created || super::shadow::can_resume_init(&repo)?) => {
+                let mut index = repo.index().map_err(|e| e.message().to_owned())?;
+                if !index.is_empty() {
+                    return Err("快照 HEAD 缺失且已有暂存内容，拒绝自动提交".into());
                 }
+                let sig = ensure_signature(&repo).map_err(|e| e.message().to_owned())?;
+                let tree_id = index.write_tree().map_err(|e| e.message().to_owned())?;
+                let tree = repo.find_tree(tree_id).map_err(|e| e.message().to_owned())?;
+                repo.commit(Some("HEAD"), &sig, &sig, BASELINE_COMMIT_MESSAGE, &tree, &[])
+                    .map_err(|e| e.message().to_owned())?
             }
-        }
-
-        let head_sha = repo.head().ok()
-            .and_then(|h| h.target())
-            .map(|oid| oid.to_string());
-
-        EnsureResult {
-            ready: head_sha.is_some(),
-            created_repo: true,
+            Err(err) => return Err(format!("无法读取快照 HEAD: {}", err.message())),
+        };
+        Ok(EnsureResult {
+            ready: true,
+            created_repo: created,
             rebuilt,
-            head_sha,
+            head_sha: Some(head.to_string()),
             error: None,
-        }
-    }
-
-    /// Whether the workspace currently has any snapshotable files. Lets callers
-    /// distinguish the benign "nothing to snapshot" case (empty/new workspace, or
-    /// all files ignored) from genuine failures, without treating it as an error.
-    pub fn has_snapshotable_files(&self) -> bool {
-        !IgnoreResolver::new(&self.workspace).collect_files().is_empty()
-    }
-
-    pub fn create(&self, label: &str) -> Result<SnapshotInfo, String> {
-        let git_path = code_papr_git_path(&self.workspace);
-        let repo = Repository::open(&git_path)
-            .map_err(|e| format!("open repo: {}", e.message()))?;
-        repo.set_workdir(&self.workspace, false)
-            .map_err(|e| format!("set workdir: {}", e.message()))?;
-
-        let signature = ensure_signature(&repo)
-            .map_err(|e| format!("signature: {}", e.message()))?;
-
-        let parent_commit = repo.head().ok()
-            .and_then(|h| h.target())
-            .and_then(|oid| repo.find_commit(oid).ok());
-
-        // 快路径：相对 HEAD 无任何改动时不重建索引、不产生新提交，直接复用
-        // HEAD 作为锚点。checkpoint 在每条用户消息的关键路径上创建，用户没动
-        // 文件时全量重建（遍历工作区 + 逐文件哈希）纯属浪费；且每条消息一个
-        // 树完全相同的 checkpoint 提交会把历史列表灌满。status 依赖 index 的
-        // stat 缓存（上次快照写入），无改动时远比全量哈希便宜。
-        if let Some(ref parent) = parent_commit {
-            let mut opts = git2::StatusOptions::new();
-            opts.include_untracked(true);
-            opts.recurse_untracked_dirs(false);
-            if let Ok(statuses) = repo.statuses(Some(&mut opts)) {
-                if statuses.is_empty() {
-                    let sha = parent.id().to_string();
-                    let short_hash = sha[..7.min(sha.len())].to_string();
-                    let file_count = parent.tree().map(|t| t.len()).unwrap_or(0);
-                    eprintln!(
-                        "[CodePapr] snapshot_create: no changes since HEAD, reusing {sha}"
-                    );
-                    return Ok(SnapshotInfo {
-                        sha,
-                        short_hash,
-                        label: label.to_string(),
-                        timestamp: parent.time().seconds(),
-                        file_count,
-                        is_head: true,
-                        skipped_count: 0,
-                    });
-                }
-            }
-        }
-
-        let resolver = IgnoreResolver::new(&self.workspace);
-        let files = resolver.collect_files();
-
-        eprintln!("[CodePapr] snapshot_create: {} files to snapshot", files.len());
-
-        if files.is_empty() {
-            return Err("no files to snapshot (workspace may be empty or all files ignored)".to_string());
-        }
-
-        let mut index = repo.index()
-            .map_err(|e| format!("index: {}", e.message()))?;
-        index.clear()
-            .map_err(|e| format!("clear index: {}", e.message()))?;
-
-        let mut added = 0usize;
-        let mut skipped = 0usize;
-        for file in &files {
-            // collect_files 返回 OS 原生分隔符（Windows 为 '\'），libgit2
-            // 只认 '/'：必须转换，否则 Windows 上快照会漏掉所有嵌套文件。
-            match index.add_path(&git_relative_path(file)) {
-                Ok(()) => added += 1,
-                Err(e) => {
-                    skipped += 1;
-                    eprintln!("[CodePapr] snapshot_create: add_path failed for {:?}: {}", file, e.message());
-                }
-            }
-        }
-
-        eprintln!("[CodePapr] snapshot_create: {} files added to index", added);
-        if skipped > 0 {
-            // 不能静默：漏掉的文件在恢复时不会出现，必须让调用方可见。
-            eprintln!("[CodePapr] snapshot_create: WARNING: {skipped} files were SKIPPED (snapshot is incomplete)");
-        }
-
-        if added == 0 {
-            return Err("failed to add any files to index".to_string());
-        }
-
-        index.write()
-            .map_err(|e| format!("write index: {}", e.message()))?;
-        let tree_oid = index.write_tree()
-            .map_err(|e| format!("write_tree: {}", e.message()))?;
-        let tree = repo.find_tree(tree_oid)
-            .map_err(|e| format!("find_tree: {}", e.message()))?;
-
-        // 兜底：status 可能因 stat 变化（内容未变）报告改动，重建后树若仍与
-        // HEAD 相同则同样跳过提交，避免空转 checkpoint。
-        if let Some(ref parent) = parent_commit {
-            if let Ok(parent_tree) = parent.tree() {
-                if tree.id() == parent_tree.id() {
-                    let sha = parent.id().to_string();
-                    let short_hash = sha[..7.min(sha.len())].to_string();
-                    eprintln!(
-                        "[CodePapr] snapshot_create: tree identical to HEAD, reusing {sha}"
-                    );
-                    return Ok(SnapshotInfo {
-                        sha,
-                        short_hash,
-                        label: label.to_string(),
-                        timestamp: parent.time().seconds(),
-                        file_count: tree.len(),
-                        is_head: true,
-                        skipped_count: skipped,
-                    });
-                }
-            }
-        }
-
-        let parents: Vec<&git2::Commit> = parent_commit.iter().collect();
-        let commit_oid = repo.commit(
-            Some("HEAD"), &signature, &signature, label, &tree, &parents,
-        ).map_err(|e| format!("commit: {}", e.message()))?;
-
-        let head_sha = commit_oid.to_string();
-        let short_hash = head_sha[..7.min(head_sha.len())].to_string();
-        let timestamp = repo.find_commit(commit_oid)
-            .map(|c| c.time().seconds())
-            .unwrap_or(0);
-
-        eprintln!("[CodePapr] snapshot_create: commit {}, {} files", head_sha, added);
-
-        Ok(SnapshotInfo {
-            sha: head_sha,
-            short_hash,
-            label: label.to_string(),
-            timestamp,
-            file_count: added,
-            is_head: true,
-            skipped_count: skipped,
         })
     }
 
     pub fn list(&self, limit: usize) -> Vec<SnapshotInfo> {
-        let git_path = code_papr_git_path(&self.workspace);
-        let repo = match Repository::open(&git_path) {
+        let repo = match super::shadow::open(&self.workspace) {
             Ok(r) => r,
             Err(_) => return vec![],
         };
-        let _ = repo.set_workdir(&self.workspace, false);
 
         let head_oid = repo.head().ok().and_then(|h| h.target());
         let mut revwalk = match repo.revwalk() {
@@ -364,11 +195,12 @@ impl SnapshotEngine {
             Err(_) => return vec![],
         };
         revwalk.set_sorting(git2::Sort::TIME | git2::Sort::TOPOLOGICAL).ok();
-        if revwalk.push_head().is_err() {
+        if head_oid.is_none_or(|id| revwalk.push(id).is_err()) {
             return vec![];
         }
 
         let mut result = Vec::new();
+        let mut counts = std::collections::HashMap::new();
         for oid in revwalk.take(limit) {
             let oid = match oid { Ok(o) => o, Err(_) => continue };
             let commit = match repo.find_commit(oid) { Ok(c) => c, Err(_) => continue };
@@ -379,7 +211,7 @@ impl SnapshotEngine {
             let is_head = head_oid == Some(oid);
 
             let file_count = commit.tree()
-                .map(|t| t.len())
+                .and_then(|tree| tree_file_count(&repo, &tree, &mut counts))
                 .unwrap_or(0);
 
             result.push(SnapshotInfo { sha, short_hash, label, timestamp, file_count, is_head, skipped_count: 0 });
@@ -388,8 +220,7 @@ impl SnapshotEngine {
     }
 
     pub fn head_sha(&self) -> Option<String> {
-        let git_path = code_papr_git_path(&self.workspace);
-        let repo = Repository::open(&git_path).ok()?;
+        let repo = super::shadow::open(&self.workspace).ok()?;
         repo.head().ok()
             .and_then(|h| h.target())
             .map(|oid| oid.to_string())
@@ -745,8 +576,66 @@ mod tests {
         fs::remove_dir_all(&workspace).ok();
     }
 
-    /// 回归 #14：shadow repo 损坏（无法打开）时，ensure 必须自愈——把损坏目录
-    /// 改名保留并重建，而不是反复返回不可用。
+    #[test]
+    fn moving_a_legacy_project_preserves_history_index_and_user_files() {
+        for reuse in [false, true] {
+            let ws = crate::test_helpers::TestWorkspace::new("move-shadow");
+            let old = ws.file_path("原 项目");
+            let moved = ws.file_path("新 目录");
+            fs::create_dir(&old).unwrap();
+            let engine = SnapshotEngine::new(&old);
+            assert!(engine.ensure().ready);
+            fs::write(old.join("note.md"), "first").unwrap();
+            let target = engine.create("first").unwrap();
+            fs::write(old.join("note.md"), "staged").unwrap();
+            {
+                let repo = Repository::open(old.join(".CodePapr/git")).unwrap();
+                let mut index = repo.index().unwrap();
+                index.add_path(Path::new("note.md")).unwrap();
+                index.write().unwrap();
+                repo.config().unwrap().set_str("core.worktree", old.to_str().unwrap()).unwrap();
+            }
+            fs::rename(&old, &moved).unwrap();
+            if reuse {
+                fs::create_dir(&old).unwrap();
+                fs::write(old.join("note.md"), "another project").unwrap();
+            }
+            let engine = SnapshotEngine::new(&moved);
+            let ready = engine.ensure();
+            assert!(ready.ready && !ready.rebuilt, "{ready:?}");
+            assert_eq!(ready.head_sha.as_deref(), Some(target.sha.as_str()));
+            assert_eq!(engine.list(10)[0].sha, target.sha);
+            let repo = crate::git_operations::open_repo(&moved).unwrap();
+            assert_eq!(dunce::canonicalize(repo.workdir().unwrap()).unwrap(), dunce::canonicalize(&moved).unwrap());
+            let entry = repo.index().unwrap().get_path(Path::new("note.md"), 0).unwrap();
+            assert_eq!(repo.find_blob(entry.id).unwrap().content(), b"staged");
+            fs::write(moved.join("note.md"), "new location").unwrap();
+            let edited = engine.create("second").unwrap();
+            assert_ne!(edited.sha, target.sha);
+            if reuse {
+                assert_eq!(fs::read(old.join("note.md")).unwrap(), b"another project");
+            } else {
+                assert!(!old.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn stale_ensure_cannot_recreate_a_moved_project_or_replace_an_unreadable_repo() {
+        let ws = crate::test_helpers::TestWorkspace::new("stale-shadow");
+        let missing = ws.file_path("no-project");
+        assert!(!SnapshotEngine::new(&missing).ensure().ready);
+        assert!(!missing.exists());
+        let engine = SnapshotEngine::new(&ws.path);
+        assert!(engine.ensure().ready);
+        let config = ws.file_path(".CodePapr/git/.git/config");
+        fs::write(&config, "[invalid").unwrap();
+        let failed = engine.ensure();
+        assert!(!failed.ready && !failed.rebuilt && failed.error.is_some(), "{failed:?}");
+        assert_eq!(fs::read(&config).unwrap(), b"[invalid");
+    }
+
+    /// 回归 #14：缺少 HEAD 的仓库改名保留并重建。
     #[test]
     fn test_ensure_rebuilds_corrupt_repo_and_preserves_corrupt_dir() {
         let workspace = temp_workspace("corrupt-rebuild");

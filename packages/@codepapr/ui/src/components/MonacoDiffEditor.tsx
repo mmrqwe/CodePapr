@@ -1,5 +1,9 @@
 import { useEffect, useRef } from 'react';
 import * as monaco from 'monaco-editor/esm/vs/editor/editor.api';
+import 'monaco-editor/esm/vs/editor/contrib/find/browser/findController';
+import { type EditorCloseAction, useEditorDialogEscape } from './useEditorDialogEscape';
+import { useEditorInputs } from './useEditorInputs';
+import type { PreviewTabView } from './usePreviewTab';
 import {
   configureMonacoLanguageServices,
   detectMonacoThemeName,
@@ -7,6 +11,8 @@ import {
 
 interface MonacoDiffEditorProps {
   originalValue: string;
+  tabView?: PreviewTabView;
+  closeAction?: EditorCloseAction;
   modifiedValue: string;
   language?: string;
   minHeight?: number;
@@ -18,6 +24,8 @@ interface MonacoDiffEditorProps {
 
 export function MonacoDiffEditor({
   originalValue,
+  tabView,
+  closeAction,
   modifiedValue,
   language = 'markdown',
   minHeight = 220,
@@ -25,6 +33,9 @@ export function MonacoDiffEditor({
   onReady,
 }: MonacoDiffEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const bindEscape = useEditorDialogEscape(closeAction);
+  const inputs = useEditorInputs({ originalValue, modifiedValue, ariaLabel, onReady });
+  const closable = !!closeAction;
   const editorRef = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);
   const originalModelRef = useRef<monaco.editor.ITextModel | null>(null);
   const modifiedModelRef = useRef<monaco.editor.ITextModel | null>(null);
@@ -34,8 +45,9 @@ export function MonacoDiffEditor({
     if (!container) return;
     configureMonacoLanguageServices();
 
-    const originalModel = monaco.editor.createModel(originalValue, language);
-    const modifiedModel = monaco.editor.createModel(modifiedValue, language);
+    const initial = inputs.current;
+    const originalModel = monaco.editor.createModel(initial.originalValue, language);
+    const modifiedModel = monaco.editor.createModel(initial.modifiedValue, language);
     originalModelRef.current = originalModel;
     modifiedModelRef.current = modifiedModel;
 
@@ -56,18 +68,22 @@ export function MonacoDiffEditor({
       wordWrap: 'on',
       glyphMargin: true,
       accessibilitySupport: 'auto',
-      ariaLabel,
-    });
-
-    editor.setModel({
-      original: originalModel,
-      modified: modifiedModel,
+      ariaLabel: initial.ariaLabel,
     });
 
     editorRef.current = editor;
-    if (onReady) {
-      onReady(editor);
-    }
+    const unbindOriginal = closable ? bindEscape(editor.getOriginalEditor()) : undefined;
+    const unbindModified = closable ? bindEscape(editor.getModifiedEditor()) : undefined;
+    // StrictMode 可能立即注销第一次挂载。等当前任务结束再开始 diff，
+    // 避免对已销毁的 Monaco worker 提交计算。
+    let attached = false;
+    queueMicrotask(() => {
+      if (editorRef.current !== editor) return;
+      editor.setModel({ original: originalModel, modified: modifiedModel });
+      attached = true;
+      if (tabView?.diff) editor.restoreViewState(tabView.diff);
+      inputs.current.onReady?.(editor);
+    });
     const relayoutEditor = () => {
       editor.layout();
       (editor as unknown as { render?: (forceRedraw?: boolean) => void }).render?.(true);
@@ -79,6 +95,9 @@ export function MonacoDiffEditor({
     return () => {
       resizeObserver.disconnect();
       window.removeEventListener('resize', relayoutEditor);
+      unbindOriginal?.();
+      unbindModified?.();
+      if (attached && tabView) tabView.diff = editor.saveViewState();
       editor.dispose();
       originalModel.dispose();
       modifiedModel.dispose();
@@ -86,30 +105,26 @@ export function MonacoDiffEditor({
       originalModelRef.current = null;
       modifiedModelRef.current = null;
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- D-4 ratchet：接入插件时的存量欠账，勿新增
-  }, [ariaLabel, language]);
+  }, [language, tabView, bindEscape, closable, inputs]);
+
+  useEffect(() => {
+    editorRef.current?.updateOptions({ ariaLabel });
+  }, [ariaLabel]);
 
   useEffect(() => {
     const originalModel = originalModelRef.current;
     const modifiedModel = modifiedModelRef.current;
-    if (originalModel && originalModel.getValue() !== originalValue) {
-      originalModel.setValue(originalValue);
-    }
-    if (modifiedModel && modifiedModel.getValue() !== modifiedValue) {
-      modifiedModel.setValue(modifiedValue);
-    }
+    const editor = editorRef.current;
+    if (!originalModel || !modifiedModel || !editor) return;
+    const beforeChanged = originalModel.getValue() !== originalValue;
+    const afterChanged = modifiedModel.getValue() !== modifiedValue;
+    if (!beforeChanged && !afterChanged) return;
+    // Replacing text resets Monaco's selections and scroll positions on both sides.
+    const view = editor.saveViewState();
+    if (beforeChanged) originalModel.setValue(originalValue);
+    if (afterChanged) modifiedModel.setValue(modifiedValue);
+    if (view) editor.restoreViewState(view);
   }, [modifiedValue, originalValue]);
-
-  useEffect(() => {
-    const originalModel = originalModelRef.current;
-    const modifiedModel = modifiedModelRef.current;
-    if (originalModel) {
-      monaco.editor.setModelLanguage(originalModel, language);
-    }
-    if (modifiedModel) {
-      monaco.editor.setModelLanguage(modifiedModel, language);
-    }
-  }, [language]);
 
   return (
     <div

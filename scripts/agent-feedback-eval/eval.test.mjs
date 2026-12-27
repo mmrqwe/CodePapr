@@ -4,10 +4,19 @@
  * 运行：npm run eval:units
  */
 import { describe, expect, it } from 'vitest';
-import { computeMetrics } from './lib/metrics.mjs';
+import { computeMetrics, messageContent } from './lib/metrics.mjs';
 import { aggregate, diffAgainstBaseline, overallPassRate } from './lib/report.mjs';
 
 const ev = (o) => o;
+it('excludes interrupted partial answers without losing finished rounds', () => {
+  const delta = (text) => ({ type: 'message.delta', channel: 'content', delta: text });
+  expect(messageContent([
+    delta('round 1 '), { type: 'message.end' },
+    delta('old'), { type: 'message.restart' },
+    delta('old again'), { type: 'message.restart' },
+    { ...delta('thinking'), channel: 'reasoning' }, delta('round 2'),
+  ])).toBe('round 1 round 2');
+});
 function fakeRun(events, { exitCode = 0, after = {} } = {}) {
   return { exitCode, events, after, elapsedMs: 1000 };
 }

@@ -6,22 +6,26 @@ use crate::shell::dangerous::{
     detect_fatal_block_invocation, detect_fatal_block_reason, detect_repo_content_search,
 };
 use crate::shell::process_tree::{
-    kill_process_tree, prepare_new_process_group, prepare_parent_death_signal, wait_for_child_exit,
+    prepare_new_process_group, prepare_parent_death_signal, wait_for_child_exit,
+    ProcessTree,
 };
+pub(crate) use super::output::drain_capped_output;
+use super::output::{snapshot_tail as snapshot_background_log_tail, spawn_log_reader};
+#[cfg(not(windows))]
+use crate::shell::sandbox::sandboxed_shell_command;
 use crate::shell::sandbox::{
-    platform_sandbox_warning, sandboxed_command, sandboxed_shell_command,
+    platform_sandbox_warning, sandboxed_command,
     validate_restricted_command, validate_restricted_shell_command, SandboxAccess,
     SandboxAccessArgs,
 };
 use crate::shell::types::{
     BackgroundCommandResult, BackgroundProcessEntry, BackgroundProcessExitInfo, CommandResult,
-    ManagedBackgroundProcess, ReapedBackgroundProcess, StopAllBackgroundProcessesResult,
-    StopBackgroundProcessResult,
+    ManagedBackgroundProcess, ReapedBackgroundProcess,
 };
 use std::{
     collections::{HashMap, VecDeque},
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -39,6 +43,7 @@ use crate::shell::process_tree::background_command;
 pub(crate) const MAX_COMMAND_SECONDS: u64 = 600;
 pub(crate) const MAX_OUTPUT_BYTES: usize = 200_000;
 const MAX_BACKGROUND_LOG_LINES: usize = 48;
+const GLOBAL_APP_WORKSPACE: &str = "__global__";
 /// 命令结束后读线程收尾的等待上限（见 collect_command_output_with_cancel）。
 const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -54,32 +59,49 @@ fn command_cancels() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
 }
 
 struct CommandCancelRegistration {
-    token: String,
+    token: Option<String>,
     flag: Arc<AtomicBool>,
 }
 
 impl CommandCancelRegistration {
-    fn new(token: String) -> Option<Self> {
-        let token = token.trim().to_string();
-        if token.is_empty() {
-            return None;
-        }
+    fn new(token: Option<String>) -> Self {
+        let token = token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let flag = Arc::new(AtomicBool::new(false));
-        command_cancels()
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .insert(token.clone(), flag.clone());
-        Some(Self { token, flag })
+        if let Some(token) = &token {
+            command_cancels()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .insert(token.clone(), flag.clone());
+        }
+        Self { token, flag }
     }
 }
 
 impl Drop for CommandCancelRegistration {
     fn drop(&mut self) {
+        // Keep the registration in the awaiting task. Dropping a Tokio
+        // blocking task's handle alone does not stop its foreground child.
+        self.flag.store(true, Ordering::Relaxed);
+        let Some(token) = &self.token else { return };
         let mut active = command_cancels().lock().unwrap_or_else(|err| err.into_inner());
-        if active.get(&self.token).is_some_and(|flag| Arc::ptr_eq(flag, &self.flag)) {
-            active.remove(&self.token);
+        if active.get(token).is_some_and(|flag| Arc::ptr_eq(flag, &self.flag)) {
+            active.remove(token);
         }
     }
+}
+
+/// Register before queueing the blocking worker, and cancel if the awaiting task is dropped.
+pub async fn run_cancellable_command_task<T, F>(
+    token: Option<String>,
+    task: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<AtomicBool>) -> Result<T, String> + Send + 'static,
+{
+    let cancellation = CommandCancelRegistration::new(token);
+    let flag = cancellation.flag.clone();
+    run_blocking_workspace_task(move || task(flag)).await
 }
 
 pub fn cancel_running_command(token: String) -> Result<bool, String> {
@@ -288,46 +310,8 @@ pub fn background_process_alive(pid: u32) -> bool {
     .unwrap_or(false)
 }
 
-/// 后台进程生命周期日志：<workspace>/.CodePapr/logs/background-lifecycle.log。
-/// spawn / stop请求 / 意外退出全部落盘；进程被「无声杀死」时这里是唯一勘验现场。
-fn log_background_event(workspace_path: &str, message: String) {
-    let path = Path::new(workspace_path)
-        .join(".CodePapr")
-        .join("logs")
-        .join("background-lifecycle.log");
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let line = format!("{} {message}\n", utc_timestamp());
-    let _ = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .and_then(|mut file| file.write_all(line.as_bytes()));
-}
-
-fn utc_timestamp() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = now.as_secs() as i64;
-    let (h, m, s) = (secs % 86400 / 3600, secs % 3600 / 60, secs % 60);
-    let days = secs / 86400;
-    // days-since-epoch → 公历（Howard Hinnant 的 civil_from_days 算法）
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
-    format!(
-        "{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{:03}Z",
-        now.subsec_millis()
-    )
-}
+mod lifecycle_log;
+use lifecycle_log::log_background_event;
 
 pub fn with_background_processes<T>(
     handler: impl FnOnce(&mut HashMap<u32, ManagedBackgroundProcess>) -> Result<T, String>,
@@ -339,53 +323,12 @@ pub fn with_background_processes<T>(
     handler(&mut processes)
 }
 
-fn append_output_line(tail: &Arc<Mutex<VecDeque<String>>>, line: String, max_lines: usize) {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-
-    let truncated: String = trimmed.chars().take(400).collect();
-    let Ok(mut lines) = tail.lock() else {
-        return;
-    };
-
-    lines.push_back(truncated);
-    while lines.len() > max_lines {
-        lines.pop_front();
-    }
-}
-
-fn append_background_log_line(log_tail: &Arc<Mutex<VecDeque<String>>>, line: String) {
-    append_output_line(log_tail, line, MAX_BACKGROUND_LOG_LINES);
-}
-
-fn spawn_background_log_reader<R>(
-    reader: R,
+fn spawn_background_log_reader(
+    reader: impl Read + Send + 'static,
     log_tail: Arc<Mutex<VecDeque<String>>>,
-    stream_label: &'static str,
-) where
-    R: Read + Send + 'static,
-{
-    thread::spawn(move || {
-        let buffered = BufReader::new(reader);
-        for line in buffered.lines() {
-            match line {
-                Ok(content) => {
-                    append_background_log_line(&log_tail, format!("[{stream_label}] {content}"));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-}
-
-pub(crate) fn snapshot_background_log_tail(log_tail: &Arc<Mutex<VecDeque<String>>>) -> String {
-    let Ok(lines) = log_tail.lock() else {
-        return String::new();
-    };
-
-    lines.iter().cloned().collect::<Vec<_>>().join("\n")
+    label: &'static str,
+) {
+    spawn_log_reader(reader, log_tail, label, MAX_BACKGROUND_LOG_LINES);
 }
 
 fn command_allowed(command: &str) -> bool {
@@ -445,10 +388,8 @@ pub async fn run_workspace_command(
     workdir: Option<String>,
     cancel_token: Option<String>,
 ) -> Result<CommandResult, String> {
-    let cancellation = cancel_token.and_then(CommandCancelRegistration::new);
-    run_blocking_workspace_task(move || {
-        let flag = cancellation.as_ref().map(|entry| entry.flag.clone());
-        run_workspace_command_impl(workspace_path, command, args, timeout_seconds, workdir, flag)
+    run_cancellable_command_task(cancel_token, move |flag| {
+        run_workspace_command_impl(workspace_path, command, args, timeout_seconds, workdir, Some(flag))
     })
     .await
 }
@@ -502,7 +443,7 @@ pub(crate) fn run_workspace_command_impl(
 
     prepare_new_process_group(&mut cmd);
     ensure_command_active(&cancel_flag)?;
-    let child = match cmd.spawn() {
+    let child = match cmd.spawn().map(ProcessTree::private) {
         Ok(child) => child,
         Err(err) => {
             let _ = super::memory_guard::rollback_if_needed(&memory);
@@ -517,7 +458,7 @@ pub(crate) fn run_workspace_command_impl(
         }
     };
 
-    let collected = collect_command_output_with_cancel(child, timeout, cancel_flag);
+    let collected = collect_process_output(child, timeout, cancel_flag);
     let (status, stdout, stderr, timed_out) = match collected {
         Ok(collected) => collected,
         Err(err) => {
@@ -538,43 +479,15 @@ pub(crate) fn run_workspace_command_impl(
     Ok(result)
 }
 
-/// 等待子进程退出并收集 stdout/stderr；超时则终止进程并标记 timed_out。
-/// 只保留上限内的输出，但持续读到底：旧实现 read_to_end 无上限，超时窗口内
-/// 输出几百 MB 会先撑爆内存；只读到上限就停又会让子进程阻塞在满管道上。
-pub(crate) fn drain_capped_output(mut reader: impl Read) -> Vec<u8> {
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buffer.len() < MAX_OUTPUT_BYTES {
-                    let take = (MAX_OUTPUT_BYTES - buffer.len()).min(n);
-                    buffer.extend_from_slice(&chunk[..take]);
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    buffer
-}
-
-/// 命令输出解码：UTF-8 直通，非 UTF-8（GBK 等）走编码探测兜底；
-/// 二进制/无法解码时退回 lossy，保证始终有输出可见。
-fn decode_command_output(bytes: &[u8]) -> String {
-    crate::workspace_fs::read::decode_text_bytes(bytes.to_vec())
-        .unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
-}
-
 /// 等待子进程退出并收集 stdout/stderr；超时或 cancel_flag 置位（前端取消）
 /// 则杀进程树终止。只保留上限内的输出，但持续读到底：旧实现 read_to_end
 /// 无上限，超时窗口内输出几百 MB 会先撑爆内存；只读到上限就停又会让子进程
 /// 阻塞在满管道上。取消与超时统一标记为 timed_out（命令未正常完成）。
 /// 错误路径上必须回收子进程：Rust 的 Child drop 不会 wait，
 /// 直接返回 Err 会留下僵尸进程直到宿主退出。先杀进程树再有界等待。
-fn reap_child_quietly(child: &mut Child) {
-    let _ = kill_process_tree(child);
-    wait_for_child_exit(child, child_reap_timeout());
+fn reap_child_quietly(process: &mut ProcessTree) {
+    let _ = process.stop();
+    wait_for_child_exit(&mut process.child, child_reap_timeout());
 }
 
 fn ensure_command_active(flag: &Option<Arc<AtomicBool>>) -> Result<(), String> {
@@ -584,22 +497,49 @@ fn ensure_command_active(flag: &Option<Arc<AtomicBool>>) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_command_output_with_cancel(
-    mut child: Child,
+/// 调用方负责构造已授权的命令。独立进程树便于超时回收，同时排空并限量保存两路输出。
+pub fn run_captured_command(
+    mut command: Command,
     timeout: Duration,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> Result<(Option<i32>, String, String, bool), String> {
-    let stdout = match child.stdout.take() {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    prepare_new_process_group(&mut command);
+    ensure_command_active(&cancel_flag)?;
+    let child = command.spawn().map_err(|err| format!("启动命令失败: {err}"))?;
+    let output = collect_process_output(ProcessTree::private(child), timeout, cancel_flag.clone())?;
+    ensure_command_active(&cancel_flag)?;
+    Ok(output)
+}
+
+pub(crate) fn collect_command_output_with_cancel(
+    child: Child,
+    timeout: Duration,
+    cancel_flag: Option<Arc<AtomicBool>>,
+) -> Result<(Option<i32>, String, String, bool), String> {
+    // The managed LSP installer already owns this child via the host job.
+    collect_process_output(ProcessTree::shared(child), timeout, cancel_flag)
+}
+
+fn collect_process_output(
+    mut process: ProcessTree,
+    timeout: Duration,
+    cancel_flag: Option<Arc<AtomicBool>>,
+) -> Result<(Option<i32>, String, String, bool), String> {
+    let stdout = match process.child.stdout.take() {
         Some(stdout) => stdout,
         None => {
-            reap_child_quietly(&mut child);
+            reap_child_quietly(&mut process);
             return Err("无法捕获命令标准输出".to_string());
         }
     };
-    let stderr = match child.stderr.take() {
+    let stderr = match process.child.stderr.take() {
         Some(stderr) => stderr,
         None => {
-            reap_child_quietly(&mut child);
+            reap_child_quietly(&mut process);
             return Err("无法捕获命令标准错误".to_string());
         }
     };
@@ -617,68 +557,65 @@ fn collect_command_output_with_cancel(
     });
 
     let started = Instant::now();
+    let should_stop = || {
+        started.elapsed() >= timeout
+            || cancel_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+    };
     let mut timed_out = false;
-    let status;
     loop {
-        match child.try_wait() {
-            Ok(Some(exit_status)) => {
-                status = exit_status.code();
-                break;
-            }
-            Ok(None) => {}
+        match process.poll_exited() {
+            Ok(true) => break,
+            Ok(false) => {}
             Err(err) => {
-                reap_child_quietly(&mut child);
+                reap_child_quietly(&mut process);
                 return Err(format!("等待命令失败: {err}"));
             }
         }
-        let cancelled = cancel_flag
-            .as_ref()
-            .map(|flag| flag.load(Ordering::Relaxed))
-            .unwrap_or(false);
-        if cancelled || started.elapsed() >= timeout {
+        if should_stop() {
             timed_out = true;
-            if let Err(err) = kill_process_tree(&mut child) {
-                reap_child_quietly(&mut child);
+            if let Err(err) = process.stop() {
+                reap_child_quietly(&mut process);
                 return Err(format!("终止超时/取消命令失败: {err}"));
             }
-            match child.wait() {
-                Ok(exit_status) => {
-                    status = exit_status.code();
-                    break;
-                }
-                Err(err) => {
-                    reap_child_quietly(&mut child);
-                    return Err(format!("等待命令退出失败: {err}"));
-                }
-            }
+            wait_for_child_exit(&mut process.child, child_reap_timeout());
+            break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    // 有界等待读线程收尾：超时则放弃本轮输出（线程在管道最终关闭时自行
-    // 退出），绝不因 join 无超时挂起命令调用方。
-    let stdout = stdout_rx.recv_timeout(READER_DRAIN_TIMEOUT).unwrap_or_default();
-    let stderr = stderr_rx.recv_timeout(READER_DRAIN_TIMEOUT).unwrap_or_default();
+    // A wrapper may exit first while its child still owns the output pipes.
+    // Continue honoring cancellation and the command deadline during drain.
+    let deadline = Instant::now() + READER_DRAIN_TIMEOUT;
+    let mut drain = |rx: mpsc::Receiver<String>| -> Result<String, String> {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(text) => return Ok(text),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(String::new()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if !timed_out && should_stop() {
+                process.stop().map_err(|err| format!("终止超时/取消命令失败: {err}"))?;
+                timed_out = true;
+            }
+            if Instant::now() >= deadline {
+                return Ok(String::new());
+            }
+        }
+    };
+    let stdout = drain(stdout_rx)?;
+    let stderr = drain(stderr_rx)?;
+    // Reap only after the last opportunity to cancel a pipe-holding child.
+    let status = process.child.try_wait()
+        .map_err(|err| format!("等待命令退出失败: {err}"))?
+        .and_then(|exit| exit.code());
+    if !timed_out {
+        process.finish();
+    }
     drop(stdout_handle);
     drop(stderr_handle);
 
-    let stdout_bytes = if stdout.len() > MAX_OUTPUT_BYTES {
-        &stdout[..MAX_OUTPUT_BYTES]
-    } else {
-        &stdout
-    };
-    let stderr_bytes = if stderr.len() > MAX_OUTPUT_BYTES {
-        &stderr[..MAX_OUTPUT_BYTES]
-    } else {
-        &stderr
-    };
-
-    Ok((
-        status,
-        decode_command_output(stdout_bytes),
-        decode_command_output(stderr_bytes),
-        timed_out,
-    ))
+    Ok((status, stdout, stderr, timed_out))
 }
 
 /// 解析 bash 工具的工作目录：相对路径基于 workspace 解析，绝对路径直接使用；缺省为 workspace 根。
@@ -711,31 +648,28 @@ fn build_shell_spawn_command(
     access: Option<SandboxAccess>,
 ) -> Result<Command, String> {
     #[cfg(windows)]
-    {
+    let mut cmd = {
         use std::os::windows::process::CommandExt;
 
+        // The caller has already checked the command and resolved workdir.
+        let _ = (workspace, access);
         let mut cmd = background_command("cmd");
         // Pass raw shell text so /S can strip the outer quotes before cmd
         // interprets the command's original quoting.
         cmd.args(["/S", "/C"]).raw_arg(format!("\"{command}\""));
-        cmd.current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        prepare_new_process_group(&mut cmd);
-        Ok(cmd)
-    }
+        cmd
+    };
     #[cfg(not(windows))]
-    {
+    let mut cmd = {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
-        let mut cmd = sandboxed_shell_command(&shell, command, workspace, access, cwd)?;
-        cmd.current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        prepare_new_process_group(&mut cmd);
-        Ok(cmd)
-    }
+        sandboxed_shell_command(&shell, command, workspace, access, cwd)?
+    };
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    prepare_new_process_group(&mut cmd);
+    Ok(cmd)
 }
 
 pub async fn run_workspace_shell_command(
@@ -746,10 +680,8 @@ pub async fn run_workspace_shell_command(
     sandbox: Option<SandboxAccessArgs>,
     cancel_token: Option<String>,
 ) -> Result<CommandResult, String> {
-    let cancellation = cancel_token.and_then(CommandCancelRegistration::new);
-    run_blocking_workspace_task(move || {
-        let flag = cancellation.as_ref().map(|entry| entry.flag.clone());
-        run_workspace_shell_command_impl(workspace_path, command, workdir, timeout_seconds, sandbox, flag)
+    run_cancellable_command_task(cancel_token, move |flag| {
+        run_workspace_shell_command_impl(workspace_path, command, workdir, timeout_seconds, sandbox, Some(flag))
     })
     .await
 }
@@ -782,14 +714,14 @@ pub(crate) fn run_workspace_shell_command_impl(
     let memory = super::memory_guard::snapshot(&workspace);
     let mut cmd = build_shell_spawn_command(&command, &cwd, &workspace, sandbox.map(Into::into))?;
     ensure_command_active(&cancel_flag)?;
-    let child = match cmd.spawn() {
+    let child = match cmd.spawn().map(ProcessTree::private) {
         Ok(child) => child,
         Err(err) => {
             let _ = super::memory_guard::rollback_if_needed(&memory);
             return Err(format!("启动命令失败: {err}"));
         }
     };
-    let collected = collect_command_output_with_cancel(child, timeout, cancel_flag);
+    let collected = collect_process_output(child, timeout, cancel_flag);
     let (status, stdout, stderr, timed_out) = match collected {
         Ok(collected) => collected,
         Err(err) => {
@@ -840,6 +772,7 @@ pub fn start_workspace_background_command(
     start_background_common(
         &workspace,
         workspace.to_string_lossy().to_string(),
+        None,
         command,
         args.unwrap_or_default(),
         cwd,
@@ -881,14 +814,17 @@ pub fn start_app_background_command(
     if !cwd.is_dir() {
         return Err(format!("应用目录不是目录: {}", app_dir.display()));
     }
-    let (sandbox_root, register_key) = match canonical_workspace(&workspace_path) {
-        Ok(ws) if cwd.starts_with(&ws) => (ws.clone(), ws.to_string_lossy().into_owned()),
-        Ok(ws) => (cwd.clone(), ws.to_string_lossy().into_owned()),
-        Err(_) => (cwd.clone(), "__global__".to_string()),
+    let (sandbox_root, register_key) = if matches!(workspace_path.as_str(), "" | GLOBAL_APP_WORKSPACE) {
+        (cwd.clone(), GLOBAL_APP_WORKSPACE.to_string())
+    } else {
+        let ws = canonical_workspace(&workspace_path)?;
+        let key = ws.to_string_lossy().into_owned();
+        (if cwd.starts_with(&ws) { ws } else { cwd.clone() }, key)
     };
     start_background_common(
         &sandbox_root,
         register_key,
+        Some(cwd.clone()),
         command,
         args.unwrap_or_default(),
         cwd,
@@ -904,6 +840,7 @@ pub fn start_app_background_command(
 fn start_background_common(
     workspace: &Path,
     register_workspace: String,
+    app_dir: Option<PathBuf>,
     command: String,
     args: Vec<String>,
     cwd: PathBuf,
@@ -950,7 +887,7 @@ fn start_background_common(
     prepare_parent_death_signal(&mut bg_cmd);
 
     let mut result =
-        spawn_and_register_background(workspace_path, command, args, preview_url, bg_cmd)?;
+        spawn_and_register_background(workspace_path, app_dir, command, args, preview_url, bg_cmd)?;
     // C-5：非 macOS 平台沙箱 profile 不生效——向调用方（UI/agent）显式告警，
     // 别让用户以为「完全断网/只读」已在进程层强制执行。
     result.warning = platform_sandbox_warning(sandbox.map(Into::into));
@@ -960,94 +897,68 @@ fn start_background_common(
 /// 启动子进程并登记到后台进程注册表（含去重、日志捕获）。供直接 spawn 与 shell spawn 复用。
 fn spawn_and_register_background(
     workspace_path: String,
+    app_dir: Option<PathBuf>,
     command: String,
     args: Vec<String>,
     preview_url: Option<String>,
     mut cmd: Command,
 ) -> Result<BackgroundCommandResult, String> {
-    if let Some(existing_result) = with_background_processes(|processes| {
-        let mut stale_pids: Vec<u32> = Vec::new();
-        let mut existing: Option<BackgroundCommandResult> = None;
+    // The liveness check and insertion must be atomic with respect to other
+    // starts and stop-all. No process exits or pipe reads are awaited here.
+    let (pid, started, started_at) = with_background_processes(|processes| {
+        // The preview URL distinguishes apps sharing the same executable and
+        // arguments but listening on different ports.
         for (pid, process) in processes.iter_mut() {
-            // Dedup key includes preview_url (which carries the per-app port) so
-            // two apps in the same workspace running an identical command (e.g.
-            // `node server.js`) on different ports are NOT collapsed into one
-            // shared process that one app's stop/delete would kill for both.
             if process.workspace_path == workspace_path
+                && process.app_dir == app_dir
                 && process.command == command
                 && process.args == args
                 && process.preview_url == preview_url
+                && matches!(process.child.try_wait(), Ok(None))
             {
-                // 只有进程确实存活才算命中；死条目剔除后走重新 spawn，
-                // 否则命中 stale pid 会导致 app_start 永远不再真正拉起进程。
-                if matches!(process.child.try_wait(), Ok(None)) {
-                    existing = Some(BackgroundCommandResult {
-                        command: command.clone(),
-                        args: args.clone(),
-                        pid: Some(*pid),
-                        started: false,
-                        preview_url: process.preview_url.clone(),
-                        warning: None,
-                    });
-                    break;
-                }
-                stale_pids.push(*pid);
+                return Ok((*pid, false, process.started_at));
             }
         }
-        for pid in stale_pids {
-            processes.remove(&pid);
+
+        let started_at = unix_millis()?;
+        let mut child = cmd.spawn().map_err(|err| format!("启动后台命令失败: {err}"))?;
+        #[cfg(windows)]
+        crate::shell::process_tree::assign_kill_on_close_job(&child);
+
+        let log_tail = Arc::new(Mutex::new(VecDeque::new()));
+        if let Some(stdout) = child.stdout.take() {
+            spawn_background_log_reader(stdout, Arc::clone(&log_tail), "out");
         }
-        Ok(existing)
-    })? {
-        return Ok(existing_result);
-    }
+        if let Some(stderr) = child.stderr.take() {
+            spawn_background_log_reader(stderr, Arc::clone(&log_tail), "err");
+        }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("启动后台命令失败: {err}"))?;
-    #[cfg(windows)]
-    crate::shell::process_tree::assign_kill_on_close_job(&child);
-
-    let log_tail = Arc::new(Mutex::new(VecDeque::new()));
-
-    if let Some(stdout) = child.stdout.take() {
-        spawn_background_log_reader(stdout, Arc::clone(&log_tail), "out");
-    }
-    if let Some(stderr) = child.stderr.take() {
-        spawn_background_log_reader(stderr, Arc::clone(&log_tail), "err");
-    }
-
-    let pid = child.id();
-    let started_at = unix_millis()?;
-
-    with_background_processes(|processes| {
-        processes.insert(
-            pid,
-            ManagedBackgroundProcess {
-                child,
-                command: command.clone(),
-                args: args.clone(),
-                workspace_path: workspace_path.clone(),
-                started_at,
-                preview_url: preview_url.clone(),
-                log_tail: Arc::clone(&log_tail),
-            },
-        );
-        Ok(())
+        let pid = child.id();
+        processes.insert(pid, ManagedBackgroundProcess {
+            child,
+            command: command.clone(),
+            args: args.clone(),
+            workspace_path: workspace_path.clone(),
+            app_dir,
+            started_at,
+            preview_url: preview_url.clone(),
+            log_tail,
+        });
+        Ok((pid, true, started_at))
     })?;
 
-    log_background_event(
-        &workspace_path,
-        format!(
-            "spawn pid={pid} command={command} args={args:?} preview_url={preview_url:?}"
-        ),
-    );
-
+    if started {
+        log_background_event(
+            &workspace_path,
+            format!("spawn pid={pid} command={command} args={args:?} preview_url={preview_url:?}"),
+        );
+    }
     Ok(BackgroundCommandResult {
         command,
         args,
         pid: Some(pid),
-        started: true,
+        started,
+        started_at,
         preview_url,
         warning: None,
     })
@@ -1081,15 +992,24 @@ pub fn start_workspace_shell_background_command(
     let workspace_path = workspace.to_string_lossy().to_string();
     let cmd = build_shell_spawn_command(&command, &cwd, &workspace, sandbox.map(Into::into))?;
     let mut result =
-        spawn_and_register_background(workspace_path, command, Vec::new(), preview_url, cmd)?;
+        spawn_and_register_background(workspace_path, None, command, Vec::new(), preview_url, cmd)?;
     result.warning = platform_sandbox_warning(sandbox.map(Into::into));
     Ok(result)
+}
+
+// Only list and single-process stop support this explicit app-only scope.
+// Omission retains its historical meaning, distinct from the global app key.
+fn normalize_background_filter(path: Option<String>) -> Result<Option<String>, String> {
+    if path.as_deref() == Some(GLOBAL_APP_WORKSPACE) {
+        return Ok(path);
+    }
+    normalize_workspace_filter(path)
 }
 
 pub fn list_background_processes(
     workspace_path: Option<String>,
 ) -> Result<Vec<BackgroundProcessEntry>, String> {
-    let workspace_filter = normalize_workspace_filter(workspace_path)?;
+    let workspace_filter = normalize_background_filter(workspace_path)?;
 
     with_background_processes(|processes| {
         let mut entries: Vec<BackgroundProcessEntry> = processes
@@ -1105,6 +1025,7 @@ pub fn list_background_processes(
                 command: process.command.clone(),
                 args: process.args.clone(),
                 workspace_path: process.workspace_path.clone(),
+                app_dir: process.app_dir.as_ref().map(|path| path.to_string_lossy().into_owned()),
                 started_at: process.started_at,
                 preview_url: process.preview_url.clone(),
                 log_tail: snapshot_background_log_tail(&process.log_tail),
@@ -1122,142 +1043,18 @@ pub fn list_background_processes(
     })
 }
 
-pub fn stop_background_process(
-    pid: u32,
-    source: Option<String>,
-) -> Result<StopBackgroundProcessResult, String> {
-    let source = source.unwrap_or_else(|| "unknown".to_string());
-    // 锁内只做日志记录与移除；kill + 等待退出（最多 3s+）在锁外执行。
-    // 旧实现持锁等待进程退出，单个慢退出进程会把所有后台进程的
-    // list/spawn/stop 全部卡住（stop-all 场景为 N 倍）。
-    // 代价：kill 期间进程不再出现在 list 中（短暂的可见性窗口），
-    // 相比全局阻塞是可接受的取舍。
-    let removed = with_background_processes(|processes| {
-        let Some(process) = processes.get(&pid) else {
-            return Ok(None);
-        };
+mod stopping;
+pub use stopping::{
+    stop_all_background_processes, stop_app_background_processes, stop_background_process,
+    stop_background_process_if_matches, stop_background_processes_if_listed,
+    stop_workspace_app_background_processes, ProcessIdentity,
+};
 
-        log_background_event(
-            &process.workspace_path,
-            format!(
-                "stop-requested pid={pid} command={} source={source}",
-                process.command
-            ),
-        );
+#[cfg(test)]
+mod ownership_tests;
 
-        Ok(processes.remove(&pid))
-    })?;
-
-    let Some(mut process) = removed else {
-        return Ok(StopBackgroundProcessResult {
-            pid,
-            stopped: false,
-            reason: Some("not-found".to_string()),
-        });
-    };
-
-    if child_is_running(&mut process.child) {
-        let _ = kill_process_tree(&mut process.child);
-        wait_for_child_exit(&mut process.child, child_reap_timeout());
-    }
-
-    if child_is_running(&mut process.child) {
-        // kill 失败时写回注册表，避免进程从 UI 消失却仍在运行。
-        let _ = with_background_processes(|processes| {
-            processes.entry(pid).or_insert(process);
-            Ok(())
-        });
-        return Ok(StopBackgroundProcessResult {
-            pid,
-            stopped: false,
-            reason: Some("kill-failed".to_string()),
-        });
-    }
-
-    Ok(StopBackgroundProcessResult {
-        pid,
-        stopped: true,
-        reason: None,
-    })
-}
-
-pub fn stop_all_background_processes(
-    workspace_path: Option<String>,
-    source: Option<String>,
-) -> Result<StopAllBackgroundProcessesResult, String> {
-    let source = source.unwrap_or_else(|| "unknown".to_string());
-    let workspace_filter = normalize_workspace_filter(workspace_path)?;
-
-    // 锁内只做日志记录与批量移除；kill + 等待在锁外逐个执行（同 stop_background_process）。
-    let removed: Vec<ManagedBackgroundProcess> = with_background_processes(|processes| {
-        let target_pids: Vec<u32> = processes
-            .iter()
-            .filter(|(_, process)| {
-                workspace_filter
-                    .as_ref()
-                    .map(|filter| &process.workspace_path == filter)
-                    .unwrap_or(true)
-            })
-            .map(|(pid, _)| *pid)
-            .collect();
-
-        let mut removed = Vec::new();
-        for pid in target_pids {
-            if let Some(process) = processes.get(&pid) {
-                log_background_event(
-                    &process.workspace_path,
-                    format!(
-                        "stop-all-requested pid={pid} command={} source={source}",
-                        process.command
-                    ),
-                );
-            }
-            if let Some(process) = processes.remove(&pid) {
-                removed.push(process);
-            }
-        }
-
-        Ok(removed)
-    })?;
-
-    let mut stopped = 0usize;
-    let mut failed = Vec::new();
-    for mut process in removed {
-        if child_is_running(&mut process.child) {
-            let _ = kill_process_tree(&mut process.child);
-            wait_for_child_exit(&mut process.child, child_reap_timeout());
-        }
-        if child_is_running(&mut process.child) {
-            failed.push(process);
-        } else {
-            stopped += 1;
-        }
-    }
-
-    let failed_count = failed.len();
-    if !failed.is_empty() {
-        let _ = with_background_processes(|processes| {
-            for process in failed {
-                let pid = process.child.id();
-                processes.entry(pid).or_insert(process);
-            }
-            Ok(())
-        });
-    }
-
-    Ok(StopAllBackgroundProcessesResult {
-        stopped,
-        failed: failed_count,
-    })
-}
-
-fn child_is_running(child: &mut Child) -> bool {
-    match child.try_wait() {
-        Ok(Some(_)) => false,
-        Ok(None) => true,
-        Err(_) => true,
-    }
-}
+#[cfg(test)]
+mod command_tree_tests;
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -1270,6 +1067,7 @@ mod tests {
             command: "sleep".to_string(),
             args: vec!["30".to_string()],
             workspace_path: std::env::temp_dir().to_string_lossy().to_string(),
+            app_dir: None,
             started_at: 0,
             preview_url: None,
             log_tail: Arc::new(Mutex::new(VecDeque::new())),
@@ -1347,14 +1145,15 @@ mod tests {
     #[test]
     fn cleanup_archives_exit_info_for_dead_processes() {
         let mut processes = HashMap::new();
-        // ls 一个不存在的路径：非零退出且 stderr 有真实报错文本
-        let mut child = Command::new("ls")
-            .arg("/nonexistent-codepapr-exitinfo-probe")
+        // GNU and BSD ls differ in both exit codes and localized diagnostics.
+        let script = "echo fixture-failed >&2; exit 7";
+        let mut child = Command::new("sh")
+            .args(["-c", script])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("ls should spawn");
+            .expect("sh should spawn");
         let pid = child.id();
         let log_tail = Arc::new(Mutex::new(VecDeque::new()));
         if let Some(stdout) = child.stdout.take() {
@@ -1367,9 +1166,10 @@ mod tests {
             pid,
             ManagedBackgroundProcess {
                 child,
-                command: "ls".to_string(),
-                args: vec!["/nonexistent-codepapr-exitinfo-probe".to_string()],
+                command: "sh".to_string(),
+                args: vec!["-c".to_string(), script.to_string()],
                 workspace_path: std::env::temp_dir().to_string_lossy().to_string(),
+                app_dir: None,
                 started_at: 0,
                 preview_url: None,
                 log_tail: Arc::clone(&log_tail),
@@ -1388,7 +1188,7 @@ mod tests {
                 break;
             }
             if Instant::now() >= deadline {
-                panic!("ls should exit quickly with stderr output");
+                panic!("fixture should exit quickly with stderr output");
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -1400,10 +1200,10 @@ mod tests {
             .expect("exit info lookup must not fail")
             .expect("reaped process must be archived");
         assert_eq!(info.pid, pid);
-        assert_eq!(info.command, "ls");
-        assert_eq!(info.exit_code, Some(1), "ls on missing path exits 1");
+        assert_eq!(info.command, "sh");
+        assert_eq!(info.exit_code, Some(7));
         assert!(
-            info.log_tail.contains("No such file or directory"),
+            info.log_tail.contains("fixture-failed"),
             "archived log must carry the real error; got: {:?}",
             info.log_tail
         );

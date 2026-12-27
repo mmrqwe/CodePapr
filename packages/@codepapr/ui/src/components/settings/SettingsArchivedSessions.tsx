@@ -1,5 +1,6 @@
-import { useEffect } from 'react';
-import { useAgentStore } from '../../store/agentStore';
+import { useEffect, useState } from 'react';
+import { useAgentStore, type SessionMeta } from '../../store/agentStore';
+import { DangerConfirmDialog } from '../DangerConfirmDialog';
 import { FieldCard } from '../forms';
 import type { Translation } from './types';
 import type { Lang } from '../../utils/i18n';
@@ -16,16 +17,30 @@ export function SettingsArchivedSessions({ t, currentLang }: { t: Translation; c
   const loadArchivedSessions = useAgentStore((state) => state.loadArchivedSessions);
   const restoreArchivedSession = useAgentStore((state) => state.restoreArchivedSession);
   const deleteArchivedSession = useAgentStore((state) => state.deleteArchivedSession);
+  const [request, setRequest] = useState(0);
+  const [status, setStatus] = useState<'loading' | 'failed' | 'ready'>('loading');
+  const [pending, setPending] = useState<SessionMeta | null>(null);
+  const [restoring, setRestoring] = useState<SessionMeta[]>([]);
+
+  async function restore(session: SessionMeta) {
+    if (!useAgentStore.getState().archivedSessions.includes(session)) return;
+    setRestoring(rows => [...rows, session]);
+    try {
+      await restoreArchivedSession(session.id);
+    } finally {
+      setRestoring(rows => rows.filter(row => row !== session));
+    }
+  }
 
   useEffect(() => {
-    void loadArchivedSessions();
-  }, [loadArchivedSessions, workspacePath]);
-
-  const handleDelete = (id: string, name: string) => {
-    const confirmText = t.deleteArchivedSessionConfirm.replace('{name}', name);
-    if (typeof window !== 'undefined' && !window.confirm(confirmText)) return;
-    deleteArchivedSession(id);
-  };
+    let current = true;
+    setStatus('loading');
+    setPending(null);
+    void loadArchivedSessions().then((ok) => {
+      if (current) setStatus(ok ? 'ready' : 'failed');
+    });
+    return () => { current = false; };
+  }, [loadArchivedSessions, workspacePath, request]);
 
   return (
     <FieldCard>
@@ -38,11 +53,22 @@ export function SettingsArchivedSessions({ t, currentLang }: { t: Translation; c
         <p className="text-xs text-fg-dim">{t.archivedSessionsNeedWorkspace}</p>
       )}
 
-      {workspacePath && archivedSessions.length === 0 && (
+      {workspacePath && status === 'loading' && (
+        <p role="status" className="text-xs text-fg-muted">{t.loadingSessionMessages}</p>
+      )}
+      {workspacePath && status === 'failed' && (
+        <div role="alert" className="flex items-center justify-between gap-2 text-xs text-danger">
+          {currentLang === 'en' ? 'Could not load archived sessions.' : currentLang === 'zh-TW'
+            ? '無法載入已歸檔的會話。' : '无法读取归档会话。'}
+          <button type="button" className="rounded-lg border border-line px-3 py-1.5 text-fg"
+            onClick={() => setRequest((n) => n + 1)}>{t.onboardingRetry}</button>
+        </div>
+      )}
+      {workspacePath && status === 'ready' && archivedSessions.length === 0 && (
         <p className="text-xs text-fg-dim">{t.noArchivedSessions}</p>
       )}
 
-      {workspacePath && archivedSessions.length > 0 && (
+      {workspacePath && status === 'ready' && archivedSessions.length > 0 && (
         <div className="space-y-2">
           {archivedSessions.map((session) => (
             <div
@@ -59,21 +85,37 @@ export function SettingsArchivedSessions({ t, currentLang }: { t: Translation; c
               </div>
               <button
                 type="button"
-                onClick={() => void restoreArchivedSession(session.id)}
-                className="rounded-lg border border-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent-text transition-colors hover:border-accent hover:bg-accent-soft"
+                disabled={restoring.includes(session)}
+                aria-busy={restoring.includes(session)}
+                onClick={() => void restore(session)}
+                className="rounded-lg border border-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent-text transition-colors hover:border-accent hover:bg-accent-soft disabled:opacity-50"
               >
                 {t.restoreSession}
               </button>
               <button
                 type="button"
-                onClick={() => handleDelete(session.id, session.name)}
-                className="rounded-lg border border-line px-2.5 py-1 text-[11px] font-medium text-fg-muted transition-colors hover:border-danger-bg hover:text-danger"
+                disabled={restoring.includes(session)}
+                onClick={() => setPending(session)}
+                className="rounded-lg border border-line px-2.5 py-1 text-[11px] font-medium text-fg-muted transition-colors hover:border-danger-bg hover:text-danger disabled:opacity-50"
               >
                 {t.deleteArchivedSession}
               </button>
             </div>
           ))}
         </div>
+      )}
+      {pending && archivedSessions.includes(pending) && (
+        <DangerConfirmDialog
+          title={t.deleteArchivedSession}
+          warning={t.deleteArchivedSessionConfirm.replace('{name}', () => pending.name)}
+          confirmLabel={t.deleteArchivedSession}
+          cancelLabel={t.cancel}
+          onCancel={() => setPending(null)}
+          onConfirm={() => {
+            setPending(null);
+            if (useAgentStore.getState().archivedSessions.includes(pending)) deleteArchivedSession(pending.id);
+          }}
+        />
       )}
     </FieldCard>
   );

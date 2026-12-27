@@ -1,6 +1,7 @@
 use super::*;
 use crate::test_helpers::TestWorkspace;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 #[test]
@@ -843,6 +844,35 @@ async fn project_memory_write_enforces_both_size_limits_before_replacing_the_fil
 }
 
 #[test]
+fn text_write_refuses_incomplete_or_binary_originals() {
+    let workspace = TestWorkspace::new("write-incomplete-original");
+    let path = workspace.file_path("sample.bin");
+    let write = || write::write_text_file_impl(
+        workspace.workspace_arg(), "sample.bin".into(), "replacement".into(),
+    );
+    let size = MAX_READ_BYTES as u64 + 1;
+    fs::File::create(&path).unwrap().set_len(size).unwrap();
+    assert!(write().unwrap_err().contains("20000000"));
+    assert_eq!(fs::metadata(&path).unwrap().len(), size);
+    let binary = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    fs::write(&path, binary).unwrap();
+    assert!(write().unwrap_err().contains("二进制"));
+    assert_eq!(fs::read(&path).unwrap(), binary);
+}
+
+#[test]
+fn text_write_checks_encoded_size_before_replacing_utf16_file() {
+    let workspace = TestWorkspace::new("write-encoded-limit");
+    let original = b"\xff\xfeA\0";
+    fs::write(workspace.file_path("wide.txt"), original).unwrap();
+    let result = write::write_text_file_impl(
+        workspace.workspace_arg(), "wide.txt".into(), "A".repeat(MAX_WRITE_BYTES / 2),
+    );
+    assert!(result.unwrap_err().contains("20000000"));
+    assert_eq!(fs::read(workspace.file_path("wide.txt")).unwrap(), original);
+}
+
+#[test]
 fn write_text_file_preserves_gbk_encoding() {
     let workspace = TestWorkspace::new("write-gbk");
     // 「你好」的 GBK 编码
@@ -1053,6 +1083,26 @@ fn search_workspace_text_counts_oversized_files_as_skipped() {
 
     assert_eq!(result.matches.len(), 1);
     assert_eq!(result.skipped_files, 1);
+}
+
+#[test]
+fn read_window_preserves_blank_lines_and_mixed_endings() {
+    let workspace = TestWorkspace::new("window-mixed");
+    let content = "α\r\n\nβ\rγ\n最后一行";
+    fs::write(workspace.file_path("note.txt"), content).unwrap();
+    let read = |start, end| read::read_text_file_impl(
+        workspace.workspace_arg(), "note.txt".into(), None, start, end, None, None,
+    ).unwrap();
+    let full = read(None, None);
+    assert_eq!(full.bytes, content.len());
+    assert_eq!(full.total_lines, 5);
+    let blank = read(Some(2), Some(2));
+    assert_eq!(blank.content, "\n");
+    assert_eq!(blank.bytes, 1);
+    let middle = read(Some(2), Some(4));
+    assert_eq!(middle.content, "\nβ\rγ\n");
+    assert_eq!(middle.bytes, middle.content.len());
+    assert_eq!(read(Some(5), None).content, "最后一行");
 }
 
 #[test]
@@ -1420,6 +1470,7 @@ fn search_workspace_text_include_ignored_dirs_reaches_ignored_folders() {
         Some(true),
         None,
         None,
+        &Default::default(),
     )
     .expect("include-ignored search should succeed");
     let full_paths: Vec<String> = full.matches.iter().map(|m| m.path.clone()).collect();
@@ -1473,6 +1524,8 @@ fn search_workspace_paths_include_ignored_dirs_reaches_ignored_folders() {
         Some(true),
         None,
         None,
+        false,
+        &Default::default(),
     )
     .expect("include-ignored path search should succeed");
     let full_paths: Vec<String> = full.matches.iter().map(|m| m.path.clone()).collect();
@@ -1593,6 +1646,54 @@ fn list_workspace_files_relative_path_scopes_to_subtree() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn replacing_a_file_preserves_unix_permissions_for_writes_and_patches() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = TestWorkspace::new("write-unix-permissions");
+    let file = ws.file_path("task.sh");
+    for mode in [0o755, 0o600, 0o640, 0o664, 0o4755] {
+        fs::write(&file, "one").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        let check = |content| {
+            let permissions = fs::metadata(&file).unwrap().permissions();
+            assert_eq!(permissions.mode() & 0o7777, mode & 0o777, "mode {mode:o}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), content);
+        };
+        write::write_text_file_impl(ws.workspace_arg(), "task.sh".into(), "two".into()).unwrap();
+        check("two");
+        write::write_patch_file(&ws.workspace_arg(), "task.sh", "three", Some("two")).unwrap();
+        check("three");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn writable_directory_does_not_make_a_readonly_file_editable() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = TestWorkspace::new("write-unix-readonly");
+    let file = ws.file_path("locked");
+    fs::write(&file, "original").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(write::write_text_file_impl(ws.workspace_arg(), "locked".into(), "new".into()).is_err());
+    assert!(write::write_patch_file(&ws.workspace_arg(), "locked", "new", Some("original")).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+    assert_eq!(fs::read_dir(&ws.path).unwrap().count(), 1);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn write_rejects_a_named_pipe_before_opening_it() {
+    use std::os::unix::fs::FileTypeExt;
+    let ws = TestWorkspace::new("write-fifo");
+    let pipe = ws.file_path("stream");
+    let status = std::process::Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(status.success());
+    assert!(write::reject_file_symlink(&pipe).is_err());
+    assert!(write::write_text_file_impl(ws.workspace_arg(), "stream".into(), "new".into()).is_err());
+    assert!(fs::metadata(pipe).unwrap().file_type().is_fifo());
+}
+
 /// #21：临时文件写入必须拒绝预置符号链接（旧实现 fs::write 跟随 symlink，
 /// 可预测的 tmp 名 + 写穿 = 覆盖任意文件）。
 #[cfg(unix)]
@@ -1604,8 +1705,8 @@ fn write_tmp_file_exclusive_rejects_preseeded_symlink() {
     let tmp = workspace.file_path("target.ext.tmp");
     std::os::unix::fs::symlink(&victim, &tmp).expect("should preseed symlink");
 
-    let err = write::write_tmp_file_exclusive(&tmp, b"evil").expect_err("symlink must be rejected");
-    assert!(err.contains("写入临时文件"), "unexpected error: {err}");
+    write::write_tmp_file_exclusive(&tmp, |file| file.write_all(b"ignored"))
+        .expect_err("symlink must be rejected");
     assert_eq!(
         fs::read_to_string(&victim).expect("victim should be intact"),
         "precious",
@@ -1620,8 +1721,9 @@ fn write_tmp_file_exclusive_rejects_existing_file() {
     let tmp = workspace.file_path("target.ext.tmp");
     fs::write(&tmp, b"existing").expect("should preseed file");
 
-    let err = write::write_tmp_file_exclusive(&tmp, b"new").expect_err("existing file must be rejected");
-    assert!(err.contains("写入临时文件"), "unexpected error: {err}");
+    let err = write::write_tmp_file_exclusive(&tmp, |file| file.write_all(b"new"))
+        .expect_err("existing file must be rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(
         fs::read_to_string(&tmp).expect("file should be intact"),
         "existing"
@@ -1633,11 +1735,23 @@ fn write_tmp_file_exclusive_rejects_existing_file() {
 fn write_tmp_file_exclusive_writes_fresh_path() {
     let workspace = TestWorkspace::new("write-tmp-fresh");
     let tmp = workspace.file_path("target.ext.tmp");
-    write::write_tmp_file_exclusive(&tmp, b"hello").expect("fresh path should write");
+    write::write_tmp_file_exclusive(&tmp, |file| file.write_all(b"hello")).expect("fresh path should write");
     assert_eq!(
         fs::read_to_string(&tmp).expect("should read back"),
         "hello"
     );
+}
+
+#[test]
+fn write_tmp_file_exclusive_removes_partial_data_on_error() {
+    let workspace = TestWorkspace::new("write-tmp-failed");
+    let path = workspace.file_path("partial.png");
+    let err = write::write_tmp_file_exclusive(&path, |file| {
+        file.write_all(b"partial data")?;
+        Err(std::io::Error::other("fixture write failure"))
+    }).unwrap_err();
+    assert_eq!(err.to_string(), "fixture write failure");
+    assert!(!path.exists());
 }
 
 /// #22：watcher 放行白名单——.CodePapr 下只有用户可见内容子树（apps/skills/
@@ -1680,6 +1794,42 @@ fn match_paths(result: &super::types::SearchResult) -> Vec<String> {
 }
 
 #[test]
+fn search_respects_match_all_globs_and_only_marks_omitted_results() {
+    let workspace = glob_fixture();
+    let text = |include, exclude| search::search_workspace_text_impl_full(
+        workspace.workspace_arg(), "needle".to_string(),
+        None, None, None, None, None, None, None, None, include, exclude,
+        &Default::default(),
+    ).unwrap();
+    assert_eq!(text(Some(vec!["**/*".into(), "*.ts".into()]), None).matches.len(), 4);
+    assert!(text(None, Some(vec!["**".into()])).matches.is_empty());
+    let paths = |limit, exclude| search::search_workspace_paths_impl_full(
+        workspace.workspace_arg(), ".ts".into(), None, None, Some(limit),
+        None, None, None, exclude, false,
+        &Default::default(),
+    ).unwrap();
+    assert!(paths(10, Some(vec!["**/*".into()])).matches.is_empty());
+    assert!(!paths(2, None).truncated);
+    assert!(paths(1, None).truncated);
+}
+
+#[test]
+fn search_reports_per_file_truncation_and_continues_to_other_files() {
+    let workspace = TestWorkspace::new("per-file-limit");
+    fs::write(workspace.file_path("a.txt"), "needle\nneedle\nneedle\n").unwrap();
+    fs::write(workspace.file_path("b.txt"), "needle\n").unwrap();
+    let result = search::search_workspace_text_impl(
+        workspace.workspace_arg(), "needle".into(), None, None, None,
+        Some(10), Some(2), None, None,
+    ).unwrap();
+    assert_eq!(result.matches.len(), 3);
+    assert!(result.truncated);
+    let note = result.note.unwrap();
+    assert!(note.contains("maxMatchesPerFile"), "{note}");
+    assert!(!note.contains("maxResults"), "{note}");
+}
+
+#[test]
 fn text_search_include_globs_restricts_to_matching_paths() {
     let workspace = glob_fixture();
     let result = search::search_workspace_text_impl_full(
@@ -1688,6 +1838,7 @@ fn text_search_include_globs_restricts_to_matching_paths() {
         None, None, None, None, None, None, None, None,
         Some(vec!["**/*.ts".to_string()]),
         None,
+        &Default::default(),
     )
     .expect("include glob search should succeed");
     let mut paths = match_paths(&result);
@@ -1704,6 +1855,7 @@ fn text_search_include_glob_with_directory_prefix() {
         None, None, None, None, None, None, None, None,
         Some(vec!["src/**/*.ts".to_string()]),
         Some(vec!["**/deep.ts".to_string()]),
+        &Default::default(),
     )
     .expect("glob search should succeed");
     assert_eq!(match_paths(&result), vec!["src/app.ts".to_string()]);
@@ -1718,6 +1870,7 @@ fn text_search_invalid_glob_returns_error() {
         None, None, None, None, None, None, None, None,
         Some(vec!["src/**[invalid".to_string()]),
         None,
+        &Default::default(),
     );
     match result {
         Ok(_) => panic!("invalid glob should fail"),
@@ -1730,7 +1883,7 @@ fn path_search_respects_globs() {
     let workspace = glob_fixture();
     let result = search::search_workspace_paths_impl_full(
         workspace.workspace_arg(),
-        "needle-noise-does-not-matter".to_string(),
+        ".ts".to_string(),
         None,
         Some(false),
         Some(50),
@@ -1738,10 +1891,12 @@ fn path_search_respects_globs() {
         None,
         Some(vec!["**/*.ts".to_string()]),
         Some(vec!["**/deep.ts".to_string()]),
+        false,
+        &Default::default(),
     )
     .expect("path glob search should succeed");
-    // query 匹配文件名/路径本身；这里靠 glob 决定可见范围
     let paths: Vec<String> = result.matches.iter().map(|m| m.path.clone()).collect();
+    assert_eq!(paths, ["src/app.ts"]);
     assert!(
         paths.iter().all(|p| p.ends_with(".ts")),
         "exclude/include 过滤后只剩 .ts: {paths:?}"
@@ -1789,6 +1944,7 @@ fn text_search_note_explains_skip_reasons() {
         None, None, None, None, None, Some(500), None, None,
         None,
         None,
+        &Default::default(),
     )
     .expect("search should succeed");
     let note = result.note.expect("skip note should be present");

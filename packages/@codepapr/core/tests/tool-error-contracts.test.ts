@@ -53,6 +53,22 @@ function buildDispatchRegistry() {
   return registry;
 }
 
+describe('workspace tool dispatch', () => {
+  it.each([
+    ['lsp_edit', { action: 'rename' }, 'workspace_rename_symbol'],
+    ['diagnostics', { project: true }, 'workspace_project_diagnostics'],
+    ['diagnostics', { project: false }, 'workspace_lsp_diagnostics'],
+    ['graph', { action: 'full' }, 'workspace_project_graph'],
+    ['lsp', { action: 'hover' }, 'workspace_symbol_hover'],
+  ] as const)('passes execution context through %s to %s', async (tool, args, target) => {
+    const registry = new ToolRegistry();
+    registry.register(stub(target), (_args, context) => context);
+    registerSharedToolDispatchers({ registry });
+    const context = { toolCallId: 'call-1', signal: new AbortController().signal };
+    expect(await registry.execute(tool, args, context)).toBe(context);
+  });
+});
+
 describe('tool error contracts: search/replace (edit & patch 内核)', () => {
   it('无匹配错误给出核对指引（可行动），而非只说找不到', () => {
     const message = captureThrow(() =>
