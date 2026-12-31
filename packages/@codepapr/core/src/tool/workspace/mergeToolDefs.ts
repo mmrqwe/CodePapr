@@ -4,12 +4,15 @@
  */
 
 import type { IToolDefinition } from '@codepapr/types';
+import { LANGUAGE_TOOLS_ENABLED } from './languageToolsEnabled';
 
 export const NEW_TOOL_DEFINITIONS: IToolDefinition[] = [
   // ──── 1. read ────
   {
     name: 'read',
-    description: '读取项目文件。支持行范围（startLine/endLine）、行窗口（aroundLine）、上下文行数（contextLines）、字节限制（maxBytes）。传 symbol 可按符号名（函数/类等）精确读取该符号代码（AST 定位，无 AST 时降级文本搜索）。整文件读取较大文件时会自动附带符号大纲。',
+    description: LANGUAGE_TOOLS_ENABLED
+      ? '读取项目文件。支持行范围（startLine/endLine）、行窗口（aroundLine）、上下文行数（contextLines）、字节限制（maxBytes）。传 symbol 可按符号名（函数/类等）精确读取该符号代码（AST 定位，无 AST 时降级文本搜索）。整文件读取较大文件时会自动附带符号大纲。'
+      : '读取文件，支持行范围、行窗口、字节限制或按名称搜索文本。',
     parameters: {
       type: 'object',
       properties: {
@@ -19,7 +22,9 @@ export const NEW_TOOL_DEFINITIONS: IToolDefinition[] = [
         endLine: { type: 'number', description: '结束行号（1-based）。' },
         aroundLine: { type: 'number', description: '以指定行号为中心读取窗口。' },
         contextLines: { type: 'number', description: 'aroundLine 前后各保留多少行，默认 20。' },
-        symbol: { type: 'string', description: '可选。按符号名（函数/类等）精确读取该符号代码片段（AST 定位）。传入后忽略 startLine/endLine/aroundLine。' },
+        symbol: { type: 'string', description: LANGUAGE_TOOLS_ENABLED
+          ? '可选。按符号名（函数/类等）精确读取该符号代码片段（AST 定位）。传入后忽略 startLine/endLine/aroundLine。'
+          : '按文本搜索名称，返回首次匹配附近的代码。传入后忽略行范围。' },
       },
       required: ['relativePath'],
     },
@@ -82,14 +87,20 @@ export const NEW_TOOL_DEFINITIONS: IToolDefinition[] = [
   // ──── 5. grep ────
   {
     name: 'grep',
-    description: '搜索项目文件内容，返回匹配位置与上下文。默认字面量搜索（. + 等元字符按原样匹配）；isRegexp:true 才按正则，正则无效时自动降级为字面量并在 note 中说明。支持 UTF-8/UTF-16/GB18030 等编码。semantic:true 切换语义模式（LSP workspace symbol 检索），无 LSP 时降级并告知。结果 note 会解释被截断(truncated)与跳过文件(skippedFiles：超大/二进制/读取失败)的原因。',
+    description: LANGUAGE_TOOLS_ENABLED
+      ? '搜索项目文件内容，返回匹配位置与上下文。默认字面量搜索（. + 等元字符按原样匹配）；isRegexp:true 才按正则，正则无效时自动降级为字面量并在 note 中说明。支持 UTF-8/UTF-16/GB18030 等编码。semantic:true 切换语义模式（LSP workspace symbol 检索），无 LSP 时降级并告知。结果 note 会解释被截断(truncated)与跳过文件(skippedFiles：超大/二进制/读取失败)的原因。'
+      : '搜索项目文件内容，返回匹配位置与上下文。默认按字面量搜索，支持正则表达式。',
     parameters: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: '搜索文本（默认字面量）；isRegexp:true 时为正则表达式；语义模式下为符号名。' },
+        query: { type: 'string', description: LANGUAGE_TOOLS_ENABLED
+          ? '搜索文本（默认字面量）；isRegexp:true 时为正则表达式；语义模式下为符号名。'
+          : '搜索文本。设置 isRegexp 后按正则表达式搜索。' },
         isRegexp: { type: 'boolean', description: 'true 时 query 按正则表达式解析；默认 false（字面量匹配）。' },
-        semantic: { type: 'boolean', description: '设为 true 则使用 LSP workspace symbol 语义检索；无 LSP 时降级为普通搜索。' },
-        relativePath: { type: 'string', description: '语义模式下的锚点文件路径，用于确定语言服务器。' },
+        ...(LANGUAGE_TOOLS_ENABLED && {
+          semantic: { type: 'boolean', description: '设为 true 则使用 LSP workspace symbol 语义检索；无 LSP 时降级为普通搜索。' },
+          relativePath: { type: 'string', description: '语义模式下的锚点文件路径，用于确定语言服务器。' },
+        }),
         caseSensitive: { type: 'boolean', description: '区分大小写；默认 smart-case。' },
         contextLines: { type: 'number', description: '匹配前后额外返回多少行上下文，默认 1，最大 8。' },
         maxResults: { type: 'number', description: '最多返回多少条匹配，默认 80。' },
@@ -117,7 +128,9 @@ export const NEW_TOOL_DEFINITIONS: IToolDefinition[] = [
   // ──── 7. list ────
   {
     name: 'list',
-    description: '浏览目录树，返回文件/目录列表。对代码文件会自动附带轻量符号大纲（顶层符号，AST 实现），便于快速了解各文件内容。',
+    description: LANGUAGE_TOOLS_ENABLED
+      ? '浏览目录树，返回文件/目录列表。对代码文件会自动附带轻量符号大纲（顶层符号，AST 实现），便于快速了解各文件内容。'
+      : '浏览目录树，返回文件和目录列表。',
     parameters: {
       type: 'object',
       properties: {
@@ -159,6 +172,7 @@ export const NEW_TOOL_DEFINITIONS: IToolDefinition[] = [
       required: ['action'],
     },
   },
+  ...(LANGUAGE_TOOLS_ENABLED ? [
   // ──── 9. lsp ────
   {
     name: 'lsp',
@@ -210,6 +224,7 @@ export const NEW_TOOL_DEFINITIONS: IToolDefinition[] = [
       },
     },
   },
+  ] : []),
   // ──── 12. git ────
   {
     name: 'git',

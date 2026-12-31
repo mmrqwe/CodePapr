@@ -14,6 +14,7 @@ import {
   type MonacoLspHoverResult,
 } from '@codepapr/editor';
 import { languageFromPath, lspLanguageFromPath } from '../utils/editorLanguage';
+import { IS_LITE } from '../buildFlavor';
 import { getTranslation, type Lang } from '../utils/i18n';
 import {
   describeLspSupport,
@@ -387,7 +388,7 @@ export function CodePreviewPanel({
   const reveal = missingTarget ? undefined : target;
   const diffStats = gitDiffView.stats;
   const lspLanguageId = useMemo(() => {
-    if (!selectedPath || activeGitSelection || previewError || isReadingFile || previewTruncated) return null;
+    if (IS_LITE || !selectedPath || activeGitSelection || previewError || isReadingFile || previewTruncated) return null;
     const language = lspLanguageFromPath(selectedPath);
     return isLspFamilyEnabled(settings.lspDisabledFamilies, language) ? language : null;
   }, [activeGitSelection, isReadingFile, previewError, previewTruncated, selectedPath, settings.lspDisabledFamilies]);
@@ -511,7 +512,7 @@ export function CodePreviewPanel({
 
   const provideLspHover = useCallback(
     async ({ lineNumber, column }: { lineNumber: number; column: number }) => {
-      if (!workspacePath || !selectedPath || !lspLanguageId || !lspFileUri || lspStatus.status !== 'ready') {
+      if (IS_LITE || !workspacePath || !selectedPath || !lspLanguageId || !lspFileUri || lspStatus.status !== 'ready') {
         return null;
       }
 
@@ -535,7 +536,7 @@ export function CodePreviewPanel({
 
   const provideLspDefinition = useCallback(
     async ({ lineNumber, column }: { lineNumber: number; column: number }) => {
-      if (!workspacePath || !selectedPath || !lspLanguageId || !lspFileUri || lspStatus.status !== 'ready') {
+      if (IS_LITE || !workspacePath || !selectedPath || !lspLanguageId || !lspFileUri || lspStatus.status !== 'ready') {
         return [];
       }
 
@@ -597,7 +598,7 @@ export function CodePreviewPanel({
   }, [normalizedPrewarmPaths, previewFiles, previewWorkspace]);
 
   useEffect(() => {
-    if (!workspacePath || !selectedPath || !lspLanguageId) return;
+    if (IS_LITE || !workspacePath || !selectedPath || !lspLanguageId) return;
     scheduleLanguageIntelligenceRefresh({
       invoke,
       workspacePath,
@@ -609,6 +610,7 @@ export function CodePreviewPanel({
   }, [lspLanguageId, selectedPath, settings.lspDisabledFamilies, workspacePath, workspaceMutationVersion]);
 
   useEffect(() => {
+    if (IS_LITE) return;
     const applyCachedLanguageIntelligence = () => {
       if (!workspacePath || !selectedPath || !lspLanguageId) {
         setLspStatus(createIdleLspStatus());
@@ -901,8 +903,8 @@ export function CodePreviewPanel({
                 externalMarkers={lspMarkers}
                 externalMarkerOwner="codepapr-lsp"
                 excludedDiagnosticMarkerOwners={["codepapr-lsp"]}
-                lspHoverProvider={provideLspHover}
-                lspDefinitionProvider={provideLspDefinition}
+                lspHoverProvider={IS_LITE ? undefined : provideLspHover}
+                lspDefinitionProvider={IS_LITE ? undefined : provideLspDefinition}
                 onOpenLocation={handleOpenEditorLocation}
               />
             </div>

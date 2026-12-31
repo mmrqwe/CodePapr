@@ -7,6 +7,7 @@ import {
   ResponseProvider,
 } from '@codepapr/api';
 import { resolveProviderName } from './settingsNormalizer';
+import { IS_LITE } from '../../buildFlavor';
 import { resolveFastProviderRoute } from './workerSettings';
 import type { ApiFormat, ApiMode, ModelProfile } from './types';
 import type { RequestBodyOverrides } from '@codepapr/types';
@@ -114,6 +115,8 @@ export function shouldUseWorkerAgentRuntime(): boolean {
   if (typeof Worker === 'undefined') {
     return false;
   }
+  // Lite has no Node sidecar, even if a previous install selected it.
+  if (IS_LITE) return true;
 
   if (import.meta.env?.MODE === 'test') {
     return false;
@@ -157,7 +160,7 @@ function agentRuntimeOverride(): string | null {
 
 /** Desktop P2: Node sidecar unless explicitly rolled back to `worker` or `main`. */
 export function shouldUseSidecarAgentRuntime(): boolean {
-  if (import.meta.env?.MODE === 'test') {
+  if (IS_LITE || import.meta.env?.MODE === 'test') {
     return false;
   }
   if (typeof navigator !== 'undefined' && /jsdom|happy-dom/i.test(navigator.userAgent)) {

@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { IS_LITE } from '../../buildFlavor';
 import {
   clearLanguageIntelligencePaths,
   clearLanguageIntelligenceWorkspace,
@@ -251,6 +252,9 @@ export function handleWorkspaceMutation(params: {
       workspaceMutationVersion: state.workspaceMutationVersion + 1,
     }));
   }, MUTATION_VERSION_DEBOUNCE_MS);
+
+  // Lite still refreshes open files, but never starts a language service or project build on write.
+  if (IS_LITE) return;
 
   const workspacePath = params.get().workspacePath.trim();
   const changedPaths = params.paths ?? [];

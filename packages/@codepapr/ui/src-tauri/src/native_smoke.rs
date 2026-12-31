@@ -1,5 +1,5 @@
-//! Exercise the production SPA, native IPC, host, sidecar and close handler.
-//! Run alone with a built frontend, sidecar and matching codepapr-server.
+//! Exercise the production SPA, native IPC, host, agent and close handler.
+//! Run alone with a built frontend and matching host (plus the full version's sidecar).
 use super::*;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -29,6 +29,7 @@ fn model(home: &std::path::Path) -> (FixtureChild, u16) {
                 "/src/native_smoke/model.mjs"
             ))
             .current_dir(home)
+            .env("CODEPAPR_NATIVE_LITE", (!cfg!(feature = "full")).to_string())
             .env_remove("NODE_OPTIONS")
             .stdin(Stdio::piped())
             .spawn()
@@ -88,13 +89,19 @@ fn desktop_boot_and_exit() {
         .unwrap()
         .parent()
         .unwrap()
-        .join("codepapr-host.exe");
+        .join(format!("{}.exe", host::BUNDLED_HOST));
     assert!(
         server.is_file(),
         "stage the desktop host before running the native test"
     );
     let (_model, port) = model(home);
     let mut command = Command::new(&exe);
+    #[cfg(not(feature = "full"))]
+    {
+        // Only the local mock model (launched above) uses Node.
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        command.env("PATH", std::env::join_paths([windows.join("System32"), windows]).unwrap());
+    }
     command
         .args([
             "--exact",
@@ -210,7 +217,8 @@ fn exercise(home: &std::path::Path, phase: String, port: u16) {
     let script = format!(
         "window.nativeSmoke = {};\n{}\n{}\n{}",
         serde_json::json!({
-            "phase":phase, "url":format!("http://127.0.0.1:{port}/v1")
+            "phase":phase, "url":format!("http://127.0.0.1:{port}/v1"),
+            "lite": !cfg!(feature = "full"),
         }),
         include_str!("native_smoke/profiles.js"),
         include_str!("native_smoke/conversation.js"),

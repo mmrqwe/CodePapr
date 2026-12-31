@@ -16,7 +16,7 @@ mod papr_runtime;
 mod power;
 mod quit;
 mod tts;
-#[cfg(not(test))]
+#[cfg(all(not(test), feature = "full"))]
 mod vault;
 #[cfg(all(test, windows, feature = "custom-protocol"))]
 mod native_smoke;
@@ -50,7 +50,7 @@ fn desktop_builder() -> tauri::Builder<tauri::Wry> {
             .build())
         .register_uri_scheme_protocol("codepapr-app", app_runtime::handle_app_protocol)
         .setup(|app| {
-            #[cfg(not(test))]
+            #[cfg(all(not(test), feature = "full"))]
             {
                 use codepapr_core::db::{FAST_KEY_ACCOUNT, MENTOR_KEY_ACCOUNT, PRIMARY_KEY_ACCOUNT};
                 let migrated = vault::migrate_from_keyring(&[PRIMARY_KEY_ACCOUNT, MENTOR_KEY_ACCOUNT, FAST_KEY_ACCOUNT])
@@ -92,6 +92,11 @@ fn desktop_builder() -> tauri::Builder<tauri::Wry> {
                     .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Throttle)
                     .initialization_script_for_all_frames(DISABLE_CONTEXT_MENU_INIT_SCRIPT)
                     .build()?;
+            }
+
+            #[cfg(not(feature = "full"))]
+            if let Some(window) = app.get_webview_window("main") {
+                window.set_title("CodePapr Lite")?;
             }
 
             #[cfg(target_os = "macos")]
@@ -286,26 +291,47 @@ fn desktop_builder() -> tauri::Builder<tauri::Wry> {
             commands::send_shell_input,
             commands::send_shell_command,
             commands::close_shell_session,
+            #[cfg(feature = "full")]
             commands::lsp_start_server,
+            #[cfg(feature = "full")]
             commands::lsp_query_availability,
+            #[cfg(feature = "full")]
             commands::lsp_list_components,
+            #[cfg(feature = "full")]
             commands::lsp_set_disabled_families,
+            #[cfg(feature = "full")]
             commands::lsp_open_document,
+            #[cfg(feature = "full")]
             commands::lsp_close_document,
+            #[cfg(feature = "full")]
             commands::lsp_request,
+            #[cfg(feature = "full")]
             commands::lsp_get_diagnostics,
+            #[cfg(feature = "full")]
             commands::lsp_request_document,
+            #[cfg(feature = "full")]
             commands::lsp_workspace_diagnostics,
+            #[cfg(feature = "full")]
             commands::lsp_stop_server,
+            #[cfg(feature = "full")]
             commands::lsp_batch_symbols,
+            #[cfg(feature = "full")]
             commands::lsp_batch_enrich,
+            #[cfg(feature = "full")]
             commands::resolve_symbol_provider,
+            #[cfg(feature = "full")]
             commands::list_available_symbol_providers,
+            #[cfg(feature = "full")]
             commands::resolve_symbols,
+            #[cfg(feature = "full")]
             commands::resolve_symbol_hover,
+            #[cfg(feature = "full")]
             commands::resolve_symbol_definition,
+            #[cfg(feature = "full")]
             commands::resolve_symbol_references,
+            #[cfg(feature = "full")]
             commands::check_syntax,
+            #[cfg(feature = "full")]
             commands::extract_file_symbols,
             tts::tts_server_start,
             tts::tts_server_stop,
@@ -384,9 +410,13 @@ fn desktop_builder() -> tauri::Builder<tauri::Wry> {
             papr_runtime::services::papr_delete_app,
             power::prevent_idle_sleep,
             power::allow_idle_sleep,
+            #[cfg(feature = "full")]
             commands::agent_runtime_start,
+            #[cfg(feature = "full")]
             commands::agent_runtime_send,
+            #[cfg(feature = "full")]
             commands::agent_runtime_stop,
+            #[cfg(feature = "full")]
             commands::agent_runtime_permission_respond
         ])
         .on_window_event(|window, event| {

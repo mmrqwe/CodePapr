@@ -1,4 +1,5 @@
 import { lspLanguageFromPath } from './editorLanguage';
+import { IS_LITE } from '../buildFlavor';
 import { isLspFamilyEnabled } from './lspFamilies';
 import type { MonacoExternalMarker } from '@codepapr/editor';
 import { relativePathFromFileUri, workspaceFileUri } from '@codepapr/core';
@@ -524,6 +525,10 @@ export function scheduleLanguageIntelligenceRefresh(params: {
   force?: boolean;
   disabledFamilies?: readonly string[];
 }): void {
+  if (!IS_LITE) scheduleRefresh(params);
+}
+
+function scheduleRefresh(params: Parameters<typeof scheduleLanguageIntelligenceRefresh>[0]): void {
   const workspacePath = params.workspacePath.trim();
   if (!workspacePath) {
     return;

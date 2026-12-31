@@ -6,10 +6,12 @@ use std::time::Duration;
 
 const START: &str = "fs/startWatcher";
 const STOP: &str = "fs/stopWatcher";
+#[cfg(feature = "full")]
 const DISABLE: &str = "lsp/setDisabledFamilies";
 
 pub(super) struct HostState {
     path: Option<String>,
+    #[cfg(feature = "full")]
     disabled: Vec<String>,
 }
 
@@ -17,12 +19,17 @@ impl HostState {
     pub(super) const fn new() -> Self {
         Self {
             path: None,
+            #[cfg(feature = "full")]
             disabled: Vec::new(),
         }
     }
 
     pub(super) fn tracks(method: &str) -> bool {
-        matches!(method, START | STOP | DISABLE)
+        #[cfg(feature = "full")]
+        if method == DISABLE {
+            return true;
+        }
+        matches!(method, START | STOP)
     }
 
     pub(super) fn begin(&mut self, method: &str) {
@@ -36,6 +43,7 @@ impl HostState {
     pub(super) fn confirmed(&mut self, method: &str, params: &Value) {
         match method {
             START => self.path = params["workspacePath"].as_str().map(str::to_owned),
+            #[cfg(feature = "full")]
             DISABLE => {
                 if let Ok(families) = serde_json::from_value(params["families"].clone()) {
                     self.disabled = families;
@@ -46,6 +54,7 @@ impl HostState {
     }
 
     pub(super) async fn restore(&self, rpc: &HostRpc) -> Result<bool, String> {
+        #[cfg(feature = "full")]
         if !self.disabled.is_empty() {
             tokio::time::timeout(
                 Duration::from_secs(5),
@@ -131,6 +140,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "full")]
     #[tokio::test]
     async fn disabled_families_survive_restart_without_starting_tools_or_replaying_writes() {
         let (rpc, server) = fixture("");
@@ -159,6 +169,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "full")]
     #[tokio::test]
     async fn missing_workspace_does_not_drop_language_settings_or_block_reconnection() {
         let (rpc, server) = fixture(START);
@@ -177,6 +188,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "full")]
     #[tokio::test]
     async fn rejection_of_disabled_families_prevents_publishing_a_misconfigured_host() {
         let (rpc, server) = fixture("lsp/setDisabledFamilies");

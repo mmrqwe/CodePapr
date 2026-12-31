@@ -29,6 +29,7 @@ import type { MidLoopCompactionCommit, WorkerAgentRuntimeConfig } from '../../ag
 import { createContextCompactionHandler } from '../../agent/compactionHandler';
 import { buildSubagentContext, buildToolContextConfig } from '../../agent/subagentContext';
 import { SidecarTransport } from '../../agent/sidecarTransport';
+import { IS_LITE } from '../../buildFlavor';
 import { registerWorkspaceTools } from '../../tools/workspaceTools';
 import { bindWorkspaceFileTurn } from '../../tools/workspaceFileVersions';
 import { registerMediaTool, resolveMediaProvider } from '../../tools/mediaTools';
@@ -532,7 +533,8 @@ export function createAgent(
     );
 
   try {
-    if (shouldUseSidecarAgentRuntime() || shouldUseWorkerAgentRuntime()) {
+    const useSidecar = !IS_LITE && shouldUseSidecarAgentRuntime();
+    if (useSidecar || shouldUseWorkerAgentRuntime()) {
       const provider = resolveProviderName(settings);
       return new WorkerBackedAgent({
         sessionId,
@@ -572,7 +574,7 @@ export function createAgent(
         onStreamSnapshot: runtime.onStreamSnapshot,
         onRefreshBootstrap: buildBootstrapRefresher(settings, workspacePath, sessionId, runtime),
         onMidLoopCompactionCommit: runtime.onMidLoopCompactionCommit,
-        ...(shouldUseSidecarAgentRuntime()
+        ...(useSidecar
           ? { transport: new SidecarTransport({ onWorkspaceMutated }) }
           : {}),
       });

@@ -1,4 +1,5 @@
 import type { RefObject } from 'react';
+import { IS_LITE } from '../../buildFlavor';
 import { getTranslation, type Lang } from '../../utils/i18n';
 import type { useSessionDraft } from './useSessionDraft';
 import { welcomeCopy } from './welcomeCopy';
@@ -32,7 +33,7 @@ function ProjectButton({ onClick, label }: { onClick: () => void; label: string 
 export function ChatWelcome({ lang, draft, inputRef, configured, blocked, roleplayName, onConfigure, onProjects }: Props) {
   const t = getTranslation(lang);
   const text = welcomeCopy(lang, draft.mode);
-  const title = configured ? roleplayName || text.title : 'CodePapr';
+  const title = configured ? roleplayName || text.title : IS_LITE ? 'CodePapr Lite' : 'CodePapr';
   const help = !configured ? text.setup : roleplayName ? text.chat : draft.input ? text.resume : text.hint;
   const project = onProjects && <ProjectButton onClick={onProjects} label={text.projects} />;
 

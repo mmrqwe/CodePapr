@@ -37,7 +37,7 @@ beforeEach(() => {
   ui = path.join(repo, 'packages/@codepapr/ui');
   const dir = path.join(ui, 'scripts');
   fs.mkdirSync(dir, { recursive: true });
-  for (const name of ['tauri-cli.mjs', 'release-run.mjs', 'prepare-host-server.mjs']) {
+  for (const name of ['tauri-cli.mjs', 'release-run.mjs', 'prepare-host-server.mjs', 'build-lite.mjs']) {
     fs.copyFileSync(path.resolve(scripts, '../packages/@codepapr/ui/scripts', name), path.join(dir, name));
   }
   write(path.join(repo, 'node_modules/@tauri-apps/cli/tauri.js'), 'throw Error("Unexpected live invocation");');
@@ -56,6 +56,7 @@ beforeEach(() => {
   const actualUi = path.resolve(scripts, '../packages/@codepapr/ui');
   const { build, bundle } = JSON.parse(read(path.join(actualUi, 'src-tauri/tauri.conf.json')));
   write(path.join(ui, 'src-tauri/tauri.conf.json'), JSON.stringify({ productName: 'CodePapr', version: '0.1.3', build, bundle }));
+  write(path.join(ui, 'src-tauri/tauri.lite.conf.json'), read(path.join(actualUi, 'src-tauri/tauri.lite.conf.json')));
   write(path.join(ui, 'package.json'), read(path.join(actualUi, 'package.json')));
   write(path.join(repo, 'target/release/codepapr.exe'));
   write(path.join(repo, 'Release/previous.exe'));
@@ -100,6 +101,27 @@ it('fails if another build replaces the host before the Tauri hook', async () =>
   await expect(run('tauri-cli.mjs', { changedHost: true }, 'build')).rejects.toThrow(/Staged host server changed/);
   expect(events().map(event => event.name)).toEqual(['cargo', 'beforeBuild']);
   expect(read(path.join(repo, 'Release/previous.exe'))).toBe('old');
+});
+
+it('builds Lite without language resources and keeps the full host and installer intact', async () => {
+  const triple = 'x86_64-pc-windows-msvc';
+  const release = path.join(repo, 'Release');
+  const fullHost = staged('codepapr-host-' + triple + '.exe');
+  write(fullHost, 'full');
+  write(path.join(release, installer), 'full installer');
+  await run('build-lite.mjs', { lite: true, triple });
+  const [cargo, , tauri] = events();
+  expect(cargo.args).toContain('--no-default-features');
+  expect(tauri.args).toContain('--no-default-features');
+  const config = JSON.parse(read(tauri.args[tauri.args.indexOf('--config') + 1]));
+  expect(config.bundle.resources).toEqual([]);
+  expect(config.build.frontendDist).toBe('../dist-lite');
+  expect(config.bundle.externalBin).toEqual(['binaries/codepapr-host-lite']);
+  expect(JSON.parse(read(path.join(ui, 'package.json'))).scripts['build:lite']).not.toContain('sidecar');
+  expect(read(staged('codepapr-host-lite-' + triple + '.exe'))).toBe('server');
+  expect(read(fullHost)).toBe('full');
+  expect(read(path.join(release, installer))).toBe('full installer');
+  expect(read(path.join(release, 'CodePapr-Lite_0.1.3_x64-setup.exe'))).toBe('Lite installer');
 });
 
 it('publishes a fresh installer without a detached executable or deleting other releases', async () => {

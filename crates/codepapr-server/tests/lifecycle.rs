@@ -8,13 +8,14 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(feature = "full")]
 #[path = "lifecycle/agent_context.rs"]
 mod agent_context;
 #[path = "lifecycle/db.rs"]
 mod db;
 #[path = "lifecycle/files.rs"]
 mod files;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(feature = "full", not(target_os = "macos")))]
 #[path = "lifecycle/lsp.rs"]
 mod lsp;
 #[path = "lifecycle/mcp.rs"]
@@ -31,6 +32,7 @@ mod snapshot;
 mod tasks;
 #[path = "lifecycle/watcher.rs"]
 mod watcher;
+#[cfg(feature = "full")]
 #[path = "lifecycle/writer_cancel.rs"]
 mod writer_cancel;
 
@@ -67,6 +69,53 @@ fn stdio_server() -> (Child, host_rpc::HostRpc) {
     (child, rpc)
 }
 
+#[tokio::test]
+async fn host_advertises_only_compiled_capabilities() {
+    let (mut child, rpc) = stdio_server();
+    let response = rpc.call("initialize", &json!({})).await.unwrap();
+    let caps = &response["capabilities"];
+    for name in ["fs", "git", "shell", "db", "snapshot", "mcp", "web"] {
+        assert_eq!(caps[name], true, "{name}");
+    }
+    assert_eq!(caps["lsp"], cfg!(feature = "full"));
+    assert_eq!(caps["agent"], cfg!(feature = "full"));
+    assert_eq!(caps["harness"], u8::from(cfg!(feature = "full")));
+    drop(rpc);
+    expect_exit(&mut child).await;
+}
+
+#[cfg(not(feature = "full"))]
+#[tokio::test]
+async fn lite_omits_native_language_and_sidecar_methods_but_can_edit_source() {
+    let ws = TestWorkspace::new("lite-edit");
+    let (mut child, rpc) = stdio_server();
+    for method in [
+        "agent/start",
+        "lsp/listComponents",
+        "lsp/startServer",
+        "symbols/resolve",
+        "symbols/checkSyntax",
+    ] {
+        let err = rpc.call(method, &json!({})).await.unwrap_err();
+        assert!(
+            matches!(&err, host_rpc::CallError::Remote(e) if e.code == -32601),
+            "{method}: {err}"
+        );
+    }
+    let params = json!({
+        "workspacePath": ws.workspace_arg(),
+        "path": "example.cs",
+        "content": "class Example {}",
+        "expectedOriginal": {"content": null}
+    });
+    rpc.call("fs/writeTextFile", &params).await.unwrap();
+    let file = rpc.call("fs/readTextFile", &params).await.unwrap();
+    assert_eq!(file["content"], params["content"]);
+    drop(rpc);
+    expect_exit(&mut child).await;
+}
+
+#[cfg(feature = "full")]
 #[tokio::test]
 async fn delayed_stop_after_reconnect_cannot_kill_the_new_agent() {
     let ws = TestWorkspace::new("agent-restart");
@@ -184,6 +233,7 @@ async fn private_host_exits_when_parent_pipe_closes_even_with_a_client() {
     expect_exit(&mut child).await;
 }
 
+#[cfg(feature = "full")]
 #[tokio::test]
 async fn stdio_eof_releases_an_agent_stuck_writing_to_a_stalled_sidecar() {
     let ws = TestWorkspace::new("stalled-sidecar");

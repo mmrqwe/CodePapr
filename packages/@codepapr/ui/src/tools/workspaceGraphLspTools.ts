@@ -30,6 +30,7 @@ import {
   performWorkspaceFormatFiles,
 } from '@codepapr/core';
 import type { WorkspaceHost } from '@codepapr/core';
+import { IS_LITE } from '../buildFlavor';
 import * as ast from './workspaceAstNavigation';
 import { toolByName } from './workspaceToolDefinitions';
 import { isAbsolutePath } from '../store/permissionStore';
@@ -131,6 +132,8 @@ export function registerWorkspaceGraphLspTools(ctx: WorkspaceToolContext): void 
       depth: asOptionalNumber(args.depth),
     });
   });
+
+  if (IS_LITE) return;
 
   // Empty answers from a working server are authoritative. Consult the
   // workspace graph only if this LSP operation is unavailable.

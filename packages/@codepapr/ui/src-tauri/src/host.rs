@@ -20,6 +20,12 @@ mod recovery;
 use mcp_prompts::PendingPrompts;
 use recovery::HostState;
 
+pub(super) const BUNDLED_HOST: &str = if cfg!(feature = "full") {
+    "codepapr-host"
+} else {
+    "codepapr-host-lite"
+};
+
 const AGENT_EXIT: &str = "agent-runtime://exit";
 
 // Cover all early returns too (token write, port discovery, handshake, init).
@@ -236,12 +242,16 @@ impl HostHandle {
     }
 
     async fn initialize(&self) -> Result<(), String> {
-        tokio::time::timeout(
+        let _hello = tokio::time::timeout(
             Duration::from_secs(10),
             self.invoke("initialize", json!({})),
         )
         .await
         .map_err(|_| "codepapr-server 初始化超时".to_string())??;
+        #[cfg(not(feature = "full"))]
+        if _hello["capabilities"]["lsp"] != false || _hello["capabilities"]["agent"] != false {
+            return Err("CodePapr Lite 需要使用 Lite 宿主".into());
+        }
         Ok(())
     }
 
@@ -456,6 +466,9 @@ fn find_server_binary(resource_dir: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(server) = bundled_host(exe.as_deref().and_then(Path::parent), resource_dir) {
         return Ok(server);
     }
+    if !cfg!(feature = "full") {
+        return Err("Missing the bundled CodePapr Lite host. Please reinstall CodePapr Lite.".into());
+    }
 
     let bin_name = if cfg!(windows) {
         "codepapr-server.exe"
@@ -493,7 +506,12 @@ fn bundled_host(exe_dir: Option<&Path>, resource_dir: Option<&Path>) -> Option<P
     if let Some(dir) = resource_dir {
         dirs.extend([dir.to_path_buf(), dir.join("bin"), dir.join("_up_")]);
     }
-    for name in ["codepapr-host", "codepapr-server"] {
+    let names: &[&str] = if cfg!(feature = "full") {
+        &[BUNDLED_HOST, "codepapr-server"]
+    } else {
+        &[BUNDLED_HOST]
+    };
+    for name in names {
         let bin = format!("{name}{}", std::env::consts::EXE_SUFFIX);
         if let Some(path) = dirs.iter().map(|dir| dir.join(&bin)).find(|p| p.is_file()) {
             return Some(path);
@@ -509,9 +527,9 @@ fn desktop_prefers_the_bundled_host_to_an_adjacent_cli_server() {
     std::fs::create_dir_all(&resources).unwrap();
     let ext = std::env::consts::EXE_SUFFIX;
     let server = dir.path().join(format!("codepapr-server{ext}"));
-    let host = resources.join(format!("codepapr-host{ext}"));
+    let host = resources.join(format!("{BUNDLED_HOST}{ext}"));
     std::fs::write(&server, "cli").unwrap();
-    assert_eq!(bundled_host(Some(dir.path()), None), Some(server));
+    assert_eq!(bundled_host(Some(dir.path()), None), cfg!(feature = "full").then_some(server));
     std::fs::write(&host, "desktop").unwrap();
     assert_eq!(bundled_host(Some(dir.path()), Some(&resources)), Some(host));
 }

@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { IS_LITE } from '../buildFlavor';
 import {
   asString,
   asOptionalString,
@@ -109,7 +110,7 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
 
     // 轻量逐文件符号：对代码文件附带顶层符号大纲（AST，无 AST 支持或失败则跳过该文件）
     const symbolsByFile: Record<string, string> = {};
-    const codeFiles = result.entries
+    const codeFiles = IS_LITE ? [] : result.entries
       .filter((e) => !e.isDir && e.bytes <= LIST_SYMBOL_FILE_MAX_BYTES && lspLanguageFromPath(e.path))
       .slice(0, LIST_SYMBOL_FILE_LIMIT);
     await Promise.all(
@@ -231,11 +232,11 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
       after: parsed.content,
     });
     notifyWorkspaceMutation([result.path]);
-    const diag = await lspDiagnosticsHook(parsed.relativePath, parsed.content, context?.signal);
-    notes.push(diag.note);
+    const diag = IS_LITE ? undefined : await lspDiagnosticsHook(parsed.relativePath, parsed.content, context?.signal);
+    if (diag) notes.push(diag.note);
     return {
       ...result,
-      diagnostics: diag.diagnostics,
+      ...(diag && { diagnostics: diag.diagnostics }),
       notes,
     } satisfies WriteFileResult;
   });
@@ -307,13 +308,13 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
       after: patched.content,
     });
     notifyWorkspaceMutation([result.path]);
-    const diag = await lspDiagnosticsHook(parsed.relativePath, patched.content, context?.signal);
-    notes.push(diag.note);
+    const diag = IS_LITE ? undefined : await lspDiagnosticsHook(parsed.relativePath, patched.content, context?.signal);
+    if (diag) notes.push(diag.note);
 
     return {
       ...result,
       replacements: patched.replacements,
-      diagnostics: diag.diagnostics,
+      ...(diag && { diagnostics: diag.diagnostics }),
       notes,
     } satisfies ApplyPatchResult;
   });
@@ -425,14 +426,14 @@ export function registerWorkspaceFileTools(ctx: WorkspaceToolContext): void {
         ...result,
         patches: file.patches,
         replacements: file.replacements,
-        diagnostics: [],
+        ...(!IS_LITE && { diagnostics: [] }),
       });
     }
 
     notifyWorkspaceMutation(files.map((file) => file.path));
 
     const batchSize = 4;
-    for (let offset = 0; offset < writeFiles.length; offset += batchSize) {
+    for (let offset = 0; !IS_LITE && offset < writeFiles.length; offset += batchSize) {
       if (context?.signal?.aborted) {
         notes.push('文件已写入，任务取消后跳过其余 LSP 诊断。');
         break;

@@ -1,4 +1,5 @@
 import { isLspFamilyEnabled } from './lspFamilies';
+import { IS_LITE } from '../buildFlavor';
 
 export type LspInstallMode = 'managed' | 'npm' | 'system';
 
@@ -271,6 +272,7 @@ export async function checkLspAvailability(
   workspacePath: string,
   languageIds?: string[],
 ): Promise<LspAvailabilityStatus[]> {
+  if (IS_LITE) return [];
   const languages = languageIds ?? Object.keys(LSP_SUPPORT_BY_LANGUAGE);
   const results: LspAvailabilityStatus[] = [];
   const trimmedWorkspace = workspacePath.trim();

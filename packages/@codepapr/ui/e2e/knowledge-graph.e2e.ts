@@ -2,6 +2,8 @@ import type { Page } from '@playwright/test';
 import { test, expect } from './fixtures';
 import { tauriMockInitScript } from './tauriMock';
 
+const graphSettingsTab = process.env.CODEPAPR_LITE === '1' ? 'Knowledge Graph' : 'LSP';
+
 const projectGraph = {
   nodes: [
     { id: 'file:a', kind: 'file', path: 'src/main.ts', label: 'main.ts', entryPoint: true },
@@ -78,7 +80,7 @@ async function boot(page: Page, scenario: Scenario = 'cached') {
 async function openSettings(page: Page, scenario: Scenario = 'cached') {
   await boot(page, scenario);
   await page.locator('button[title="Open settings"],button[aria-label="Open settings"]').first().click();
-  await page.getByRole('button', { name: 'LSP', exact: true }).click();
+  await page.getByRole('button', { name: graphSettingsTab, exact: true }).click();
   await page.getByRole('button', { name: 'Open knowledge graph' }).click();
   return page.getByRole('dialog', { name: 'Knowledge Graph', exact: true });
 }
@@ -165,7 +167,7 @@ test('a graph jump waits for unsaved settings, including a failed save and retry
   const open = page.locator('button[title="Open settings"],button[aria-label="Open settings"]').first();
   await open.click();
   await tools.selectOption('minimal');
-  await settings.getByRole('button', { name: 'LSP', exact: true }).click();
+  await settings.getByRole('button', { name: graphSettingsTab, exact: true }).click();
   const opener = settings.getByRole('button', { name: 'Open knowledge graph' });
   await opener.press('Enter');
   const graph = page.getByRole('dialog', { name: 'Knowledge Graph', exact: true });

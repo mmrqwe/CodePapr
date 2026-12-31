@@ -1,4 +1,5 @@
 import type { IToolDefinition } from '@codepapr/types';
+import { LANGUAGE_TOOLS_ENABLED } from './languageToolsEnabled';
 
 export const WORKSPACE_INTELLIGENCE_TOOL_DEFINITIONS: IToolDefinition[] = [
   {
@@ -89,6 +90,7 @@ export const WORKSPACE_INTELLIGENCE_TOOL_DEFINITIONS: IToolDefinition[] = [
       },
     },
   },
+  ...(LANGUAGE_TOOLS_ENABLED ? [
   {
     name: 'workspace_symbol_definition',
     description: '使用语言服务跳转到定义。若当前运行时没有可用 LSP，会明确返回 unavailable。',
@@ -300,6 +302,7 @@ export const WORKSPACE_INTELLIGENCE_TOOL_DEFINITIONS: IToolDefinition[] = [
       properties: {},
     },
   },
+  ] : []),
   {
     name: 'workspace_smart_context',
     description: '[RECOMMENDED] 根据任务描述智能获取最相关的项目上下文，自动整合 ProjectGraph、符号查找和依赖分析的结果。',

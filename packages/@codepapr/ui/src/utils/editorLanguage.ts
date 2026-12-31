@@ -1,3 +1,5 @@
+import { IS_LITE } from '../buildFlavor';
+
 const JSON_DOTFILE_NAMES = new Set(['.babelrc', '.eslintrc', '.prettierrc', '.stylelintrc', '.swcrc']);
 const INI_DOTFILE_NAMES = new Set(['.editorconfig']);
 const PLAINTEXT_DOTFILE_NAMES = new Set(['.dockerignore', '.gitignore', '.npmignore']);
@@ -159,6 +161,7 @@ export function languageFromPath(path: string): string {
 }
 
 export function lspLanguageFromPath(path: string): string | null {
+  if (IS_LITE) return null;
   const filename = path.split(/[\\/]/).pop()?.toLowerCase() ?? '';
   if (JSON_DOTFILE_NAMES.has(filename)) return 'json';
   const extension = filename.includes('.') ? filename.split('.').pop()?.toLowerCase() : filename;

@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { IS_LITE } from '../buildFlavor';
 import type {
   EditHistory, WorkspaceHost, WorkspaceHostReadTextFileResult, WorkspaceLanguageServiceRequestOptions,
 } from '@codepapr/core';
@@ -205,7 +206,7 @@ export function createUiWorkspaceHost(params: {
         workdir: options.workdir,
       });
     },
-    languageService: {
+    languageService: IS_LITE ? undefined : {
       async request<TResult, TParams>(options: WorkspaceLanguageServiceRequestOptions<TParams>) {
         await authorize(options.relativePath, 'read');
         assertAgentCodePaprAccess(options.relativePath, 'read', mode);

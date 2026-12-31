@@ -18,7 +18,7 @@ export default defineConfig({
   workers: 1,
   use: { ...dev.use, baseURL },
   webServer: {
-    command: `npm run preview -- --host 127.0.0.1 --port ${port} --strictPort`,
+    command: `npm run preview -- --host 127.0.0.1 --port ${port} --strictPort${process.env.CODEPAPR_LITE === '1' ? ' --mode lite' : ''}`,
     url: baseURL,
     reuseExistingServer: false,
   },

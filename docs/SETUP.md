@@ -12,6 +12,7 @@
 | 调试原生桌面端 | `npm run debug` | 启动 Tauri、桌面宿主和开发页面 |
 | 在本机运行优化版本 | `npm run release` | 从 Cargo 的实际输出目录启动，保留现有 `Release/` |
 | 生成桌面安装包 | `npm run publish` | 先验证，再把新安装包同步到 `Release/` |
+| 生成 Lite 安装包 | `npm run publish:lite` | 独立编译并打包到 `Release/`，无需 .NET SDK |
 
 浏览器开发服务器只提供页面。需要验证原生文件访问、进程控制或桌面 IPC 时，请运行 `npm run debug`。
 
@@ -142,6 +143,7 @@ npm run debug
 | `npm run test:e2e:dist` | Playwright 对生产构建执行启动和首次引导测试 | 先运行 `npm run build`，默认 `http://127.0.0.1:24122` |
 | `npm run smoke:desktop-diagnostics` | 工作台诊断、文件树和代码预览 | 默认使用仓库的 UI 包，可通过 `CODEPAPR_EXTERNAL_WORKSPACE` 指定项目 |
 | `npm run smoke:desktop-native` | Windows 原生桌面启动、聊天和恢复 | 先运行 `npm run build`，需要 WebView2 |
+| `npm run smoke:desktop-lite` | Windows Lite 原生对话、文件工具和恢复 | 先运行 `npm run publish:lite`，需要 WebView2 |
 | `npm run smoke:lsp-preview` | 真实语言服务的悬停、定义和符号 | 需要对应的语言工具，可能触发下载 |
 | `npm run smoke:agent-tools` | 真实模型选取与执行工具 | 需要模型配置、浏览器和桌面运行环境 |
 
@@ -248,6 +250,12 @@ Roslyn 成品位于 `packages/@codepapr/ui/generated/lsp-tools`，.NET 中间文
 `npm run publish:dry-run` 先执行 `release:prep`，随后只对公开的工作区包执行 `npm pack --dry-run --json`。当前六个包均为 private，打包列表可以为空。验证桌面安装包请使用下一节的命令。
 
 ### 7.3 构建桌面安装包
+
+**Lite** 可直接在仓库根目录运行 `npm run publish:lite`。构建机需要 Node.js、Rust 和平台构建工具。该命令单独编译 Lite 宿主和桌面端，检查类型并生成 `dist-lite`，跳过 Node Agent、.NET 和语言工具的准备步骤。Windows 的 `Release/` 目录中会生成 `CodePapr-Lite` 的 EXE 和 MSI，任选其一。缺少 WebView2 时，安装程序将联网下载。离线使用请提前安装 WebView2。
+
+Lite 通过 Web Worker 运行 Agent，保留对话、文件操作、搜索、语法高亮、终端、Git、项目历史和基于文本的项目图谱。它不包含语言服务器、Tree-sitter、编译器或语言运行库，也不会按需下载这些组件。项目构建命令、外部 MCP 服务等仍需用户自行提供对应工具。两版有独立的安装标识，共用用户配置和项目数据，请避免同时修改同一会话。设置 `CODEPAPR_LITE=1` 后运行 `npm run test:e2e:dist` 可验证 Lite 的生产前端。
+
+**完整版** 使用以下命令。
 
 ```bash
 npm run publish

@@ -1,3 +1,5 @@
+import { IS_LITE } from '../buildFlavor';
+
 export interface LicenseEntry {
   name: string;
   version?: string;
@@ -414,8 +416,10 @@ export const LICENSE_GROUPS: { label: string; entries: LicenseEntry[] }[] = [
       { name: 'serde / serde_json', license: 'Apache-2.0 OR MIT', text: `${APACHE_LICENSE}\n\n--- or ---\n\n${MIT_LICENSE}` },
       { name: 'tauri-plugin-dialog', license: 'Apache-2.0 OR MIT', text: `${APACHE_LICENSE}\n\n--- or ---\n\n${MIT_LICENSE}` },
       { name: 'tauri-plugin-http', license: 'Apache-2.0 OR MIT', text: `${APACHE_LICENSE}\n\n--- or ---\n\n${MIT_LICENSE}` },
-      { name: 'tree-sitter', license: 'MIT', text: MIT_LICENSE },
-      { name: 'tree-sitter grammars', license: 'MIT', text: MIT_LICENSE },
+      ...(IS_LITE ? [] : [
+        { name: 'tree-sitter', license: 'MIT', text: MIT_LICENSE },
+        { name: 'tree-sitter grammars', license: 'MIT', text: MIT_LICENSE },
+      ]),
       { name: 'flate2 / tar / xz2 / zip', license: 'MIT OR Apache-2.0', text: `${MIT_LICENSE}\n\n--- or ---\n\n${APACHE_LICENSE}` },
       { name: 'bitflags', license: 'MIT OR Apache-2.0', text: `${MIT_LICENSE}\n\n--- or ---\n\n${APACHE_LICENSE}` },
     ],
@@ -434,7 +438,7 @@ export const LICENSE_GROUPS: { label: string; entries: LicenseEntry[] }[] = [
       { name: 'better-sqlite3', license: 'MIT', text: MIT_LICENSE },
     ],
   },
-  {
+  ...(IS_LITE ? [] : [{
     label: 'LSP Language Servers',
     entries: [
       { name: 'typescript-language-server', license: 'MIT', text: MIT_LICENSE },
@@ -451,5 +455,5 @@ export const LICENSE_GROUPS: { label: string; entries: LicenseEntry[] }[] = [
       { name: 'sqls', license: 'MIT', text: MIT_LICENSE },
       { name: 'marksman', license: 'MIT', text: MIT_LICENSE },
     ],
-  },
+  }]),
 ];

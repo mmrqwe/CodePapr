@@ -132,6 +132,7 @@ async fn mcp_confirmation_is_private_to_the_calling_connection() {
     server.abort();
 }
 
+#[cfg(feature = "full")]
 #[tokio::test]
 async fn a_broken_output_pipe_cannot_hide_a_live_worker_from_stop() {
     let ws = TestWorkspace::new("bad-output");
@@ -155,6 +156,7 @@ async fn a_broken_output_pipe_cannot_hide_a_live_worker_from_stop() {
     server.abort();
 }
 
+#[cfg(feature = "full")]
 #[tokio::test]
 async fn tcp_clients_keep_their_own_agent_and_frame_stream() {
     let ws = TestWorkspace::new("tcp-agent");

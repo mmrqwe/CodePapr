@@ -7,6 +7,7 @@
 import type { IToolDefinition } from '@codepapr/types';
 import type { ToolHandler, ToolRegistry } from '../ToolRegistry';
 import { MERGE_TOOL_DEFINITIONS } from './mergeToolDefs';
+import { LANGUAGE_TOOLS_ENABLED } from './languageToolsEnabled';
 import { toolDefinitionForMode } from '../../agent/agentConfig';
 import type { PromptMode } from '../../agent/promptSystem';
 import { asString } from './toolArgHelpers';
@@ -54,7 +55,7 @@ export function registerSharedToolDispatchers(options: SharedToolDispatcherOptio
   registry.register(findTool('patch'), forward(registry, 'workspace_apply_diff'));
   registry.register(findTool('grep'), async (args, context) => {
     const isRegexp = args.isRegexp === true;
-    if (args.semantic === true) {
+    if (LANGUAGE_TOOLS_ENABLED && args.semantic === true) {
       const relativePath = typeof args.relativePath === 'string' ? args.relativePath : undefined;
       if (relativePath) {
         try {
@@ -84,27 +85,24 @@ export function registerSharedToolDispatchers(options: SharedToolDispatcherOptio
   // ──── 项目语义图 ────
   registry.register(findTool('graph'), options.graphHandler ?? createDefaultGraphHandler(registry));
 
-  // ──── LSP 导航 ────
-  registry.register(findTool('lsp'), options.lspHandler ?? createDefaultLspHandler(registry));
-
-  // ──── LSP 修改 ────
-  registry.register(findTool('lsp_edit'), async (args, context) => {
-    const a = asString(args.action, 'action');
-    const m: Record<string, string> = {
-      rename: 'workspace_rename_symbol',
-      code_action: 'workspace_apply_code_action',
-      format: 'workspace_format_files',
-    };
-    const target = m[a];
-    if (!target) throw unknownActionError('lsp_edit', a, Object.keys(m));
-    return await registry.execute(target, args, context);
-  });
-
-  // ──── 诊断 ────
-  registry.register(findTool('diagnostics'), async (args, context) => {
-    const target = args.project === true ? 'workspace_project_diagnostics' : 'workspace_lsp_diagnostics';
-    return await registry.execute(target, args, context);
-  });
+  if (LANGUAGE_TOOLS_ENABLED) {
+    registry.register(findTool('lsp'), options.lspHandler ?? createDefaultLspHandler(registry));
+    registry.register(findTool('lsp_edit'), async (args, context) => {
+      const a = asString(args.action, 'action');
+      const m: Record<string, string> = {
+        rename: 'workspace_rename_symbol',
+        code_action: 'workspace_apply_code_action',
+        format: 'workspace_format_files',
+      };
+      const target = m[a];
+      if (!target) throw unknownActionError('lsp_edit', a, Object.keys(m));
+      return await registry.execute(target, args, context);
+    });
+    registry.register(findTool('diagnostics'), async (args, context) => {
+      const target = args.project === true ? 'workspace_project_diagnostics' : 'workspace_lsp_diagnostics';
+      return await registry.execute(target, args, context);
+    });
+  }
 
   // ──── Git ────
   registry.register(toolDefinitionForMode(findTool('git'), options.mode), async (args, context) => {

@@ -13,6 +13,7 @@ import {
   useAgentStore,
 } from '../store/agentStore';
 import { GoalBanner } from './GoalBanner';
+import { IS_LITE } from '../buildFlavor';
 import type { IImageContent } from '@codepapr/types';
 import { type WorkMode } from '../utils/agentPrompts';
 import { getTranslation } from '../utils/i18n';
@@ -177,7 +178,7 @@ export const ChatPanel = memo(function ChatPanel({ onOpenWorkspacePath, onOpenPr
     images?: IImageContent[],
     attachedFiles?: { name: string; size: number }[]
   ): Promise<boolean> => {
-    if (workspacePath && nextMode !== 'ask') {
+    if (!IS_LITE && workspacePath && nextMode !== 'ask') {
       refreshProjectDiagnostics().catch(() => {});
     }
 

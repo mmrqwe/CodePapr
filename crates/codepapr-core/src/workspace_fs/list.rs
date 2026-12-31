@@ -50,6 +50,7 @@ pub async fn list_workspace_files_page(
     .await
 }
 
+#[cfg(any(feature = "full", test))]
 pub(crate) fn list_workspace_files_impl(
     workspace_path: String,
     relative_path: Option<String>,

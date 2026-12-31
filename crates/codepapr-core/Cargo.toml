@@ -6,6 +6,20 @@ authors.workspace = true
 license.workspace = true
 description = "CodePapr core engine: filesystem, git, shell, lsp, tree-sitter, db, sidecar runtime"
 
+[features]
+default = ["full"]
+# The Lite desktop keeps the native host, but runs the agent in a Web Worker.
+full = [
+    "dep:flate2", "dep:tar", "dep:xz2",
+    "dep:zip", "dep:tree-sitter", "dep:tree-sitter-typescript",
+    "dep:tree-sitter-javascript", "dep:tree-sitter-python", "dep:tree-sitter-rust",
+    "dep:tree-sitter-java", "dep:tree-sitter-go", "dep:tree-sitter-cpp",
+    "dep:tree-sitter-bash", "dep:tree-sitter-php", "dep:tree-sitter-c-sharp",
+    "dep:tree-sitter-css", "dep:tree-sitter-html", "dep:tree-sitter-json",
+    "dep:tree-sitter-ruby", "dep:tree-sitter-kotlin", "dep:tree-sitter-swift",
+    "dep:tree-sitter-sql",
+]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -18,10 +32,10 @@ notify = "6"
 regex = "1"
 encoding_rs = "0.8"
 scraper = "0.20"
-flate2 = "1"
-tar = "0.4"
-xz2 = "0.1"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = { version = "1", optional = true }
+tar = { version = "0.4", optional = true }
+xz2 = { version = "0.1", optional = true }
+zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
 sha2 = "0.10"
 bitflags = "2"
 rmcp = { version = "1.7.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider", "macros"] }
@@ -40,22 +54,22 @@ libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "cookies", "gzip", "brotli", "deflate", "stream", "json"] }
 url = "2"
 
-tree-sitter = "0.27"
-tree-sitter-typescript = "0.23"
-tree-sitter-javascript = "0.25"
-tree-sitter-python = "0.25"
-tree-sitter-rust = "0.24"
-tree-sitter-java = "0.23"
-tree-sitter-go = "0.25"
-tree-sitter-cpp = "0.23"
-tree-sitter-bash = "0.25"
-tree-sitter-php = "0.24"
-tree-sitter-c-sharp = "0.23"
-tree-sitter-css = "0.25"
-tree-sitter-html = "0.23"
-tree-sitter-json = "0.24"
-tree-sitter-ruby = "0.23"
+tree-sitter = { version = "0.27", optional = true }
+tree-sitter-typescript = { version = "0.23", optional = true }
+tree-sitter-javascript = { version = "0.25", optional = true }
+tree-sitter-python = { version = "0.25", optional = true }
+tree-sitter-rust = { version = "0.24", optional = true }
+tree-sitter-java = { version = "0.23", optional = true }
+tree-sitter-go = { version = "0.25", optional = true }
+tree-sitter-cpp = { version = "0.23", optional = true }
+tree-sitter-bash = { version = "0.25", optional = true }
+tree-sitter-php = { version = "0.24", optional = true }
+tree-sitter-c-sharp = { version = "0.23", optional = true }
+tree-sitter-css = { version = "0.25", optional = true }
+tree-sitter-html = { version = "0.23", optional = true }
+tree-sitter-json = { version = "0.24", optional = true }
+tree-sitter-ruby = { version = "0.23", optional = true }
 # crates.io 仍停在 0.3.x（旧 language() API + tree-sitter 0.20）。0.4 已发布到 GitHub。
-tree-sitter-kotlin = { git = "https://github.com/fwcd/tree-sitter-kotlin" }
-tree-sitter-swift = "0.7"
-tree-sitter-sql = { version = "0.3", package = "tree-sitter-sequel" }
+tree-sitter-kotlin = { git = "https://github.com/fwcd/tree-sitter-kotlin", optional = true }
+tree-sitter-swift = { version = "0.7", optional = true }
+tree-sitter-sql = { version = "0.3", package = "tree-sitter-sequel", optional = true }

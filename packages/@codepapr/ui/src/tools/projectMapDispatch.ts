@@ -3,7 +3,8 @@ import {
   type ProjectGraphSymbolSource, type SymbolProvider, type UnifiedSymbolDefinition,
   type SymbolSource, type ProviderCapability,
 } from '@codepapr/core';
-import { lspLanguageFromPath } from '../utils/editorLanguage';
+import { IS_LITE } from '../buildFlavor';
+import { languageFromPath, lspLanguageFromPath } from '../utils/editorLanguage';
 import { WorkspaceSymbolProvider, isProviderSupportedLanguage } from '../utils/workspaceSymbolProvider';
 import {
   extractPatternSymbols, hasSelectorOutline, stubPatternFamily, TYPESCRIPT_AST_FAMILIES,
@@ -16,6 +17,8 @@ interface SymbolResult {
 }
 
 async function extractTypeScriptSymbols(path: string, content: string, maxSymbols: number) {
+  // Vite must fold this branch before it discovers the dynamic compiler entry point.
+  if (import.meta.env.MODE === 'lite') return extractPatternSymbols(path, content, maxSymbols);
   const { extractTypeScriptProjectMapSymbols } = await import('./workspaceProjectMapAst');
   return extractTypeScriptProjectMapSymbols(path, content, maxSymbols);
 }
@@ -29,13 +32,13 @@ export async function extractGraphSymbols(
     return { symbols: extractPatternSymbols(path, content, limit), symbolSource: 'pattern' };
   }
   // The native declaration node omits its surrounding JS export statement.
-  if (preferParsedExports && TYPESCRIPT_AST_FAMILIES.has(family) && /\bexport\b/.test(content)) {
+  if (!IS_LITE && preferParsedExports && TYPESCRIPT_AST_FAMILIES.has(family) && /\bexport\b/.test(content)) {
     try {
       return { symbols: await extractTypeScriptSymbols(path, content, limit), symbolSource: 'ast' };
     } catch { /* Continue through the registered providers. */ }
   }
 
-  const language = lspLanguageFromPath(path);
+  const language = IS_LITE ? languageFromPath(path) : lspLanguageFromPath(path);
   const id = language && isProviderSupportedLanguage(language) ? language : family;
   const result = await getOrCreateDispatcher().extractSymbols(id, path, content, limit);
   if (result.symbols.length) {
@@ -188,14 +191,16 @@ function getOrCreateDispatcher(): UnifiedSymbolDispatcher {
     'shellscript', 'swift', 'ruby', 'php', 'kotlin', 'dart', 'sql', 'markdown',
   ];
 
-  for (const langId of LSP_LANGUAGE_IDS) {
-    registry.register(langId, new LspSymbolProviderAdapter(langId));
-  }
+  if (!IS_LITE) {
+    for (const langId of LSP_LANGUAGE_IDS) {
+      registry.register(langId, new LspSymbolProviderAdapter(langId));
+    }
 
-  registry.register('typescript', new TypeScriptAstSymbolProvider());
-  registry.register('typescriptreact', new TypeScriptAstSymbolProvider());
-  registry.register('javascript', new TypeScriptAstSymbolProvider());
-  registry.register('javascriptreact', new TypeScriptAstSymbolProvider());
+    registry.register('typescript', new TypeScriptAstSymbolProvider());
+    registry.register('typescriptreact', new TypeScriptAstSymbolProvider());
+    registry.register('javascript', new TypeScriptAstSymbolProvider());
+    registry.register('javascriptreact', new TypeScriptAstSymbolProvider());
+  }
 
   for (const language of ['python', 'rust', 'go', 'csharp', 'cpp', 'c', 'java', 'swift']) {
     registry.register(language, new StructuralAstSymbolProvider(language));

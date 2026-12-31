@@ -1,4 +1,5 @@
 import { errorMessage } from '@codepapr/common';
+import { IS_LITE } from '../buildFlavor';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
@@ -88,8 +89,7 @@ function createAgentTemplate(name: string): string {
     '  grep: true',
     '  glob: true',
     '  list: true',
-    '  lsp: true',
-    '  diagnostics: true',
+    ...(IS_LITE ? [] : ['  lsp: true', '  diagnostics: true']),
     '  git: true',
     '---',
     '',

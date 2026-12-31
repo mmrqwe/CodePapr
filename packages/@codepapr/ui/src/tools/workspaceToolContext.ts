@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { IS_LITE } from '../buildFlavor';
 import {
   type ToolRegistry,
   type EditHistory,
@@ -90,6 +91,7 @@ export function createWorkspaceToolContext(params: WorkspaceToolContextParams) {
   }
 
   const checkSyntax = async (languageId: string, content: string): Promise<SyntaxCheckResult> => {
+    if (IS_LITE) return { supported: false, errorCount: 0, errors: [] };
     try {
       return await invoke<SyntaxCheckResult>('check_syntax', { languageId, content });
     } catch {
@@ -104,6 +106,7 @@ export function createWorkspaceToolContext(params: WorkspaceToolContextParams) {
     before: string,
     after: string
   ): Promise<{ rejected?: string; note?: string }> => {
+    if (IS_LITE) return {};
     const languageId = lspLanguageFromPath(relativePath);
     if (!languageId) {
       return { note: `AST 语法预检跳过：无法识别 ${relativePath} 的语言类型。` };
@@ -134,6 +137,7 @@ export function createWorkspaceToolContext(params: WorkspaceToolContextParams) {
     newContent: string,
     signal?: AbortSignal,
   ): Promise<{ diagnostics: unknown[]; note: string }> => {
+    if (IS_LITE) return { diagnostics: [], note: '' };
     const languageId = lspLanguageFromPath(relativePath);
     if (!languageId) {
       return { diagnostics: [], note: `LSP 诊断跳过：无法识别 ${relativePath} 的语言类型。` };

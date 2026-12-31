@@ -1,4 +1,5 @@
 import { errorMessage } from '@codepapr/common';
+import { IS_LITE } from '../buildFlavor';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAgentStore } from '../store/agentStore';
 import { getTranslation } from '../utils/i18n';
@@ -83,6 +84,7 @@ export function ProjectDiagnosticsPanel({
       return;
     }
 
+    if (IS_LITE) return;
     const refreshReason = needsDiagnosticsSchemaRefresh(report) ? 'schema' : null;
     if (!refreshReason) {
       return;

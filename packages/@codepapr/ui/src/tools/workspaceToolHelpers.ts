@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { IS_LITE } from '../buildFlavor';
 import { asString } from '@codepapr/core';
 import { useBrowserViewStore } from '../store/browserViewStore';
 import { type PreviewSession } from '../store/previewStore';
@@ -74,7 +75,7 @@ export const LIST_SYMBOLS_PER_FILE = 6;
 
 // 用 AST 提取文件符号（含行范围）；语言无 AST 支持或解析失败时返回空数组（降级，不报错）。
 export async function extractFileSymbols(languageId: string | null, content: string): Promise<FileSymbolInfo[]> {
-  if (!languageId) return [];
+  if (IS_LITE || !languageId) return [];
   try {
     return await invoke<FileSymbolInfo[]>('extract_file_symbols', { languageId, content });
   } catch {

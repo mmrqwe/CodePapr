@@ -1,3 +1,4 @@
+import { IS_LITE } from '../buildFlavor';
 import { invoke } from '@tauri-apps/api/core';
 import {
   enrichProjectGraphEdges, relativePathFromFileUri,
@@ -111,7 +112,7 @@ export async function enrichWorkspaceProjectGraph(
   signal?: AbortSignal,
   maxEdges?: number,
 ): Promise<WorkspaceProjectGraphResult> {
-  if (!workspacePath || signal?.aborted || !Object.keys(fileContents).length) return graph;
+  if (IS_LITE || !workspacePath || signal?.aborted || !Object.keys(fileContents).length) return graph;
   const enhancer = createLspProjectGraphEnhancer(fileContents, workspacePath, signal);
   try {
     return await enrichProjectGraphEdges(graph, enhancer, fileContents, concurrency, maxSymbols, maxEdges);

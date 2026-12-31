@@ -72,8 +72,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     codepapr_core::shared::enter_fast_child_reap();
-    codepapr_core::agent_runtime::stop_all();
-    codepapr_core::lsp::stop_all_servers();
+    #[cfg(feature = "full")]
+    {
+        codepapr_core::agent_runtime::stop_all();
+        codepapr_core::lsp::stop_all_servers();
+    }
     codepapr_core::shell::session::stop_all_shell_sessions();
     let _ = codepapr_core::shell::background::stop_all_background_processes(
         None,
@@ -85,6 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run_stdio_server(workspace: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let (tx, rx) = output::channel();
     let writer = tokio::spawn(rx.write_to(tokio::io::stdout()));
+    #[cfg(feature = "full")]
     codepapr_core::symbol_provider::register_default_providers();
     let sink = Arc::new(ChannelEventSink(Arc::downgrade(&tx)));
     let ctx = Arc::new(handler::ServerContext::new(workspace, sink));
@@ -135,14 +139,16 @@ async fn serve_requests(
         while tasks.try_join_next().is_some() {}
         let control = matches!(
             req.method.as_str(),
-            "agent/stop"
-                | "agent/stopAll"
-                | "shell/cancel"
+            "shell/cancel"
                 | "task/cancel"
                 | "shell/closeSession"
                 | "fs/stopWatcher"
-                | "agent/respondPermission"
                 | "mcp/confirmResponse"
+        );
+        #[cfg(feature = "full")]
+        let control = control || matches!(
+            req.method.as_str(),
+            "agent/stop" | "agent/stopAll" | "agent/respondPermission"
         );
         if tasks.len() >= MAX_IN_FLIGHT + if control { 8 } else { 0 } {
             if let Some(id) = req.id {
@@ -163,9 +169,10 @@ async fn serve_requests(
             } else if req.method == "auth" {
                 Err((-32001, "连接已经认证".to_owned()))
             } else {
-                client.lsp.scope(handler::handle_request(&ctx, &client, &req.method, req.params))
-                    .await
-                    .map_err(rpc::method_error)
+                let request = handler::handle_request(&ctx, &client, &req.method, req.params);
+                #[cfg(feature = "full")]
+                let request = client.lsp.scope(request);
+                request.await.map_err(rpc::method_error)
             };
             // Notifications are executed but have no JSON-RPC response.
             if let Some(id) = req.id {
@@ -187,6 +194,7 @@ async fn serve_requests(
         let _ = tokio::task::spawn_blocking(codepapr_core::shell::session::stop_all_shell_sessions).await;
     }
     while tasks.join_next().await.is_some() {}
+    #[cfg(feature = "full")]
     if transport == Transport::Stdio {
         let _ = client.lsp.stop_all().await;
     }
@@ -254,6 +262,7 @@ async fn run_tcp_server(
     let sink = Arc::new(BroadcastEventSink {
         clients: Arc::clone(&clients),
     });
+    #[cfg(feature = "full")]
     codepapr_core::symbol_provider::register_default_providers();
     let ctx = Arc::new(handler::ServerContext::new(workspace, sink));
     let token = Arc::new(token);

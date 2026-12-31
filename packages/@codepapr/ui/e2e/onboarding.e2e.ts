@@ -71,7 +71,7 @@ test('other providers go directly to model settings at minimum width', async ({ 
   await boot(page);
   await page.getByRole('button', { name: /OpenAI/ }).click();
   await expect(page.getByText('Primary Model', { exact: true }).first()).toBeVisible();
-  const tabs = page.getByRole('dialog').getByRole('button', { name: /^(General|Appearance|LLM|Search|MCP|Sub-Agents|LSP|Advanced|App)$/ });
+  const tabs = page.getByRole('dialog').getByRole('button', { name: /^(General|Appearance|LLM|Search|MCP|Sub-Agents|LSP|Knowledge Graph|Advanced|App)$/ });
   await expect(tabs).toHaveCount(9);
   expect(await tabs.evaluateAll((els) => new Set(els.map((el) => el.getBoundingClientRect().top)).size)).toBe(1);
 });

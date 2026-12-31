@@ -4,15 +4,7 @@ import {
   detectMonacoThemeName as detectMonacoThemeNameFromTheme,
   ensureMonacoThemeSync,
 } from '../theme/monacoThemes';
-import EditorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker';
-import CssWorker from 'monaco-editor/esm/vs/language/css/css.worker?worker';
-import HtmlWorker from 'monaco-editor/esm/vs/language/html/html.worker?worker';
-import JsonWorker from 'monaco-editor/esm/vs/language/json/json.worker?worker';
-import TsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker';
-import 'monaco-editor/esm/vs/language/css/monaco.contribution';
-import 'monaco-editor/esm/vs/language/html/monaco.contribution';
-import 'monaco-editor/esm/vs/language/json/monaco.contribution';
-import 'monaco-editor/esm/vs/language/typescript/monaco.contribution';
+import { getWorker, configureLanguages } from './monacoLanguageServices';
 import 'monaco-editor/esm/vs/basic-languages/bat/bat.contribution';
 import 'monaco-editor/esm/vs/basic-languages/bicep/bicep.contribution';
 import 'monaco-editor/esm/vs/basic-languages/cpp/cpp.contribution';
@@ -75,15 +67,7 @@ type MonacoWorkerEnvironment = {
 };
 
 const globalHost = self as typeof self & { MonacoEnvironment?: MonacoWorkerEnvironment };
-globalHost.MonacoEnvironment ??= {
-  getWorker: (_moduleId, label) => {
-    if (label === 'json') return new JsonWorker();
-    if (label === 'css' || label === 'scss' || label === 'less') return new CssWorker();
-    if (label === 'html' || label === 'handlebars' || label === 'razor') return new HtmlWorker();
-    if (label === 'typescript' || label === 'javascript') return new TsWorker();
-    return new EditorWorker();
-  },
-};
+globalHost.MonacoEnvironment ??= { getWorker };
 
 let didConfigureMonaco = false;
 const EMPTY_DECLARED_MODULE_NAMES: readonly string[] = [];
@@ -138,38 +122,7 @@ export function configureMonacoLanguageServices(): void {
   if (didConfigureMonaco) return;
   didConfigureMonaco = true;
 
-  const compilerOptions: monaco.languages.typescript.CompilerOptions = {
-    allowJs: true,
-    checkJs: true,
-    jsx: monaco.languages.typescript.JsxEmit.ReactJSX,
-    module: monaco.languages.typescript.ModuleKind.ESNext,
-    moduleResolution: monaco.languages.typescript.ModuleResolutionKind.NodeJs,
-    noEmit: true,
-    strict: true,
-    target: monaco.languages.typescript.ScriptTarget.ESNext,
-  };
-
-  monaco.languages.typescript.typescriptDefaults.setCompilerOptions(compilerOptions);
-  monaco.languages.typescript.javascriptDefaults.setCompilerOptions(compilerOptions);
-  monaco.languages.typescript.typescriptDefaults.setDiagnosticsOptions({
-    noSemanticValidation: false,
-    noSyntaxValidation: false,
-    noSuggestionDiagnostics: false,
-  });
-  monaco.languages.typescript.javascriptDefaults.setDiagnosticsOptions({
-    noSemanticValidation: false,
-    noSyntaxValidation: false,
-    noSuggestionDiagnostics: false,
-  });
-  monaco.languages.typescript.typescriptDefaults.setEagerModelSync(true);
-  monaco.languages.typescript.javascriptDefaults.setEagerModelSync(true);
-
-  monaco.languages.json.jsonDefaults.setDiagnosticsOptions({
-    allowComments: true,
-    enableSchemaRequest: true,
-    validate: true,
-    schemas: [],
-  });
+  configureLanguages();
 }
 
 interface MonacoTextEditorProps {

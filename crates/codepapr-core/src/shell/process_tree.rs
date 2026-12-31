@@ -104,6 +104,7 @@ impl ProcessTree {
         Self::shared(child)
     }
 
+    #[cfg(any(feature = "full", not(windows)))]
     pub(super) fn shared(child: Child) -> Self {
         Self {
             #[cfg(any(target_os = "linux", target_os = "macos"))]

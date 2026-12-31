@@ -40,6 +40,22 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_DOWNLOAD_BYTES: usize = 600_000_000;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=TAURI_CONFIG");
+    let config: Value = env::var("TAURI_CONFIG")
+        .map(|raw| serde_json::from_str(&raw).expect("invalid TAURI_CONFIG"))
+        .unwrap_or_default();
+    let lite = config["identifier"] == "com.codepapr.desktop.lite";
+    assert_eq!(lite, !cfg!(feature = "full"), "Mismatched desktop features and resources. Use npm run publish:lite for Lite.");
+    if lite {
+        // Never inspect a previous full build, publish C# or generate offline packs.
+        assert_eq!(config["bundle"]["resources"], json!([]));
+        assert_eq!(config["bundle"]["externalBin"], json!(["binaries/codepapr-host-lite"]));
+        assert_eq!(config["build"]["frontendDist"], "../dist-lite");
+        println!("cargo:rerun-if-changed=tauri.lite.conf.json");
+        println!("cargo:rerun-if-changed=../dist-lite");
+        tauri_build::build();
+        return;
+    }
     register_build_inputs();
     ensure_generated_lsp_resource_dir();
     normalize_existing_bundled_lsp_assets();

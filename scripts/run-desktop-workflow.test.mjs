@@ -79,6 +79,13 @@ it('checks the configured target triple instead of an unrelated default executab
     path.join(fixture.process.env.CARGO_TARGET_DIR, fixture.process.env.CARGO_BUILD_TARGET, 'release/codepapr.exe'), 'r+');
 });
 
+it('packages Lite with Rust without looking up or installing dotnet', async () => {
+  await runDesktopWorkflow('root-publish-lite');
+  expect(workflowCommands()).toEqual([
+    ['cargo.exe', '-V'], ['rustc.exe', '-vV'], ['fixture-node', expect.stringMatching(/build-lite\.mjs$/)],
+  ]);
+});
+
 it('keeps a working Rust selection and runs editor debug without a release preflight', async () => {
   await runDesktopWorkflow('ui-debug', ['--verbose']);
   expect(fs.openSync).not.toHaveBeenCalled();

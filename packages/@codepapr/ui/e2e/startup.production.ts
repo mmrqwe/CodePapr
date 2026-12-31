@@ -1,8 +1,12 @@
 import { log } from 'node:console';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { test, expect } from '@playwright/test';
 import { tauriMockInitScript } from './tauriMock';
+import { openStreamingChat } from './streamingChat';
+
+const lite = process.env.CODEPAPR_LITE === '1';
+const dist = lite ? 'dist-lite' : 'dist';
 
 const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
 
@@ -47,7 +51,7 @@ test('cold start defers the editor, TypeScript and graph dependencies', async ({
   for (const file of scripts) {
     expect(file).toMatch(/^\/assets\/[\w.-]+\.js$/);
     expect(file).not.toMatch(/MonacoTextEditor|workspaceProjectMapAst|ProjectGraphKnowledgeGraph|\bts\.worker/);
-    const payload = readFileSync('dist' + file);
+    const payload = readFileSync(dist + file);
     bytes += payload.length;
     gzipBytes += gzipSync(payload).length;
   }
@@ -58,4 +62,34 @@ test('cold start defers the editor, TypeScript and graph dependencies', async ({
   };
   log('[production startup]', JSON.stringify(report));
   await info.attach('startup.json', { body: JSON.stringify({ ...report, samples }), contentType: 'application/json' });
+});
+
+test('ships editor and agent workers with only the language tools for this edition', () => {
+  const assets = readdirSync(dist + '/assets');
+  expect(assets.some(name => name.startsWith('editor.worker-'))).toBe(true);
+  expect(assets.some(name => name.startsWith('agentRuntime.worker-'))).toBe(true);
+  for (const chunk of ['ts.worker', 'css.worker', 'html.worker', 'json.worker', 'workspaceProjectMapAst']) {
+    expect(assets.some(name => name.startsWith(chunk + '-')), chunk).toBe(!lite);
+  }
+  if (lite) {
+    const nativeAnalysis = /['"](?:lsp_(?!edit\b)[a-z_]+|check_syntax|extract_file_symbols|resolve_symbols|agent_runtime_start)['"]/;
+    for (const file of assets.filter(name => name.endsWith('.js'))) {
+      const script = readFileSync(dist + '/assets/' + file, 'utf8');
+      // Historical messages can mention the lsp_edit tool. No Lite code should call a native server.
+      expect(script.match(nativeAnalysis)?.[0], file).toBeUndefined();
+    }
+  }
+});
+
+test('a streamed reply highlights code locally in the desktop webview', async ({ page }) => {
+  const workers: string[] = [];
+  page.on('worker', worker => workers.push(worker.url()));
+  const code = ['```ts', 'export const greeting = "hello"', '```', '', '```json', '{"ready":true}', '```'];
+  const { finish } = await openStreamingChat(page, code.join('\n'));
+  await finish();
+  for (const token of ['greeting', 'ready']) {
+    const block = page.locator('pre code').filter({ hasText: token });
+    await expect(block.locator('span').first()).toBeVisible({ timeout: 15_000 });
+  }
+  expect(workers.some(url => url.includes('agentRuntime.worker-'))).toBe(true);
 });

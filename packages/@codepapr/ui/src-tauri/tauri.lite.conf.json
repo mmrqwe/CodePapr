@@ -1,0 +1,42 @@
+{
+  "$schema": "https://schema.tauri.app/v2",
+  "productName": "CodePapr-Lite",
+  "mainBinaryName": "codepapr-lite",
+  "identifier": "com.codepapr.desktop.lite",
+  "build": {
+    "beforeBuildCommand": "npm run build:lite",
+    "frontendDist": "../dist-lite"
+  },
+  "app": {
+    "security": {
+      "capabilities": [
+        "default",
+        {
+          "identifier": "lite-local-model",
+          "windows": ["main"],
+          "permissions": [
+            { "identifier": "http:default", "allow": [{ "url": "http://127.0.0.1:*" }] }
+          ]
+        }
+      ]
+    }
+  },
+  "bundle": {
+    "targets": ["dmg", "nsis"],
+    "shortDescription": "CodePapr Lite - Local AI coding agent",
+    "longDescription": "CodePapr Lite is a local-first desktop coding agent with a text editor, Git, terminal and project history.",
+    "externalBin": ["binaries/codepapr-host-lite"],
+    "resources": [],
+    "windows": {
+      "nsis": {
+        "compression": "lzma",
+        "installerHooks": "nsis/lite.nsh",
+        "languages": ["SimpChinese", "English"]
+      },
+      "wix": {
+        "upgradeCode": "63c5f073-07eb-4a96-a090-439534fb777b",
+        "fragmentPaths": []
+      }
+    }
+  }
+}

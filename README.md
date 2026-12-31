@@ -108,9 +108,12 @@ npm run verify
 npm run debug      # Dev mode (hot reload)
 npm run release    # Run optimized build directly
 npm run publish    # Generate installer (.dmg/.msi)
+npm run publish:lite  # Build Lite separately (.exe and .msi on Windows)
 ```
 
 The desktop workflow checks dependencies and the selected Rust toolchain. It can install missing prerequisites and uses a temporary Rust selection when needed. Release and publish also check the .NET SDK.
+
+**CodePapr Lite** shares the desktop source and retains chat, file editing, syntax highlighting, search, the terminal, Git and project history. The agent runs in a Web Worker. Lite omits LSP, Tree-sitter, Node.js, .NET and Java, including automatic downloads. Semantic navigation, language diagnostics and compiler analysis are unavailable. Building Lite requires Node.js and Rust and skips the .NET SDK check. On Windows, choose either Lite installer in `Release/`. The EXE is smaller. Setup downloads WebView2 if it is missing. See the [setup guide](docs/SETUP.en.md).
 
 On macOS, `npm run publish` uses Finder to position CodePapr and Applications in the installer window and writes the DMG to `Release/`.
 

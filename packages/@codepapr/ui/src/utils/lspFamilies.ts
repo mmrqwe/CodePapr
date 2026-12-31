@@ -1,3 +1,5 @@
+import { IS_LITE } from '../buildFlavor';
+
 export const LSP_FAMILY_IDS = [
   'typescript',
   'html',
@@ -61,6 +63,7 @@ export function isLspFamilyEnabled(
   disabledFamilies: readonly string[] | null | undefined,
   languageId: string | null | undefined,
 ): boolean {
+  if (IS_LITE) return false;
   const family = lspFamilyFromLanguageId(languageId);
   if (!family) {
     return true;

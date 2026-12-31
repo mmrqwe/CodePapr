@@ -19,6 +19,7 @@ path = "src/main.rs"
 [[test]]
 name = "lsp_bundle"
 path = "build_lsp_packs.rs"
+required-features = ["full"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -33,7 +34,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
 
 [dependencies]
-codepapr-core = { path = "../../../../crates/codepapr-core" }
+codepapr-core = { path = "../../../../crates/codepapr-core", default-features = false }
 # unstable 启用多 WebView API（Window::add_child）——内置浏览器面板依赖。
 # pin 版本：unstable API 可能随 minor 版本漂移（tauri 官方建议）。
 tauri = { version = "=2.11.2", features = ["protocol-asset", "unstable"] }
@@ -62,7 +63,7 @@ tempfile = "3"
 base64 = "0.22"
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 futures-util = "0.3"
-keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+keyring = { version = "3", optional = true, features = ["apple-native", "windows-native", "sync-secret-service"] }
 hex = "0.4"
 rand = "0.8"
 toml = "0.8"
@@ -100,6 +101,8 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 [features]
+default = ["full"]
+full = ["codepapr-core/full", "dep:keyring"]
 # this feature is used for production builds or when `devPath` points to the filesystem
 # DO NOT REMOVE!!
 custom-protocol = ["tauri/custom-protocol"]

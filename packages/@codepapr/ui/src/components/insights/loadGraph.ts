@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { IS_LITE } from '../../buildFlavor';
 import type { WorkspaceListEntry, WorkspaceProjectGraphResult } from '../../tools/workspaceToolUtils';
 import { DEFAULT_LSP_ENRICH_SYMBOLS, enrichWorkspaceProjectGraph } from '../../tools/workspaceToolUtils';
 import { resolveProjectMapSymbolOverrides } from '../../tools/workspaceProjectMapLsp';
@@ -50,7 +51,7 @@ export async function loadGraph(request: LoadRequest): Promise<WorkspaceProjectG
   report('resolving-symbols', 2);
   await yieldToMainThread();
   signal.throwIfAborted();
-  const symbolOverrides = await resolveProjectMapSymbolOverrides(
+  const symbolOverrides = IS_LITE ? {} : await resolveProjectMapSymbolOverrides(
     workspacePath, lspContents, limits.insightMaxSymbols, 5, signal,
   ).catch(() => ({}));
 
@@ -69,7 +70,7 @@ export async function loadGraph(request: LoadRequest): Promise<WorkspaceProjectG
 
   signal.throwIfAborted();
   report('enriching', 5);
-  const enriched = Object.keys(lspContents).length ? await enrichWorkspaceProjectGraph(
+  const enriched = !IS_LITE && Object.keys(lspContents).length ? await enrichWorkspaceProjectGraph(
     graph, lspContents, 4, DEFAULT_LSP_ENRICH_SYMBOLS, workspacePath, signal, limits.insightMaxEdges,
   ).catch(() => graph) : graph;
 

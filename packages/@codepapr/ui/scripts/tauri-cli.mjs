@@ -200,11 +200,11 @@ function invokeTauri(args, { targetDir, stagedHost } = {}) {
   });
 }
 
-export async function runTauriCli(cliArgs, { launch = false } = {}) {
+export async function runTauriCli(cliArgs, { launch = false, lite = false } = {}) {
   if (cliArgs[0] !== 'build' && cliArgs[0] !== 'dev') return invokeTauri(cliArgs);
   const debug = cliArgs[0] === 'dev' ? !cliArgs.includes('--release') : cliArgs.includes('--debug');
   const target = option(cliArgs, '--target', '-t');
-  const layout = await prepareHostServerBinary({ debug, target });
+  const layout = await prepareHostServerBinary({ debug, target, lite });
   if (cliArgs[0] === 'dev') return invokeTauri(cliArgs, layout);
   const { outputDir, host, triple } = layout;
   if (launch && host !== triple) {

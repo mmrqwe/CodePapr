@@ -96,7 +96,7 @@ class GlobalLspConnectionPool implements LspConnectionPool {
   closeAll() { return this.closeMatching(); }
 }
 
-export const globalLspPool = new GlobalLspConnectionPool();
+export const globalLspPool = /* @__PURE__ */ new GlobalLspConnectionPool();
 
 export async function withLspPoolHandles<T>(
   workspacePath: string,

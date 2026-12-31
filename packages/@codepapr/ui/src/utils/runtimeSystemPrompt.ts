@@ -16,6 +16,7 @@ import {
   type AgentDefinition,
 } from '@codepapr/core';
 import { mcpSearchHidesNativeWeb } from './mcpTypes';
+import { IS_LITE } from '../buildFlavor';
 import { shouldExposeReadImage, type VisionSlot } from './visionRouting';
 import type { WorkMode } from './agentPrompts';
 import type { Settings } from '../store/internals/types';
@@ -49,7 +50,7 @@ export function buildAgentRuntimeSystemPrompt(
     workspacePath,
     lang: settings.lang ?? 'zh-CN',
     rulesSection,
-    toolNames,
+    toolNames: IS_LITE ? toolNames.filter(name => !['lsp', 'lsp_edit', 'diagnostics'].includes(name)) : toolNames,
     memoryEnabled: runtime?.memoryEnabled,
     mentorEnabled: settings.mentorEnabled,
     delegableAgents,

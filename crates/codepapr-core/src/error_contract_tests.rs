@@ -7,12 +7,14 @@
 //! 哪个宿主上而读到不同质量的反馈。
 //! 文案改动若丢失任一要素（或引用了 LLM 不可见的内部工具名），本模块红灯。
 
+#[cfg(feature = "full")]
 use crate::agent_runtime_tools::{apply_search_replace, require_path};
 use crate::shell::background::run_workspace_shell_command_impl;
 use crate::shell::dangerous::{
     classify_dangerous_command, detect_repo_content_search, DangerVerdict,
 };
 use crate::workspace_fs::search::SearchSkipStats;
+#[cfg(feature = "full")]
 use serde_json::json;
 
 fn must_err<T>(result: Result<T, String>) -> String {
@@ -24,6 +26,7 @@ fn must_err<T>(result: Result<T, String>) -> String {
 
 // ──── search/replace 内核：TS searchReplaceDiff.ts 的 parity ────
 
+#[cfg(feature = "full")]
 #[test]
 fn no_match_error_names_cause_and_recovery_path() {
     let message = must_err(apply_search_replace(
@@ -41,6 +44,7 @@ fn no_match_error_names_cause_and_recovery_path() {
     );
 }
 
+#[cfg(feature = "full")]
 #[test]
 fn normalized_newlines_are_not_reported_as_the_cause_of_missing_text() {
     let crlf_file = must_err(apply_search_replace("a\r\nb\r\n", "x\ny", "z", None, None));
@@ -55,6 +59,7 @@ fn normalized_newlines_are_not_reported_as_the_cause_of_missing_text() {
     );
 }
 
+#[cfg(feature = "full")]
 #[test]
 fn ambiguous_match_lists_count_and_two_disambiguation_paths() {
     let message = must_err(apply_search_replace(
@@ -80,6 +85,7 @@ fn ambiguous_match_lists_count_and_two_disambiguation_paths() {
     assert!(with_expected.contains("不能消歧"), "got: {with_expected}");
 }
 
+#[cfg(feature = "full")]
 #[test]
 fn expected_occurrences_mismatch_reports_both_numbers() {
     let message = must_err(apply_search_replace(
@@ -180,6 +186,7 @@ fn dangerous_detector_stays_conservative_on_ordinary_build_commands() {
 
 // ──── 缺参数：点名参数并给示例 ────
 
+#[cfg(feature = "full")]
 #[test]
 fn missing_path_argument_error_carries_example() {
     let message = must_err(require_path(&json!({})));

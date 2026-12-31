@@ -1,4 +1,5 @@
 import type { IToolDefinition } from '@codepapr/types';
+import { IS_LITE } from '../buildFlavor';
 import {
   WORKSPACE_INTELLIGENCE_TOOL_DEFINITIONS,
   MERGE_TOOL_DEFINITIONS,
@@ -62,7 +63,9 @@ const tools: IToolDefinition[] = [
         },
         symbol: {
           type: 'string',
-          description: '可选。按符号名（函数/类等）精确读取该符号代码片段（AST 定位，无 AST 时降级文本搜索）。传入后忽略 startLine/endLine/aroundLine。',
+          description: IS_LITE
+            ? '按文本搜索名称，返回首次匹配附近的代码。传入后忽略行范围。'
+            : '可选。按符号名（函数/类等）精确读取该符号代码片段（AST 定位，无 AST 时降级文本搜索）。传入后忽略 startLine/endLine/aroundLine。',
         },
       },
       required: ['relativePath'],
@@ -804,8 +807,9 @@ name: 'web_download_file',
   },
   {
     name: 'workspace_project_graph',
-    description:
-      '生成统一 ProjectGraph。它同时返回目录树、代码结构骨架摘要和文件/符号关系图，是默认的项目理解工具；`view=overview` 偏向轻量概览，默认 `view=full` 返回完整语义图。桌面端会优先复用真实 LSP documentSymbol 结果。',
+    description: IS_LITE
+      ? '按文本规则生成目录树、符号摘要和项目关系图。'
+      : '生成统一 ProjectGraph。它同时返回目录树、代码结构骨架摘要和文件/符号关系图，是默认的项目理解工具；`view=overview` 偏向轻量概览，默认 `view=full` 返回完整语义图。桌面端会优先复用真实 LSP documentSymbol 结果。',
     parameters: {
       type: 'object',
       properties: {
@@ -1036,7 +1040,7 @@ name: 'web_download_file',
       required: ['relativePath', 'search', 'replace'],
     },
   },
-  {
+  ...(IS_LITE ? [] : [{
     name: 'workspace_project_diagnostics',
     description:
       '运行项目级诊断，优先执行 lint 和 typecheck；若没有独立 typecheck 脚本，则回退到 build 作为类型检查近似验证。返回每个阶段的命令、退出码和输出摘要。',
@@ -1044,7 +1048,7 @@ name: 'web_download_file',
       type: 'object',
       properties: {},
     },
-  },
+  }]),
   {
     name: 'local_time_now',
     description:

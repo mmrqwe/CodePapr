@@ -465,6 +465,7 @@ fn path_key(path: &Path) -> String {
 
 /// Check the invoking user's ability to run a candidate, including group and
 /// ACL permissions. A non-executable file must not hide a later PATH entry.
+#[cfg(feature = "full")]
 pub(crate) fn is_executable_file(path: &Path) -> bool {
     if !path.is_file() {
         return false;

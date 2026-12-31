@@ -1,4 +1,5 @@
 import { sha256 } from '@codepapr/common';
+import { IS_LITE } from '../buildFlavor';
 
 export interface InsightCacheSettings {
   insightMaxDepth: number;
@@ -28,7 +29,7 @@ export function computeInsightCacheKey(
     .sort()
     .join('\n');
   return [
-    'graph-v5',
+    IS_LITE ? 'graph-v5-lite' : 'graph-v5',
     workspacePath,
     settings.disabledFamilies ?? '',
     String(entries.length),

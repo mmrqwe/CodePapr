@@ -8,6 +8,27 @@ import { setTimeout } from 'node:timers';
 import { Buffer } from 'node:buffer';
 import listenForFetch from '../../../../../../scripts/smoke-http.mjs';
 
+// Drive both mutations through the Worker bridge and verify the actual files,
+// not just a successful-looking tool response.
+function liteEdit(messages, tools) {
+  const names = tools.map(t => t.function?.name);
+  if (['lsp', 'lsp_edit', 'diagnostics'].some(name => names.includes(name)) ||
+      ['write', 'edit', 'git', 'bash'].some(name => !names.includes(name))) {
+    throw new Error('Unexpected Lite tools: ' + names.join(', '));
+  }
+  const seen = id => messages.some(m => m.role === 'tool' && m.tool_call_id === id);
+  const call = (id, name, args) => ({ tool_calls: [{ index: 0, id, type: 'function',
+    function: { name, arguments: JSON.stringify(args) } }] });
+  const relativePath = 'worker-test.ts';
+  if (!seen('write-2')) return call('write-2', 'write', { relativePath, content: 'export const x = 1;' });
+  const content = fs.readFileSync('CodePapr/Default Project/' + relativePath, 'utf8');
+  if (!seen('edit-3')) {
+    if (content !== 'export const x = 1;') throw new Error('Incorrect Worker write');
+    return call('edit-3', 'edit', { relativePath, search: 'x = 1', replace: 'x = 2' });
+  }
+  if (content !== 'export const x = 2;') throw new Error('Incorrect Worker edit');
+}
+
 function responses(req, res, request) {
   const { input, stream, model, tools, reasoning } = request;
   if (model !== 'gpt-6.3-astra' || req.headers.authorization !== 'Bearer fixture-responses') {
@@ -70,8 +91,9 @@ const server = http.createServer(async (req, res) => {
         fs.appendFileSync('model-check.txt', 'read\n');
       } else {
         if (!JSON.stringify(tool.content).includes('中文 🚀')) throw new Error('Incorrect read output');
-        message = { content: 'native-answer-914 中文 🚀' };
-        fs.appendFileSync('model-check.txt', 'answer\n');
+        const next = process.env.CODEPAPR_NATIVE_LITE === 'true' && liteEdit(messages, tools);
+        message = next || { content: 'native-answer-914 中文 🚀' };
+        if (!next) fs.appendFileSync('model-check.txt', 'answer\n');
       }
     }
     const packet = {

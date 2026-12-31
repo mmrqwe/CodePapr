@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { IS_LITE } from '../buildFlavor';
 import { lspLanguageFromPath } from '../utils/editorLanguage';
 import { MAX_FILE_BYTES } from './workspaceFileChecks';
 import {
@@ -54,7 +55,7 @@ function symbolWindow(file: ReadFileResult, first: number, last: number) {
 }
 
 async function readSymbol(file: ReadFileResult, languageId: string | null, symbol: string) {
-  const target = findSymbolByName(await extractFileSymbols(languageId, file.content), symbol);
+  const target = IS_LITE ? undefined : findSymbolByName(await extractFileSymbols(languageId, file.content), symbol);
   if (target) {
     const part = symbolWindow(file, target.line, target.endLine);
     return {
@@ -67,11 +68,14 @@ async function readSymbol(file: ReadFileResult, languageId: string | null, symbo
     const part = symbolWindow(file, Math.max(1, line - 5), line + 20);
     return {
       ...part,
-      note: `该语言无 AST 支持或未找到符号 "${symbol}"，已降级文本搜索，返回首个匹配行附近 L${part.startLine}-L${part.endLine}。`,
+      note: IS_LITE
+        ? `文本搜索 "${symbol}"，返回首个匹配行附近 L${part.startLine}-L${part.endLine}。`
+        : `该语言无 AST 支持或未找到符号 "${symbol}"，已降级文本搜索，返回首个匹配行附近 L${part.startLine}-L${part.endLine}。`,
     };
   }
   const scope = file.truncatedByRange || file.truncatedByBytes ? '可读取的部分内容' : '全文';
-  return { ...file, note: `未能定位符号 "${symbol}"（无 AST 支持且文本未匹配），已返回${scope}。` };
+  const note = IS_LITE ? `未找到文本 "${symbol}"` : `未能定位符号 "${symbol}"（无 AST 支持且文本未匹配）`;
+  return { ...file, note: `${note}，已返回${scope}。` };
 }
 
 /** 符号和范围查询都需要按实际返回内容报告截断状态。 */
@@ -82,6 +86,7 @@ export async function readWorkspaceFile(workspacePath: string, request: ReadFile
   });
   const languageId = lspLanguageFromPath(relativePath);
   if (symbol) return readSymbol(file, languageId, symbol);
+  if (IS_LITE) return file;
 
   const positioned = range.startLine != null || range.endLine != null || range.aroundLine != null || file.locationLine != null;
   if (!positioned && languageId && file.totalLines > OUTLINE_LINE_THRESHOLD && !file.truncatedByBytes && !file.truncatedByRange) {

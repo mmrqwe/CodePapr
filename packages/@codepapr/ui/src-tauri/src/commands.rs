@@ -3,7 +3,9 @@
 //! commands so the frontend does not need to change.
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
+#[cfg(any(not(test), feature = "full"))]
+use tauri::Manager;
 
 use crate::host;
 
@@ -1246,26 +1248,31 @@ pub async fn download_web_file(
 
 // ── LSP / symbols / agent ─────────────────────────────────────────────
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn lsp_start_server(app: AppHandle, workspace_path: String, language_id: String) -> Result<Value, String> {
     rpc(&app, "lsp/startServer", json!({ "workspacePath": workspace_path, "languageId": language_id })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn lsp_query_availability(app: AppHandle, workspace_path: String, language_id: String) -> Result<Value, String> {
     rpc(&app, "lsp/queryAvailability", json!({ "workspacePath": workspace_path, "languageId": language_id })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn lsp_list_components(app: AppHandle) -> Result<Value, String> {
     rpc(&app, "lsp/listComponents", json!({})).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn lsp_set_disabled_families(app: AppHandle, families: Vec<String>) -> Result<(), String> {
     rpc_ok(&app, "lsp/setDisabledFamilies", json!({ "families": families })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn lsp_open_document(
     app: AppHandle,
@@ -1286,6 +1293,7 @@ pub async fn lsp_open_document(
     })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn lsp_close_document(
     app: AppHandle,
@@ -1298,6 +1306,7 @@ pub async fn lsp_close_document(
     })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn lsp_request(
     app: AppHandle,
@@ -1314,6 +1323,7 @@ pub async fn lsp_request(
     })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn lsp_get_diagnostics(
     app: AppHandle,
@@ -1326,6 +1336,7 @@ pub async fn lsp_get_diagnostics(
     })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn lsp_request_document(
     app: AppHandle, workspace_path: String, document: Value, method: String, params: Value,
@@ -1335,6 +1346,7 @@ pub async fn lsp_request_document(
     })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn lsp_workspace_diagnostics(
     app: AppHandle, workspace_path: String, document: Option<Value>,
@@ -1344,6 +1356,7 @@ pub async fn lsp_workspace_diagnostics(
     })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn lsp_stop_server(app: AppHandle, workspace_path: String, language_id: String, only_if_idle: Option<bool>) -> Result<Value, String> {
     rpc(&app, "lsp/stopServer", json!({
@@ -1351,31 +1364,37 @@ pub async fn lsp_stop_server(app: AppHandle, workspace_path: String, language_id
     })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn lsp_batch_symbols(app: AppHandle, workspace_path: String, files: Value) -> Result<Value, String> {
     rpc(&app, "lsp/batchSymbols", json!({ "workspacePath": workspace_path, "files": files })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn lsp_batch_enrich(app: AppHandle, workspace_path: String, files: Value) -> Result<Value, String> {
     rpc(&app, "lsp/batchEnrich", json!({ "workspacePath": workspace_path, "files": files })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn resolve_symbol_provider(app: AppHandle, language_id: String) -> Result<Value, String> {
     rpc(&app, "symbols/resolveProvider", json!({ "languageId": language_id })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn list_available_symbol_providers(app: AppHandle) -> Result<Value, String> {
     rpc(&app, "symbols/listProviders", json!({})).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn resolve_symbols(app: AppHandle, language_id: String, path: String, content: String) -> Result<Value, String> {
     rpc(&app, "symbols/resolve", json!({ "languageId": language_id, "path": path, "content": content })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn resolve_symbol_hover(
     app: AppHandle,
@@ -1390,6 +1409,7 @@ pub async fn resolve_symbol_hover(
     })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn resolve_symbol_definition(
     app: AppHandle,
@@ -1404,6 +1424,7 @@ pub async fn resolve_symbol_definition(
     })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn resolve_symbol_references(
     app: AppHandle,
@@ -1418,16 +1439,19 @@ pub async fn resolve_symbol_references(
     })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn check_syntax(app: AppHandle, language_id: String, content: String) -> Result<Value, String> {
     rpc(&app, "symbols/checkSyntax", json!({ "languageId": language_id, "content": content })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn extract_file_symbols(app: AppHandle, language_id: String, content: String) -> Result<Value, String> {
     rpc(&app, "symbols/extractFileSymbols", json!({ "languageId": language_id, "content": content })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn agent_runtime_start(app: AppHandle) -> Result<String, String> {
     let resource_dir = app.path().resource_dir().ok().map(|p| p.to_string_lossy().to_string());
@@ -1439,16 +1463,19 @@ pub async fn agent_runtime_start(app: AppHandle) -> Result<String, String> {
         .ok_or_else(|| "agent/start did not return runtimeId".to_string())
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn agent_runtime_send(app: AppHandle, runtime_id: String, line: String) -> Result<(), String> {
     rpc_ok(&app, "agent/send", json!({ "runtimeId": runtime_id, "line": line })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn agent_runtime_stop(app: AppHandle, runtime_id: String) -> Result<(), String> {
     rpc_ok(&app, "agent/stop", json!({ "runtimeId": runtime_id })).await
 }
 
+#[cfg(feature = "full")]
 #[tauri::command]
 pub async fn agent_runtime_permission_respond(
     app: AppHandle,

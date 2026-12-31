@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { lspLanguageFromPath } from '../utils/editorLanguage';
+import { IS_LITE } from '../buildFlavor';
 import { describeLspSupport } from '../utils/lspSupport';
 import { extractStructuralSymbols, workspaceFileUri } from '@codepapr/core';
 import { graphBatches } from './graphBatches';
@@ -223,6 +224,7 @@ export async function resolveProjectMapSymbolOverrides(
   deadlineMs: number = LSP_BATCH_SYMBOLS_DEADLINE_MS,
 ): Promise<Record<string, WorkspaceMapSymbolSummary[]>> {
   const overrides: Record<string, WorkspaceMapSymbolSummary[]> = {};
+  if (IS_LITE) return overrides;
   const deadline = lspBatchDeadline(deadlineMs, cancellation);
   if (deadline.stopped() || maxSymbols <= 0) return overrides;
   const supported: Array<{ path: string; languageId: string; content: string }> = [];

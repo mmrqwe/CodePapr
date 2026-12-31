@@ -41,6 +41,7 @@ import { settingsUnavailableMessage } from '../utils/settingsFormStorage';
 import { createCheckpointLoader } from './internals/workspaceCheckpoints';
 import { acquireSleepPrevention, releaseSleepPrevention } from '../utils/sleepPrevention';
 import { warmupLspForWorkspace, stopWorkspaceLsp } from '../utils/lspWarmup';
+import { IS_LITE } from '../buildFlavor';
 import { grantWorkspaceAssetScope } from '../utils/workspaceAssetScope';
 import { restoreTodoListContexts, resetTodoListContext } from '../tools/todoListRegistry';
 import { flushPendingTodoPersist } from '../tools/todoListTool';
@@ -466,7 +467,7 @@ function applySettings(get: StoreGet, set: StoreSet, settings: Settings, preserv
   // Never push fallback permission, language server or browser settings to the host.
   if (!get()._settingsPersistable) return;
   void invoke('set_external_access_yolo', { enabled: settings.folderAccessYolo }).catch(() => undefined);
-  void invoke('lsp_set_disabled_families', { families: settings.lspDisabledFamilies }).catch(() => undefined);
+  if (!IS_LITE) void invoke('lsp_set_disabled_families', { families: settings.lspDisabledFamilies }).catch(() => undefined);
   if (settings.browserEngine !== previous.browserEngine ||
       settings.browserSoftwareRendering !== previous.browserSoftwareRendering) {
     void applyBrowserEngine(settings.browserEngine, settings.browserSoftwareRendering);
@@ -578,7 +579,7 @@ function leaveWorkspace(get: StoreGet): void {
   disposeWorkspaceAgents(get);
   resetWorkspaceEphemeralState(previousPath);
   resetSendMessageWorkspaceGuards();
-  if (previousPath) void stopWorkspaceLsp(previousPath);
+  if (!IS_LITE && previousPath) void stopWorkspaceLsp(previousPath);
 }
 
 export function createWorkspaceResetPatch(path = '', error: string | null = null) {
@@ -722,7 +723,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
           await applyBrowserEngine(settings.browserEngine, settings.browserSoftwareRendering);
           if (load !== loadSettingsSeq) return;
           void invoke('set_external_access_yolo', { enabled: settings.folderAccessYolo }).catch(() => undefined);
-          void invoke('lsp_set_disabled_families', { families: settings.lspDisabledFamilies }).catch(() => undefined);
+          if (!IS_LITE) void invoke('lsp_set_disabled_families', { families: settings.lspDisabledFamilies }).catch(() => undefined);
 
           // No proactive write-back on load: legacy plaintext-key migration is
           // already handled (and re-persisted) by the backend's
@@ -805,7 +806,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
           void grantWorkspaceAssetScope(path);
           void get()._loadProjectConfig(path);
           void get()._ensureWorkspaceGitReady(path);
-          void warmupLspForWorkspace(path, get().settings.lspDisabledFamilies);
+          if (!IS_LITE) void warmupLspForWorkspace(path, get().settings.lspDisabledFamilies);
         }
       },
 
@@ -884,7 +885,7 @@ export const useAgentStore = create<AgentState & AgentActions>()((set, get, stor
         await Promise.all([noteRecent(), get()._loadProjectConfig(path).then(() => {
           if (openedRevision !== activeWorkspaceRevision || get().workspacePath !== path) return;
           void get()._ensureWorkspaceGitReady(path);
-          void warmupLspForWorkspace(path, get().settings.lspDisabledFamilies);
+          if (!IS_LITE) void warmupLspForWorkspace(path, get().settings.lspDisabledFamilies);
         })]);
 
       },

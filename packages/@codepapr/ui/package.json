@@ -23,6 +23,7 @@
     "build:host-server": "node scripts/prepare-host-server.mjs",
     "prebuild": "npm --prefix ../../.. run build:desktop-deps",
     "build": "npm run typecheck && npm run build:host-server && npm run build:sidecar && npm run build:frontend",
+    "build:lite": "npm run prebuild && npm run typecheck && npm run build:host-server -- --lite && npm run build:frontend -- --mode lite",
     "build:tauri": "node ../../../scripts/run-desktop-workflow.mjs ui-build-tauri",
     "release": "node ../../../scripts/run-desktop-workflow.mjs ui-build-tauri"
   },

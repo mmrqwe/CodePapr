@@ -21,6 +21,11 @@ const target = path.join(scenario.shared ? root : checkout, 'cargo output');
 const output = path.join(target, scenario.triple ?? '', scenario.debug ? 'debug' : 'release');
 const ui = path.join(checkout, 'packages/@codepapr/ui');
 const config = JSON.parse(fs.readFileSync(path.join(ui, 'src-tauri/tauri.conf.json'), 'utf8'));
+if (scenario.lite) {
+  const overrides = JSON.parse(fs.readFileSync(path.join(ui, 'src-tauri/tauri.lite.conf.json'), 'utf8'));
+  Object.assign(config.build, overrides.build);
+  Object.assign(config.bundle, overrides.bundle);
+}
 const image = path.join(output, 'bundle/dmg/CodePapr_0.1.3_x64.dmg');
 const record = (event) => fs.appendFileSync('commands.jsonl', JSON.stringify(event) + '\n');
 const put = (file, content) => {
@@ -32,7 +37,8 @@ const put = (file, content) => {
 // step under this same preload, without spawning npm or the native toolchain.
 function beforeBuild(env) {
   const { scripts } = JSON.parse(fs.readFileSync(path.join(ui, 'package.json'), 'utf8'));
-  if (config.build.beforeBuildCommand !== 'npm run build' || !scripts.build.includes('npm run build:host-server')
+  const task = scenario.lite ? 'build:lite' : 'build';
+  if (config.build.beforeBuildCommand !== 'npm run ' + task || !scripts[task].includes('npm run build:host-server')
     || scripts['build:host-server'] !== 'node scripts/prepare-host-server.mjs') {
     throw new Error('Unexpected beforeBuildCommand; update the fixture');
   }
@@ -41,7 +47,8 @@ function beforeBuild(env) {
     put(path.join(ui, 'src-tauri/binaries', 'codepapr-host-' + host + '.exe'), 'another build');
   }
   const step = path.join(ui, 'scripts/prepare-host-server.mjs');
-  const result = childProcess.spawnSync(process.execPath, ['--import', import.meta.url, step], {
+  const flags = scripts[task].includes('build:host-server -- --lite') ? ['--lite'] : [];
+  const result = childProcess.spawnSync(process.execPath, ['--import', import.meta.url, step, ...flags], {
     cwd: root, env, encoding: 'utf8', timeout: 5000,
   });
   if (result.error) throw result.error;
@@ -52,7 +59,7 @@ function beforeBuild(env) {
 // Signing the copy must not modify the CLI's original codepapr-server.
 function copyExternalBin() {
   const [binary] = config.bundle.externalBin;
-  if (!/^binaries\/codepapr-(host|server)$/.test(binary)) throw new Error('Unexpected externalBin fixture path');
+  if (!/^binaries\/codepapr-(host(-lite)?|server)$/.test(binary)) throw new Error('Unexpected externalBin fixture path');
   const triple = scenario.triple || host;
   const ext = triple.includes('windows') ? '.exe' : '';
   const source = path.join(ui, 'src-tauri', binary + '-' + triple + ext);
@@ -105,7 +112,8 @@ childProcess.spawn = (command, args, options) => {
         const main = mac ? 'bundle/macos/CodePapr.app/Contents/MacOS/codepapr' : 'codepapr.exe';
         put(path.join(output, main), 'new desktop app');
         if (!mac && !args.includes('--no-bundle') && !scenario.noInstaller) {
-          put(path.join(output, 'bundle/msi/CodePapr_0.1.3_x64_zh-CN.msi'), 'new installer');
+          if (scenario.lite) put(path.join(output, 'bundle/nsis/CodePapr-Lite_0.1.3_x64-setup.exe'), 'Lite installer');
+          else put(path.join(output, 'bundle/msi/CodePapr_0.1.3_x64_zh-CN.msi'), 'new installer');
           if (scenario.failSecondInstaller) put(path.join(output, 'bundle/msi/CodePapr_0.1.3_x64_en-US.msi'), 'new installer');
         }
       }

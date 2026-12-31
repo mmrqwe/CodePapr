@@ -434,6 +434,11 @@ const workflows = {
     needsDotnet: true,
     run: () => runNpm(['run', 'release:desktop'], repoRoot),
   },
+  'root-publish-lite': {
+    needsRust: true,
+    needsDotnet: false,
+    run: (args) => runCommand(process.execPath, [path.resolve(uiDir, 'scripts/build-lite.mjs'), ...args], { cwd: uiDir }),
+  },
   'root-check-tauri': {
     needsRust: true,
     needsDotnet: false,

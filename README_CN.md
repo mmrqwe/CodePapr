@@ -108,9 +108,12 @@ npm run verify
 npm run debug      # 开发模式（热重载）
 npm run release    # 直接运行优化构建
 npm run publish    # 生成安装包 (.dmg/.msi)
+npm run publish:lite  # 单独构建 Lite，Windows 生成 .exe 和 .msi
 ```
 
 桌面工作流会检查依赖和所选的 Rust 工具链，按需安装缺失组件或为本次构建临时选择工具链。release 与 publish 还会检查 .NET SDK。
+
+**CodePapr Lite** 与完整版共用源码，保留对话、文件编辑、语法高亮、搜索、终端、Git 和项目历史。Agent 在 Web Worker 中运行。Lite 不打包或下载 LSP、Tree-sitter、Node.js、.NET 或 Java，省去语义跳转、语言诊断和编译器分析。构建 Lite 仍需 Node.js 和 Rust，无需 .NET SDK。Windows 在 `Release/` 中任选一个 Lite 安装包，建议用较小的 EXE。缺少 WebView2 的机器需联网安装该组件。详见[构建说明](docs/SETUP.md#73-构建桌面安装包)。
 
 在 macOS 上，`npm run publish` 会通过 Finder 排列安装窗口里的 CodePapr 和 Applications 图标，并将 DMG 输出到 `Release/`。
 

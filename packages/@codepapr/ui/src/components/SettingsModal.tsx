@@ -13,6 +13,8 @@ import { SettingsSearchTab } from './settings/SettingsSearchTab';
 import { SettingsMentorTab } from './settings/SettingsMentorTab';
 import { SettingsAdvancedTab } from './settings/SettingsAdvancedTab';
 import { SettingsLspTab } from './settings/SettingsLspTab';
+import { SettingsKnowledgeGraph } from './settings/SettingsKnowledgeGraph';
+import { IS_LITE } from '../buildFlavor';
 import { SettingsAppTab } from './settings/SettingsAppTab';
 import { McpSettingsPanel } from './McpSettingsModal';
 import { McpMarketModal } from './McpMarketModal';
@@ -83,7 +85,9 @@ function SettingsModalForm({ initialTab }: { initialTab: SettingsTab }) {
     { id: 'search', label: t.settingsSearchTab, tip: t.settingsSearchTabTip },
     { id: 'mcp', label: t.settingsMcpTab, tip: t.settingsMcpTabTip },
     { id: 'mentor', label: t.settingsMentorTab, tip: t.settingsMentorTabTip },
-    { id: 'lsp', label: t.settingsLspTab, tip: t.settingsLspTabTip },
+    IS_LITE
+      ? { id: 'lsp', label: t.workspaceProjectGraphKnowledgeGraph, tip: t.workspaceProjectGraphKnowledgeGraphTip }
+      : { id: 'lsp', label: t.settingsLspTab, tip: t.settingsLspTabTip },
     { id: 'advanced', label: t.settingsAdvancedTab, tip: t.settingsAdvancedTabTip },
     { id: 'app', label: t.settingsAppTab, tip: t.settingsAppTabTip },
   ];
@@ -148,7 +152,9 @@ function SettingsModalForm({ initialTab }: { initialTab: SettingsTab }) {
             />
           )}
           {activeTab === 'mentor' && <SettingsMentorTab {...tabProps} />}
-          {activeTab === 'lsp' && <SettingsLspTab {...tabProps} hasChanges={hasChanges} />}
+          {activeTab === 'lsp' && (IS_LITE
+            ? <SettingsKnowledgeGraph t={t} lang={currentLang} hasChanges={hasChanges} />
+            : <SettingsLspTab {...tabProps} hasChanges={hasChanges} />)}
           {activeTab === 'advanced' && <SettingsAdvancedTab {...tabProps} />}
           {activeTab === 'app' && (
             <SettingsAppTab
@@ -183,7 +189,9 @@ function SettingsModalForm({ initialTab }: { initialTab: SettingsTab }) {
         )}
         {persistable && (form.conflicted || form.conflicts) && <SettingsConflict {...form} lang={currentLang} />}
         <div className="flex justify-end gap-3 border-t border-line bg-base px-7 py-5 [@media(max-height:540px)]:py-2">
-          <SettingsTabReset tab={activeTab} app={app} local={local} update={update} t={t} disabled={locked} />
+          {(!IS_LITE || activeTab !== 'lsp') && (
+            <SettingsTabReset tab={activeTab} app={app} local={local} update={update} t={t} disabled={locked} />
+          )}
           <div className="flex-1" />
           <button
             onClick={close}

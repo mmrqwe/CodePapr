@@ -129,15 +129,25 @@ test('a large file tree keeps the keyboard cursor and reveals files opened from 
   await expect(active).not.toBeFocused();
 });
 
-test('F12 follows the selected file definition into a second workspace file', async ({ page }) => {
+const lite = process.env.CODEPAPR_LITE === '1';
+test(lite ? 'F12 keeps the current source open without a language server' :
+  'F12 follows the selected file definition into a second workspace file', async ({ page }) => {
   const search = page.getByRole('searchbox');
   await search.fill('greet');
   await page.locator('.search-panel').getByRole('button', { name: 'Files' }).click();
   await expect(page.locator('.search-panel-item')).toHaveCount(1);
   await expect(page.locator('.search-panel-item p .text-warn')).toHaveText('greet');
   await search.press('Enter');
-  await expect.poll(() => methods(page), { timeout: 12000 }).toContain('textDocument/documentSymbol');
   const input = page.locator('.monaco-editor textarea.inputarea').first();
+  if (lite) {
+    await expect(input).toBeVisible({ timeout: 12000 });
+    await input.press('F12');
+    await expect(page.getByRole('button', { name: 'dep.py', exact: true })).toHaveCount(0);
+    await expect(page.locator('.monaco-editor .view-lines')).toContainText('greet');
+    expect(await methods(page)).toEqual([]);
+    return;
+  }
+  await expect.poll(() => methods(page), { timeout: 12000 }).toContain('textDocument/documentSymbol');
   await input.press('F12');
   await expect.poll(() => methods(page)).toContain('textDocument/definition');
   await expect(page.getByRole('button', { name: 'dep.py', exact: true })).toBeVisible();

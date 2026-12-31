@@ -1,5 +1,6 @@
 import { asOptionalNumber, asOptionalString, boundedNumber } from '@codepapr/core';
 import { invoke } from '@tauri-apps/api/core';
+import { IS_LITE } from '../buildFlavor';
 import { buildGraph } from '../workers/buildGraph';
 import { readGraphSources } from './workspaceGraphSources';
 import { resolveProjectMapSymbolOverrides } from './workspaceProjectMapLsp';
@@ -86,7 +87,7 @@ export function createIntelligenceGraph(
       insightMaxFileBytes: parsed.maxBytes, insightMaxSourceFiles: parsed.maxFiles,
     }, signal);
     signal.throwIfAborted();
-    const symbolOverrides = await resolveProjectMapSymbolOverrides(
+    const symbolOverrides = IS_LITE ? {} : await resolveProjectMapSymbolOverrides(
       workspacePath, lspContents, parsed.maxSymbolsPerFile, 5, signal,
     );
     signal.throwIfAborted();
@@ -108,7 +109,7 @@ export function createIntelligenceGraph(
       projectGraphParams: { projectMap, entries, fileContents, symbolOverrides, maxEdges: parsed.maxEdges },
     }, signal);
     signal.throwIfAborted();
-    const enriched = await enrichWorkspaceProjectGraph(
+    const enriched = IS_LITE ? graph : await enrichWorkspaceProjectGraph(
       graph, lspContents, 4, undefined, workspacePath, signal, parsed.maxEdges,
     ).catch(() => graph);
     return { graph: enriched, complete: complete && !enriched.degraded };

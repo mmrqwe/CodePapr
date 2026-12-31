@@ -12,6 +12,7 @@ Run `npm install` once, then choose the command that fits the task.
 | Debug the native app | `npm run debug` | Starts Tauri, the desktop host and the development UI |
 | Run an optimized local build | `npm run release` | Launches from Cargo's actual output directory and leaves `Release/` alone |
 | Produce a desktop installer | `npm run publish` | Runs verification and stages the new installer in `Release/` |
+| Produce a Lite installer | `npm run publish:lite` | Builds separately into `Release/` without the .NET SDK |
 
 The browser dev server provides the UI only. Use `npm run debug` to exercise native file access, process management and desktop IPC.
 
@@ -142,6 +143,7 @@ When finished, close terminal B and press Ctrl+C in terminal A to stop the exter
 | `npm run test:e2e:dist` | Playwright startup and onboarding tests against the production build | Run `npm run build` first, default `http://127.0.0.1:24122` |
 | `npm run smoke:desktop-diagnostics` | Workbench diagnostics, file tree and code preview | Defaults to the UI package. Set `CODEPAPR_EXTERNAL_WORKSPACE` to select another project |
 | `npm run smoke:desktop-native` | Native Windows startup, chat and recovery | Run `npm run build` first. Requires WebView2 |
+| `npm run smoke:desktop-lite` | Native Windows Lite chat, file tools and recovery | Run `npm run publish:lite` first. Requires WebView2 |
 | `npm run smoke:lsp-preview` | Hover, definition and symbols using real language servers | Needs language tools and may trigger downloads |
 | `npm run smoke:agent-tools` | Tool selection and execution with a live model | Needs a model configuration, browser and desktop environment |
 
@@ -248,6 +250,12 @@ Roslyn output goes to `packages/@codepapr/ui/generated/lsp-tools`. .NET intermed
 `npm run publish:dry-run` starts with `release:prep` and then runs `npm pack --dry-run --json` only for public workspace packages. All six workspaces are currently private, so the package list can be empty. Use the next section to build a desktop installer.
 
 ### 7.3 Build desktop installers
+
+**Lite** builds with `npm run publish:lite` from the repository root. It needs Node.js, Rust and the platform build tools. It builds a separate host and desktop executable, type-checks and generates `dist-lite`, skipping the Node agent, .NET and language tool preparation. On Windows, choose either the EXE or MSI named `CodePapr-Lite` in `Release/`. Setup downloads WebView2 if missing. Install WebView2 first for offline machines.
+
+Lite runs the agent in a Web Worker and retains chat, file operations, search, syntax highlighting, the terminal, Git, project history and a text-based project graph. It neither bundles nor downloads language servers, Tree-sitter, compilers or language runtimes. Supply any tools required by project commands and external MCP servers separately. Both editions have distinct installation identities and share user settings and project data. Avoid editing one conversation in both at once. Set `CODEPAPR_LITE=1` and run `npm run test:e2e:dist` to verify the production Lite frontend.
+
+**Full desktop builds** use the following command.
 
 ```bash
 npm run publish

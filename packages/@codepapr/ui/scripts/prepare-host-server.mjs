@@ -28,7 +28,7 @@ function hostStamp(name) {
   return JSON.stringify([name, stat.ino, stat.size, stat.mtimeMs]);
 }
 
-function rustcHostTriple() {
+export function rustcHostTriple() {
   const output = execFileSync('rustc', ['-vV'], { encoding: 'utf8' });
   const match = output.match(/^host:\s*(.+)$/m);
   if (!match) {
@@ -51,9 +51,10 @@ function cargoTargetDir() {
 
 // Cargo emits compiler-artifact for cached binaries too. Keep progress and diagnostics
 // on the terminal and stream the JSON so a clean build cannot overflow a fixed buffer.
-function buildServer(debug, target) {
+function buildServer(debug, target, lite) {
   const args = ['build', '-p', 'codepapr-server', '--bin', 'codepapr-server', '--message-format=json-render-diagnostics'];
   if (!debug) args.push('--release');
+  if (lite) args.push('--no-default-features', '--locked');
   if (target) args.push('--target', target);
   return new Promise((resolve, reject) => {
     const child = spawn('cargo', args, { cwd: repoRoot, stdio: ['inherit', 'pipe', 'inherit'] });
@@ -82,12 +83,12 @@ function buildServer(debug, target) {
   });
 }
 
-export async function prepareHostServerBinary({ debug = false, target } = {}) {
+export async function prepareHostServerBinary({ debug = false, target, lite = false } = {}) {
   const profile = debug ? 'debug' : 'release';
   const host = rustcHostTriple();
   const targetDir = cargoTargetDir();
   log(`[host-server] Building codepapr-server (${profile})...`);
-  const source = await buildServer(debug, target);
+  const source = await buildServer(debug, target, lite);
   const outputDir = path.dirname(source);
   const parts = path.relative(targetDir, outputDir).split(path.sep);
   const triple = parts.length === 1 ? host : parts[0];
@@ -99,7 +100,7 @@ export async function prepareHostServerBinary({ debug = false, target } = {}) {
 
   // Tauri strips the target suffix and copies externalBin into Cargo's profile
   // directory. A separate name prevents it overwriting codepapr-server there.
-  const destination = path.join(binariesDir, `codepapr-host-${triple}${path.extname(source)}`);
+  const destination = path.join(binariesDir, `codepapr-host${lite ? '-lite' : ''}-${triple}${path.extname(source)}`);
   fs.mkdirSync(binariesDir, { recursive: true });
   const current = fs.lstatSync(destination, { throwIfNoEntry: false });
   if (fs.lstatSync(binariesDir).isSymbolicLink() || (current && !current.isFile())) {
@@ -122,12 +123,14 @@ export async function prepareHostServerBinary({ debug = false, target } = {}) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const prepared = process.env.CODEPAPR_STAGED_HOST;
+    const lite = process.argv.includes('--lite');
     if (prepared) {
       const [name] = JSON.parse(prepared);
+      if (name.startsWith('codepapr-host-lite-') !== lite) throw new Error('Mismatched staged host edition');
       if (hostStamp(name) !== prepared) throw new Error(`Staged host server changed during build: ${name}`);
       log(`[host-server] Reusing ${name} from the Tauri build.`);
     } else {
-      await prepareHostServerBinary({ debug: process.argv.includes('--debug') });
+      await prepareHostServerBinary({ debug: process.argv.includes('--debug'), lite });
     }
   } catch (error) {
     reportError(error.message);

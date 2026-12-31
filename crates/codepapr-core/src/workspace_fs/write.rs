@@ -286,6 +286,7 @@ pub(crate) fn write_text_file_impl(
     write_text_file_checked(workspace_path, relative_path, content, ExpectedOriginal::Any, WriteControl::default())
 }
 
+#[cfg(any(feature = "full", all(test, unix)))]
 pub(crate) fn write_patch_file(
     workspace_path: &str,
     relative_path: &str,
@@ -295,6 +296,7 @@ pub(crate) fn write_patch_file(
     write_patch_file_if_active(workspace_path, relative_path, content, expected, None)
 }
 
+#[cfg(any(feature = "full", all(test, unix)))]
 pub(crate) fn write_patch_file_if_active(
     workspace_path: &str,
     relative_path: &str,
@@ -355,6 +357,7 @@ fn read_original(path: &Path) -> std::io::Result<Vec<u8>> {
 enum ExpectedOriginal<'a> {
     Any,
     Memory(Option<&'a str>),
+    #[cfg(any(feature = "full", all(test, unix)))]
     Patch(Option<&'a str>),
     File(Option<&'a str>),
 }
@@ -406,16 +409,17 @@ fn write_text_file_checked(
         return Err("Conditional memory revision requires .CodePapr/MEMORY.md".into());
     }
     let is_memory = is_memory_md_path(&rel);
-    let conditional_file = !is_memory && matches!(condition, ExpectedOriginal::File(_) | ExpectedOriginal::Patch(_));
     let (expected_original, conflict) = match condition {
         ExpectedOriginal::Any => (None, MEMORY_WRITE_CONFLICT),
         ExpectedOriginal::Memory(_) if !is_memory => {
             return Err("Conditional memory write requires .CodePapr/MEMORY.md".to_string());
         }
         ExpectedOriginal::Memory(text) => (Some(text), MEMORY_WRITE_CONFLICT),
+        #[cfg(any(feature = "full", all(test, unix)))]
         ExpectedOriginal::Patch(text) => (Some(text), "文件内容已改变，已保留当前版本，请重新读取后再编辑"),
         ExpectedOriginal::File(text) => (Some(text), FILE_WRITE_CONFLICT),
     };
+    let conditional_file = !is_memory && expected_original.is_some();
     if is_memory && content.len() > MAX_PROJECT_MEMORY_BYTES {
         return Err(format!("Decoded project memory exceeds {MAX_PROJECT_MEMORY_BYTES} bytes"));
     }

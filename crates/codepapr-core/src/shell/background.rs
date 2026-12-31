@@ -27,7 +27,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
@@ -515,8 +515,9 @@ pub fn run_captured_command(
     Ok(output)
 }
 
+#[cfg(feature = "full")]
 pub(crate) fn collect_command_output_with_cancel(
-    child: Child,
+    child: std::process::Child,
     timeout: Duration,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> Result<(Option<i32>, String, String, bool), String> {
@@ -1061,7 +1062,7 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
-    fn make_entry(child: Child) -> ManagedBackgroundProcess {
+    fn make_entry(child: std::process::Child) -> ManagedBackgroundProcess {
         ManagedBackgroundProcess {
             child,
             command: "sleep".to_string(),
